@@ -20,7 +20,7 @@ pub mod strip;
 #[cfg(test)]
 mod tests;
 
-pub use inventory::{Lights, load, save};
+pub use inventory::{Lights, load, save, save_after};
 #[cfg(test)]
 use inventory::{load_at, save_at};
 pub use key_light::{KEY_LIGHT, KeyAccess, KeyChange, KeyPlan, KeyResults, KeyReview, MAX_LINKED};

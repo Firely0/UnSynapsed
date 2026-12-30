@@ -506,6 +506,42 @@ fn store_contains_only_identity_and_requires_a_local_supported_light() {
 }
 
 #[test]
+fn room_permissions_expire_on_forget_and_first_add_but_survive_new_addresses() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("lights.json");
+    let empty = Lights::default();
+    let l = light();
+    let mut first = Lights::default();
+    first.remember(l);
+    let mut next = first.clone();
+    let moved = Light {
+        ip: Ipv4Addr::new(192, 168, 4, 60),
+        ..l
+    };
+    next.remember(moved);
+    next.rename(moved, "Desk")?;
+    let mut revoked = Vec::new();
+    let mut revoke = |l| {
+        revoked.push(l);
+        Ok(())
+    };
+    inventory::save_after_at(&path, &first, &empty, &mut revoke)?;
+    inventory::save_after_at(&path, &next, &first, &mut revoke)?;
+    assert!(inventory::save_after_at(&path, &empty, &first, &mut revoke).is_err());
+    assert!(
+        inventory::save_after_at(&path, &empty, &next, |_| anyhow::bail!(
+            "preferences unavailable"
+        ))
+        .is_err()
+    );
+    assert_eq!(load_at(&path)?, next);
+    inventory::save_after_at(&path, &empty, &next, &mut revoke)?;
+    assert_eq!(revoked, [l, moved]);
+    assert!(load_at(&path)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn saving_lights_refuses_stale_or_unreadable_lists() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("settings/lights.json");

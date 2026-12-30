@@ -41,7 +41,7 @@ impl Room {
             c.stop();
         }
     }
-    fn reset_view(&mut self) {
+    pub(super) fn reset_view(&mut self) {
         self.rules_preview = None;
         self.tab = RoomTab::Quick;
         self.screen.clear();

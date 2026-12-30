@@ -134,6 +134,25 @@ pub fn save(lights: &Lights, previous: &Lights) -> Result<()> {
     save_at(&path()?, lights, previous)
 }
 pub(super) fn save_at(path: &std::path::Path, lights: &Lights, previous: &Lights) -> Result<()> {
+    save_after_at(path, lights, previous, |_| Ok(()))
+}
+
+/// Revoke stored permissions when a light leaves or rejoins the inventory.
+/// A verified address or label change keeps the same device identity.
+pub fn save_after(
+    lights: &Lights,
+    previous: &Lights,
+    revoke: impl FnMut(Light) -> Result<()>,
+) -> Result<()> {
+    save_after_at(&path()?, lights, previous, revoke)
+}
+
+pub(super) fn save_after_at(
+    path: &std::path::Path,
+    lights: &Lights,
+    previous: &Lights,
+    mut revoke: impl FnMut(Light) -> Result<()>,
+) -> Result<()> {
     let records = lights.records()?;
     let _guard = crate::storage::lock(path)?;
     let original = crate::storage::read_optional(path)?;
@@ -141,5 +160,14 @@ pub(super) fn save_at(path: &std::path::Path, lights: &Lights, previous: &Lights
         decode_lights(original.as_deref())? == *previous,
         "The saved light list changed. Restart UnSynapsed before editing it."
     );
+    // Check the snapshot before changing preferences. A failed inventory
+    // write may leave a light in the list, but must never revive a grant.
+    for (from, to) in [(previous, lights), (lights, previous)] {
+        for &light in from.iter() {
+            if !to.iter().any(|l| l.same(light)) {
+                revoke(light)?;
+            }
+        }
+    }
     crate::storage::persist_checked(path, original.as_deref(), &records)
 }

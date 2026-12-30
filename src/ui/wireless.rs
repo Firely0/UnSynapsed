@@ -439,12 +439,22 @@ impl WifiDialog {
             ctx.request_repaint();
         });
     }
-    fn save(&mut self, list: wifi::Lights) -> bool {
+    fn writable(&mut self) -> bool {
         if self.load_error {
             self.message = "Cannot overwrite an unreadable light list.".into();
             return false;
         }
-        match wifi::save(&list, &self.lights) {
+        true
+    }
+    fn save(&mut self, list: wifi::Lights) -> bool {
+        if !self.writable() {
+            return false;
+        }
+        let result = wifi::save(&list, &self.lights);
+        self.saved(list, result)
+    }
+    fn saved(&mut self, list: wifi::Lights, result: anyhow::Result<()>) -> bool {
+        match result {
             Ok(()) => {
                 self.lights = list;
                 true
@@ -455,11 +465,11 @@ impl WifiDialog {
             }
         }
     }
-    fn receive(&mut self, ctx: &Context) {
+    fn receive(&mut self) -> Option<Light> {
         use std::sync::mpsc::TryRecvError;
-        let Some(rx) = &self.pending else { return };
+        let rx = self.pending.as_ref()?;
         let result = match rx.try_recv() {
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("Wi-Fi worker stopped".into()),
             Ok(result) => result,
         };
@@ -479,20 +489,7 @@ impl WifiDialog {
                 };
                 self.discovered = found;
             }
-            Ok(Response::Added(light)) => {
-                if self.room.active(light) {
-                    self.message = "UnSynapsed override is active on the device page.".into();
-                    return;
-                }
-                let mut next = self.lights.clone();
-                next.remember(light);
-                if self.save(next) {
-                    self.select(ctx, light);
-                    self.address.clear();
-                    self.discovered.clear();
-                    self.message = format!("Added {} to Wi-Fi lights.", light.name());
-                }
-            }
+            Ok(Response::Added(light)) => return Some(light),
             Ok(Response::Identified(l)) => {
                 self.message = format!("Identification sent to {} · {}.", l.name(), l.suffix())
             }
@@ -521,6 +518,7 @@ impl WifiDialog {
                 .into();
             }
         }
+        None
     }
     fn provision(&mut self, ui: &mut Ui, job: &mut Option<Request>) {
         ui.label(tr("Use the system Wi-Fi menu to join your Key Light Chroma’s setup network, then identify it here."));
@@ -571,7 +569,7 @@ impl WifiDialog {
             });
         }
     }
-    fn find(&mut self, ui: &mut Ui, job: &mut Option<Request>) {
+    fn find(&mut self, ui: &mut Ui, job: &mut Option<Request>, forget: &mut Option<Light>) {
         self.room_screen_status(ui);
         ui.label(tr(
             "Connect your computer and the light to the same local network.",
@@ -667,16 +665,12 @@ impl WifiDialog {
                     *job = Some(Request::Read(l));
                 }
                 if command(ui, tr("Forget locally")).clicked() {
-                    let mut list = self.lights.clone();
-                    list.forget(l);
-                    if self.save(list) {
-                        self.selected = None;
-                        self.controls = None;
-                        self.names = Default::default();
-                        self.message = "Removed from this computer.".into();
-                    }
+                    *forget = Some(l);
                 }
             });
+            if forget.is_some() {
+                return;
+            }
             let ready = self.linked_keys(ui, l, job);
             if ready
                 && let Some(c) = &self.controls
@@ -697,16 +691,12 @@ impl WifiDialog {
         self.identified = None;
         self.confirmed = false;
     }
-    pub(super) fn poll(&mut self, ctx: &Context) {
-        self.receive(ctx);
-        self.hue.receive(ctx);
-        self.poll_room(ctx);
-    }
-    fn show(&mut self, ctx: &Context) {
+    fn show(&mut self, ctx: &Context) -> Option<Light> {
         if !self.open {
-            return;
+            return None;
         }
         let mut job = None;
+        let mut forget = None;
         let busy = self.pending.is_some();
         let m = dialog("wifi-setup").show(ctx, |ui| {
             ui.set_width(516.);
@@ -734,7 +724,7 @@ impl WifiDialog {
                         if self.setup {
                             self.provision(ui, &mut job);
                         } else {
-                            self.find(ui, &mut job);
+                            self.find(ui, &mut job, &mut forget);
                         }
                     });
             });
@@ -752,9 +742,12 @@ impl WifiDialog {
             self.open = false;
             self.clear_setup();
             self.setup = false;
+        } else if forget.is_some() {
+            return forget;
         } else if let Some(job) = job {
             self.start(ctx, job);
         }
+        None
     }
 }
 
@@ -967,9 +960,52 @@ impl App {
             }
         }
     }
+    fn update_lights(&mut self, light: Light, edit: fn(&mut wifi::Lights, Light)) -> bool {
+        if self.wifi.pending.is_some() || !self.wifi.writable() {
+            return false;
+        }
+        if self.wifi.room.active(light) {
+            self.wifi.message = "UnSynapsed override is active on the device page.".into();
+            return false;
+        }
+        let previous = self.wifi.lights.clone();
+        let mut next = previous.clone();
+        edit(&mut next, light);
+        let result = wifi::save_after(&next, &previous, |l| self.discard_room_options(l));
+        if !self.wifi.saved(next, result) {
+            return false;
+        }
+        self.wifi.room.reset_view();
+        self.wifi.live_page = None;
+        self.wifi.links = Default::default();
+        true
+    }
+
+    pub(super) fn poll_wifi(&mut self, ctx: &Context) {
+        if let Some(l) = self.wifi.receive()
+            && self.update_lights(l, wifi::Lights::remember)
+        {
+            self.wifi.select(ctx, l);
+            self.wifi.address.clear();
+            self.wifi.discovered.clear();
+            self.wifi.message = format!("Added {} to Wi-Fi lights.", l.name());
+        }
+        self.wifi.hue.receive(ctx);
+        self.wifi.poll_room(ctx);
+    }
+
     pub(super) fn wireless_dialogs(&mut self, ctx: &Context) {
         self.pair_dialog(ctx);
-        self.wifi.show(ctx);
+        if let Some(l) = self.wifi.show(ctx)
+            && self.wifi.selected == Some(l)
+            && self.wifi.lights.contains(&l)
+            && self.update_lights(l, wifi::Lights::forget)
+        {
+            self.wifi.selected = None;
+            self.wifi.controls = None;
+            self.wifi.clear_setup();
+            self.wifi.message = "Removed from this computer.".into();
+        }
         if let Some(light) = self.wifi.live_page.take()
             && self.wifi.selected == Some(light)
             && self.wifi.lights.contains(&light)

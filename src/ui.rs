@@ -2493,7 +2493,7 @@ impl App {
         }
         self.replies();
         self.try_start_in_tray(ctx);
-        self.wifi.poll(ctx);
+        self.poll_wifi(ctx);
         if let Some(error) = self.wifi.light_error() {
             self.info(error);
         }

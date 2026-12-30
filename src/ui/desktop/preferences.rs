@@ -1212,6 +1212,26 @@ impl App {
             .copied()
             .unwrap_or_default()
     }
+    pub(in crate::ui) fn discard_room_options(&mut self, l: crate::wifi::Light) -> Result<()> {
+        let key = l.key();
+        let path = self.desk.prefs.path()?;
+        if self.desk.prefs.data.room.contains_key(&key) {
+            let mut next = self.desk.prefs.data.clone();
+            next.room.remove(&key);
+            next.save(&path, &self.desk.prefs.data)?;
+            self.install_preferences(next);
+        } else {
+            // A newer grant from a second instance must not survive re-adding
+            // the light, even when this window has no rules to remove.
+            let _guard = crate::storage::lock_workspace_file(&path)?;
+            let saved = Preferences::decode(crate::storage::read_optional(&path)?.as_deref())?;
+            ensure!(
+                !saved.room.contains_key(&key),
+                "Another instance changed these preferences. Reopen UnSynapsed first."
+            );
+        }
+        Ok(())
+    }
     pub(in crate::ui) fn save_room_options(
         &mut self,
         l: crate::wifi::Light,
@@ -3138,6 +3158,35 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_one_light_clears_only_its_saved_rules_across_restart() {
+        use crate::wifi::room::{Options, testing::fixture};
+        let dir = tempfile::tempdir().unwrap();
+        let first = fixture(0x30d, 5).0.light;
+        let other = fixture(0x30d, 6).0.light;
+        let rules = Options {
+            display: true,
+            shutdown: true,
+            idle: true,
+            minutes: 3,
+            ..Default::default()
+        };
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        let mut stale = App::workspace(&Context::default());
+        stale.test_desktop(&dir);
+        for light in [first, other] {
+            assert!(app.save_room_options(light, rules));
+        }
+        assert!(stale.discard_room_options(first).is_err());
+        app.discard_room_options(first).unwrap();
+        assert_eq!(app.room_options(first), Options::default());
+        let mut reopened = App::workspace(&Context::default());
+        reopened.test_desktop(&dir);
+        assert_eq!(reopened.room_options(first), Options::default());
+        assert_eq!(reopened.room_options(other), rules);
+    }
 
     #[test]
     fn device_lighting_preferences_survive_restart_without_changing_global_ownership() {
