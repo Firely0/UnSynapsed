@@ -4,7 +4,10 @@
 use super::super::{Identity, Install, MAX_GAMES, Results, clean, folder, ordinary, read, title};
 use super::PackageApp;
 use roxmltree::{Document, Node, ParsingOptions};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 pub(super) struct Registration {
     pub(super) folder: PathBuf,
@@ -119,6 +122,7 @@ impl Registration {
             return;
         }
         let mut apps = BTreeMap::<String, Candidate>::new();
+        let mut claims = BTreeMap::<_, BTreeSet<_>>::new();
         for (manifest, gdk) in [("AppxManifest.xml", false), ("MicrosoftGame.config", true)] {
             let path = self.folder.join(manifest);
             if let Err(error) = path.symlink_metadata() {
@@ -131,18 +135,18 @@ impl Registration {
                 return;
             };
             for (id, candidate) in entries {
+                // A conflicting declaration still claims its second path.
+                // Other apps pointing there must also require a manual pick.
+                claims
+                    .entry(candidate.file.as_os_str().to_ascii_lowercase())
+                    .or_default()
+                    .insert(id.clone());
                 if let Some(old) = apps.get_mut(&id) {
                     old.review |= candidate.review || old.file != candidate.file;
                 } else {
                     apps.insert(id, candidate);
                 }
             }
-        }
-        let mut counts = BTreeMap::new();
-        for entry in apps.values() {
-            *counts
-                .entry(entry.file.as_os_str().to_ascii_lowercase())
-                .or_insert(0) += 1;
         }
         for (aumid, label) in &self.entries {
             if results.games.len() >= MAX_GAMES {
@@ -192,14 +196,12 @@ impl Registration {
                 continue;
             }
             let review = candidate.review
-                || counts[&candidate.file.as_os_str().to_ascii_lowercase()] > 1
+                || claims[&candidate.file.as_os_str().to_ascii_lowercase()].len() > 1
                 || !self
                     .folder
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case(&package.full_name))
-                || ["launcher", "helper", "bootstrapper", "updater"]
-                    .iter()
-                    .any(|kind| stem.contains(kind));
+                || super::super::helper(&stem);
             results.games.push(Install {
                 title,
                 store: "Windows",

@@ -162,6 +162,26 @@ fn conflicting_registration_extensions_arguments_and_uninstallers_are_ignored() 
 }
 
 #[test]
+fn conflicting_package_paths_also_require_review_for_the_other_claimant() -> anyhow::Result<()> {
+    let (_dir, root) = temp()?;
+    let package = fixture(&root, APPS)?;
+    fs::write(
+        package.folder.join("MicrosoftGame.config"),
+        r#"<Game configVersion="1">
+           <Identity Name="Fixture.Collection" Publisher="CN=Mock" Version="1.2.3.4"/>
+           <ExecutableList>
+             <Executable Name="Bin/Two.exe" Id="One" TargetDeviceFamily="PC"/>
+             <Executable Name="Bin/Two.exe" Id="Two" TargetDeviceFamily="PC"/>
+           </ExecutableList>
+         </Game>"#,
+    )?;
+    let picks = collect(package);
+    assert_eq!(picks.len(), 2);
+    assert!(picks.iter().all(|p| p.executable.is_none()));
+    Ok(())
+}
+
+#[test]
 fn game_config_and_appx_must_agree_before_suggesting_a_file() -> anyhow::Result<()> {
     let (_dir, root) = temp()?;
     let config = r#"<Game configVersion="1">

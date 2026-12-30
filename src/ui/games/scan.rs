@@ -14,6 +14,7 @@ fn label(game: &Install, previous: Option<&PackageApp>) -> String {
                 .map_or(app.aumid.as_str(), |(_, id)| id);
             format!("{id} · {}", tr("Choose a game executable."))
         }
+        Identity::Program if game.executable.is_none() => tr("Choose a game executable.").into(),
         Identity::Program | Identity::Windows(_) => game
             .executable
             .as_deref()
@@ -250,6 +251,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_store_entry_explains_that_a_manual_pick_is_needed() {
+        let candidate = Install {
+            title: "Collection".into(),
+            store: "Epic Games",
+            identity: Identity::Program,
+            folder: std::env::temp_dir(),
+            executable: None,
+            cover: None,
+        };
+        assert!(label(&candidate, None).contains(tr("Choose a game executable.")));
+    }
 
     #[test]
     fn a_packaged_update_is_only_a_suggestion_and_a_changed_file_needs_a_new_pick() {

@@ -38,6 +38,14 @@ pub struct Results {
 }
 const MAX_GAMES: usize = 2048;
 const MAX_BYTES: u64 = 1024 * 1024;
+const EPIC: &str = "Epic Games";
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn helper(stem: &str) -> bool {
+    ["launcher", "helper", "bootstrapper", "updater"]
+        .iter()
+        .any(|kind| stem.contains(kind))
+}
 
 fn clean(p: &Path) -> bool {
     crate::storage::local(p)
@@ -245,15 +253,38 @@ impl Results {
         }
     }
     fn finish(&mut self) {
-        let mut seen = BTreeSet::new();
-        self.games.retain(|g| {
+        let location = |g: &Install| {
             let path = g.executable.as_ref().unwrap_or(&g.folder).to_string_lossy();
-            let key = if cfg!(windows) {
+            if cfg!(windows) {
                 path.replace('/', "\\").to_ascii_lowercase()
             } else {
                 path.into_owned()
-            };
-            seen.insert((key, g.identity.clone()))
+            }
+        };
+        // Different titles under one wrapper are separate folder choices.
+        // Re-reading the same listing alone must not make it ambiguous.
+        let mut listings = BTreeMap::<_, BTreeSet<_>>::new();
+        for game in self
+            .games
+            .iter()
+            .filter(|g| g.store == EPIC && g.executable.is_some())
+        {
+            listings
+                .entry(location(game))
+                .or_default()
+                .insert(game.title.clone());
+        }
+        let mut seen = BTreeSet::new();
+        self.games.retain_mut(|g| {
+            if g.store == EPIC
+                && listings
+                    .get(&location(g))
+                    .is_some_and(|titles| titles.len() > 1)
+            {
+                g.executable = None;
+            }
+            let manual = (g.store == EPIC && g.executable.is_none()).then(|| g.title.clone());
+            seen.insert((location(g), g.identity.clone(), manual))
         });
         self.games.sort_by_cached_key(|i| {
             (
@@ -300,12 +331,13 @@ fn epic_manifest(s: &str) -> Option<Install> {
     if !clean(&file) || !folder(file.parent()?) || !ordinary(&file) || !file.is_file() {
         return None;
     }
+    let stem = file.file_stem()?.to_str()?.to_ascii_lowercase();
     Some(Install {
         title: title(&item.display_name)?,
-        store: "Epic Games",
+        store: EPIC,
         identity: Identity::Program,
         folder: dir,
-        executable: Some(file),
+        executable: (!helper(&stem)).then_some(file),
         cover: None,
     })
 }
@@ -496,6 +528,39 @@ mod tests {
         assert_eq!(games[2].identity, Identity::Steam(11));
         assert_eq!(games[3].identity, Identity::Steam(12));
         assert!(games[2..].iter().all(|g| g.executable.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn epic_shared_programs_and_helpers_leave_each_title_for_review() -> Result<()> {
+        let (_d, root) = temp()?;
+        let dir = root.join("Collection");
+        fs::create_dir_all(&dir)?;
+        for (title, exe) in [
+            ("First", "common.exe"),
+            ("Second", "common.exe"),
+            ("Third", "Launcher.exe"),
+            ("Fourth", "Helper.exe"),
+            ("Fifth", "main.exe"),
+        ] {
+            fs::write(dir.join(exe), b"MZfixture")?;
+            let item = serde_json::json!({
+                "DisplayName":title,"InstallLocation":dir,"LaunchExecutable":exe
+            });
+            fs::write(root.join(format!("{title}.item")), item.to_string())?;
+        }
+        let mut results = Results::default();
+        results.epic(&root);
+        results.epic(&root);
+        results.finish();
+        assert_eq!(results.games.len(), 5);
+        for item in results.games {
+            assert_eq!(item.folder, dir);
+            assert_eq!(
+                item.executable,
+                (item.title == "Fifth").then(|| dir.join("main.exe"))
+            );
+        }
         Ok(())
     }
 
