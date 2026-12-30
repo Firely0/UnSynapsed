@@ -1084,6 +1084,12 @@ pub fn preference(pid: u16) -> String {
     )
 }
 
+/// Informational source state shared by the two rates in a Synapse
+/// profile. This key is deliberately separate from runtime rule approval.
+pub fn imported_switch() -> String {
+    crate::product::preference_key("Performance", "Polling Rate", "Imported in-game switching")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rule {
     pub pid: u16,

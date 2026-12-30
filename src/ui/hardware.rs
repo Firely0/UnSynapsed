@@ -1510,6 +1510,13 @@ impl App {
             caption(ui, tr("Read the device to check its current settings."));
             return;
         }
+        if pid == crate::catalog::emote::reference::AUDIO
+            && filter.is_none_or(|(tab, title)| {
+                tab == "Mic" && matches!(title, "Microphone" | "USB microphone")
+            })
+        {
+            self.emote_audio_references(ui, pid, true);
+        }
         // Devices & Modules lists controls without the product page's
         // group filter. Do not expose a second editor for the same motion rule.
         let local_dim = self.prefer_local_dimming(p);

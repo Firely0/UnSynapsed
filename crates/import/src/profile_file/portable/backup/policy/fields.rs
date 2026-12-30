@@ -40,6 +40,12 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
     if key.len() > 512 {
         return false;
     }
+    if model == crate::product::hue::MODEL {
+        return crate::product::hue::allowed(key, value);
+    }
+    if model == catalog::emote::PID && catalog::emote::reference::allowed(key, value) {
+        return true;
+    }
     if matches!(key, sensitivity::FLY_ENABLED | sensitivity::FLY_STEP) {
         return routes(model)
             .filter_map(|p| sensitivity::Sensor::new(p.pid))
@@ -122,6 +128,10 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
                 .filter_map(|p| knob::model(p.pid))
                 .any(|dial| dial.modes.contains(&choice.as_str()));
         }
+    }
+    if key == polling::imported_switch() {
+        return matches!(value, Preference::Toggle(_))
+            && routes(model).any(|p| p.family == "Mouse" && p.switching());
     }
     if tab == "Performance"
         && title == "Polling Rate"

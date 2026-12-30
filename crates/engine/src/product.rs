@@ -361,6 +361,7 @@ pub fn preference_key(section: &str, title: &str, label: &str) -> String {
 
 pub type Preferences = BTreeMap<String, Preference>;
 pub mod boss;
+pub mod hue;
 pub mod keymaps;
 pub mod stand;
 pub type Layers = [BTreeMap<String, Assignment>; 2];

@@ -128,7 +128,7 @@ impl App {
         }
         let k = vent::key(pid);
         let mut plans = match form.get(&k) {
-            Some(Preference::Fans(bank)) if bank.validate(pid).is_ok() => (**bank).clone(),
+            Some(Preference::Fans(bank)) if bank.validate_saved(pid).is_ok() => (**bank).clone(),
             _ => Plans {
                 show_rpm: pid == CORE,
                 ..Default::default()
@@ -276,8 +276,12 @@ impl App {
             if pid == PWM {
                 plans.selected = Some(port);
             }
-            plans.channels.insert(port, program.clone());
-            if let Err(e) = plans.validate(pid) {
+            // Renaming an imported fan without a thermal plan must not add
+            // a synthesized program. A speed or preset edit is independent.
+            if pid != PWM || program != base || plans.channels.contains_key(&port) {
+                plans.channels.insert(port, program.clone());
+            }
+            if let Err(e) = plans.validate_saved(pid) {
                 caption(ui, notice(e.to_string()));
                 return None;
             }
@@ -311,6 +315,11 @@ impl App {
                     .get(&port)
                     .map_or_else(|| v.initial(pid) != program, |prior| prior != &program)
             });
+        }
+        // First fill an absent speed locally. Applying it remains a distinct
+        // button after the saved level and the live pad have been reviewed.
+        if pid == PAD && program.mode == Mode::Fixed && base.unset[usize::from(program.fixed)] {
+            activated = false;
         }
         let mut review = activated
             && !plans.linked
@@ -392,7 +401,17 @@ impl App {
             }
         } else {
             ui.horizontal_wrapped(|ui| {
-                if current.is_some_and(|v| v.allows(program.mode)) {
+                if pid == PAD && program.mode == Mode::Fixed && program.fixed_speed().is_none() {
+                    caption(ui, tr("Missing fixed fan speed"));
+                } else if pid == PWM
+                    && !plans.channels.contains_key(&port)
+                    && plans.names.contains_key(&port)
+                {
+                    caption(
+                        ui,
+                        tr("Only the fan name is saved. Set a mode or speed to add a fan plan."),
+                    );
+                } else if current.is_some_and(|v| v.allows(program.mode)) {
                     review |= command(ui, tr("Review fan settings")).clicked();
                 } else if current.is_some() && !(pid == PAD && program.mode == Mode::Curve) {
                     caption(ui, tr("Check the current fan speed before changing it."));

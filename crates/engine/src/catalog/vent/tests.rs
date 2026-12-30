@@ -313,6 +313,58 @@ fn enclosure_session_checks_sensor_before_claiming_manual_and_limits_actual_rpm(
     }
 }
 #[test]
+fn label_only_drafts_and_missing_pad_speeds_cannot_start_a_fan_request() -> Result<()> {
+    let mut labels = Plans::default();
+    labels.names.insert(3, "Front intake".into());
+    labels.validate_saved(PWM)?;
+    assert!(labels.validate(PWM).is_err());
+    assert!(labels.validate_saved(CORE).is_err());
+    let (mut s, mut request, shared) = board(PWM, &[], Program::default_for(PWM));
+    request.start.as_mut().unwrap().0 = labels.clone();
+    assert!(session::Rule::begin(&mut s, request).is_err());
+    assert!(shared.lock().unwrap().out.is_empty());
+    labels.linked = true;
+    assert!(labels.validate_saved(PWM).is_err());
+
+    let mut p = Program::default_for(PAD);
+    let json = serde_json::to_value(&p)?;
+    assert!(json.get("unset").is_none());
+    assert_eq!(serde_json::from_value::<Program>(json)?, p);
+    p.levels[1] = 0;
+    assert!(p.validate_saved(PAD).is_err());
+    p.unset[1] = true;
+    p.validate_saved(PAD)?;
+    assert!(p.validate(PAD).is_err());
+    assert_eq!(p.fixed_speed(), None);
+    let (mut s, r, shared) = board(PAD, &[1], p.clone());
+    let (plans, expected) = r.start.as_ref().unwrap();
+    plans.validate_saved(PAD)?;
+    assert_eq!(
+        serde_json::from_slice::<Plans>(&serde_json::to_vec(plans)?)?,
+        *plans
+    );
+    assert!(expected[&1].target(&p, None).is_err());
+    assert!(session::Rule::begin(&mut s, r).is_err());
+    assert!(shared.lock().unwrap().out.is_empty());
+    p.fixed = 2;
+    p.validate(PAD)?;
+    // A complete three-speed selector has no missing-level markers.
+    assert!(
+        Program {
+            levels: p.levels,
+            ..Program::default_for(PAD)
+        }
+        .validate(PAD)
+        .is_err()
+    );
+    p.mode = Mode::Curve;
+    p.validate(PAD)?;
+    p.levels[1] = 1900;
+    assert!(p.validate_saved(PAD).is_err());
+    Ok(())
+}
+
+#[test]
 fn pad_uses_steps_and_native_mode_without_installing_a_background_job() {
     let (mut s, r, v) = board(PAD, &[1], Program::default_for(PAD));
     assert_eq!(

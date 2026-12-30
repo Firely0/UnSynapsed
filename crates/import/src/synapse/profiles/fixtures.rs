@@ -53,3 +53,22 @@ pub fn imported_mouse() -> Result<Library> {
     let (docs, ms) = mouse_records();
     convert(&Library::default(), &docs, &ms).map(|v| v.0)
 }
+
+/// The same three immutable stores used by the interactive database review.
+pub fn installed(docs: Vec<Value>, macros: Vec<Value>, folders: Vec<Value>) -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    for (name, rows) in [
+        ("nodes", docs),
+        ("macros", macros),
+        ("editorProfiles", folders),
+    ] {
+        snapshot.stores.insert(
+            name.into(),
+            Store {
+                rows: Ok(rows),
+                warnings: vec![],
+            },
+        );
+    }
+    snapshot
+}

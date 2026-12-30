@@ -145,6 +145,7 @@ fn all_six_categories_require_local_review_and_source_commands_never_leave_the_p
         &PRODUCTS[&MODEL],
         &Library::default(),
         &Default::default(),
+        None,
         read,
     )?;
     assert!(!note.contains("secret") && !note.contains("Conflicting"));

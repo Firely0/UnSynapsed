@@ -121,6 +121,29 @@ fn keep_assignment(row: &mut Value, model: u16, skip: &BTreeSet<&str>) -> bool {
     true
 }
 
+// Installed and share-file previews use the same assignment walk. In
+// particular, a keymap and a removable plate can both reference one macro.
+pub(super) fn references(data: &mut Value, pid: u16) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    groups(data, |rows| {
+        for r in rows {
+            if let Some(id) = reference(r, pid) {
+                refs.insert(id.to_string());
+            }
+        }
+    });
+    refs
+}
+
+pub(super) fn apply_assignments(data: &mut Value, pid: u16, choice: &Choice) {
+    let skip = choice.omissions();
+    if !skip.is_empty() {
+        groups(data, |rows| {
+            rows.retain_mut(|row| keep_assignment(row, pid, &skip))
+        });
+    }
+}
+
 fn unpack_macros(
     entries: Vec<Envelope>,
     options: &mut Options,
@@ -280,15 +303,7 @@ impl Package {
                 "Duplicate profile identifier"
             );
             let mut choice = Choice::new(data["name"].as_str().unwrap());
-            let mut refs = BTreeSet::new();
-            groups(&mut data, |rows| {
-                for r in rows {
-                    if let Some(id) = reference(r, pid) {
-                        refs.insert(id.to_string());
-                    }
-                }
-            });
-            for key in refs {
+            for key in references(&mut data, pid) {
                 if let Some(name) = names.get(&key) {
                     choice.add(&key, name);
                 } else {
@@ -311,20 +326,26 @@ impl Package {
         Ok(Self { profiles, macros })
     }
     pub fn merge(
+        self,
+        options: &Options,
+        lib: &Library,
+        choices: &reuse::Choices,
+    ) -> Result<(Library, String)> {
+        self.merge_reviewed(options, lib, choices, None)
+    }
+    pub(crate) fn merge_reviewed(
         mut self,
         options: &Options,
         lib: &Library,
         choices: &reuse::Choices,
+        review: Option<&mut FieldReview>,
     ) -> Result<(Library, String)> {
         let mut records = Vec::new();
         for (mut data, choice) in self.profiles.into_iter().zip(&options.rows) {
             if !choice.enabled {
                 continue;
             }
-            let skip = choice.omissions();
-            groups(&mut data, |rows| {
-                rows.retain_mut(|row| keep_assignment(row, options.model, &skip))
-            });
+            apply_assignments(&mut data, options.model, choice);
             records.push(records::Record {
                 data,
                 active: false,
@@ -333,6 +354,7 @@ impl Package {
         ensure!(!records.is_empty(), "Select at least one profile");
         apply_choices(&mut self.macros, options)?;
         let mut batch = Batch::new(lib, choices);
+        batch.fields = review;
         let pid = options.model;
         if matches!(pid, WIRED | DOCK) {
             let target = if pid == WIRED {

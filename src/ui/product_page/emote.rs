@@ -322,6 +322,7 @@ impl Editor {
 
 impl App {
     pub(super) fn display_emote(&mut self, ui: &mut Ui, p: &Product) {
+        self.emote_audio_references(ui, p.pid, false);
         if self.hardware.lighting_paused(p.pid) {
             self.lighting_paused(ui);
             return;

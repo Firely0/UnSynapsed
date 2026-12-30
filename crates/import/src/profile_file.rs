@@ -201,10 +201,24 @@ impl File {
         model: &Model,
         choices: &crate::model::reuse::Choices,
     ) -> Result<(Library, String)> {
+        self.merge_reviewed(before, model, choices, None)
+    }
+    pub fn merge_reviewed(
+        &self,
+        before: &Library,
+        model: &Model,
+        choices: &crate::model::reuse::Choices,
+        mut review: Option<&mut crate::synapse::profiles::FieldReview>,
+    ) -> Result<(Library, String)> {
+        if let Some(fields) = review.as_deref_mut() {
+            *fields = Default::default();
+        }
         let options = &self.options;
         let (mut after, details) = match &self.data {
             Data::Local(file) => file.clone().select(options)?.merge(before, choices)?,
-            Data::Vendor(package) => package.clone().merge(options, before, choices)?,
+            Data::Vendor(package) => package
+                .clone()
+                .merge_reviewed(options, before, choices, review)?,
         };
         // A file import can't change a previous profile selection or connect
         // a new local profile to a hardware slot.

@@ -14,9 +14,14 @@ mod headset;
 pub(super) use headset::audio_mapping;
 mod devices;
 mod dsp;
+mod emote;
+pub(super) use emote::emote_reference;
 mod fans;
+mod hue;
 mod lighting_ports;
 mod pad;
+mod power;
+pub(super) use power::{ON as POLLING_ON, polling_state};
 mod surfaces;
 mod switches;
 pub(super) use switches::dynamic;
@@ -35,6 +40,45 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    // Shared by the actual import and the read-only explanation. Assignment
+    // resolution, macro dependencies and library merging happen separately.
+    pub(super) fn draft(
+        p: &Product,
+        data: &Value,
+        map: Option<&Value>,
+    ) -> (Self, Option<crate::product::boss::Action>, bool) {
+        use crate::product::boss;
+        let mut settings = Self::read(p, data);
+        let boss_action = (p.model == boss::MODEL)
+            .then(|| boss::Action::from_id(data["bossKey"].as_u64().unwrap_or(0)))
+            .flatten();
+        if let Some(act) = boss_action
+            && data.get("bossKey").is_some()
+        {
+            settings
+                .local
+                .insert(boss::Action::key(), Preference::Choice(act.label().into()));
+        }
+        let switches = settings.switches(p, data, map);
+        let customized = (p.family == "Keypad" && settings.keypad(data, map)) || switches;
+        (settings, boss_action, customized)
+    }
+
+    pub(super) fn retains_more_than(&self, reduced: &Self) -> bool {
+        self.connections.iter().any(|(pid, fields)| {
+            fields.iter().any(|(key, value)| {
+                reduced.connections.get(pid).and_then(|f| f.get(key)) != Some(value)
+            })
+        }) || self
+            .local
+            .iter()
+            .any(|(k, v)| reduced.local.get(k) != Some(v))
+            || self
+                .axes
+                .iter()
+                .any(|(pid, value)| reduced.axes.get(pid) != Some(value))
+    }
+
     // Preserve a chosen game, never import Synapse's transient isEnabled.
     pub(super) fn turn(
         &mut self,
@@ -247,6 +291,14 @@ impl Settings {
         {
             return out;
         }
+        if p.model == crate::product::hue::MODEL {
+            out.hue(d);
+            return out;
+        }
+        if p.model == crate::catalog::emote::PID {
+            out.emote_references(d);
+            return out;
+        }
         out.lighting_ports(d);
         if crate::catalog::levels::surround::supported(p.pid)
             && let Some(combo) = d.get("comboMode")
@@ -268,29 +320,7 @@ impl Settings {
             .iter()
             .any(|c| matches!(c, Control::Timer(..)));
         if timers {
-            out.copy_fields(
-                d,
-                "Power",
-                "Dim Lighting",
-                &[
-                    ("Enabled", "/dimLighting/isEnabled"),
-                    ("Timeout", "/dimLighting/value"),
-                ],
-            );
-            for title in ["Wireless Power Saving", "Power Saving"] {
-                out.copy_fields(
-                    d,
-                    "Power",
-                    title,
-                    &[
-                        ("Enabled", "/powerSaving/isEnabled"),
-                        ("Timeout", "/powerSaving/value"),
-                    ],
-                );
-                if d["powerSaving"]["value"].is_null() {
-                    out.property("Power", title, "Timeout", &d["powerSavingValue"]);
-                }
-            }
+            out.timer_fields(d);
         }
         if p.family == "Mouse" {
             out.common(d);
@@ -699,6 +729,7 @@ impl Settings {
         };
         // The primary profile carries both rates. Never copy one transport's
         // polling rate to another or manufacture a BLE hardware control.
+        let mut game_rate = false;
         for product in PRODUCTS.values().filter(|q| {
             q.model == self.model
                 && q.family == "Mouse"
@@ -760,6 +791,7 @@ impl Settings {
                             crate::catalog::polling::preference(pid),
                             Preference::Number(i32::from(rate)),
                         );
+                        game_rate = true;
                     } else {
                         self.skipped += 1;
                     }
@@ -906,6 +938,9 @@ impl Settings {
                     self.skipped += 1;
                 }
             }
+        }
+        if game_rate {
+            self.retain_polling_state(d);
         }
     }
 

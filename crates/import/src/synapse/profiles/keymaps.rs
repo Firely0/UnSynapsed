@@ -344,6 +344,8 @@ pub(super) struct Prepared<'a> {
     pub settings: Settings,
     pub member: Option<maps::Member>,
     pub reuse: Option<String>,
+    /// Index retained until the whole bank has been checked and named.
+    pub review: Option<usize>,
 }
 
 /// A GUID identifies a bank in the source, not permission to overwrite an
@@ -353,6 +355,7 @@ pub(super) fn resolve(
     rows: &mut [Prepared<'_>],
     totals: &mut super::CatalogSummary,
     warnings: &mut Vec<String>,
+    mut fields: Option<&mut super::FieldReview>,
 ) -> anyhow::Result<()> {
     use crate::bindings::keymaps::Action;
     let Some(table) = rows.first().and_then(|row| row.view.table.as_deref()) else {
@@ -379,6 +382,10 @@ pub(super) fn resolve(
             }
             totals.imported -= 1;
             totals.skipped += 1;
+            if let (Some(i), Some(fields)) = (row.review, fields.as_deref_mut()) {
+                fields.profiles[i].assignments -= 1;
+                fields.profiles[i].skipped += 1;
+            }
             warnings.push(format!("{} · skipped button {key}", row.view.name));
             false
         });

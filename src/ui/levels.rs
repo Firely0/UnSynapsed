@@ -2,6 +2,7 @@
 //! product. The user chooses between them. Never pick the default device.
 use super::*;
 pub(super) mod defaults;
+mod emote;
 use crate::catalog::levels::{Binding, Change, Channels, Edit, Flow, Request};
 use std::{
     collections::BTreeMap,
@@ -617,6 +618,7 @@ impl App {
             ui.add_space(20.);
             ui.vertical_centered(|ui| {
                 ui.set_max_width(ui.available_width().min(560.));
+                self.emote_audio_references(ui, p.pid, false);
                 for flow in [Flow::Playback, Flow::Capture] {
                     let Some(b) = binding(p, flow).filter(|b| b.tab == SYSTEM_AUDIO) else {
                         continue;

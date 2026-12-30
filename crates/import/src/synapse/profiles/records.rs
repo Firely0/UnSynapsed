@@ -1,6 +1,7 @@
 //! Enumerate live records within the same device and account as their index.
 //! Reject malformed profiles individually, never select an entry by name alone.
 use super::*;
+use std::collections::BTreeSet;
 
 pub(super) struct Record {
     pub data: Value,
@@ -44,21 +45,49 @@ pub(super) fn validated(data: Value) -> Result<Value> {
     Ok(data)
 }
 
+// A device's metadata is keyed by unit. An installed archive may have
+// several units, and the importer has no verified unit to match against.
+// Keep only their choices in memory. A serial is never a profile identity.
+fn active_ids(docs: &[Value], device: &str) -> BTreeSet<String> {
+    let folder = format!("{device}deviceMetadatas/");
+    let index = docs
+        .iter()
+        .find(|d| d["path"] == folder)
+        .and_then(|d| d["common"]["itemsMap"].as_object());
+    docs.iter()
+        .filter_map(|d| {
+            let unit = d["path"].as_str()?.strip_prefix(&folder)?;
+            if unit.is_empty()
+                || unit.contains('/')
+                || index.is_some_and(|m| m.get(unit) != Some(&Value::Bool(true)))
+            {
+                return None;
+            }
+            let data = body(d).ok()?;
+            data["activeProfileGuid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<Record> {
     let mut records = Vec::new();
     let suffix = format!("/devices/{pid}/profiles/");
-    for folder in docs
+    let mut folders = docs
         .iter()
         .filter(|d| d["path"].as_str().is_some_and(|s| s.ends_with(&suffix)))
-    {
+        .collect::<Vec<_>>();
+    // Stable rename-on-conflict order, even for two roots with the same
+    // profile GUIDs and names. A GUID is scoped to its account and model.
+    folders.sort_by_key(|d| d["path"].as_str());
+    let mut choices = 0;
+    for folder in folders {
         let root = folder["path"].as_str().unwrap();
         let device = root.strip_suffix("profiles/").unwrap();
-        let meta = format!("{device}deviceMetadatas/");
-        let active = docs
-            .iter()
-            .filter(|d| d["path"].as_str().is_some_and(|s| s.starts_with(&meta)))
-            .filter_map(|d| body(d).ok())
-            .find_map(|d| d["activeProfileGuid"].as_str().map(str::to_owned));
+        let active = active_ids(docs, device);
+        choices += active.len();
         let Some(ids) = folder["common"]["itemsMap"].as_object() else {
             warnings.push(format!("Skipped {pid:04X} · missing profile index"));
             continue;
@@ -121,12 +150,133 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
                     }
                     records.push(Record {
                         data,
-                        active: active.as_ref() == Some(id),
+                        active: active.contains(id),
                     });
                 }
                 Err(e) => warnings.push(format!("Skipped {pid:04X} profile · {e:#}")),
             }
         }
     }
+    if choices > 1 || choices == 1 && !records.iter().any(|r| r.active) {
+        for record in &mut records {
+            record.active = false;
+        }
+        warnings.push(format!(
+            "{pid:04X} · Active profile unclear. Check the selection after import."
+        ));
+    }
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::{convert, doc, example};
+    use super::*;
+    use serde_json::json;
+
+    const CATALOG: u16 = 0xa7;
+
+    fn source(root: &str, units: &[&str], first: &str) -> Vec<Value> {
+        let mut rows = Vec::new();
+        for pid in [CATALOG, WIRED] {
+            let path = format!("/{root}/devices/{pid}");
+            rows.push(json!({"path":format!("{path}/profiles/"),
+                "common":{"itemsMap":{"a":true,"b":true}}}));
+            for (id, name, key) in [("a", "Paper", first), ("b", "Slate", "KEY_B")] {
+                let mut data = example();
+                data["guid"] = json!(id);
+                data["name"] = json!(name);
+                data["sidePanelMappings"] = json!({});
+                data["mappings"] = json!([{"inputID":"ScrollButton","outputType":"keyboardGroup",
+                    "keyboardGroup":{"key":key,"modifiers":[]}}]);
+                rows.push(doc(&format!("{path}/profiles/{id}"), data));
+            }
+            for (n, id) in units.iter().enumerate() {
+                rows.push(doc(
+                    &format!("{path}/deviceMetadatas/private-unit-{n}"),
+                    json!({"activeProfileGuid":id}),
+                ));
+            }
+        }
+        rows
+    }
+
+    fn check_ambiguous(mut rows: Vec<Value>) -> Result<Library> {
+        let (mut lib, notes) = convert(&Library::default(), &rows, &[])?;
+        assert_eq!(
+            notes.matches("Active profile unclear").count(),
+            2,
+            "{notes}"
+        );
+        assert!(!notes.contains("private-unit"));
+        assert!(!notes.contains("private-account"));
+        assert!(!serde_json::to_string(&lib)?.contains("private-unit"));
+        assert!(!lib.selected.contains_key(&Target::Mouse));
+        let profiles = &lib.products[&CATALOG];
+        assert_eq!(profiles.selected, "Default");
+        for name in ["Paper", "Slate"] {
+            assert!(
+                lib.profiles
+                    .iter()
+                    .any(|p| p.target == Target::Mouse && p.name == name)
+            );
+            assert!(profiles.entries.contains_key(name));
+        }
+        rows.reverse();
+        assert_eq!(
+            convert(&Library::default(), &rows, &[])?,
+            (lib.clone(), notes)
+        );
+        lib.selected.insert(Target::Mouse, "Slate".into());
+        lib.products.get_mut(&CATALOG).unwrap().selected = "Paper".into();
+        assert_eq!(convert(&lib, &rows, &[])?.0, lib);
+        Ok(lib)
+    }
+
+    #[test]
+    fn two_units_do_not_seed_either_editor_when_they_disagree() -> Result<()> {
+        check_ambiguous(source("private-account", &["a", "b"], "KEY_A"))?;
+        check_ambiguous(source("private-account", &["missing"], "KEY_A"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_accounts_scope_even_identical_guids_and_keep_rename_order() -> Result<()> {
+        let mut rows = source("private-account-a", &["a"], "KEY_A");
+        rows.extend(source("private-account-b", &["b"], "KEY_A"));
+        check_ambiguous(rows)?;
+        let mut rows = source("private-account-a", &["a"], "KEY_A");
+        rows.extend(source("private-account-b", &["a"], "KEY_C"));
+        let lib = check_ambiguous(rows)?;
+        assert!(lib.products[&CATALOG].entries.contains_key("Paper (2)"));
+        assert!(lib.profiles.iter().any(|p| p.name == "Paper (2)"));
+        Ok(())
+    }
+
+    #[test]
+    fn agreeing_units_seed_once_and_deleted_metadata_does_not_vote() -> Result<()> {
+        for deleted in [false, true] {
+            let mut rows = source(
+                "private-account",
+                &["b", if deleted { "a" } else { "b" }],
+                "KEY_A",
+            );
+            for pid in [CATALOG, WIRED] {
+                let base = format!("/private-account/devices/{pid}/deviceMetadatas/");
+                rows.push(doc(
+                    &format!("{base}nested/child"),
+                    json!({"activeProfileGuid":"a"}),
+                ));
+                if deleted {
+                    rows.push(json!({"path":base, "common":{"itemsMap":{"private-unit-0":true,"private-unit-1":false}}}));
+                }
+            }
+            rows.reverse();
+            let (lib, notes) = convert(&Library::default(), &rows, &[])?;
+            assert!(!notes.contains("Active profile unclear"));
+            assert_eq!(lib.selected[&Target::Mouse], "Slate");
+            assert_eq!(lib.products[&CATALOG].selected, "Slate");
+        }
+        Ok(())
+    }
 }

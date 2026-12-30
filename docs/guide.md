@@ -158,6 +158,8 @@ These paths are experimental. The Windows hardware check read the actual V3 pair
 
 ### Philips Hue
 
+The Philips Hue device page can import named global brightness settings from Synapse without a bridge. **Local profiles** shows each saved level. To use one, open **Entertainment areas** with streaming stopped, select an area and choose **Copy profile brightness**. An off profile sets the draft to 0% and keeps its original level in the library. Check the level and choose **Start streaming** when ready. The import leaves bridge keys, individual lights, area assignments and effects alone.
+
 Choose **Devices & Modules > Wi-Fi lights > Philips Hue** or **Add WiFi Device > Philips Hue**. Enter a Hue Bridge v2 address on the same local subnet. Press the physical link button and choose **Pair**. Turn lights on or off, then adjust brightness, white temperature or color where available. Changes are sent when you release the control. The focused **Lights** tab checks for changes from other apps about every five seconds while you’re idle.
 
 For a room effect, create an Entertainment area in the Philips Hue app first. Open **Entertainment areas**, select the area and an effect or compatible saved Studio scene, then choose **Start streaming**. If the bridge needs a new streaming key, disconnect and pair again using its link button. The effect keeps running when you close the panel. Choose **Stop** or exit UnSynapsed to end it.
@@ -291,6 +293,10 @@ To bring over existing settings, choose **Import profiles and macros…**. Selec
 On Windows, opening the import step starts a search for a local Synapse 4 database. The importer reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into the import step or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
 
 Choose **Review import**. Setup can skip unsupported records or offer one category when it cannot read the other. Check the counts, warnings and renamed entries, then choose **Import** to save locally. Your source files and devices stay unchanged. Keep Synapse and a backup until you have verified your assignments and playback.
+
+For an installed or copied database, select individual profiles by device in the preview. Larger lists support search by profile, device, model ID or macro. The row number distinguishes profiles with the same name. Unchecking an assigned macro drops those assignments in that profile. Macros called by another selected macro still come along. If you selected both categories, changing the profiles or their assignments also clears **Include all named macros**. Turn it back on to include standalone macros.
+
+Choose **Update preview** after changing a selection. The app uses the same snapshot, recalculates name conflicts and checks for macros with matching actions again. A previous match may now refer to another source, so make your reuse choices after choosing the profiles. An unchanged local profile stays selected.
 
 ### Copy a Synapse 4 database from Windows
 
@@ -595,6 +601,12 @@ Choose a local profile in the device menu or the [tray](#opening-the-app-and-usi
 
 UnSynapsed reads dropped exports, Synapse profiles and named macros in the background. Manual imports and first-launch setup both show a preview. Check the selected items and warnings. If you change the selection, choose **Update preview** when prompted. **Import** saves the reviewed changes to your local library. You can cancel the read or preview without changing the library. Importing leaves device settings unchanged.
 
+When a Synapse mouse or gamepad profile enables keyboard Turbo and omits its repeat speed, the preview identifies the button and uses seven presses per second on supported assignments. Check the warning before importing. An invalid speed can cause the button or profile to be skipped.
+
+Synapse can remember different active profiles for two copies of the same device. If the installed database contains conflicting choices, multiple accounts with active profiles for one model, or a missing active profile, the preview flags the model. Both editors keep the existing selection or start with their usual default. Check the selected profile after import. The importer does not save device serial numbers or enable playback.
+
+The preview lists PWM fan names that have no usable plan. You can keep those labels and set the mode or speed later. A cooling pad profile can keep its valid curves even when a fixed preset has no speed. The preset then shows a dash in **Performance**. **Use default** fills the displayed speed in the local profile. Read the pad and review the saved target before applying it. Importing never starts a fan session.
+
 If a profile makes your library unreadable, choose **Review recovery** at startup or in **Profiles**. Check the readable entries, skipped profiles and unresolved macro calls. Recovery preserves unresolved calls as inactive rows and skips profiles that depend on them. Relink each affected row before playback. Review the target sequence before selecting it again.
 
 **Keep library read-only** leaves everything in place. **Back up and restore** writes and verifies a complete copy named `library-before-recovery-*.json` beside the original before replacing the library with readable entries. For incomplete JSON, restore your own known-good backup. Keep backups private.
@@ -754,6 +766,21 @@ If **Perfect 180** uses a game file, the exact path stays private unless you sel
 ## Moving device profiles from Synapse 4
 
 Choose **Settings → Profiles → Import Razer profiles** to import supported models and the macros their assignments use. If Synapse is unavailable, use a [copied database](#copy-a-synapse-4-database-from-windows). To include standalone macros, use **Open setup** or **Macro → … → Import**.
+
+Open **Synapse import details** in the preview to check each selected profile. For multiple profiles, search by name, device, USB ID or source field and use **Show omissions only** to find entries that need attention. Changing this filter leaves the import selection alone. Updating the preview after a selection change rebuilds the details from the same snapshot. The same review is available for `.synapse4` profile files.
+
+- **Converted fields** contributed at least one value to the draft. A group can be partially converted. The preview counts assignments separately and lists any automatic name changes.
+- **Incomplete or invalid** includes empty values and settings rejected by the device’s importer. Check the warnings for extra detail.
+- **Disabled or superseded** includes saved values with a switch turned off, and older fields displaced by a newer setting.
+- **Unsupported or unchanged** means the group supplied no distinct value. A copied default or an unrecognized field can both produce this result.
+
+The review shows the original field names so you can compare them with the source. Large imports can reach the review limit. The preview counts fields or profiles it could not inspect. Keep the originals until you have checked the drafts.
+
+On supported mice, review the wired and wireless polling rates separately. The Smart Polling panel on catalog models also shows whether in-game switching was enabled in Synapse when that information was available. Importing a profile never starts automatic switching. To use it, connect the mouse, check the rates for that connection and turn on Smart Polling. For a dedicated Naga V3 Pro profile, review the saved switch before applying the profile.
+
+Keyboard dimming and sleep timers retain their enable switches and delays separately. A saved delay can remain in the profile while its timer is off.
+
+[Seiren Emote audio levels](usb-audio.md#seiren-emote) appear beside the manual USB audio controls for comparison. The named reference levels remain separate from the display animation and the live microphone and headphone channels.
 
 Importing keeps the assignments local. On supported mice, select the profile in **Customize**, open **Activate local assignments…**, review the listed buttons and any DPI change, then choose **Activate locally**. This uses the attached side plate and leaves stored profiles unchanged.
 

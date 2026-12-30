@@ -981,7 +981,13 @@ impl App {
         if self.wifi.hue.open {
             let mut hue = std::mem::take(&mut self.wifi.hue);
             let mut scenes = std::mem::take(&mut self.wifi.room.scenes);
-            hue.show(ctx, self.timelines(), self.room_feed(), &mut scenes);
+            hue.show(
+                ctx,
+                self.timelines(),
+                self.room_feed(),
+                &mut scenes,
+                self.library.products.get(&crate::product::hue::MODEL),
+            );
             self.wifi.room.scenes = scenes;
             self.wifi.hue = hue;
         }

@@ -117,6 +117,29 @@ impl Pad {
 }
 
 #[test]
+fn filling_an_unset_pad_speed_does_not_apply_it_or_other_missing_presets() {
+    let mut pad = Pad::new(OFF);
+    let mut desired = Program::default_for(PAD);
+    desired.levels = [1350, 0, 0];
+    desired.unset = [false, true, true];
+    let mut saved = Plans::default();
+    saved.channels.insert(1, desired.clone());
+    pad.form
+        .saved
+        .insert(vent::key(PAD), Preference::Fans(Box::new(saved)));
+    desired.unset[1] = false;
+    desired.levels[1] = 2200;
+    pad.expect_local(&desired, false);
+    pad.at("Medium\n—");
+    pad.click("Use default · 2200 RPM");
+    pad.draw(vec![]);
+    pad.at("Medium\n2200 RPM");
+    pad.at("High\n—");
+    assert!(pad.sent.is_empty() && pad.app.confirmation.is_none());
+    assert!(pad.form.draft.is_empty());
+}
+
+#[test]
 fn preset_off_step_and_reset_each_send_one_checked_command() {
     let changed = Reading::Pad {
         software: true,

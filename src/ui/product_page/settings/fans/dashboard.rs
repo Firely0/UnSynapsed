@@ -327,6 +327,16 @@ fn fixed_speed(ui: &mut Ui, program: &mut Program, rpm: &mut bool) {
     let n = &mut program.levels[index];
     let (lo, hi) = vent::limits(PAD);
     let default = Program::default_for(PAD).levels[index];
+    if program.unset[index] {
+        ui.horizontal_wrapped(|ui| {
+            caption(ui, tr("Missing fixed fan speed"));
+            if command(ui, trf!("Use default · {0} RPM", default)).clicked() {
+                *n = default;
+                program.unset[index] = false;
+            }
+        });
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         units(ui, rpm);
         ui.label(RichText::new(trf!("{0} RPM · {1}%", *n, percent(*n))).strong());
@@ -453,7 +463,9 @@ pub(super) fn controls(
             let names = program.options(PAD);
             ui.columns(3, |cols| {
                 for (i, col) in cols.iter_mut().enumerate() {
-                    let name = if fixed {
+                    let name = if fixed && program.unset[i] {
+                        format!("{}\n—", tr(names[i]))
+                    } else if fixed {
                         format!("{}\n{}", tr(names[i]), trf!("{0} RPM", program.levels[i]))
                     } else {
                         tr(names[i]).to_owned()

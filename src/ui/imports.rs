@@ -693,7 +693,7 @@ impl App {
             && let Dialog::Confirm(change) = dialog
         {
             self.imports.dialog = Some(start(Phase::Reading, move || {
-                change.refresh().map(Box::new).map(Transfer::Checked)
+                change.refresh_dialog().map(Box::new).map(Transfer::Checked)
             }));
             ctx.request_repaint();
         } else if let Action::SaveFile = modal.inner

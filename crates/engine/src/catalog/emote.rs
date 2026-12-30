@@ -1,6 +1,7 @@
 //! Local frames for the microphone display. The effect is volatile, has
 //! no read-back and must never be treated as a saved onboard profile.
 mod files;
+pub mod reference;
 use crate::chroma::GameLink;
 use crate::link::{Link, open_interface};
 use anyhow::{Result, ensure};

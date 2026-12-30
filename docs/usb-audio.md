@@ -20,6 +20,8 @@ On Windows, a hardware-backed field appears only under **USB microphone**. If th
 
 Choose `0524` for microphone or headphone audio. Choose `0F1B` for **Lighting** and the 8 × 8 display. Saved Emote pictures stay with the display. Older exported microphone settings under `0F1B` remain inactive.
 
+Under **Imported Seiren Emote levels** on the display page, import a Synapse 4 profile to keep its named microphone and playback percentages and switches. These values also appear for comparison on the `0524` audio page. Check the selected adapter and channel and adjust them manually. Synapse’s percentages and the USB volume steps can differ. Importing or switching a profile never changes a live level or unmutes a microphone.
+
 Two independent [USB inventories](https://github.com/openrazer/openrazer/issues/1669) [show the split](https://github.com/openrazer/openrazer/issues/2389). The only HID interface on the display is numbered 0 in both reports. The [OpenRGB product table](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/RazerController/RazerDevices.h) and [collection registration](https://github.com/CalcProgrammer1/OpenRGB/blob/master/Controllers/RazerController/RazerControllerDetect.cpp) identify `0F1B` and consumer control usage `0C:01`. The existing Razer middleware selector 5 remains accepted for that same collection. Linux's optional audio rule targets interface 0. No display permission or lighting command is assigned to `0524`.
 
 ## Capture evidence

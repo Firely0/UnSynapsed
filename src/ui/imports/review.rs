@@ -4,6 +4,8 @@ use super::*;
 use crate::model::reuse::{self, Choices, Match};
 use anyhow::ensure;
 use std::collections::{BTreeMap, BTreeSet};
+mod fields;
+mod installed;
 mod stick;
 
 pub(in crate::ui) enum Data {
@@ -24,6 +26,7 @@ impl Data {
         model: &Model,
         before: &Library,
         choices: &Choices,
+        fields: &mut synapse::profiles::FieldReview,
     ) -> Result<(Library, String)> {
         match self {
             Self::Macros(group) => synapse::merge_selected(before, group, choices),
@@ -32,8 +35,13 @@ impl Data {
                 product,
                 profiles,
                 macros,
-            } => snapshot.preview(dir, before, *product, *profiles, *macros, choices),
-            Self::Profiles(file) => file.merge_selected(before, model, choices),
+            } => {
+                let change =
+                    snapshot.preview(dir, before, *product, *profiles, *macros, choices)?;
+                *fields = std::mem::take(&mut snapshot.fields);
+                Ok(change)
+            }
+            Self::Profiles(file) => file.merge_reviewed(before, model, choices, Some(fields)),
         }
     }
 }
@@ -53,7 +61,17 @@ impl Original {
     }
 
     fn new(data: Data, after: &Library) -> Self {
-        let calls = after
+        let mut original = Self {
+            data,
+            folders: Default::default(),
+            calls: BTreeMap::new(),
+        };
+        original.reset_matching(after);
+        original
+    }
+
+    fn reset_matching(&mut self, after: &Library) {
+        self.calls = after
             .macros
             .iter()
             .filter_map(|m| {
@@ -61,11 +79,7 @@ impl Original {
                 (!children.is_empty()).then(|| (m.name.clone(), children))
             })
             .collect();
-        Self {
-            data,
-            folders: after.folders.clone(),
-            calls,
-        }
+        self.folders.clone_from(&after.folders);
     }
 
     // A same-name caller can now resolve to its previously saved copy.
@@ -201,6 +215,8 @@ pub(in crate::ui) struct Change {
     dual: Vec<String>,
     sticks: Vec<stick::Review>,
     selection: selection::Selection,
+    picker: installed::Picker,
+    fields: fields::Panel,
     original: Option<Box<Original>>,
     rows: Vec<Match>,
     match_page: usize,
@@ -238,7 +254,8 @@ impl Change {
         dir: Option<&std::path::Path>,
     ) -> Result<Self> {
         let choices = Choices::default();
-        let (after, report) = data.stage(dir, model, &before, &choices)?;
+        let mut fields = fields::Panel::default();
+        let (after, report) = data.stage(dir, model, &before, &choices, &mut fields.review)?;
         let mut rows = reuse::matches(&before, &after);
         if !rows.is_empty() {
             references(&before, &after, &mut rows);
@@ -253,7 +270,9 @@ impl Change {
                     ..
                 }
         );
-        let original = (!rows.is_empty()).then(|| Box::new(Original::new(data, &after)));
+        let picker = installed::Picker::new(&data);
+        let original =
+            (!rows.is_empty() || picker.available).then(|| Box::new(Original::new(data, &after)));
         Ok(Self {
             oversized: oversized_keys(&before, &after),
             dual: dual_steps(&before, &after),
@@ -264,6 +283,8 @@ impl Change {
             report,
             macros_only,
             selection: Default::default(),
+            picker,
+            fields,
             original,
             rows,
             match_page: 0,
@@ -274,14 +295,14 @@ impl Change {
     }
 
     pub(in crate::ui) fn pending(&self) -> bool {
-        self.choices != self.applied
+        self.picker.pending || self.choices != self.applied
     }
 
     pub(in crate::ui) fn can_refresh(&self) -> bool {
-        self.invalid.is_none()
+        self.invalid.is_none() && self.picker.ready()
     }
     pub(in crate::ui) fn can_save(&self) -> bool {
-        !self.pending() && self.invalid.is_none() && self.selection.ready()
+        !self.pending() && self.can_refresh() && self.selection.ready()
     }
 
     pub(in crate::ui) fn apply_selection(&mut self) -> Result<()> {
@@ -304,6 +325,15 @@ impl Change {
         Ok(self)
     }
 
+    pub(super) fn refresh_dialog(self) -> Result<Self> {
+        if !self.picker.pending {
+            return self.refresh();
+        }
+        let (mut change, error) = self.refresh_recoverable();
+        change.invalid = error;
+        Ok(change)
+    }
+
     // Keep the last preview and the user's choices on a recoverable error.
     pub(in crate::ui) fn refresh_recoverable(mut self) -> (Self, Option<String>) {
         let error = self.refresh_in_place().err().map(|e| format!("{e:#}"));
@@ -311,12 +341,14 @@ impl Change {
     }
 
     fn refresh_in_place(&mut self) -> Result<()> {
+        ensure!(self.picker.ready(), "Select at least one profile");
         let original = self.original.as_mut().context("No import to review")?;
         original.check(&self.choices)?;
+        let mut fields = Default::default();
         let (mut after, mut report) =
             original
                 .data
-                .stage(None, self.model, &self.before, &self.choices)?;
+                .stage(None, self.model, &self.before, &self.choices, &mut fields)?;
         for (source, target) in &self.choices.0 {
             ensure!(
                 !after.macros.iter().any(|m| &m.name == source)
@@ -326,6 +358,12 @@ impl Change {
             report.push_str(&format!("\nReuse · {source} → {target}"));
         }
         let added = &after.macros[self.before.macros.len()..];
+        if self.picker.pending {
+            // Selecting fewer profiles can change which GUID gets a
+            // particular local name. Forget the previous collision graph.
+            original.reset_matching(&after);
+            self.picker.pending = false;
+        }
         self.selection.redirect(&self.choices.0);
         self.selection.refresh(added);
         original.update_calls(added, &self.choices);
@@ -344,6 +382,7 @@ impl Change {
         self.rows
             .retain(|row| self.choices.0.contains_key(&row.incoming));
         self.rows.extend(available);
+        self.fields.review = fields;
         self.report = report;
         self.oversized = oversized_keys(&self.before, &after);
         self.dual = dual_steps(&self.before, &after);
@@ -354,6 +393,15 @@ impl Change {
     }
 
     pub(in crate::ui) fn show(&mut self, ui: &mut Ui) {
+        if let Some(original) = &mut self.original
+            && self.picker.show(ui, &mut original.data)
+        {
+            self.choices.0.clear();
+            self.applied.0.clear();
+            self.rows.clear();
+            self.match_page = 0;
+            self.invalid = None;
+        }
         if self.macros_only && !self.pending() {
             self.selection
                 .show(ui, &self.after.macros[self.before.macros.len()..]);
@@ -453,7 +501,12 @@ impl Change {
             }
             ui.separator();
         }
-        if let Some(error) = &self.invalid {
+        if !self.picker.ready() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                tr("Select at least one profile"),
+            );
+        } else if let Some(error) = &self.invalid {
             ui.colored_label(Color32::LIGHT_RED, notice(error));
         } else if self.pending() {
             ui.label(tr(
@@ -496,6 +549,7 @@ impl Change {
             for review in &mut self.sticks {
                 review.show(ui, &self.after, expanded);
             }
+            self.fields.show(ui);
             let details = self.selection.details(&self.report);
             if !details.is_empty() {
                 ui.add(Label::new(notice(details)).wrap());

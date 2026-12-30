@@ -239,7 +239,11 @@ impl Reading {
                 Mode::Fixed => Self::Pad {
                     software: true,
                     mode: p.fixed,
-                    step: (p.levels[p.fixed as usize] / 50) as u8,
+                    step: (p
+                        .fixed_speed()
+                        .filter(|n| (500..=2700).contains(n) && n % 50 == 0)
+                        .context("Missing fixed fan speed")?
+                        / 50) as u8,
                 },
             },
             Self::Pwm { port, duty, .. } => {

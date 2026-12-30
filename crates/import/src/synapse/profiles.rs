@@ -12,6 +12,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 mod actions;
 mod effects;
+mod fields;
+mod installed;
 mod keymaps;
 pub mod package;
 mod records;
@@ -20,6 +22,8 @@ mod stages;
 mod stand;
 mod welcome;
 use actions::{assignment, resolve_macro};
+pub use fields::{FieldReview, ProfileReview};
+pub use installed::{Installed, ProfileChoice};
 pub use welcome::welcome;
 
 /// Keep only the stores that the initial import actually read. Changing a
@@ -27,11 +31,24 @@ pub use welcome::welcome;
 #[derive(Default)]
 pub struct Snapshot {
     stores: BTreeMap<String, Store>,
+    pub installed: Installed,
+    pub fields: FieldReview,
 }
 
 struct Store {
     rows: Result<Vec<Value>, String>,
     warnings: Vec<String>,
+}
+
+impl Store {
+    fn read(dir: Option<&Path>, name: &str) -> Self {
+        let mut warnings = vec![];
+        let rows = dir
+            .context("Store was not in the original preview")
+            .and_then(|path| store::read_store(path, name, &mut warnings))
+            .map_err(|e| format!("{e:#}"));
+        Self { rows, warnings }
+    }
 }
 
 impl Snapshot {
@@ -45,25 +62,46 @@ impl Snapshot {
         choices: &reuse::Choices,
     ) -> Result<(Library, String)> {
         let read = |name: &str, notes: &mut Vec<String>| {
-            let store = self.stores.entry(name.into()).or_insert_with(|| {
-                let mut warnings = vec![];
-                let rows = dir
-                    .context("Store was not in the original preview")
-                    .and_then(|path| store::read_store(path, name, &mut warnings))
-                    .map_err(|e| format!("{e:#}"));
-                Store { rows, warnings }
-            });
+            let store = self
+                .stores
+                .entry(name.into())
+                .or_insert_with(|| Store::read(dir, name));
             notes.extend(store.warnings.iter().cloned());
             store.rows.clone().map_err(anyhow::Error::msg)
         };
-        if let Some(pid) = product {
+        self.fields = FieldReview::default();
+        let review = (&mut self.installed, &mut self.fields);
+        let result = if let Some(pid) = product {
             let p = crate::catalog::PRODUCTS
                 .get(&pid)
                 .context("Unknown device")?;
-            selected_buttons(p, lib, choices, read)
+            selected_buttons(p, lib, choices, Some(review), read)
         } else {
-            welcome::stage_selected(lib, profiles, macros, choices, read)
+            welcome::stage_selected(
+                lib,
+                profiles,
+                macros,
+                choices,
+                profiles.then_some(review),
+                read,
+            )
+        };
+        // An initially rejected strict profile can become valid after
+        // omitting just one assignment. Its remaining macros still need
+        // folder metadata from the same read, never a later database.
+        if result.is_ok()
+            && dir.is_some()
+            && !self.installed.is_empty()
+            && self
+                .stores
+                .get("macros")
+                .is_some_and(|s| s.rows.as_ref().is_ok_and(|r| !r.is_empty()))
+        {
+            self.stores
+                .entry("editorProfiles".into())
+                .or_insert_with(|| Store::read(dir, "editorProfiles"));
         }
+        result
     }
 }
 
@@ -82,7 +120,7 @@ pub fn can_import(p: &Product) -> bool {
 /// Import assignments and recognized settings into the local library. Transport
 /// aliases share the primary PID, even when their HID capabilities differ.
 pub fn import_buttons(dir: &Path, p: &Product, lib: &Library) -> Result<(Library, String)> {
-    selected_buttons(p, lib, &Default::default(), |key, notes| {
+    selected_buttons(p, lib, &Default::default(), None, |key, notes| {
         store::read_store(dir, key, notes)
     })
 }
@@ -91,6 +129,7 @@ fn selected_buttons(
     p: &Product,
     lib: &Library,
     choices: &reuse::Choices,
+    review: Option<(&mut Installed, &mut FieldReview)>,
     mut read: impl FnMut(&str, &mut Vec<String>) -> Result<Vec<Value>>,
 ) -> Result<(Library, String)> {
     ensure!(can_import(p), "No supported profile fields for this device");
@@ -98,6 +137,7 @@ fn selected_buttons(
     let docs = read("nodes", &mut warnings)?;
     let target = format!("/devices/{}/profiles/", p.model);
     let needs_macros = p.model != stand::MODEL
+        && review.as_ref().is_none_or(|(list, _)| list.needs_macros())
         && docs.iter().any(|doc| {
             doc["path"]
                 .as_str()
@@ -111,7 +151,10 @@ fn selected_buttons(
     } else {
         vec![]
     };
-    stage_buttons(p, lib, &docs, &macros, warnings, choices, |notes| {
+    let mut batch = Batch::new(lib, choices);
+    batch.warnings = warnings;
+    (batch.installed, batch.fields) = review.unzip();
+    stage_buttons(p, lib, &docs, &macros, batch, |notes| {
         read("editorProfiles", notes)
     })
 }
@@ -217,7 +260,7 @@ fn input_for<'a>(p: &'a Product, row: &Value, panel: Option<&str>) -> Option<(us
 }
 
 // One staged library and one GUID cache per import, even across models.
-struct Batch {
+struct Batch<'a> {
     out: Library,
     session: reuse::Session,
     names: BTreeMap<String, String>,
@@ -225,9 +268,19 @@ struct Batch {
     added: usize,
     warnings: Vec<String>,
     renamed: Vec<String>,
+    installed: Option<&'a mut Installed>,
+    fields: Option<&'a mut FieldReview>,
 }
 
-impl Batch {
+impl Batch<'_> {
+    fn records(&mut self, pid: u16, docs: &[Value], macros: &[Value]) -> Vec<records::Record> {
+        let mut records = records::read(docs, pid, &mut self.warnings);
+        if let Some(installed) = &mut self.installed {
+            installed.filter(pid, &mut records, macros);
+        }
+        records
+    }
+
     // Profiles can import their own macro dependencies before the user imports
     // the rest of the library. Copy folder metadata on that first import only.
     fn place_new_macros(
@@ -272,6 +325,8 @@ impl Batch {
             added: 0,
             warnings: Vec::new(),
             renamed: Vec::new(),
+            installed: None,
+            fields: None,
         }
     }
 }
@@ -299,8 +354,7 @@ fn convert_buttons(
         lib,
         docs,
         macros,
-        Vec::new(),
-        &Default::default(),
+        Batch::new(lib, &Default::default()),
         |_| Ok(Vec::new()),
     )
 }
@@ -310,12 +364,9 @@ fn stage_buttons(
     lib: &Library,
     docs: &[Value],
     macros: &[Value],
-    warnings: Vec<String>,
-    choices: &reuse::Choices,
+    mut batch: Batch,
     folders: impl FnOnce(&mut Vec<String>) -> Result<Vec<Value>>,
 ) -> Result<(Library, String)> {
-    let mut batch = Batch::new(lib, choices);
-    batch.warnings = warnings;
     let CatalogSummary {
         found,
         added,
@@ -349,9 +400,7 @@ fn merge_buttons(
     macros: &[Value],
     batch: &mut Batch,
 ) -> Result<CatalogSummary> {
-    let mut warnings = Vec::new();
-    let records = records::read(docs, p.model, &mut warnings);
-    batch.warnings.extend(warnings);
+    let records = batch.records(p.model, docs, macros);
     merge_catalog(p, &records, macros, batch)
 }
 
@@ -410,12 +459,19 @@ fn merge_catalog(
             continue;
         }
         let profiles = batch.out.products.entry(p.model).or_default();
-        keymaps::resolve(profiles, &mut ready, &mut totals, &mut warnings)?;
+        keymaps::resolve(
+            profiles,
+            &mut ready,
+            &mut totals,
+            &mut warnings,
+            batch.fields.as_deref_mut(),
+        )?;
         for keymaps::Prepared {
             view,
             settings,
             layers,
             reuse,
+            review,
             ..
         } in ready
         {
@@ -425,6 +481,9 @@ fn merge_catalog(
             } else {
                 settings.merge(profiles, name, layers)
             };
+            if let (Some(i), Some(fields)) = (review, batch.fields.as_deref_mut()) {
+                fields.profiles[i].destination = Some(candidate.clone());
+            }
             batch.accepted += 1;
             if candidate != name {
                 batch
@@ -486,31 +545,22 @@ fn prepare_record<'a>(
         }
         let mut layers = Layers::default();
         let before = totals.skipped;
+        let imported = totals.imported;
         let mut mapped = false;
-        let mut settings = settings::Settings::read(p, data);
+        let (mut settings, boss_action, custom) = settings::Settings::draft(p, data, view.map);
         if p.model == stand::MODEL && view.primary {
             let (notes, omitted) = stand::preview(data, name, &mut settings);
             warnings.extend(notes);
             totals.omitted += omitted;
         }
-        use crate::product::boss;
-        let boss_action = (p.model == boss::MODEL)
-            .then(|| boss::Action::from_id(data["bossKey"].as_u64().unwrap_or(0)))
-            .flatten();
-        if let Some(act) = boss_action
-            && data.get("bossKey").is_some()
-        {
-            settings.local.insert(
-                boss::Action::key(),
-                crate::product::Preference::Choice(act.label().into()),
-            );
+        settings.fan_notes(name, warnings);
+        if let Some(note) = settings.polling_note(data) {
+            warnings.push(format!("{name} · {note}"));
         }
-        let switches = settings.switches(p, data, view.map);
+        use crate::product::boss;
         let mut strokes = crate::game_keys::depth::Mappings::default();
         let member = view.membership();
-        let customized = (p.family == "Keypad" && settings.keypad(data, view.map))
-            || switches
-            || member.is_some();
+        let customized = custom || member.is_some();
         for (panel, rows, from_map) in groups {
             if !from_map && !view.primary && !mapped && !customized {
                 break;
@@ -647,7 +697,9 @@ fn prepare_record<'a>(
                     && (layer != 0 || !strokes.0.contains_key(key))
                     && let Some(action_row) = action_row
                     && !layers[layer].contains_key(key)
-                    && let Ok(action) = assignment(
+                {
+                    let action = assignment(
+                        p,
                         action_row,
                         |binding| {
                             crate::product::defaults::allows_extra(p, key, layer == 1, binding)
@@ -656,11 +708,27 @@ fn prepare_record<'a>(
                         &mut batch.names,
                         out,
                         &mut batch.session,
-                    )
-                {
-                    layers[layer].insert(key.into(), action);
-                    mapped |= from_map;
-                    totals.imported += 1;
+                    );
+                    match action {
+                        Ok(action) => {
+                            let id = row["inputID"].as_str().unwrap_or(key);
+                            if let Some(note) =
+                                actions::default_notice(action_row, &action.binding, id)
+                            {
+                                warnings.push(format!("{name} · {note}"));
+                            }
+                            layers[layer].insert(key.into(), action);
+                            mapped |= from_map;
+                            totals.imported += 1;
+                        }
+                        Err(error) => {
+                            warnings.push(format!(
+                                "{name} · skipped button {} · {error:#}",
+                                row["inputID"]
+                            ));
+                            totals.skipped += 1;
+                        }
+                    }
                 } else {
                     warnings.push(format!("{name} · skipped button {}", row["inputID"]));
                     totals.skipped += 1;
@@ -679,6 +747,16 @@ fn prepare_record<'a>(
         if settings.skipped > 0 {
             warnings.push(format!("{name} · skipped {} settings", settings.skipped));
         }
+        let review = batch.fields.as_deref_mut().and_then(|fields| {
+            let index = fields.profiles.len();
+            fields.catalog(
+                p,
+                &view,
+                totals.imported - imported,
+                totals.skipped - before,
+            )?;
+            Some(index)
+        });
         if !p.can_assign() && settings.is_empty() {
             warnings.push(format!("Skipped {name} · no recognized profile settings"));
             continue;
@@ -695,6 +773,7 @@ fn prepare_record<'a>(
             layers,
             member,
             reuse: None,
+            review,
         });
     }
     Ok(ready)
@@ -717,7 +796,7 @@ fn merge_dedicated(docs: &[Value], macros: &[Value], batch: &mut Batch) -> (usiz
     let mut devices = 0;
     let mut bindings = 0;
     for (pid, target) in [(WIRED, Target::Mouse), (DOCK, Target::Dock)] {
-        let records = records::read(docs, pid, &mut batch.warnings);
+        let records = batch.records(pid, docs, macros);
         let before = batch.accepted;
         bindings += merge_target(pid, target, &records, macros, batch);
         devices += usize::from(batch.accepted > before);
@@ -794,6 +873,9 @@ fn merge_target(
                     out.folders.delay_modes.remove(&m.name);
                 }
                 batch.session.rollback(checkpoint);
+                if let Some(review) = batch.fields.as_deref_mut() {
+                    review.dedicated(pid, target, &record.data, None);
+                }
                 warnings.push(format!("Skipped {} · {e:#}", record.data["name"]));
                 continue;
             }
@@ -844,6 +926,9 @@ fn merge_target(
         }
         if record.active && first_import {
             out.selected.entry(target).or_insert_with(|| p.name.clone());
+        }
+        if let Some(review) = batch.fields.as_deref_mut() {
+            review.dedicated(pid, target, &record.data, Some(&p));
         }
         if !out.profiles.contains(&p) {
             out.profiles.push(p);
@@ -946,7 +1031,19 @@ fn parse_record(data: &Value, target: Target, notes: &mut Vec<String>) -> Result
     p.hz = num(data
         .get("pollingRateWireless")
         .unwrap_or(&data["pollingRate"]))?;
-    p.smart = data["inGamePollingRate"]["state"] == 1;
+    match settings::polling_state(data) {
+        Ok(Some(on)) => {
+            p.smart = on;
+            if on {
+                notes.push(settings::POLLING_ON.into());
+            }
+        }
+        Ok(None) => p.smart = false,
+        Err(e) => {
+            p.smart = false;
+            notes.push(e.to_string());
+        }
+    }
     p.game_hz = data["inGamePollingRate"]
         .get("wireless")
         .map(num::<u16>)
@@ -1023,11 +1120,11 @@ fn parse_record(data: &Value, target: Target, notes: &mut Vec<String>) -> Result
         p.speed = num(&w["accelerationLevel"])?;
     }
     if let Some(rows) = data.get("mappings").filter(|v| !v.is_null()) {
-        actions::map_rows(&mut p, None, rows)?;
+        actions::map_rows(&mut p, None, rows, notes)?;
     }
     if let Some(groups) = data.get("sidePanelMappings").filter(|v| !v.is_null()) {
         for (panel, rows) in groups.as_object().context("Invalid plates")? {
-            actions::map_rows(&mut p, Some(panel), rows)?;
+            actions::map_rows(&mut p, Some(panel), rows, notes)?;
         }
     }
     // A profile specifies overrides only. Include standard keys explicitly so
@@ -1062,6 +1159,8 @@ fn depth_action(
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
+#[cfg(test)]
+mod turbo;
 #[cfg(test)]
 mod tests {
     pub(super) use super::fixtures::example;
@@ -1283,6 +1382,40 @@ mod tests {
             md5::compute(serde_json_canonicalizer::to_vec(&data)?)
         );
         Ok(json!({"name":name,"payload":body,"hash":hash}))
+    }
+
+    #[test]
+    fn package_review_reports_only_selected_fields_without_rereading_or_changing_the_file()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("mouse.synapse4");
+        let package = json!({"productId":0xcc,"profiles":[
+            envelope("Review",json!({"guid":"one","pollingRate":500,
+                "pollingRateWireless":125,"ledPowerSettings":{"idleValue":3}}))?,
+            envelope("Omit",json!({"guid":"two","pollingRate":1000}))?
+        ]});
+        let bytes = serde_json::to_vec(&package)?;
+        std::fs::write(&path, &bytes)?;
+        let mut file = crate::profile_file::File::open(&path, None)?;
+        let mut fields = FieldReview::default();
+        let lib = Library::default();
+        let model = route(DOCK).model;
+        let choices = reuse::Choices::default();
+        let (reviewed, _) = file.merge_reviewed(&lib, model, &choices, Some(&mut fields))?;
+        let (plain, _) = file.merge_selected(&lib, model, &choices)?;
+        assert_eq!(plain.products, reviewed.products);
+        assert_eq!(std::fs::read(&path)?, bytes);
+        assert_eq!(fields.profiles.len(), 2);
+        std::fs::write(&path, b"changed after opening")?;
+        file.options.rows[1].enabled = false;
+        file.merge_reviewed(&lib, model, &choices, Some(&mut fields))?;
+        assert_eq!(fields.profiles.len(), 1);
+        assert_eq!(
+            fields.profiles[0].converted,
+            ["pollingRate", "pollingRateWireless"]
+        );
+        assert_eq!(fields.profiles[0].unsupported, ["ledPowerSettings"]);
+        Ok(())
     }
 
     #[test]

@@ -2,6 +2,7 @@
 use super::*;
 mod areas;
 use crate::{
+    product::{Profiles, hue as imported},
     studio::Timeline,
     wifi::hue::{Area, Bridge, Light, Session, discover},
 };
@@ -256,6 +257,7 @@ impl HueDialog {
         saved: &BTreeMap<String, Timeline>,
         feed: Option<&Feed>,
         scenes: &mut wifi::scenes::Scenes,
+        profiles: Option<&Profiles>,
     ) {
         ui.label(trf!("Bridge {0}  ·  {1}", b.id(), b.ip()));
         if self.save_failed {
@@ -322,9 +324,9 @@ impl HueDialog {
                 ui,
                 &b,
                 saved,
-                &mut self.presets,
-                &mut self.presets_dirty,
+                (&mut self.presets, &mut self.presets_dirty),
                 scenes,
+                profiles,
             ) {
                 self.message = e.to_string();
             } else if self.streaming() {
@@ -363,6 +365,7 @@ impl HueDialog {
         saved: &BTreeMap<String, Timeline>,
         feed: Option<&Feed>,
         scenes: &mut wifi::scenes::Scenes,
+        profiles: Option<&Profiles>,
     ) {
         if !self.open {
             return;
@@ -376,7 +379,7 @@ impl HueDialog {
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!self.busy(), |ui| {
                         if let Some(b) = self.bridge.clone() {
-                            self.controls(ui, b, saved, feed, scenes)
+                            self.controls(ui, b, saved, feed, scenes, profiles)
                         } else {
                             self.setup(ui)
                         }
@@ -491,14 +494,52 @@ fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Optio
 }
 
 impl App {
+    fn hue_profile_import(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            heading(ui, tr("Local profiles"));
+            let profiles = self.library.products.get(&imported::MODEL);
+            if imported::levels(profiles).next().is_some() {
+                ui.label(tr("Global brightness"));
+                ScrollArea::vertical()
+                    .id_salt("hue_levels")
+                    .max_height(110.)
+                    .show(ui, |ui| {
+                        for (name, level) in imported::levels(profiles) {
+                            ui.label(level_label(name, level));
+                        }
+                    });
+                caption(
+                    ui,
+                    tr(
+                        "To copy a level, stop streaming and choose a profile in Entertainment areas.",
+                    ),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                if command(ui, tr("Import Razer profiles")).clicked() {
+                    self.import_source(crate::ui::imports::Source::Product(imported::MODEL));
+                }
+                self.profile_file_buttons(ui, Some(imported::MODEL));
+            });
+        });
+    }
+
     pub(in crate::ui) fn hue_page(&mut self, ui: &mut Ui) {
+        self.hue_profile_import(ui);
         let mut hue = std::mem::take(&mut self.wifi.hue);
         card(ui, |ui| {
             heading(ui, tr("Hue Chroma Integration"));
             ui.add_enabled_ui(!hue.open && !hue.busy(), |ui| {
                 if let Some(b) = hue.bridge.clone() {
                     let mut scenes = std::mem::take(&mut self.wifi.room.scenes);
-                    hue.controls(ui, b, self.timelines(), self.room_feed(), &mut scenes);
+                    hue.controls(
+                        ui,
+                        b,
+                        self.timelines(),
+                        self.room_feed(),
+                        &mut scenes,
+                        self.library.products.get(&imported::MODEL),
+                    );
                     self.wifi.room.scenes = scenes;
                 } else {
                     ui.label(tr("Scan for a Hue Bridge to begin."));
@@ -513,5 +554,13 @@ impl App {
             }
         });
         self.wifi.hue = hue;
+    }
+}
+
+fn level_label(name: &str, level: imported::Brightness) -> String {
+    if level.enabled {
+        format!("{name} · {}%", level.value)
+    } else {
+        trf!("{0} · Off · 0% ({1}% saved)", name, level.value)
     }
 }

@@ -55,7 +55,7 @@ fn stage(p: &Product, action: &Value, original: Option<u8>) -> Option<Stage> {
             mods: 0,
         },
         "keyboardGroup" => {
-            let a = actions::action(action).ok()?.binding;
+            let a = actions::action(action, false).ok()?.binding;
             if a.kind != ActionKind::Shortcut {
                 return None;
             }

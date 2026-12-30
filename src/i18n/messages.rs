@@ -783,6 +783,124 @@ mod tests {
     use crate::i18n::trf;
 
     #[test]
+    fn polling_import_retains_the_profile_name_and_the_activation_boundary() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            for pattern in [
+                "{0} · In-game switching was on in Synapse. Import did not start Smart Polling.",
+                "{0} · Unrecognized in-game polling state. Check Smart Polling before use.",
+            ] {
+                let name = "Naga · Settings";
+                assert_eq!(
+                    notice(pattern.replace("{0}", name)),
+                    tr(pattern).replace("{0}", name),
+                    "{lang:?}"
+                );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn partial_fan_import_reports_preserve_descriptive_names_and_field_paths() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            assert_eq!(
+                notice("Settings · Fan 3 · Quiet · Name only. No usable fan plan."),
+                trf!(
+                    "{0} · Fan {1} · {2} · Name only. No usable fan plan.",
+                    "Settings",
+                    3,
+                    "Quiet"
+                ),
+                "{lang:?}"
+            );
+            assert_eq!(
+                notice("Pad · Night · Missing fixed fan speed · fixed.mid"),
+                trf!(
+                    "{0} · Missing fixed fan speed · fixed.{1}",
+                    "Pad · Night",
+                    "mid"
+                ),
+                "{lang:?}"
+            );
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn installed_profile_selection_warning_keeps_the_model_prefix() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            for model in ["00E7", "Naga V2 Pro · 00A7"] {
+                assert_eq!(
+                    notice(format!(
+                        "{model} · Active profile unclear. Check the selection after import."
+                    )),
+                    trf!(
+                        "{0} · Active profile unclear. Check the selection after import.",
+                        model
+                    ),
+                    "{lang:?}"
+                );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn turbo_import_warnings_keep_the_button_id_and_profile_name() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            assert_eq!(
+                notice(
+                    "Settings · Button ScrollButton · Keyboard Turbo rate missing. Using 7 per second."
+                ),
+                trf!(
+                    "{0} · Button {1} · Keyboard Turbo rate missing. Using 7 per second.",
+                    "Settings",
+                    "ScrollButton"
+                ),
+                "{lang:?}"
+            );
+            for reason in [
+                "Turbo rate out of range",
+                "Missing turbo rate",
+                "Invalid turbo rate",
+            ] {
+                assert_eq!(
+                    notice(format!(
+                        r#"Settings · skipped button "ScrollButton" · {reason}"#
+                    )),
+                    trf!(
+                        "{0} · skipped button {1} · {2}",
+                        "Settings",
+                        r#""ScrollButton""#,
+                        tr(reason)
+                    ),
+                    "{lang:?}"
+                );
+                assert_eq!(
+                    notice(format!(
+                        r#"Skipped "Settings" · Button ScrollButton: {reason}"#
+                    )),
+                    trf!(
+                        "Skipped {0} · {1}",
+                        r#""Settings""#,
+                        trf!("Button {0}: {1}", "ScrollButton", tr(reason))
+                    ),
+                    "{lang:?}"
+                );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
     fn blade_messages_translate_the_reason_without_losing_the_action() {
         let support = "HyperBoost requires a matching Blade model and USB controller.";
         for &lang in Language::ALL {

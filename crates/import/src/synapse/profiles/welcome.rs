@@ -21,7 +21,7 @@ pub(super) fn stage(
     macros: bool,
     read: impl FnMut(&str, &mut Vec<String>) -> Result<Vec<Value>>,
 ) -> Result<(Library, String)> {
-    stage_selected(lib, profiles, macros, &Default::default(), read)
+    stage_selected(lib, profiles, macros, &Default::default(), None, read)
 }
 
 pub(super) fn stage_selected(
@@ -29,10 +29,12 @@ pub(super) fn stage_selected(
     profiles: bool,
     macros: bool,
     choices: &reuse::Choices,
+    review: Option<(&mut Installed, &mut FieldReview)>,
     mut read: impl FnMut(&str, &mut Vec<String>) -> Result<Vec<Value>>,
 ) -> Result<(Library, String)> {
     ensure!(profiles || macros, "Select profiles or macros to import");
     let mut batch = Batch::new(lib, choices);
+    (batch.installed, batch.fields) = review.unzip();
     let mut load = |store: &str, category: &str, warnings: &mut Vec<String>| {
         match read(store, warnings) {
             // Setup can still offer the other category for review. A profile-only
@@ -49,20 +51,24 @@ pub(super) fn stage_selected(
     } else {
         Vec::new()
     };
-    let models = catalog_models(&docs, &mut batch.warnings);
-    let references = docs.iter().any(|doc| {
-        doc["path"]
-            .as_str()
-            .and_then(|s| s.rsplit_once("/devices/"))
-            .and_then(|(_, s)| s.split_once("/profiles/"))
-            .and_then(|(id, _)| id.parse::<u16>().ok())
-            .is_some_and(|pid| {
-                pid != stand::MODEL && (matches!(pid, WIRED | DOCK) || models.contains(&pid))
-            })
-            && doc["common"]["body"]
+    let (models, unsupported) = catalog_models(&docs, &mut batch.warnings);
+    let references = batch
+        .installed
+        .as_deref()
+        .is_none_or(Installed::needs_macros)
+        && docs.iter().any(|doc| {
+            doc["path"]
                 .as_str()
-                .is_some_and(|s| s.contains("macroGroup"))
-    });
+                .and_then(|s| s.rsplit_once("/devices/"))
+                .and_then(|(_, s)| s.split_once("/profiles/"))
+                .and_then(|(id, _)| id.parse::<u16>().ok())
+                .is_some_and(|pid| {
+                    pid != stand::MODEL && (matches!(pid, WIRED | DOCK) || models.contains(&pid))
+                })
+                && doc["common"]["body"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("macroGroup"))
+        });
     let records = if macros || references {
         load("macros", "macros", &mut batch.warnings)?
     } else {
@@ -91,6 +97,15 @@ pub(super) fn stage_selected(
                 *warning = format!("{} · {warning}", p.name);
             }
             devices += usize::from(batch.accepted > before);
+        }
+        // Unsupported models never participate in assignment discovery,
+        // conflict handling or the list of profiles offered for import.
+        if let Some(review) = batch.fields.as_deref_mut() {
+            for pid in unsupported {
+                for record in records::read(&docs, pid, &mut Vec::new()) {
+                    review.unsupported(pid, &record.data);
+                }
+            }
         }
         let plural = |count| if count == 1 { "" } else { "s" };
         summary.push(format!(
@@ -138,7 +153,11 @@ pub(super) fn stage_selected(
     batch.place_new_macros(lib, |warnings| read("editorProfiles", warnings));
     let notes = records::summary(&batch.warnings);
     ensure!(
-        named + batch.accepted > 0,
+        named + batch.accepted > 0
+            || batch
+                .installed
+                .as_ref()
+                .is_some_and(|list| !list.is_empty()),
         "No profiles or macros could be imported. Check the selected Synapse 4 database and categories. Nothing was saved.{notes}"
     );
     if macros || references {
@@ -211,8 +230,9 @@ fn named_macros(batch: &mut Batch, records: &[Value]) -> usize {
     accepted
 }
 
-fn catalog_models(docs: &[Value], warnings: &mut Vec<String>) -> BTreeSet<u16> {
+fn catalog_models(docs: &[Value], warnings: &mut Vec<String>) -> (BTreeSet<u16>, BTreeSet<u16>) {
     let mut models = BTreeSet::new();
+    let mut unsupported = BTreeSet::new();
     for doc in docs {
         let Some((_, raw)) = doc["path"]
             .as_str()
@@ -246,10 +266,15 @@ fn catalog_models(docs: &[Value], warnings: &mut Vec<String>) -> BTreeSet<u16> {
                 "Skipped {} transport index {pid:04X} · expected model {:04X}",
                 p.name, p.model
             )),
-            _ => warnings.push(format!("Skipped unsupported device {pid:04X}")),
+            other => {
+                if other.is_some() {
+                    unsupported.insert(pid);
+                }
+                warnings.push(format!("Skipped unsupported device {pid:04X}"));
+            }
         }
     }
-    models
+    (models, unsupported)
 }
 
 #[cfg(test)]
@@ -459,7 +484,7 @@ mod tests {
             for _ in 0..2 {
                 records.reverse();
                 let run = |lib: &Library, choices: &reuse::Choices| {
-                    stage_selected(lib, true, all, choices, |store, _| {
+                    stage_selected(lib, true, all, choices, None, |store, _| {
                         Ok(match store {
                             "nodes" => docs.clone(),
                             "macros" => records.clone(),
@@ -521,8 +546,7 @@ mod tests {
                 &lib,
                 &docs,
                 &rows,
-                Vec::new(),
-                &Default::default(),
+                Batch::new(&lib, &Default::default()),
                 |_| Ok(folders.clone())
             )?
             .0

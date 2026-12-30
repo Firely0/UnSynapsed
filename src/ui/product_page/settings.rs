@@ -1058,6 +1058,18 @@ impl App {
             &mut requested,
             ready && !editing && (running || start_rule.is_some()),
         );
+        if saved_rate.is_some()
+            && let Some(Preference::Toggle(on)) =
+                form.get(&crate::catalog::polling::imported_switch())
+        {
+            caption(
+                ui,
+                trf!(
+                    "In-game polling in Synapse · {0}",
+                    if *on { tr("On") } else { tr("Off") }
+                ),
+            );
+        }
         if let Some(hz) = saved_rate.filter(|&hz| !supported(hz)) {
             caption(
                 ui,
@@ -2643,6 +2655,39 @@ mod tests {
             );
         }
         assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn imported_in_game_switch_is_an_inert_hint_even_with_distinct_rates() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&0xcc];
+        for on in [false, true] {
+            let mut form = Form::default();
+            form.saved.insert(
+                crate::catalog::polling::preference(p.pid),
+                Preference::Number(500),
+            );
+            form.saved.insert(
+                crate::catalog::polling::imported_switch(),
+                Preference::Toggle(on),
+            );
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                app.catalog_switcher(ui, p, &mut form);
+            });
+            let text = trf!(
+                "In-game polling in Synapse · {0}",
+                if on { tr("On") } else { tr("Off") }
+            );
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()==text))
+            );
+            assert!(app.active_rate(p.pid).is_none());
+            assert!(app.pending.is_none() && app.confirmation.is_none() && form.draft.is_empty());
+        }
     }
 
     #[test]

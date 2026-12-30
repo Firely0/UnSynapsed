@@ -64,6 +64,12 @@ fn catalog_layers_settings_and_registered_fields_keep_their_stable_keys() -> Res
                     .entry("Default".into())
                     .or_default()
                     .insert(polling::preference(p.pid), Preference::Number(hz.into()));
+                if p.family == "Mouse" {
+                    set.preferences.get_mut("Default").unwrap().insert(
+                        polling::imported_switch(),
+                        Preference::Toggle(p.pid.is_multiple_of(2)),
+                    );
+                }
                 rates += 1;
             }
         }
@@ -110,6 +116,69 @@ fn catalog_layers_settings_and_registered_fields_keep_their_stable_keys() -> Res
         routes > 600 && lib.products.len() > 500 && fields > 5000 && buttons > 25000 && rates > 150
     );
     round_trip(&lib)?;
+    Ok(())
+}
+
+#[test]
+fn hue_level_and_disabled_state_round_trip_without_an_area_or_output() -> Result<()> {
+    use crate::product::hue::{Brightness, MODEL, levels};
+    let mut lib = Library::default();
+    let level = Brightness {
+        enabled: false,
+        value: 68,
+    };
+    level.save(
+        lib.products
+            .entry(MODEL)
+            .or_default()
+            .preferences
+            .entry("Default".into())
+            .or_default(),
+    );
+    let restored = round_trip(&lib)?;
+    let set = &restored.products[&MODEL];
+    assert_eq!(levels(Some(set)).collect::<Vec<_>>(), [("Default", level)]);
+    assert!(set.settings.is_empty() && set.onboard.is_empty());
+    Ok(())
+}
+
+#[test]
+fn emote_reference_pairs_survive_without_creating_an_audio_adapter_profile() -> Result<()> {
+    use crate::catalog::{
+        emote::{
+            PID,
+            reference::{AUDIO, Level, levels},
+        },
+        levels::Flow,
+    };
+    let mut lib = Library::default();
+    let prefs = lib
+        .products
+        .entry(PID)
+        .or_default()
+        .preferences
+        .entry("Default".into())
+        .or_default();
+    let mic = Level {
+        enabled: false,
+        percent: 81,
+    };
+    let speakers = Level {
+        enabled: true,
+        percent: 31,
+    };
+    mic.save(prefs, Flow::Capture);
+    speakers.save(prefs, Flow::Playback);
+    let restored = round_trip(&lib)?;
+    let set = &restored.products[&PID];
+    assert_eq!(
+        levels(Some(set)).collect::<Vec<_>>(),
+        [
+            ("Default", Flow::Capture, mic),
+            ("Default", Flow::Playback, speakers),
+        ]
+    );
+    assert!(set.settings.is_empty() && !restored.products.contains_key(&AUDIO));
     Ok(())
 }
 

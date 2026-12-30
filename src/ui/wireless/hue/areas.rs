@@ -171,12 +171,34 @@ impl Entertainment {
     }
 }
 impl Preset {
+    fn copy_brightness(&mut self, ui: &mut Ui, profiles: Option<&Profiles>) {
+        let mut levels = imported::levels(profiles).peekable();
+        if levels.peek().is_none() {
+            return;
+        }
+        ComboBox::from_id_salt("hue-import-level")
+            .selected_text(tr("Copy profile brightness"))
+            .width(ui.available_width().min(320.))
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (name, level) in levels {
+                    if ui
+                        .selectable_label(false, level_label(name, level))
+                        .clicked()
+                    {
+                        self.level = level.level();
+                    }
+                }
+            });
+    }
+
     fn choose(
         &mut self,
         ui: &mut Ui,
         saved: &BTreeMap<String, Timeline>,
         session: Option<&Session>,
         scenes: &mut Scenes,
+        profiles: Option<&Profiles>,
     ) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -239,6 +261,9 @@ impl Preset {
             }
         }
         ui.label(tr("Global brightness"));
+        if session.is_none() {
+            self.copy_brightness(ui, profiles);
+        }
         if amount(ui, "stream-level", &mut self.level, 0..=100, 1, "%", true)
             && let Some(s) = session
         {
@@ -266,9 +291,9 @@ impl Entertainment {
         ui: &mut Ui,
         bridge: &Bridge,
         saved: &BTreeMap<String, Timeline>,
-        book: &mut HueSettings,
-        dirty: &mut bool,
+        (book, dirty): (&mut HueSettings, &mut bool),
         scenes: &mut Scenes,
+        profiles: Option<&Profiles>,
     ) -> anyhow::Result<()> {
         if !bridge.can_stream() {
             caption(
@@ -350,7 +375,8 @@ impl Entertainment {
         let before = self.preset.clone();
         let valid = ui
             .add_enabled_ui(!stopping, |ui| {
-                self.preset.choose(ui, saved, self.session.as_ref(), scenes)
+                self.preset
+                    .choose(ui, saved, self.session.as_ref(), scenes, profiles)
             })
             .inner;
         if switched || before != self.preset {
@@ -416,6 +442,98 @@ impl Entertainment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn levels() -> Profiles {
+        let mut set = Profiles::default();
+        for (enabled, name, value) in [(true, "Dusk", 78), (false, "Night", 36)] {
+            set.entries.insert(name.into(), Default::default());
+            imported::Brightness { enabled, value }
+                .save(set.preferences.entry(name.into()).or_default());
+        }
+        set
+    }
+
+    #[test]
+    fn hue_import_page_keeps_profiles_available_without_discovery_or_area_changes() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.library.products.insert(imported::MODEL, levels());
+        let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.hue_page(ui));
+        let text = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for item in ["Dusk · 78%", "Night", "36%", tr("Import Razer profiles")] {
+            assert!(text.contains(item), "{text}");
+        }
+        let hue = &app.wifi.hue;
+        assert!(hue.bridge.is_none() && !hue.busy() && !hue.streaming());
+        assert!(hue.presets.empty() && !hue.presets_dirty);
+    }
+
+    #[test]
+    fn only_an_explicit_choice_copies_a_level_to_the_stopped_area_draft() {
+        let ctx = Context::default();
+        let set = levels();
+        let mut preset = Preset::default();
+        let mut choose = |text: &str| {
+            let mut frame = |events| {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        events,
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 380., 640.)),
+                        ..Default::default()
+                    },
+                    |ui| preset.copy_brightness(ui, Some(&set)),
+                )
+            };
+            frame(Vec::new());
+            let out = frame(Vec::new());
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().contains(text) => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {text}"));
+            frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            preset.clone()
+        };
+        assert!(choose(tr("Copy profile brightness")) == Preset::default());
+        assert!(
+            choose("Dusk")
+                == Preset {
+                    level: 78,
+                    ..Preset::default()
+                }
+        );
+        assert_eq!(choose(tr("Copy profile brightness")).level, 78);
+        assert!(
+            choose("Night")
+                == Preset {
+                    level: 0,
+                    ..Preset::default()
+                }
+        );
+        assert_eq!(set, levels());
+    }
 
     #[test]
     fn a_saved_hue_choice_only_joins_a_lamp_clock_after_reviewing_the_same_copy() {

@@ -13,6 +13,8 @@ pub(crate) fn supported(p: &Product) -> bool {
         .iter()
         .any(|g| g.title == "Effects" && g.fields.iter().any(|f| f.label == "Quick Effect"));
     uses_light
+        || main.pid == crate::product::hue::MODEL
+        || main.pid == crate::catalog::emote::PID
         || crate::catalog::dsp::supported(main.pid)
         || main.pid == crate::catalog::seiren::PID
         || match main.family {

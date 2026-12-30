@@ -304,7 +304,7 @@ impl Item {
                     };
                     ensure!(board, "Check the ARGB layout");
                     if let crate::product::Preference::Fans(plan) = value {
-                        plan.validate(p.model)?;
+                        plan.validate_saved(p.model)?;
                     }
                     if let crate::product::Preference::Cooling(plan) = value {
                         plan.validate(p.model)?;
