@@ -210,7 +210,7 @@ fn connection(p: &Product) -> Value {
     } else {
         None
     });
-    add_wayland_game_input(p, &mut result);
+    add_connection_details(p, &mut result);
     if p.controls.contains(&catalog::Control::SmartDimming)
         && let Some(route) = catalog::smart_dimming::experimental_route(p.pid)
     {
@@ -267,9 +267,22 @@ fn add_media_features(p: &Product, result: &mut Value) {
         (p.pid == catalog::emote::PID || catalog::room_lights::supports_stream(p.pid)).into();
 }
 
-// Advertise the compiled Linux route, never a live permission. A Bluetooth
-// connection or a shared catalog ID cannot identify the selected USB input.
-fn add_wayland_game_input(p: &Product, result: &mut Value) {
+fn add_connection_details(p: &Product, result: &mut Value) {
+    let a = p.assignment_support();
+    if a.inputs > 0 {
+        result["assignment_support"] = json!({
+            "inputs": a.inputs, "device": a.device,
+            "local": a.local, "linked": a.linked, "offline": a.offline
+        });
+    }
+    let pc = p
+        .pc_routes()
+        .map(|q| format!("{:04X}", q.pid))
+        .collect::<Vec<_>>();
+    if !pc.is_empty() {
+        result["pc_connections"] = json!(pc);
+    }
+    // Compiled Linux support. Focus and input permissions are checked at activation.
     if crate::game_keys::wayland_usb_game_input(p) {
         result["wayland_usb_game_input"] = true.into();
     }
@@ -318,7 +331,7 @@ fn additional(p: &Product) -> Value {
         "input_test": p.controller_test_only(),
         "system_audio": catalog::levels::standalone(p.pid),
     });
-    add_wayland_game_input(p, &mut result);
+    add_connection_details(p, &mut result);
     add_media_features(p, &mut result);
     result
 }
@@ -583,6 +596,10 @@ mod tests {
             let pid = c["pid"].as_str().unwrap();
             assert!(ids.insert(pid), "{pid}");
             let inputs = c["desktop_inputs"].as_array().unwrap().len();
+            if pid == "0A65" {
+                assert_eq!(c["connection"], "Bluetooth 0A65");
+                assert_eq!(c["transport"], "Shared");
+            }
             if c["transport"] == "Shared" || c["input_test"] == true {
                 assert_eq!(c["has_controls"], false, "{pid}");
                 assert_eq!(inputs, 0);

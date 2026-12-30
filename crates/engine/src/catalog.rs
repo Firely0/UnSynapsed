@@ -19,6 +19,8 @@ pub mod buttons;
 pub mod calibration;
 pub mod camera;
 pub mod components;
+mod connection;
+pub use connection::AssignmentSupport;
 #[cfg(test)]
 mod device_files;
 #[cfg(windows)]
@@ -43,6 +45,7 @@ pub mod levels;
 pub mod listening;
 pub mod microphone;
 pub mod mixer;
+pub(crate) mod mode_slider;
 pub mod noise;
 pub mod nxp;
 pub mod oled;
@@ -195,6 +198,7 @@ pub enum Control {
     Surface,
     SurfaceTracking,
     SwitchOptimization,
+    KeyboardMode,
     BladeBrightness,
     BladeLogo {
         inverted: bool,
@@ -317,6 +321,7 @@ pub enum Value {
     /// Legacy local fullscreen policy; never sent to the device.
     FullscreenOnly,
     EarbudLevels([Option<u8>; 2]),
+    WindowsMode(bool),
 }
 impl Value {
     pub fn earbud_display(
@@ -474,6 +479,7 @@ impl Value {
             Self::WheelModes(v) => v.label(),
             Self::WheelLevel(v) => format!("{}/5", v.saturating_add(1)),
             Self::SwitchOptimization(gaming) => if gaming { "Gaming" } else { "Typing" }.into(),
+            Self::WindowsMode(windows) => if windows { "Windows" } else { "Mac" }.into(),
             Self::ReceiverLeds(modes) => modes.map(Self::receiver_label).join(" · "),
             Self::Sleep(0) => "Off".into(),
             Self::Sleep(seconds) => format!("{} min {} sec", seconds / 60, seconds % 60),
@@ -620,6 +626,11 @@ impl Product {
                         | 0xb007
                 ))
     }
+    /// A Bluetooth address label does not imply a usable BLE transport.
+    /// 0A65 belongs to both Hammerhead V3 X variants. Never open it as either.
+    pub fn bluetooth_address(&self) -> bool {
+        self.bluetooth || self.pid == 0x0a65
+    }
     // The dashboard also assigns catalog IDs to devices without a
     // corresponding Razer USB endpoint.
     pub fn connection_id(&self) -> String {
@@ -630,7 +641,7 @@ impl Product {
             0x30a => "USB 26CE:01A2".into(),
             0x301 => "Hue Bridge · Local network".into(),
             id if room_lights::supported(id) => format!("Wi-Fi {id:04X}"),
-            id if self.bluetooth => format!("Bluetooth {id:04X}"),
+            id if self.bluetooth_address() => format!("Bluetooth {id:04X}"),
             id if display::supported(id) => {
                 format!("Display · DDC/CI and USB lighting: 1532:{id:04X}")
             }
@@ -747,12 +758,17 @@ impl Product {
             return levels::SYSTEM_AUDIO.into();
         }
         if self.controls.is_empty() {
+            let inputs = self.assignment_support();
             return if self.controller_test_only() {
                 "USB ID · Optional input test"
-            } else if self.layout().buttons.is_empty() {
-                "Identification only"
-            } else {
+            } else if inputs.local > 0 {
                 "Local assignments only"
+            } else if inputs.linked > 0 {
+                "Linked Games"
+            } else if inputs.offline > 0 {
+                "Edit assignments offline"
+            } else {
+                "Identification only"
             }
             .into();
         }
@@ -1335,6 +1351,9 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         if noise::modern(pid) {
             controls.push(Control::Cancellation);
         }
+        if pid == mode_slider::PID {
+            controls.insert(0, Control::KeyboardMode);
+        }
         let p = Product {
             pid,
             model,
@@ -1437,6 +1456,7 @@ impl Control {
     pub fn read_only(self) -> bool {
         match self {
             Self::Battery(_)
+            | Self::KeyboardMode
             | Self::StreamFirmware
             | Self::Fan(_)
             | Self::Vent(_)
@@ -1494,7 +1514,9 @@ impl Control {
             Self::Mixer(_) | Self::Pad(_) => "Lighting",
             Self::MixerEffect(mixer::Effect::Gate | mixer::Effect::Compressor) => "Mic",
             Self::MixerEffect(_) => "Effects",
-            Self::Haptics | Self::HapticZone(_) | Self::SwitchOptimization => "Customize",
+            Self::Haptics | Self::HapticZone(_) | Self::SwitchOptimization | Self::KeyboardMode => {
+                "Customize"
+            }
             Self::HapticProfile | Self::HapticGain => "Haptics",
             Self::MicMute | Self::MicrophoneMute | Self::MicrophoneVolume => "Mic",
             Self::Gamepad(s) => s.tab(),
@@ -1778,6 +1800,7 @@ impl Control {
             Self::Tracking => "Smart Tracking",
             Self::Surface | Self::SurfaceTracking => "Mouse Mat Surface Calibration",
             Self::SwitchOptimization => "Keyswitch optimization",
+            Self::KeyboardMode => "Windows / Mac switch",
             Self::ProfileLed { number: 1, .. } => "Profile LED 1",
             Self::ProfileLed { number: 2, .. } => "Profile LED 2",
             Self::ProfileLed { .. } => "Profile LED 3",
@@ -2018,6 +2041,7 @@ impl Control {
                 Value::ReceiverLeds(modes)
             }
             Self::SwitchOptimization => keyswitch::read(l)?,
+            Self::KeyboardMode => Value::WindowsMode(mode_slider::windows(l)?),
             Self::BladeBrightness if system::dual_power(l.pid) => {
                 Value::Brightness(system::level(l, 1)?)
             }
@@ -3516,6 +3540,7 @@ mod tests {
                             (15, 2, _) => vec![b[8], b[9], 1, 0, 0, 1, 0, 255, 0],
                             (15, 0x10, 0) if b[5] == 1 => vec![0],
                             (3, 3, _) | (15, 4, _) => vec![b[8], b[9], 127],
+                            (2, 0x2b, 0) if b[5] == 1 => vec![0],
                             _ => panic!("Unknown simulated read {key:?}"),
                         });
                 b[5] = v.len() as u8;
@@ -7441,6 +7466,7 @@ mod tests {
             for (c, old) in rows {
                 let old = old.unwrap();
                 let new = match old {
+                    Value::WindowsMode(_) => unreachable!("Physical selector is read only"),
                     Value::Seiren(..) => {
                         unreachable!("Broadcaster controls tested on their own route")
                     }

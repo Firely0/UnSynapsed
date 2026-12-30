@@ -100,6 +100,29 @@ class SnapTapTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.legacy(legacy_software_snap_tap=invalid)
 
+    def test_connection_assignment_counts_never_give_an_offline_layout_device_access(self):
+        c = dict(pid="0A72", editable_inputs=7, writable=False)
+        names = []
+        self.assertEqual(build.assignment_features(c, names, "id"), "id")
+        counts = dict(inputs=7, device=0, local=0, linked=0, offline=7)
+        c["assignment_support"] = counts
+        self.assertEqual(build.assignment_features(c, names, "id"), "local")
+        self.assertEqual(names, ["Offline editing only (7)"])
+        for bad in (dict(device=7, offline=0), dict(local=7), dict(offline=8)):
+            with self.assertRaises(ValueError):
+                build.assignment_features(c | dict(assignment_support=counts | bad), [], "id")
+
+    def test_shared_bluetooth_address_is_never_a_usb_control(self):
+        desc = "Identification only"
+        record = dict(transport="Shared", connection="Bluetooth 0A65", reports=desc,
+                      input_test=False, has_controls=False, desktop_inputs=[])
+        self.assertEqual(build.extra_route("0A65", True, desc, record),
+                         dict(kind="Bluetooth", pid="0A65", features=[], access="id"))
+        with self.assertRaises(ValueError):
+            build.extra_route("0A66", True, desc, record)
+        with self.assertRaises(ValueError):
+            build.extra_route("0A65", True, desc, record | dict(has_controls=True))
+
     def test_legacy_bluetooth_keeps_its_transport_and_software_only_access(self):
         records = [["0206", "0206", "BLE", "Keyboard", "Turret Keyboard"],
                    ["0014", "0013", "Bluetooth", "Mouse", "Orochi 2011"]]

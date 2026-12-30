@@ -214,10 +214,10 @@ pub fn eligible(pid: u16, c: Control) -> bool {
         BoardLeds => false,
         // Keep explicit confirmation for fan/performance modes, source
         // changes, privacy, host mixer controls and write-only commands.
-        System(_) | Laptop(_) | PerformanceMode | SystemFans | MicMute | StreamFirmware
-        | SmartDimming | StreamBrightness | PodBattery | EarbudLevels | MicrophoneMute
-        | MicrophoneVolume | Pump | Ports | Radiator | Cooler(_) | Fan(_) | Vent(_)
-        | DischargeCurve | Battery(_) => false,
+        System(_) | Laptop(_) | PerformanceMode | SystemFans | MicMute | KeyboardMode
+        | StreamFirmware | SmartDimming | StreamBrightness | PodBattery | EarbudLevels
+        | MicrophoneMute | MicrophoneVolume | Pump | Ports | Radiator | Cooler(_) | Fan(_)
+        | Vent(_) | DischargeCurve | Battery(_) => false,
     }
 }
 

@@ -422,6 +422,7 @@ impl Link {
     /// Select custom mode again after the rows of a changed frame. Like the
     /// rows, this is sent once and nobody waits for an acknowledgement.
     pub(crate) fn show_lighting_rows(&mut self, tx: u8) -> Result<()> {
+        crate::catalog::mode_slider::require_windows(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
         self.io.send(&packet(tx, 15, 2, 6, &[0, 0, 8])?)?;
         thread::sleep(Duration::from_millis(5));
@@ -453,6 +454,11 @@ impl Link {
         written: Option<&std::cell::Cell<bool>>,
     ) -> Result<Vec<u8>> {
         let cmd = packet(tx, class, op, len, args)?;
+        // Includes linked profiles and restores, which can outlive a UI read.
+        // The slider query is itself a GET. Acquire any report gate afterwards.
+        if op < 128 {
+            crate::catalog::mode_slider::require_windows(self)?;
+        }
         #[cfg(any(windows, test))]
         let mut cmd = cmd;
         #[cfg(any(windows, test))]

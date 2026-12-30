@@ -892,6 +892,11 @@ impl Stream {
                 key.check(l, false)?;
                 guard = Instant::now();
             }
+            if !changed {
+                // Rows bypass the acknowledged command path. Check at the
+                // frame boundary before sending even a partial update.
+                crate::catalog::mode_slider::require_windows(l)?;
+            }
             let result = l.lighting_row(self.tx, i as u8, row);
             if frame_debug(l.pid)
                 && let Err(e) = &result

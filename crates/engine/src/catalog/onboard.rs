@@ -741,6 +741,7 @@ impl Review {
         );
         let bank = inputs::FunctionBank::read(l, &source)?;
         let (stored, mut skipped) = inputs::partition(&PRODUCTS[&source.pid], &source.layers, bank);
+        skipped.extend(source.tuning.skipped.iter().cloned());
         buttons::validate_stored(source.pid, &stored)?;
         let inventory = inspect(l)?;
         for a in stored

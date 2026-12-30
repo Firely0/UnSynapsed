@@ -328,7 +328,7 @@ impl Browser {
         if let Some(route) = self.dock_route(p.pid) {
             return format!("{} {:04X}", tr("Via dock"), route.pid);
         }
-        let tag = if p.bluetooth {
+        let tag = if p.bluetooth_address() {
             "Bluetooth"
         } else if p.variant == "Main" {
             tr(main)
@@ -348,7 +348,7 @@ impl Browser {
         if p.variant == "Monitor" || p.controller_test_only() {
             return p.connection_id().into();
         }
-        if p.bluetooth {
+        if p.bluetooth_address() {
             return "Bluetooth".into();
         }
         self.dock_route(p.pid)
@@ -1249,9 +1249,15 @@ impl App {
         if p.variant == "Shared" {
             caption(
                 ui,
-                tr(
-                    "Several products share this receiver. Individual device routing is unavailable.",
-                ),
+                if p.bluetooth_address() {
+                    tr(
+                        "Two earbud models share this Bluetooth ID. Connect the USB receiver to change settings.",
+                    )
+                } else {
+                    tr(
+                        "Several products share this receiver. Individual device routing is unavailable.",
+                    )
+                },
             );
             return;
         }
@@ -1280,6 +1286,7 @@ impl App {
             }
         }
         if p.controls.is_empty() {
+            let support;
             caption(
                 ui,
                 if crate::catalog::onboard::bluetooth(pid)
@@ -1296,12 +1303,16 @@ impl App {
                     tr("System audio")
                 } else if p.has_hardware() {
                     tr("Pairing is available on this connection. Other options are stored locally.")
+                } else if p.bluetooth || matches!(p.variant, "Xbox" | "PS" | "Monitor") {
+                    support = support_text(p);
+                    &support
                 } else {
                     tr(
                         "Hardware changes are unavailable on this connection. Open the device page for local options.",
                     )
                 },
             );
+            connection_guide(ui, p);
             return;
         }
         ui.label(support_text(p));
@@ -1355,6 +1366,57 @@ impl App {
         readings.next().is_none().then_some(saved)
     }
 
+    /// The switch can change without reconnecting. The engine independently
+    /// checks every settings write, including jobs started outside this page.
+    pub(super) fn keyboard_mode_ready(
+        &mut self,
+        ui: &mut Ui,
+        p: &crate::catalog::Product,
+        retry: bool,
+    ) -> bool {
+        if !p.controls.contains(&Control::KeyboardMode)
+            || !self.hardware.connected.contains(&p.pid)
+            || self.catalog_preview(p.pid)
+        {
+            return true;
+        }
+        let observed = self
+            .hardware
+            .readings
+            .iter()
+            .find_map(|(c, v, _)| match (c, v) {
+                (Control::KeyboardMode, Ok(Value::WindowsMode(w)))
+                    if self.hardware.selected == Some(p.pid) =>
+                {
+                    Some(*w)
+                }
+                _ => None,
+            });
+        match observed {
+            Some(true) => return true,
+            _ if self.hardware.reading == Some(p.pid) => {
+                loading_row(ui, tr("Reading device settings…"));
+                return false;
+            }
+            Some(false) => {
+                caption(ui, trf!("On device · {0}", "Mac"));
+                caption(
+                    ui,
+                    tr("Set the keyboard switch to Windows and read controls again."),
+                );
+            }
+            None => caption(
+                ui,
+                tr(
+                    "Could not read the Windows / Mac switch. Check the switch and read controls again.",
+                ),
+            ),
+        }
+        if retry && primary(ui, tr("Read controls"), self.pending.is_none()) {
+            self.send(Job::Inspect(p.pid));
+        }
+        false
+    }
     pub(super) fn product_controls(&mut self, ui: &mut Ui, pid: u16, filter: Option<(&str, &str)>) {
         self.product_controls_with_header(ui, pid, filter, None);
     }
@@ -1496,6 +1558,9 @@ impl App {
             );
             if primary(ui, tr("Read controls"), online && self.pending.is_none()) {
                 self.send(Job::Inspect(pid));
+            }
+            if !self.keyboard_mode_ready(ui, p, false) {
+                return;
             }
         }
         let rate_limit = self.hardware.rate_limit(pid);
@@ -3052,6 +3117,29 @@ fn profile_menu(
         });
     }
     action
+}
+
+pub(super) fn connection_guide(ui: &mut Ui, p: &crate::catalog::Product) {
+    let alternatives = p
+        .pc_routes()
+        .map(|alt| notice(alt.connection_id()))
+        .collect::<Vec<_>>();
+    if alternatives.is_empty() {
+        return;
+    }
+    if crate::catalog::onboard::bluetooth(p.pid) {
+        caption(ui, support_text(p));
+    }
+    let ids = alternatives.join(" / ");
+    let text = match p.variant {
+        "PS" | "Xbox" => trf!("Use PC mode to change settings. Select {0}.", ids),
+        _ if p.bluetooth && matches!(p.family, "Speaker" | "Audio" | "Earbuds") => trf!(
+            "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.",
+            ids
+        ),
+        _ => trf!("To change device settings, use {0}.", ids),
+    };
+    caption(ui, text);
 }
 
 fn support_text(p: &crate::catalog::Product) -> String {
@@ -6105,6 +6193,15 @@ mod tests {
         }
         assert_eq!(PRODUCTS[&0x2a8].connection_id(), "Catalog ID 02A8");
         assert_eq!(PRODUCTS[&0x576].connection_id(), "USB 1532:0576");
+        let shared = &PRODUCTS[&0xa65];
+        assert_eq!(shared.variant, "Shared");
+        assert!(!shared.bluetooth && !shared.has_controls() && !shared.can_write());
+        assert_eq!(browser.connection_info(shared), "Bluetooth 0A65");
+        assert_eq!(
+            browser.connection_choice(shared, "Primary"),
+            "Bluetooth 0A65"
+        );
+        assert_eq!(browser.connection_label(shared), "Bluetooth");
         for pid in [0x575, 0x566, 0x562, 0xf36] {
             let p = &PRODUCTS[&pid];
             assert!(p.bluetooth);

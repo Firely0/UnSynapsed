@@ -13,6 +13,10 @@ Search for a model in **UnSynapsed → Devices & Modules** and choose the connec
 
 ## Coverage
 
+Open **Overview** to see how many assignments the selected connection can run. A button can have both a device mapping and a Linked Games action, so these counts can overlap. Local playback needs UnSynapsed running. Linked Games also needs a matching active profile and the right input permissions. An offline edit changes the saved profile and takes effect only when applied through a supported connection.
+
+The JSON inventory lists these counts under `assignment_support` for generic editors. `pc_connections` lists matching PC connections for Bluetooth, console and display entries. For example, the OLED receiver can have its own controls even while the headset plays audio over Bluetooth. A Bluetooth profile selector can activate a stored slot without supporting assignment writes.
+
 The December 2026 Synapse dashboard lists 336 models. On Windows and Linux, **332 models have a setting write or pairing path**. Three more have separate actions. The Wireless Control Pod can enter pairing or Audio mode, the PWM PC Fan Controller can start or restore a fan program and the Seiren Emote can drive its display. Select the [separate USB audio connection](usb-audio.md#seiren-emote) for the microphone. Product 02A8 has identification metadata only.
 
 Run `UnSynapsed --audit-catalog` for an offline JSON inventory. It opens neither hardware nor personal profiles. Check `platform` and the exact connection under `models`. The 336 models have 489 unambiguous connections. In the Windows and Linux inventories, 404 expose a write or pairing command, 11 offer readings or separate actions only and 74 have no hardware path. A connection still needs the right firmware, permissions and a matching response from the device.

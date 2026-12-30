@@ -241,22 +241,22 @@ impl Settings {
         if switches::modtap::available(p.pid) {
             desired.modtap = d["modTap"].as_bool();
         }
+        let g = &d["gamingMode"];
         if switches::gaming::available(p.pid) {
-            let g = &d["gamingMode"];
             desired.gaming.tab = g["isAltTabDisabled"].as_bool();
             desired.gaming.f4 = g["isAltF4Disabled"].as_bool();
             desired.gaming.space = g["isAltSpaceDisabled"]
                 .as_bool()
                 .filter(|_| switches::gaming::space(p.pid));
-            if switches::gaming::custom(p.pid)
-                && let Some(rows) = g
-                    .pointer("/customGameMode/payload/combos")
-                    .or_else(|| g.pointer("/customGameMode/combos"))
-            {
-                match custom_game(p, rows) {
-                    Ok(choices) => desired.gaming.combos = Some(choices),
-                    Err(_) => self.skipped += 1,
-                }
+        }
+        if switches::gaming::custom(p.pid)
+            && let Some(rows) = g
+                .pointer("/customGameMode/payload/combos")
+                .or_else(|| g.pointer("/customGameMode/combos"))
+        {
+            match custom_game(p, rows) {
+                Ok(choices) => desired.gaming.combos = Some(choices),
+                Err(_) => self.skipped += 1,
             }
         }
         if switches::behavior::zones(p.pid)

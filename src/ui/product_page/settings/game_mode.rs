@@ -343,12 +343,15 @@ fn local_picker(ui: &mut Ui, form: &mut Form, software: bool, official: bool) {
 }
 pub(super) fn on_board(pid: u16, label: &str) -> bool {
     use crate::catalog::onboard::actuation::gaming;
-    gaming::available(pid)
-        && (matches!(
-            label,
-            "Disable Windows Key" | "Disable Menu Key" | "Disable Alt + Tab" | "Disable Alt + F4"
-        ) || label.starts_with("Disable Combination ")
-            || (label == "Disable Alt + Space" && gaming::space(pid)))
+    (label.starts_with("Disable Combination ") && gaming::custom(pid))
+        || gaming::available(pid)
+            && (matches!(
+                label,
+                "Disable Windows Key"
+                    | "Disable Menu Key"
+                    | "Disable Alt + Tab"
+                    | "Disable Alt + F4"
+            ) || (label == "Disable Alt + Space" && gaming::space(pid)))
 }
 pub(super) fn software_fields() -> &'static [Field] {
     static FIELDS: std::sync::LazyLock<Vec<Field>> = std::sync::LazyLock::new(|| {

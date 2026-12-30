@@ -420,6 +420,10 @@ Playback and testing can temporarily switch a whole device into software mode an
 - **Linux** needs device access and permission to use `/dev/uinput` for output. Dedicated wheel and keypad inputs also need exclusive access to the corresponding `/dev/input/event*` nodes.
 - **macOS** requires separate USB interfaces for wheel or keypad interception. Allow Input Monitoring and Accessibility if prompted.
 
+### Gaming Mode combinations and Dual-Keypress Priority
+
+On the Huntsman V3 Tenkeyless 8KHz (`02E5`) and Huntsman V3 Pro Low-Profile Tenkeyless 8KHz (`02E6`), select onboard slot 1 and choose **Read switches**. Under **Customize**, choose up to three shortcuts for Gaming Mode to block. Under **Actuation**, choose **Dual-Keypress Priority** to edit the priority keys. The app verifies changes on the active keyboard and keeps the choices in the local profile. Saving an onboard profile excludes those two controls, even for slot 1. The review lists each exclusion.
+
 ### Snap Tap
 
 On supported keyboards, look for **Snap Tap** in **Customize** or **Actuation**. Last input priority gives the second key priority while both keys are held. Release it to resume the first. A and D are the default pair. You can change the keys. Depending on the device and connection, the editor accepts one pair or up to four. If the panel asks for a game, choose one under **Local key playback** and keep UnSynapsed running.

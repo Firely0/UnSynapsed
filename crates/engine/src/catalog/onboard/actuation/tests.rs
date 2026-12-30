@@ -88,10 +88,11 @@ impl Transport for Board {
         let out = &mut self.reply[8..8 + n];
         let op = q[7] & 127;
         let get = q[7] & 128 != 0;
-        if (q[6], q[7]) != (3, 0x80) {
+        if !matches!((q[6], q[7]), (3, 0x80) | (2, 0xab)) {
             assert_eq!(q[1], state.expected_tx.get());
         }
         match (q[6], q[7]) {
+            (2, 0xab) => assert_eq!(out, &[0]),
             (3, 0x80) => {
                 let live = state.live_indicator.get();
                 assert_eq!(q[1], if live { 0x1f } else { 0xff });
@@ -105,7 +106,8 @@ impl Transport for Board {
                     .get_mut(&(op, 0))
                     .expect("unsupported game mode request");
                 if get {
-                    out.copy_from_slice(current);
+                    out[..current.len()].copy_from_slice(current);
+                    self.reply[5] = current.len() as u8;
                 } else {
                     current[..n].copy_from_slice(out);
                 }
@@ -215,7 +217,7 @@ fn board(pid: u16) -> (Link, Rc<TestState>) {
     } else {
         spec(pid).unwrap().tx
     });
-    if gaming::available(pid) {
+    if gaming::available(pid) || gaming::custom(pid) {
         state
             .data
             .borrow_mut()
@@ -683,7 +685,7 @@ fn gaming_mode_windows_edits_preserve_mac_and_custom_bits() -> Result<()> {
         assert_eq!(after.values.gaming.f4, Some(false));
         state.writes.borrow_mut().clear();
         let result = after.update(&mut l, games());
-        if matches!(pid, 728 | 741) {
+        if pid == 728 {
             assert!(result.is_err());
             assert!(state.writes.borrow().is_empty());
         } else {
@@ -700,6 +702,102 @@ fn gaming_mode_windows_edits_preserve_mac_and_custom_bits() -> Result<()> {
                 games().gaming.combos
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_live_selection_preserves_the_existing_shortcut_editor() -> Result<()> {
+    let (mut l, state) = board(0x02e5);
+    state
+        .data
+        .borrow_mut()
+        .get_mut(&(0x5a, 0))
+        .unwrap()
+        .truncate(2);
+    let snap = Snapshot::load(&mut l)?;
+    assert_eq!(snap.values.gaming.tab, Some(false));
+    assert!(snap.combo_error.is_some());
+    assert!(snap.update(&mut l, games()).is_err());
+    assert!(!state.queries.borrow().contains(&0xdd));
+    let mut delta = Tuning::default();
+    delta.gaming.f4 = Some(true);
+    snap.update(&mut l, delta)?;
+    assert_eq!(state.writes.borrow().as_slice(), [vec![0x5a, 1, 0xab]]);
+    Ok(())
+}
+
+#[test]
+fn active_only_rules_roundtrip_without_leaking_into_slot_export() -> Result<()> {
+    use priority::{Feature::Dual, Row, Rule};
+    for pid in [0x02e5, 0x02e6] {
+        let (mut l, state) = board(pid);
+        let p = &PRODUCTS[&pid];
+        let mut edit = games();
+        edit.priority.insert(
+            Dual,
+            Rule {
+                enabled: true,
+                rows: vec![Row {
+                    first: 31,
+                    second: 0,
+                    mode: 0,
+                }],
+            },
+        );
+        edit.validate(p)?;
+        let mut profiles = crate::product::Profiles::default();
+        let prefs = profiles
+            .preferences
+            .entry(profiles.selected.clone())
+            .or_default();
+        edit.clone().save(prefs);
+        let options = crate::catalog::onboard::analog::project(p, &profiles);
+        assert_eq!(
+            options.skipped,
+            [
+                "Dual-Keypress Priority",
+                "Gaming Mode · 2 custom combinations"
+            ]
+        );
+        assert_eq!(
+            Tuning::get(&profiles.preferences[&profiles.selected]),
+            Some(&edit)
+        );
+        for slot in [1, 2] {
+            assert!(options.review(&mut l, slot)?.included().next().is_none());
+            assert!(Plan::review(&mut l, slot, &edit).is_err());
+        }
+        assert!(Plan::prepare(&mut l, 2, &edit).is_err());
+        assert!(Plan::prepare(&mut l, 2, &games()).is_err());
+        let snap = Snapshot::load(&mut l)?;
+        assert_eq!(snap.values.gaming.tab, (pid == 0x02e5).then_some(false));
+        assert_eq!(snap.values.gaming.combos, Some([None; 3]));
+        state.slot.set(2);
+        assert!(snap.update(&mut l, edit.clone()).is_err());
+        state.slot.set(1);
+        assert!(state.writes.borrow().is_empty());
+        let after = snap.update(&mut l, edit.clone())?;
+        assert_eq!(
+            state.writes.borrow().as_slice(),
+            [
+                vec![0x31, 1, 1, 1, 31, 0, 0, 0],
+                vec![0x5d, 1, 2, 31, 33, 0, 0, 0, 1, 19, 0],
+                vec![0x5a, 1, 0xa3, 0xca],
+            ]
+        );
+        let refreshed = Snapshot::load(&mut l)?.values;
+        assert_eq!(after.values, refreshed);
+        assert_eq!(refreshed.priority[&Dual], edit.priority[&Dual]);
+        assert_eq!(refreshed.gaming.combos, edit.gaming.combos);
+        edit.gaming.tab = Some(true);
+        assert_eq!(edit.validate(p).is_ok(), pid == 0x02e5);
+        state.writes.borrow_mut().clear();
+        state.data.borrow_mut().get_mut(&(0x31, 0)).unwrap()[0] = 2;
+        let stale = Snapshot::load(&mut l)?;
+        assert!(stale.unavailable.contains_key(&Dual));
+        assert!(stale.values.gaming.combos.is_some());
+        assert!(state.writes.borrow().is_empty());
     }
     Ok(())
 }

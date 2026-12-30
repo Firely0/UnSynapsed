@@ -12,6 +12,13 @@ mod gaming;
 pub(in crate::ui) mod pairs;
 mod priority;
 
+fn live_only_hint(ui: &mut Ui) {
+    caption(
+        ui,
+        tr("Edit this setting with slot 1 active. It is excluded from onboard profile saves."),
+    );
+}
+
 #[derive(Default)]
 pub(in crate::ui) struct Switches {
     live: Option<Box<SwitchState>>,
@@ -813,7 +820,7 @@ impl App {
                 });
                 ui.add_space(8.);
                 if customize {
-                    if table::gaming::available(p.pid) {
+                    if table::gaming::available(p.pid) || table::gaming::custom(p.pid) {
                         let gaming = state.gaming.show(ui, p, &data, state.live.as_deref(), ready);
                         if !gaming.empty() {
                             next = Some(Tuning { gaming, ..Default::default() });

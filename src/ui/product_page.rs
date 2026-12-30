@@ -1020,6 +1020,9 @@ impl App {
         let section = p.tabs()[self.product.section];
         let mapping = section == "Customize" && p.can_assign();
         ui.push_id((p.pid, section), |ui| {
+            if !self.keyboard_mode_ready(ui, p, true) && section != "Overview" {
+                return;
+            }
             if let Some(panel) = DevicePanel::resolve(p, section) {
                 panel.render(self, ui, p);
                 return;
@@ -1174,6 +1177,7 @@ impl App {
             return;
         }
         let tabs = p.tabs();
+        crate::ui::hardware::connection_guide(ui, p);
         self.restore_overview(ui, p.pid);
         if memory::available(p) {
             let spec = crate::catalog::onboard::MODELS[&p.model];
@@ -1198,7 +1202,7 @@ impl App {
             if !crate::catalog::gamepad::input::supported(p.pid) {
                 caption(ui, tr("This connection supports identification only."));
             }
-        } else {
+        } else if p.has_hardware() {
             caption(
                 ui,
                 tr(
@@ -1223,33 +1227,31 @@ impl App {
             {
                 self.open_section(i);
             }
-            if section == "Customize" && p.can_assign() {
-                let inputs = p.layout().buttons.iter().filter(|b| {
-                    b.editable(p)
-                        && !matches!(
-                            inputs::route(p, b),
-                            Some(inputs::Route::Fixed | inputs::Route::StickGroup)
-                        )
-                });
-                let count = inputs.clone().count();
-                let physical = inputs
-                    .filter(|b| {
-                        buttons::stored_address(p, b).is_some()
-                            || knob::model(p.pid).is_some_and(|m| m.inputs.contains(&b.id.as_str()))
-                            || buttons::physical(p, &b.input, &b.view).is_some()
-                            || headset::input(p, &b.id).is_some_and(|s| {
-                                p.controls.contains(&crate::catalog::Control::Headset(s))
-                            })
-                    })
-                    .count();
-                caption(
-                    ui,
-                    trf!(
-                        "{0} assignable inputs · {1} with hardware mapping",
-                        count,
-                        physical
-                    ),
-                );
+            if section == "Customize" {
+                let a = p.assignment_support();
+                if a.inputs > 0 {
+                    caption(
+                        ui,
+                        trf!(
+                            "{0} assignable inputs · {1} with hardware mapping",
+                            a.inputs,
+                            a.device
+                        ),
+                    );
+                    let mut paths = Vec::new();
+                    for (count, label) in [
+                        (a.local, tr("Local playback")),
+                        (a.linked, tr("Linked Games")),
+                        (a.offline, tr("Edit assignments offline")),
+                    ] {
+                        if count > 0 {
+                            paths.push(format!("{label} ({count})"));
+                        }
+                    }
+                    if !paths.is_empty() {
+                        caption(ui, paths.join(" · "));
+                    }
+                }
             }
             if p.model == NAGA_V2 && section == "Scrolling" {
                 caption(
@@ -2156,6 +2158,7 @@ impl App {
     }
     fn input_layout(&mut self, ui: &mut Ui, p: &Product) {
         let width = ui.available_width();
+        crate::ui::hardware::connection_guide(ui, p);
         #[cfg(windows)]
         self.windows_support_row(ui, p);
         if crate::catalog::switchblade::supported(p.pid) {

@@ -105,7 +105,7 @@ def game_input(path, platform, record, software_pair):
         if record["connection"] != "USB 1532:" + path["pid"] or record["transport"] == "Shared":
             raise ValueError(f"Invalid Wayland input connection for {path['pid']}")
         path["gameInput"] = "usb-or-x11"
-    elif software_pair or path.get("desktop"):
+    elif software_pair or path.get("desktop") or (record or {}).get("assignment_support", {}).get("linked"):
         path["gameInput"] = "x11"
 
 
@@ -131,6 +131,26 @@ def media_features(names, c):
         names.append("Playback effects for apps (PipeWire)")
     if "microphone" in audio:
         names.append("Mic effects for apps (PipeWire)")
+
+
+def assignment_features(c, names, access):
+    """Use the released editor's eligibility checks. One input may have several routes."""
+    counts = c.get("assignment_support")
+    if counts is None:
+        return access
+    keys = {"inputs", "device", "local", "linked", "offline"}
+    if (set(counts) != keys or any(type(n) is not int or n < 0 for n in counts.values())
+            or not counts["inputs"] or counts["inputs"] > c["editable_inputs"]
+            or sum(counts[k] for k in keys - {"inputs"}) < counts["inputs"]
+            or max(counts["device"], counts["linked"], counts["local"])
+            + counts["offline"] > counts["inputs"]
+            or (counts["device"] and not c["writable"])):
+        raise ValueError(f"Conflicting assignment routes for {c['pid']}")
+    for key, label in (("device", "On-device mapping"), ("local", "Local playback"),
+                       ("linked", "Linked Games"), ("offline", "Offline editing only")):
+        if counts[key]:
+            names.append(f"{label} ({counts[key]})")
+    return "local" if access == "id" else access
 
 
 def route(c, model, notes):
@@ -191,8 +211,9 @@ def route(c, model, notes):
         names.extend(field.split(" / ")[-1] for field in c["onboard_tuning"])
         if ob["stored_macros"]:
             names.append("Onboard macros")
-    if c["local_playback"]:
+    if c["local_playback"] and "assignment_support" not in c:
         names.append("Local playback")
+    access = assignment_features(c, names, access)
     names.extend(c["separate_actions"])
     names, access = snap_tap(names, access, c.get("snap_tap", UNREPORTED))
     if not names and ready:
@@ -242,10 +263,13 @@ def extra_route(pid, shared, desc, record):
         return path
     if record["reports"] != desc or (record["transport"] == "Shared") != shared:
         raise ValueError(f"Conflicting release details for {pid}")
-    if record["transport"] in ("BLE", "Bluetooth"):
+    if record["transport"] in ("BLE", "Bluetooth") or (
+            shared and record["connection"].startswith("Bluetooth ")):
         if record["connection"] != f"Bluetooth {pid}":
             raise ValueError(f"Conflicting Bluetooth address for {pid}")
         path["kind"] = "Bluetooth"
+    if shared and (record["input_test"] or record["has_controls"] or record["desktop_inputs"]):
+        raise ValueError(f"Ambiguous control route for {pid}")
     if record["input_test"]:
         path.update(access="read", features=["Optional input test (read only)"])
     elif not record["has_controls"]:
@@ -271,6 +295,17 @@ def load(source, platform, records, art, notes):
             paths.append(path)
         model = dict(id=key, name=" ".join(item["name"].strip("| ").split()), family=item["family"],
                      art=key in art, paths=sorted(paths, key=lambda p: p["pid"] != key))
+        for path, c in zip(paths, item["connections"]):
+            if "pc_connections" not in c:
+                continue
+            ids = c["pc_connections"]
+            valid = {q["pid"] for q in item["connections"]
+                     if q["writable"] and q["pid"] != c["pid"]
+                     and q["transport"] in ("Main", "USB", "Receiver")
+                     and not q["connection"].startswith("Bluetooth ")}
+            if not ids or set(ids) != valid or len(ids) != len(valid):
+                raise ValueError(f"Invalid PC connection for {c['pid']}")
+            path["pc"] = ids
         if memory["slots"]:
             model["memory"] = dict(slots=memory["slots"], macros=memory["stored_macros"],
                                    switch=memory["hardware_switch"], navigation=memory["navigation"] != "-")

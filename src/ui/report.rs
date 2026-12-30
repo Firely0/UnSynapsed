@@ -190,7 +190,12 @@ impl App {
             {
                 format!("Radio {pid:04X} via {} ({})", p.name, p.connection_id())
             } else if unit.is_none() {
-                format!("{pid:04X} (selected ID)")
+                match product {
+                    Some(p) if p.bluetooth_address() => {
+                        format!("{} (selected ID)", p.connection_id())
+                    }
+                    _ => format!("{pid:04X} (selected ID)"),
+                }
             } else if let Some(p) = product {
                 p.connection_id()
             } else {

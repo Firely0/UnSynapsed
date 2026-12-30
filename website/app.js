@@ -208,6 +208,9 @@ async function share(btn,pid) {
 }
 function notes(model,p) {
   const entries=[];
+  if(p.pc) entries.push((p.kinds.some(k=>k==="Xbox"||k==="PlayStation")?
+    "Switch to PC mode and select ":"For device settings select ")+p.pc.join(" or ")+".");
+  if(p.features.some(f=>f.startsWith("Linked Games ("))) entries.push("Linked mappings need UnSynapsed running and the linked app in focus. Input counts can overlap.");
   if(p.usb) entries.push("USB ID "+p.usb);
   if(p.components) entries.push("Related USB component "+(p.components.length===1?"ID ":"IDs ")+p.components.join(", ")+". Controls require the separate 1532:"+p.pid+" connection.");
   if(p.dpi&&!p.paired) entries.push("Up to "+p.dpi.toLocaleString("en-US")+" DPI");

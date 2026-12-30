@@ -19,6 +19,11 @@ struct Mock {
 }
 impl Transport for Mock {
     fn send(&mut self, req: &[u8; 90]) -> Result<()> {
+        if req[5..9] == [1, 2, 0xab, 0] {
+            self.response = *req;
+            self.response[0] = 2;
+            return Ok(());
+        }
         assert_eq!((req[1], req[5], req[6], req[8]), (self.tx, 2, 2, 2));
         let s = &self.state;
         let value = &s.values[match req[7] & 0x7f {
@@ -117,14 +122,14 @@ fn per_model_values_and_routes_match_the_saved_fields() -> Result<()> {
 }
 
 fn options() -> Options {
-    Options(
-        vec![
+    Options {
+        settings: vec![
             (Setting::Bottom, "Responsive".into()),
             (Setting::Output, "Left Stick".into()),
             (Setting::Orientation, "Rotated".into()),
         ],
-        Default::default(),
-    )
+        ..Default::default()
+    }
 }
 
 #[test]
