@@ -142,6 +142,7 @@ mod tests {
                     model: 13,
                     name: "Game".into(),
                     slot: Slot::named(1, "Game"),
+                    bluetooth: None,
                     scene: Some(light.clone()),
                 }
             };

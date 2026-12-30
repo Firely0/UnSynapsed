@@ -58,6 +58,24 @@ impl Selection {
         trf!("Slot {0} · {1}", self.slot.id, self.name)
     }
 
+    /// Bluetooth can confirm only a number. Pin a macro to the saved bank
+    /// as well, and repeat this lookup before sending the numbered choice.
+    pub(super) fn macro_slot<'a>(&'a self, lib: &'a Library) -> Option<(&'a Slot, Option<u16>)> {
+        if !onboard::bluetooth(self.pid) {
+            return Some((&self.slot, None));
+        }
+        let set = lib.products.get(&self.model)?;
+        let key = set.stored_slots.get(&self.slot.id)?;
+        // The dedicated mouse's USB banks belong to a separate editor.
+        // Older Bluetooth confirmations may have saved only "Profile N".
+        (self.model != WIRED
+            && set.onboard.get(&self.slot.id) == Some(&self.name)
+            && key.id == self.slot.id
+            && key.identifies_bank()
+            && (key.identity.is_some() || key.label == "Default"))
+            .then_some((key, Some(self.pid)))
+    }
+
     // Keep saved names and USB identities in game rules. Bluetooth replies
     // can confirm only a slot number, never the name or contents of a slot.
     pub(super) fn device_slot(&self) -> Slot {
@@ -994,7 +1012,9 @@ impl App {
                     && set.entries.contains_key(&s.name)
                 {
                     set.selected = s.name.clone();
-                    set.stored_slots.insert(s.slot.id, result.selected.clone());
+                    if !onboard::bluetooth(s.pid) {
+                        set.stored_slots.insert(s.slot.id, result.selected.clone());
+                    }
                 }
                 if let Some(name) = &resumed
                     && let Some(set) = next.products.get_mut(&s.model)

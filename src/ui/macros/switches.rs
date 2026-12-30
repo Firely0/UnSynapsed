@@ -189,13 +189,25 @@ impl App {
                     }
                 }
                 for item in items {
-                    let text = item.stored_label();
+                    let text = if crate::catalog::onboard::bluetooth(item.pid) {
+                        format!("{} · {}", item.stored_label(), tr("Bluetooth Low Energy"))
+                    } else {
+                        item.stored_label()
+                    };
+                    let Some((slot, bluetooth)) = item.macro_slot(&self.library) else {
+                        ui.add_enabled(false, Label::new(text).wrap())
+                            .on_disabled_hover_text(tr(
+                                "Use USB or the receiver to store a profile.",
+                            ));
+                        continue;
+                    };
                     choice(
                         ui,
                         Action::Profile {
                             model,
+                            slot: slot.clone(),
+                            bluetooth,
                             name: item.name,
-                            slot: item.slot,
                             scene: match selected {
                                 Action::Profile {
                                     model: active,

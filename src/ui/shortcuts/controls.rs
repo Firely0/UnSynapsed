@@ -175,6 +175,7 @@ impl App {
             Action::Profile {
                 model,
                 slot,
+                bluetooth,
                 name,
                 scene,
             } => {
@@ -185,10 +186,11 @@ impl App {
                 {
                     self.checked_macro_scene(s.target, &s.name, s.revision)?;
                 }
-                let mut choices = self
-                    .stored_choices()
-                    .into_iter()
-                    .filter(|p| p.model == *model && p.slot == *slot && p.name == *name);
+                let mut choices = self.stored_choices().into_iter().filter(|p| {
+                    p.model == *model
+                        && p.name == *name
+                        && p.macro_slot(&self.library) == Some((slot, *bluetooth))
+                });
                 let found = choices
                     .next()
                     .context("The selected onboard profile changed or the device is offline.")?;
@@ -250,6 +252,127 @@ fn navigate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_macro_choices_keep_the_saved_key_and_recheck_it_before_switching() -> Result<()> {
+        use crate::{
+            catalog::onboard,
+            worker::profiles::{Active, Switched},
+        };
+        use unsynapsed_engine::simulation::{mock_with_inventory, with_library_root};
+
+        let dir = tempfile::tempdir()?;
+        with_library_root(dir.path(), || -> Result<()> {
+            for pid in [0x00a9, 0x0092, 0x02f6] {
+                let model = PRODUCTS[&pid].model;
+                let mut app = App::workspace(&Context::default());
+                let (worker, script) = Worker::scripted();
+                app.worker = worker;
+                app.test_desktop(&dir);
+                let unit = Unit::paired(pid, b"paired");
+                app.hardware.connected = vec![pid];
+                app.hardware.arrivals.insert(pid, unit);
+                let key = Slot {
+                    id: 2,
+                    label: "Original".into(),
+                    identity: Some([2; 16]),
+                };
+                let set = app.library.products.entry(model).or_default();
+                set.onboard.insert(2, "Default".into());
+                let number = Slot::named(2, "Profile 2");
+                set.stored_slots.insert(2, number.clone());
+                let item = app.stored_choices().remove(0);
+                assert_eq!(item.slot, number);
+                assert!(item.macro_slot(&app.library).is_none());
+                let replace = |app: &mut App, key: Slot| {
+                    app.library
+                        .products
+                        .get_mut(&model)
+                        .unwrap()
+                        .stored_slots
+                        .insert(2, key);
+                };
+                replace(&mut app, key.clone());
+                let (slot, bluetooth) = item.macro_slot(&app.library).unwrap();
+                assert_eq!((slot, bluetooth), (&key, Some(pid)));
+                let profile = |slot, bluetooth| Action::Profile {
+                    model,
+                    name: "Default".into(),
+                    slot,
+                    bluetooth,
+                    scene: None,
+                };
+                let action = profile(slot.clone(), bluetooth);
+                app.shortcuts.devices = Devices::capture(&app);
+                for previous in [number.clone(), key.clone()] {
+                    // Old numbered rows and USB-only approvals require a new choice.
+                    let old = profile(previous, None);
+                    let saved = serde_json::to_string(&old)?;
+                    assert!(!saved.contains("bluetooth"));
+                    assert_eq!(serde_json::from_str::<Action>(&saved)?, old);
+                    assert!(app.issue_macro_control(&old, true).is_err());
+                }
+                replace(
+                    &mut app,
+                    Slot {
+                        identity: Some([9; 16]),
+                        ..key.clone()
+                    },
+                );
+                assert!(app.issue_macro_control(&action, true).is_err());
+                assert!(script.next_request().is_none());
+                replace(&mut app, key.clone());
+                // The same saved bank cannot turn a BLE choice into a USB
+                // action. Two connections must not choose a route by order.
+                app.hardware.connected = vec![model];
+                app.hardware
+                    .arrivals
+                    .insert(model, Unit::new(model, b"usb", 1));
+                app.shortcuts.devices = Devices::capture(&app);
+                assert!(app.issue_macro_control(&action, true).is_err());
+                app.hardware.connected.push(pid);
+                app.shortcuts.devices = Devices::capture(&app);
+                assert!(app.issue_macro_control(&action, true).is_err());
+                app.hardware.connected = vec![pid];
+                app.shortcuts.devices = Devices::capture(&app);
+                app.hardware
+                    .arrivals
+                    .insert(pid, Unit::paired(pid, b"other"));
+                assert!(app.issue_macro_control(&action, true).is_err());
+                assert!(script.next_request().is_none());
+                app.hardware.arrivals.insert(pid, unit);
+                let id = app.issue_macro_control(&action, true)?;
+                let Some((sent, Job::Switch(ticket), arrival)) = script.next_request() else {
+                    panic!("Expected one numbered switch")
+                };
+                assert_eq!(
+                    (sent, arrival, ticket.target),
+                    (id, Some(unit), number.clone())
+                );
+                let mut mock = mock_with_inventory();
+                mock.pid = 0x00a7;
+                let mut inv = onboard::inspect(&mut mock)?;
+                inv.pid = pid;
+                inv.active = 2;
+                inv.slots.insert(2, number.label.clone());
+                script.deliver(
+                    Some(id),
+                    Reply::Switched(Ok(Switched {
+                        previous: Slot::named(1, "Profile 1"),
+                        selected: number,
+                        active: Active::Catalog(inv),
+                        overlay: None,
+                        warning: None,
+                    })),
+                );
+                app.replies();
+                assert_eq!(app.active_catalog_slot(pid), Some(2));
+                assert_eq!(app.library.products[&model].stored_slots[&2], key);
+                assert_eq!(item.macro_slot(&app.library), Some((&key, Some(pid))));
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn saved_copy_remains_available_to_every_command_when_another_copy_is_active() -> Result<()> {
@@ -336,6 +459,7 @@ mod tests {
                                 model,
                                 name: "Work".into(),
                                 slot: fourth.clone(),
+                                bluetooth: None,
                                 scene: None,
                             };
                             assert_eq!(app.issue_macro_control(&action, true).is_ok(), !replaced);
@@ -463,6 +587,7 @@ mod tests {
         let profile = Action::Profile {
             model: WIRED,
             slot: Slot::named(2, "Work"),
+            bluetooth: None,
             name: "Work".into(),
             scene: Some(link.clone()),
         };

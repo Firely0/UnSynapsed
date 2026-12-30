@@ -98,6 +98,10 @@ pub enum Action {
         model: u16,
         name: String,
         slot: Slot,
+        /// A numbered Bluetooth choice must match both the reviewed connection
+        /// and the saved USB bank. An older USB choice grants no Bluetooth access.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bluetooth: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scene: Option<Scene>,
     },
@@ -175,11 +179,19 @@ impl Action {
                     model,
                     slot,
                     name,
+                    bluetooth,
                     scene,
                 } =>
                     *model != 0
                         && slot.id != 0
                         && slot.label.len() <= 512
+                        && bluetooth.is_none_or(|pid| {
+                            slot.identifies_bank()
+                                && crate::catalog::onboard::bluetooth(pid)
+                                && crate::catalog::PRODUCTS
+                                    .get(&pid)
+                                    .is_some_and(|p| p.model == *model)
+                        })
                         && name_ok(name)
                         && scene.as_ref().is_none_or(|s| s.action().validate().is_ok()),
                 Self::Local(local) => local.validate().is_ok(),

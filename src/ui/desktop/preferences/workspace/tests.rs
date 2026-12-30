@@ -43,10 +43,12 @@ fn a_reviewed_rename_preserves_exact_macro_slots_and_requires_new_playback_appro
         studio::Output,
         ui::profiles::names::Action::Rename,
     };
-    for group in [
-        Group::Dedicated(Target::Mouse),
-        Group::Catalog(NAGA_V2),
-        Group::Catalog(0x0a74),
+    for (group, bluetooth) in [
+        (Group::Dedicated(Target::Mouse), None),
+        (Group::Catalog(NAGA_V2), None),
+        (Group::Catalog(NAGA_V2), Some(0x00a9)),
+        (Group::Catalog(0x0292), None),
+        (Group::Catalog(0x0a74), None),
     ] {
         let dir = tempfile::tempdir()?;
         let files = files(&dir);
@@ -70,10 +72,11 @@ fn a_reviewed_rename_preserves_exact_macro_slots_and_requires_new_playback_appro
             set.onboard.insert(2, "Work".into());
             set.stored_slots.insert(2, key.clone());
         }
-        let switch = |model, name: &str, id| {
+        let switch = |target, name: &str, id| {
             Step::Switch(Box::new(Action::Profile {
-                model,
+                model: target,
                 name: name.to_owned(),
+                bluetooth: bluetooth.filter(|_| model == target),
                 slot: Slot {
                     identity: Some([id; 16]),
                     ..key.clone()
