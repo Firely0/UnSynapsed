@@ -15,6 +15,7 @@ mod effects;
 mod fields;
 mod installed;
 mod keymaps;
+mod links;
 pub mod package;
 mod records;
 mod settings;
@@ -262,6 +263,7 @@ fn input_for<'a>(p: &'a Product, row: &Value, panel: Option<&str>) -> Option<(us
 // One staged library and one GUID cache per import, even across models.
 struct Batch<'a> {
     out: Library,
+    links: links::Index,
     session: reuse::Session,
     names: BTreeMap<String, String>,
     accepted: usize,
@@ -273,8 +275,13 @@ struct Batch<'a> {
 }
 
 impl Batch<'_> {
+    fn links_done(&mut self) -> Result<()> {
+        std::mem::take(&mut self.links).finish(&mut self.out, &mut self.warnings)
+    }
+
     fn records(&mut self, pid: u16, docs: &[Value], macros: &[Value]) -> Vec<records::Record> {
         let mut records = records::read(docs, pid, &mut self.warnings);
+        self.links.register(pid, &records);
         if let Some(installed) = &mut self.installed {
             installed.filter(pid, &mut records, macros);
         }
@@ -319,6 +326,7 @@ impl Batch<'_> {
     fn new(lib: &Library, choices: &reuse::Choices) -> Self {
         Self {
             out: lib.clone(),
+            links: links::Index::new(lib),
             session: reuse::Session::new(choices, lib.macros.len()),
             names: BTreeMap::new(),
             accepted: 0,
@@ -376,6 +384,7 @@ fn stage_buttons(
         preferences_added,
         omitted,
     } = merge_buttons(p, docs, macros, &mut batch)?;
+    batch.links_done()?;
     batch.session.verify()?;
     ensure!(
         found > 0,
@@ -465,11 +474,13 @@ fn merge_catalog(
             &mut totals,
             &mut warnings,
             batch.fields.as_deref_mut(),
+            |name, draft| batch.links.compatible(p.model, name, draft),
         )?;
         for keymaps::Prepared {
             view,
             settings,
             layers,
+            switches,
             reuse,
             review,
             ..
@@ -479,8 +490,13 @@ fn merge_catalog(
             let (candidate, new, hardware, local) = if let Some(existing) = reuse {
                 (existing, false, 0, 0)
             } else {
-                settings.merge(profiles, name, layers)
+                settings.merge_with(profiles, name, layers, |candidate| {
+                    batch.links.compatible(p.model, candidate, &switches)
+                })
             };
+            batch
+                .links
+                .accept(view.record, p.model, &candidate, view.primary, switches);
             if let (Some(i), Some(fields)) = (review, batch.fields.as_deref_mut()) {
                 fields.profiles[i].destination = Some(candidate.clone());
             }
@@ -544,6 +560,7 @@ fn prepare_record<'a>(
             }
         }
         let mut layers = Layers::default();
+        let mut switches = links::Draft::new(data);
         let before = totals.skipped;
         let imported = totals.imported;
         let mut mapped = false;
@@ -590,6 +607,13 @@ fn prepare_record<'a>(
                         &mut batch.session,
                     );
                     warnings.push(format!("{name} · {note}"));
+                    totals.skipped += 1;
+                    continue;
+                }
+                if let Some((layer, key)) = input_for(p, row, panel)
+                    && switches.has(key, layer)
+                {
+                    warnings.push(format!("{name} · skipped repeated button {key}"));
                     totals.skipped += 1;
                     continue;
                 }
@@ -698,6 +722,13 @@ fn prepare_record<'a>(
                     && let Some(action_row) = action_row
                     && !layers[layer].contains_key(key)
                 {
+                    if let Some(reference) = links::reference(p.model, action_row) {
+                        switches
+                            .buttons
+                            .insert(links::Draft::catalog(key, layer), reference);
+                        mapped |= from_map;
+                        continue;
+                    }
                     let action = assignment(
                         p,
                         action_row,
@@ -764,6 +795,7 @@ fn prepare_record<'a>(
         if (totals.skipped != before || settings.skipped > 0)
             && layers.iter().all(BTreeMap::is_empty)
             && settings.is_empty()
+            && switches.buttons.is_empty()
         {
             continue;
         }
@@ -771,6 +803,7 @@ fn prepare_record<'a>(
             view,
             settings,
             layers,
+            switches,
             member,
             reuse: None,
             review,
@@ -823,8 +856,9 @@ fn merge_target(
         let mut resolved = BTreeMap::new();
         let mut notes = Vec::new();
         let mut primary = None;
+        let mut switches = links::Draft::new(&record.data);
         let parsed = (|| -> Result<Profile> {
-            let mut p = parse_record(&record.data, target, &mut notes)?;
+            let mut p = parse_with_switches(&record.data, target, &mut notes, &mut switches)?;
             for value in p.macro_names.values_mut() {
                 *value = match batch.names.get(value) {
                     Some(name) => name.clone(),
@@ -900,10 +934,14 @@ fn merge_target(
             .iter()
             .find(|other| other.target == target && other.name == p.name)
         {
-            if other == &p {
+            let compatible = batch.links.compatible(pid, &p.name, &switches);
+            if other == &p && compatible {
                 break;
             }
-            if !p.has_tracking && record.data["calibration"].get("smartTracking").is_none() {
+            if compatible
+                && !p.has_tracking
+                && record.data["calibration"].get("smartTracking").is_none()
+            {
                 // Smart Tracking can live in the device's shared settings
                 // and be absent from a profile exported by Synapse.
                 let mut inherited = p.clone();
@@ -930,6 +968,7 @@ fn merge_target(
         if let Some(review) = batch.fields.as_deref_mut() {
             review.dedicated(pid, target, &record.data, Some(&p));
         }
+        batch.links.accept(record, pid, &p.name, true, switches);
         if !out.profiles.contains(&p) {
             out.profiles.push(p);
         }
@@ -959,7 +998,17 @@ fn parse(data: &Value, target: Target) -> Result<Profile> {
     parse_record(data, target, &mut Vec::new())
 }
 
+#[cfg(test)]
 fn parse_record(data: &Value, target: Target, notes: &mut Vec<String>) -> Result<Profile> {
+    parse_with_switches(data, target, notes, &mut links::Draft::new(data))
+}
+
+fn parse_with_switches(
+    data: &Value,
+    target: Target,
+    notes: &mut Vec<String>,
+    switches: &mut links::Draft,
+) -> Result<Profile> {
     let name = data["name"].as_str().context("Unnamed profile")?;
     ensure!(
         !name.trim().is_empty() && name.len() <= 512,
@@ -1120,11 +1169,11 @@ fn parse_record(data: &Value, target: Target, notes: &mut Vec<String>) -> Result
         p.speed = num(&w["accelerationLevel"])?;
     }
     if let Some(rows) = data.get("mappings").filter(|v| !v.is_null()) {
-        actions::map_rows(&mut p, None, rows, notes)?;
+        actions::map_rows(&mut p, None, rows, notes, switches)?;
     }
     if let Some(groups) = data.get("sidePanelMappings").filter(|v| !v.is_null()) {
         for (panel, rows) in groups.as_object().context("Invalid plates")? {
-            actions::map_rows(&mut p, Some(panel), rows, notes)?;
+            actions::map_rows(&mut p, Some(panel), rows, notes, switches)?;
         }
     }
     // A profile specifies overrides only. Include standard keys explicitly so
@@ -1974,6 +2023,7 @@ mod tests {
             json!({"name":"Shared","guid":"ok","delaySetting":2,"appEngine":{"events":[{"type":"delay","ms":8}]}}),
         ];
         let rows = [records::Record {
+            scope: Default::default(),
             active: false,
             data: json!({"guid":"test","name":"Keys","mappings":[
                 {"inputID":"KEY_A","outputType":"macroGroup","macroGroup":{"guid":"bad","macroPlaybackOption":"Phased"}},
@@ -2100,6 +2150,7 @@ mod tests {
         good["name"] = json!("Second");
         good["sidePanelMappings"]["12ButtonSide"][0]["macroGroup"]["guid"] = json!("valid");
         let records = [bad, good].map(|data| records::Record {
+            scope: Default::default(),
             data,
             active: false,
         });

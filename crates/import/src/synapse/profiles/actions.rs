@@ -509,6 +509,7 @@ pub(super) fn map_rows(
     panel: Option<&str>,
     rows: &Value,
     notes: &mut Vec<String>,
+    switches: &mut links::Draft,
 ) -> Result<()> {
     for row in rows.as_array().context("Invalid button assignments")? {
         let (id, panel) = input_identity(WIRED, row, panel).context("Unknown button or plate")?;
@@ -523,7 +524,15 @@ pub(super) fn map_rows(
         if key == 1 {
             continue;
         }
-        ensure!(!p.maps.contains_key(&key), "Duplicate button");
+        let address = switches::Button::Mouse(key);
+        ensure!(
+            !p.maps.contains_key(&key) && !switches.buttons.contains_key(&address),
+            "Duplicate button"
+        );
+        if let Some(reference) = links::reference(WIRED, row) {
+            switches.buttons.insert(address, reference);
+            continue;
+        }
         let assignment =
             action(row, p.target == Target::Mouse).with_context(|| format!("Button {id}"))?;
         ensure!(

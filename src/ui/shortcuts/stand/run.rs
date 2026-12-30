@@ -43,6 +43,7 @@ fn quick(l: Light) -> Result<Program> {
 #[derive(Clone, Copy)]
 pub(super) enum EventInput {
     Pause,
+    Local,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Macro([u8; 32]),
     Text,
@@ -185,6 +186,10 @@ impl App {
                         revision,
                         method: Playback::Once,
                     } => self.stand_macro(t.time, window()?, Some((&name, revision)))?,
+                    Destination::Local(local) => {
+                        let target = self.stand_input(window()?, t.time, EventInput::Local)?;
+                        self.run_local_shortcut(*local, chord, t.time, Some(&target))?;
+                    }
                     other => {
                         let target =
                             if matches!(other, Destination::Macro { .. } | Destination::Text(_)) {

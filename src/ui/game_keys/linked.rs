@@ -9,6 +9,15 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeSet;
+mod shortcut;
+pub(super) use shortcut::Active;
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Linked,
+    LinkedDpi,
+    Shortcut,
+}
 
 fn profile_names(game: &Game) -> String {
     game.local_inputs()
@@ -23,6 +32,7 @@ fn plan(
     set: &Profiles,
     macros: &[crate::bindings::Sequence],
     sources: assignments::Sources<'_>,
+    scope: Scope,
     dpi: Option<(u16, [u16; 2])>,
 ) -> Result<Config> {
     ensure!(
@@ -41,7 +51,10 @@ fn plan(
     if let Some(values) = set.settings.get(profile) {
         selected.settings.insert(profile.into(), values.clone());
     }
-    let mut c = Config::linked(p, &selected, macros, sources)?;
+    let mut c = match scope {
+        Scope::Linked | Scope::LinkedDpi => Config::linked(p, &selected, macros, sources)?,
+        Scope::Shortcut => Config::shortcut(p, &selected, macros, sources)?,
+    };
     c.live_dpi = dpi;
     ensure!(
         c.travel.is_none(),
@@ -186,9 +199,9 @@ impl App {
         let sensor = Sensor::new(pid)?;
         (sensor.model == key.model && sensor.accepts(Action::Clutch(pair))).then_some((pid, pair))
     }
-    fn input_plan(&self, key: &LocalKeys, mouse: bool, with_dpi: bool) -> Result<(u16, Config)> {
+    fn input_plan(&self, key: &LocalKeys, mouse: bool, scope: Scope) -> Result<(u16, Config)> {
         let dpi =
-            if with_dpi {
+            if matches!(scope, Scope::LinkedDpi) {
                 Some(self.linked_dpi(key).context(
                     "Save a supported DPI for this connection or disable temporary DPI.",
                 )?)
@@ -225,6 +238,7 @@ impl App {
                     &set,
                     &self.library.macros,
                     sources,
+                    scope,
                     dpi,
                 )?,
             )
@@ -256,7 +270,15 @@ impl App {
             };
             (
                 p.pid,
-                plan(p, &key.profile, set, &self.library.macros, sources, dpi)?,
+                plan(
+                    p,
+                    &key.profile,
+                    set,
+                    &self.library.macros,
+                    sources,
+                    scope,
+                    dpi,
+                )?,
             )
         };
         ensure!(
@@ -286,7 +308,7 @@ impl App {
                     profile: set.selected.clone(),
                 },
                 false,
-                false,
+                Scope::Linked,
             )
             && connection == pid
             && !config.assigned().is_empty()
@@ -297,13 +319,8 @@ impl App {
         }
         report
     }
-    fn reviewed_input(
-        &self,
-        key: &LocalKeys,
-        mouse: bool,
-        with_dpi: bool,
-    ) -> Result<(u16, Config)> {
-        let (pid, mut config) = self.input_plan(key, mouse, with_dpi)?;
+    fn reviewed_input(&self, key: &LocalKeys, mouse: bool, scope: Scope) -> Result<(u16, Config)> {
+        let (pid, mut config) = self.input_plan(key, mouse, scope)?;
         let (connection, paired) = if key.model == WIRED {
             let route = crate::routes::route(pid);
             (route.pid, route.paired())
@@ -346,7 +363,15 @@ impl App {
                 "Choose one input profile per device."
             );
             let (pid, next) = self
-                .reviewed_input(key, mouse, mouse && game.local_dpi)
+                .reviewed_input(
+                    key,
+                    mouse,
+                    if mouse && game.local_dpi {
+                        Scope::LinkedDpi
+                    } else {
+                        Scope::Linked
+                    },
+                )
                 .map_err(|e| anyhow::anyhow!("{} · {e:#}", device_name(key.model)))?;
             merged = Some(if let Some((first, current)) = merged {
                 let owner = if current.empty() { pid } else { first };
@@ -1012,6 +1037,7 @@ mod tests {
             &set,
             &[],
             Default::default(),
+            Scope::Linked,
             None,
         )?;
         let mut session = Session::new(
@@ -1291,7 +1317,7 @@ mod tests {
         app.hardware.connected = vec![board, mouse];
         arrivals(&mut app, &[board, mouse]);
         assert!(
-            app.input_plan(game.mouse.as_ref().unwrap(), false, false)
+            app.input_plan(game.mouse.as_ref().unwrap(), false, Scope::Linked)
                 .is_err()
         );
         let (pid, cfg) = app.linked_plan(&game)?;
@@ -1608,8 +1634,30 @@ mod tests {
             },
         );
         let p = &PRODUCTS[&0x203];
-        assert!(plan(p, "Racing", &set, &[], Default::default(), None)?.uses(4));
-        assert!(plan(p, &set.selected, &set, &[], Default::default(), None)?.empty());
+        assert!(
+            plan(
+                p,
+                "Racing",
+                &set,
+                &[],
+                Default::default(),
+                Scope::Linked,
+                None
+            )?
+            .uses(4)
+        );
+        assert!(
+            plan(
+                p,
+                &set.selected,
+                &set,
+                &[],
+                Default::default(),
+                Scope::Linked,
+                None
+            )?
+            .empty()
+        );
         assert_ne!(set.selected, "Racing");
         Ok(())
     }

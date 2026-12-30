@@ -366,7 +366,7 @@ impl App {
             return;
         }
         if let Some(r) = s.request() {
-            self.perform_macro_control(r, s.target.active());
+            self.perform_macro_control(r, &s);
             self.shortcuts.playing = Some(s);
             return;
         }

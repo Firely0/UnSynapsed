@@ -325,6 +325,14 @@ pub(in crate::ui) struct WorkspaceSave {
 }
 
 impl WorkspaceSave {
+    pub(in crate::ui) fn review_action(&self) -> &'static str {
+        if matches!(self.change, Change::Profile { new: None, .. }) {
+            tr("Remove")
+        } else {
+            tr("Rename")
+        }
+    }
+
     pub(in crate::ui) fn needs_review(&self) -> bool {
         self.switches.is_some()
     }
@@ -422,9 +430,11 @@ impl App {
         });
         let mut desktop = before.desktop.clone();
         desktop.follow_profile(&before, group, old, new);
-        let switches = new.and_then(|name| {
-            switches::Review::stage(&before.library, &mut library, group, old, name)
-        });
+        if group != Group::Dedicated(Target::V2) {
+            library.follow_switches(group.model(), old, new);
+        }
+        let switches =
+            switches::Review::stage(&before.library, &mut library, &mut desktop, group, old, new);
         library.folders.record_new(&before.library, &library.macros);
         self.save_workspace(WorkspaceSave {
             model: route(self.pid).model,

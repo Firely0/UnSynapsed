@@ -1,5 +1,5 @@
-//! A local rename can edit a macro only after review, while both files
-//! and the exact firmware identity in each saved switch still agree.
+//! Review changes to macro targets and shortcut approvals against the same
+//! pair of local files. A slot rename must also match the firmware identity.
 use super::*;
 use crate::{
     bindings::{Step, switch::Action},
@@ -11,6 +11,9 @@ type Rows = BTreeSet<(String, u8)>;
 
 pub(super) struct Review {
     title: String,
+    removing: bool,
+    local: BTreeSet<String>,
+    removed_keys: BTreeSet<String>,
     changed: Rows,
     callers: BTreeSet<String>,
     stale: Rows,
@@ -20,13 +23,25 @@ impl Review {
     pub(super) fn stage(
         before: &Library,
         after: &mut Library,
+        desktop: &mut Preferences,
         group: Group,
         old: &str,
-        new: &str,
+        new: Option<&str>,
     ) -> Option<Box<Self>> {
         // Resolve only names whose slot survived the rename with exactly
         // the same key. A missing or replaced slot needs manual selection.
         let model = group.model();
+        let local_model = group != Group::Dedicated(Target::V2);
+        let mut removed_keys = BTreeSet::new();
+        if local_model {
+            desktop.global.retain(|link| {
+                if let Some(key) = link.local_switch_trigger(model, old) {
+                    removed_keys.insert(key);
+                    return false;
+                }
+                true
+            });
+        }
         let mut targets = BTreeMap::new();
         let mut parents = BTreeMap::<String, BTreeSet<String>>::new();
         for m in &before.macros {
@@ -41,6 +56,7 @@ impl Review {
                         } = action.as_ref()
                             && *target == model
                             && name == old
+                            && let Some(new) = new
                             && let Some((was, key)) = saved_slot(before, group, slot.id)
                             && was == old
                             && saved_slot(after, group, slot.id) == Some((new, key.clone()))
@@ -60,9 +76,18 @@ impl Review {
         }
         let mut changed = Rows::new();
         let mut stale = Rows::new();
+        let mut local = BTreeSet::new();
         for m in &mut after.macros {
             for step in &mut m.steps {
-                if let Step::Switch(action) = step
+                let Step::Switch(action) = step else { continue };
+                if local_model
+                    && let Action::Local(saved) = action.as_ref()
+                    && saved.model == model
+                    && saved.name == old
+                {
+                    **action = saved.unapproved(new);
+                    local.insert(m.name.clone());
+                } else if let Some(new) = new
                     && let Action::Profile {
                         model: target,
                         slot,
@@ -82,7 +107,7 @@ impl Review {
                 }
             }
         }
-        if changed.is_empty() && stale.is_empty() {
+        if changed.is_empty() && stale.is_empty() && local.is_empty() && removed_keys.is_empty() {
             return None;
         }
         // Playback reviews the expanded sequence, including nested calls.
@@ -90,6 +115,7 @@ impl Review {
         let mut pending = changed
             .iter()
             .map(|(name, _)| name.clone())
+            .chain(local.iter().cloned())
             .collect::<Vec<_>>();
         let mut callers = BTreeSet::new();
         while let Some(name) = pending.pop() {
@@ -104,8 +130,15 @@ impl Review {
         for (name, _) in &changed {
             callers.remove(name);
         }
+        callers.retain(|n| !local.contains(n));
         Some(Box::new(Self {
-            title: format!("{} · {old} → {new}", device_name(model)),
+            title: match new {
+                Some(new) => format!("{} · {old} → {new}", device_name(model)),
+                None => format!("{} · {old}", device_name(model)),
+            },
+            removing: new.is_none(),
+            local,
+            removed_keys,
             changed,
             callers,
             stale,
@@ -113,7 +146,14 @@ impl Review {
     }
 
     pub(super) fn show(&self, ui: &mut Ui) {
-        heading(ui, tr("Rename profile"));
+        heading(
+            ui,
+            if self.removing {
+                tr("Remove local profile?")
+            } else {
+                tr("Rename profile")
+            },
+        );
         ui.add(Label::new(&self.title).wrap());
         let rows = |ui: &mut Ui, list: &Rows| {
             for (name, slot) in list {
@@ -129,9 +169,16 @@ impl Review {
                         tr("Update these macro switches. Review and save linked shortcuts again."),
                     );
                     rows(ui, &self.changed);
-                    for name in &self.callers {
-                        ui.add(Label::new(trf!("Macro · {0} · Review required", name)).wrap());
-                    }
+                }
+                if !self.removed_keys.is_empty(){
+                    caption(ui,tr("Remove these local profile shortcuts. Reassign any buttons that send these keys."));
+                    for key in &self.removed_keys {ui.add(Label::new(key).wrap());}
+                }
+                if !self.local.is_empty(){
+                    caption(ui,tr("These macro steps will need a new local profile review."));
+                }
+                for name in self.local.iter().chain(&self.callers) {
+                    ui.add(Label::new(trf!("Macro · {0} · Review required", name)).wrap());
                 }
                 if !self.stale.is_empty() {
                     caption(

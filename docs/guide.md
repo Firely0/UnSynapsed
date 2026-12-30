@@ -690,6 +690,21 @@ UnSynapsed uses the compositor’s local connection to identify the focused proc
 
 Alt+Tab or click another window to switch. An unlinked window gets your normal inputs. Automatic links resume when UnSynapsed starts, including in the tray. **Pause local profile switching** pauses all local mappings across restarts. **Disable** forgets an individual approval and keeps its program link.
 
+#### Switch a local profile with a shortcut
+
+1. Add the exact application file in **Linked Games**. Leave automatic input switching off if you only want a shortcut. Connect the target device. On a Naga V3 Pro, open **Customize** to read the current button assignments.
+2. Open **App Shortcuts → Global shortcuts → Add shortcut → Local profile**. You can also choose **Local profile** under **Switch Device Profile** in a desktop macro, or in a supported button’s profile or inter-device picker.
+3. Choose the target profile and program. Check the full executable path, controls and skipped assignments. Choose **Use profile** and save the shortcut or macro. A macro needs an enabled desktop trigger. Choose a trigger outside the profile’s input and output keys.
+4. Press the shortcut in that window. The selected software rules replace the current local input mappings until focus changes. Press another shortcut to switch again. Returning to the window requires another press. An existing automatic link can resume on its own.
+
+The device can differ from the one that sent the shortcut. UnSynapsed checks the physical source, saved rules, nested macro steps and program at activation. Review again after changes. The switch leaves your selected editor profile, onboard slots, button banks, DPI and saved game approvals alone. Use **Linked Games** for temporary side buttons, M-key mode or DPI. An optional lighting scene plays separately after activation. Wayland requires a verified foreground window.
+
+Macro JSON and local profile files keep the target profile and scene names as suggestions. After import, select the program, review the controls and choose the scene again. Exporting leaves the original shortcut unchanged.
+
+Renaming or removing the target profile opens a review of affected shortcuts and macro steps. Confirming the change removes direct local profile shortcuts and leaves those macro steps inactive until you review them again. Check any buttons that send the former shortcut keys. A newly created numbered device library also needs fresh approval for local macro switches.
+
+#### Check device links
+
 If one device’s lighting is unavailable, open the link and choose **Check lighting again** beside the device. After a successful manual lighting preview, UnSynapsed also retries a failed check when it next needs the device. Verify the profile or scene selected under **Lighting**. **None** leaves that device alone.
 
 Each keyboard or keypad can have its own Hypershift layer. A key emitted by several devices can have only one mapping in the combined plan. If a keypad and mouse both send **1**, choose which profile should remap it. The link checks every selected connection before starting. Identical devices with separate numbered libraries need their own reviews. Only one library can control shared desktop keys at a time.
@@ -777,6 +792,10 @@ Open **Synapse import details** in the preview to check each selected profile. F
 - **Unsupported or unchanged** means the group supplied no distinct value. A copied default or an unrecognized field can both produce this result.
 
 The review shows the original field names so you can compare them with the source. Large imports can reach the review limit. The preview counts fields or profiles it could not inspect. Keep the originals until you have checked the drafts.
+
+**Pending profile switches** lists buttons that refer to a profile ID. Check the source device, profile, plate or key, and layer. The suggested name follows the destination's ID through renaming during import. A missing, unselected or ambiguous destination stays unresolved. Choose another local profile or check **Skip** for individual buttons. Changing the import selection can reset these choices, so check them again before saving.
+
+Return to **Settings → Profiles → Pending profile switches** to change or remove suggestions. They stay on this computer and cannot switch anything by themselves. To bind a switch, edit the button in **Customize**, choose the profile or inter-device action and open **Local profile**. Confirm the target, foreground application and any lighting scene, then review the assignment before saving. A lighting ID is only a reference. Existing numbered slot actions keep their slot. Reassigning a button retires its pending switch.
 
 On supported mice, review the wired and wireless polling rates separately. The Smart Polling panel on catalog models also shows whether in-game switching was enabled in Synapse when that information was available. Importing a profile never starts automatic switching. To use it, connect the mouse, check the rates for that connection and turn on Smart Polling. For a dedicated Naga V3 Pro profile, review the saved switch before applying the profile.
 
@@ -881,7 +900,7 @@ If a macro contains only a press or a chord with no release, **Hold until releas
 - **Loop** inserts Start Loop and End Loop. Add actions between them or choose **Wrap in loop** for a selection. Click either marker to set 1–99,999 total passes. Removing a marker removes its partner and keeps the enclosed actions.
 - **Macro** links a Standard or Sequence macro to another of the same type. **Insert copy instead** makes independent rows. Upload checks for missing or circular references and expands loops and links before checking the 8,192-event limit. Older unverified references need to be reselected or imported together.
 - **Media Key** includes microphone volume and mute. The combined mute option mutes both the default microphone and output if either is live. Using it again unmutes both.
-- **Switch Device Profile** selects an existing onboard slot or steps through linked profiles. To also start a saved scene after the profile change, set **Switch lighting with this profile**. **Switch Lighting** plays a scene independently. Choose local targets for imported switches. Both actions require **Play in UnSynapsed** and stop the macro on a failed switch. They never upload missing profiles.
+- **Switch Device Profile** selects an existing onboard slot, steps through linked profiles or [switches a local input profile](#switch-a-local-profile-with-a-shortcut) in one program. To also start a saved scene after the profile change, set **Switch lighting with this profile**. **Switch Lighting** plays a scene independently. Choose local targets for imported switches. Both actions require **Play in UnSynapsed** and stop the macro on a failed switch. They never upload missing profiles.
 - Select a paired key press or release and use **Hold with…** to hold another key across the same interval. The timeline shows both presses and releases.
 - **Save** updates the local copy. Launch targets and command strings stay as data. Macro playback never runs them.
 - **Text** in onboard macros and local key mappings uses physical US keyboard positions. On a different layout, keys such as Y and Z, punctuation and accents can produce different characters. For literal text, choose a desktop macro shortcut. Windows and macOS use Unicode input. Linux replaces the clipboard and sends Ctrl+V, including for ASCII. Check the destination before approving. If you previously approved an ASCII macro as physical keystrokes, review the shortcut again before using literal text. Onboard assignments stay as they were.

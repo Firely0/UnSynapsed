@@ -18,6 +18,54 @@ fn destination<'a>(
 }
 
 #[test]
+fn local_migration_keeps_switches_separate_and_resolves_both_renames() -> Result<()> {
+    use crate::model::switches::{Button, Hint, Local, Reference};
+    let archive = example()?;
+    let apply = |old: &Library| -> Result<Merged> {
+        let mut incoming = archive::decode(&archive.bytes)?.stage(&Names::default())?;
+        incoming.library.pending_switches.push(Hint {
+            source: Local {
+                model: KEYBOARD,
+                name: "Default".into(),
+            },
+            button: Button::Catalog {
+                input: "KEY_A".into(),
+                shift: false,
+            },
+            source_id: Some("base".into()),
+            target: Reference {
+                model: WIRED,
+                id: "mouse".into(),
+                lighting: None,
+            },
+            suggestion: Some(Local {
+                model: WIRED,
+                name: "Desk".into(),
+            }),
+        });
+        incoming.merge(destination(old, &BTreeMap::new(), &BTreeMap::new()), || {
+            false
+        })
+    };
+    let mut old = sample()?;
+    old.profiles[0].maps.insert(4, Binding::default());
+    let restored = apply(&old)?.library;
+    assert_eq!(restored.pending_switches.len(), 1);
+    let hint = &restored.pending_switches[0];
+    assert_eq!(hint.source.name, "Default (3)");
+    assert_eq!(hint.suggestion.as_ref().unwrap().name, "Desk (2)");
+    assert!(hint.vacant(&restored));
+    assert_eq!(apply(&restored)?.library, restored);
+    let mut changed = restored;
+    changed.pending_switches[0].target.id = "different".into();
+    let another = apply(&changed)?.library;
+    assert_eq!(another.pending_switches.len(), 2);
+    assert_eq!(another.pending_switches[0], changed.pending_switches[0]);
+    assert_eq!(another.pending_switches[1].source.name, "Default (4)");
+    Ok(())
+}
+
+#[test]
 fn additive_merge_preserves_slots_and_orphans_and_reuses_rewritten_dependencies() -> Result<()> {
     let archive = prepare(
         sample()?,
@@ -122,6 +170,36 @@ fn linked_keypad_members_move_together_and_keep_the_same_aliases_on_repeat() -> 
         assert_eq!(keymaps::members(saved, "Bank")?.len(), 2);
         assert_eq!(keymaps::members(saved, "Bank (2)")?.len(), 2);
         assert_eq!(apply(&next.library)?.library, next.library);
+        // A numbered copy can already be waiting on a manual decision
+        // pointing to a different source ID. Never split its existing bank.
+        let mut waiting = next.library;
+        let source = keymaps::members(&waiting.products[&id], "Bank (2)")?[&4].clone();
+        use crate::model::switches::{Button, Hint, Local, Reference};
+        waiting.pending_switches.push(Hint {
+            source: Local {
+                model: id,
+                name: source,
+            },
+            button: Button::Catalog {
+                input: "KEY_2".into(),
+                shift: false,
+            },
+            source_id: None,
+            target: Reference {
+                model: WIRED,
+                id: "another".into(),
+                lighting: None,
+            },
+            suggestion: None,
+        });
+        let added = apply(&waiting)?;
+        assert_eq!(added.banks, [(id, "Bank".into(), "Bank (3)".into())]);
+        assert_eq!(added.library.pending_switches, waiting.pending_switches);
+        let saved = &added.library.products[&id];
+        for name in ["Bank", "Bank (2)", "Bank (3)"] {
+            assert_eq!(keymaps::members(saved, name)?.len(), 2);
+        }
+        assert_eq!(apply(&added.library)?.library, added.library);
     }
     Ok(())
 }

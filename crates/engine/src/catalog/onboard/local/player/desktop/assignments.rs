@@ -13,6 +13,23 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Actions(Vec<Program>);
 impl Actions {
+    /// Check the expanded program, including calls in a saved macro.
+    /// A foreground switch cannot introduce an output that can invoke
+    /// its own shortcut or another shortcut in the same workspace.
+    pub fn presses(&self, key: u8) -> bool {
+        self.0.iter().any(|program| match program {
+            Program::Chord(keys) => keys.contains(&key),
+            Program::Direct(Key::Keyboard(k)) => *k == key,
+            Program::Turbo(keys, _) => keys.contains(&Key::Keyboard(key)),
+            Program::Macro(_, _, steps) => steps.iter().any(|step| match step {
+                Step::Down(k) => *k == key,
+                Step::Text(_) if cfg!(target_os = "linux") => key == PASTE.usage,
+                _ => false,
+            }),
+            _ => false,
+        })
+    }
+
     pub fn insert(&mut self, a: &Assignment, library: &[Sequence], pulse: bool) -> Result<usize> {
         let program = Program::compile(a, library)?;
         program.check_trigger(pulse)?;

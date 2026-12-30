@@ -298,7 +298,9 @@ impl FieldReview {
         let mouse = target == Target::Mouse;
         for entry in assignments(data) {
             if mouse && !standard_primary(entry) {
-                row.assignments += 1;
+                // Pending switches have their own review, never count
+                // them as active button assignments.
+                row.assignments += usize::from(links::reference(pid, entry).is_none());
             } else {
                 row.skipped += 1;
             }

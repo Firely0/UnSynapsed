@@ -446,6 +446,14 @@ impl Portable {
             }
             options.rows.push(row);
         }
+        if self.dependencies().is_ok_and(|rows| rows.iter().flat_map(|m| &m.steps).any(|step| {
+            let Step::Switch(action) = step else { return false };
+            use crate::bindings::switch::Action;
+            matches!(action.as_ref(), Action::Local(_))
+                || matches!(action.as_ref(), Action::Choose { source, .. } if source.get("localProfile").is_some())
+        })) {
+            options.warnings.push(crate::bindings::switch::REVIEW_LOCAL.into());
+        }
         Ok(())
     }
     pub(super) fn library(lib: &Library, model: u16, options: &mut Options) -> Result<Self> {
@@ -481,6 +489,15 @@ impl Portable {
             folders: lib.folders.clone(),
         };
         this.choices(options)?;
+        if lib
+            .pending_switches
+            .iter()
+            .any(|hint| hint.source.model == model)
+        {
+            options
+                .warnings
+                .push("Pending profile switches stay in this workspace.".into());
+        }
         Ok(this)
     }
     pub(super) fn open(data: &[u8], options: &mut Options) -> Result<Self> {
@@ -568,6 +585,7 @@ impl Portable {
             "Choose one to 512 profiles"
         );
         self.macros = self.dependencies()?.into_iter().cloned().collect();
+        crate::bindings::switch::clear_local_approvals(&mut self.macros);
         self.folders = self.folders.subset(&self.macros);
         self.check()?;
         Ok(self)

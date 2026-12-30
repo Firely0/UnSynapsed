@@ -98,6 +98,7 @@ pub(super) fn stage_selected(
             }
             devices += usize::from(batch.accepted > before);
         }
+        batch.links_done()?;
         // Unsupported models never participate in assignment discovery,
         // conflict handling or the list of profiles offered for import.
         if let Some(review) = batch.fields.as_deref_mut() {

@@ -965,11 +965,23 @@ impl Settings {
                     && self.local.iter().all(|(k, v)| values.get(k) == Some(v))
             })
     }
+
+    #[cfg(test)]
     pub(super) fn merge(
         self,
         profiles: &mut Profiles,
         base: &str,
         layers: Layers,
+    ) -> (String, bool, usize, usize) {
+        self.merge_with(profiles, base, layers, |_| true)
+    }
+
+    pub(super) fn merge_with(
+        self,
+        profiles: &mut Profiles,
+        base: &str,
+        layers: Layers,
+        compatible: impl Fn(&str) -> bool,
     ) -> (String, bool, usize, usize) {
         let mut name = base.to_owned();
         let mut n = 2;
@@ -981,6 +993,7 @@ impl Settings {
                 None if old.is_none() && local.is_none() && axes.is_none() => break true,
                 Some(current)
                     if *current == layers
+                        && compatible(&name)
                         && self.local.get(crate::product::keymaps::FIELD)
                             == local.and_then(|m| m.get(crate::product::keymaps::FIELD)) =>
                 {

@@ -231,6 +231,15 @@ pub(super) struct Page {
     pub(super) grouped: Option<shortcuts::dials::Mode>,
 }
 impl Page {
+    pub(super) fn switch_input(&self, model: u16) -> Option<crate::model::switches::Button> {
+        let p = PRODUCTS.get(&self.pid?).filter(|p| p.model == model)?;
+        let input = p.layout().buttons.get(self.editing?)?;
+        Some(crate::model::switches::Button::Catalog {
+            input: input.id.clone(),
+            shift: self.layer == 1,
+        })
+    }
+
     pub(super) fn editing_macro_shortcut(&self) -> bool {
         self.pid
             .and_then(|pid| PRODUCTS.get(&pid))

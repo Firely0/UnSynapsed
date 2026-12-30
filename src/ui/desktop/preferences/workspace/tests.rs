@@ -144,6 +144,84 @@ fn a_reviewed_rename_preserves_exact_macro_slots_and_requires_new_playback_appro
 }
 
 #[test]
+fn local_switch_references_need_a_fresh_approval_after_reviewed_profile_changes() -> Result<()> {
+    use crate::{
+        bindings::{
+            Sequence, Step,
+            switch::{Action, Local},
+        },
+        ui::profiles::names::Action::Rename,
+    };
+    for new in [Some("Office"), None] {
+        let dir = tempfile::tempdir()?;
+        let files = files(&dir);
+        let mut before = linked(&dir)?;
+        let group = Group::Catalog(NAGA_V2);
+        let local = Local {
+            model: NAGA_V2,
+            name: "Work".into(),
+            program: [1; 32],
+            approval: [2; 32],
+            scene: None,
+        };
+        let other = Local {
+            model: WIRED,
+            ..local.clone()
+        };
+        let step = |local: &Local| Step::Switch(Box::new(Action::Local(Box::new(local.clone()))));
+        before.library.macros = vec![
+            Sequence {
+                name: "Both".into(),
+                steps: vec![step(&local), step(&other)],
+            },
+            Sequence {
+                name: "Call".into(),
+                steps: vec![Step::Macro("Both".into())],
+            },
+        ];
+        before.desktop.global = serde_json::from_value(serde_json::json!([
+            {"chord":{"usage":65,"mods":0},"enabled":true,"action":{"Local":local}},
+            {"chord":{"usage":66,"mods":0},"enabled":false,"action":{"Local":other}}
+        ]))?;
+        // Exercise a resolution change without registering any desktop key.
+        seed(&files, &before);
+        let mut app = App::workspace(&Context::default());
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        app.library = before.library.clone();
+        app.test_desktop(&dir);
+        let change = |app: &mut App| -> Result<()> {
+            if let Some(new) = new {
+                app.save_profile_name(group, Rename, "Work", new, None)
+            } else {
+                let mut next = app.library.clone();
+                assert!(next.remove_product_profile(NAGA_V2, "Work"));
+                app.save_profile_links(next, group, "Work", None, true)
+            }
+        };
+        change(&mut app)?;
+        assert!(app.import_modal() && !app.writing_import());
+        app.confirm_workspace_review(false)?;
+        files.verify(&before)?;
+        change(&mut app)?;
+        app.confirm_workspace_review(true)?;
+        app.complete_workspace_save()?;
+        let saved: Library = serde_json::from_slice(&fs::read(&files.library)?)?;
+        let desktop = Preferences::read(&files.desktop)?;
+        assert_eq!(saved, app.library);
+        assert_eq!(desktop.global, before.desktop.global[1..]);
+        assert_eq!(desktop.global, app.global_links());
+        assert_eq!(
+            saved.macros[0].steps,
+            [Step::Switch(Box::new(local.unapproved(new))), step(&other)]
+        );
+        assert_eq!(saved.macros[1], before.library.macros[1]);
+        assert!(script.next_request().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn interruption_resolves_against_exact_bytes_and_prevents_standalone_writes() -> Result<()> {
     for at in [Boundary::Prepared, Boundary::Library, Boundary::Desktop] {
         let dir = tempfile::tempdir()?;

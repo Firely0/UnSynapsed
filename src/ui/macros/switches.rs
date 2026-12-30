@@ -15,6 +15,8 @@ impl App {
             );
             for (key, title) in [
                 ("name", tr("Device")),
+                ("localProfile", tr("Local profile")),
+                ("localLighting", tr("Switch lighting")),
                 ("guid", tr("Profile ID")),
                 ("DPIndex", tr("Device index")),
                 ("RadioIndex", tr("Option")),
@@ -144,6 +146,17 @@ impl App {
                 );
             }
         } else {
+            let local = match selected {
+                Action::Local(target) => Some(target.as_ref()),
+                _ => None,
+            };
+            let source = match selected {
+                Action::Choose { source, .. } => Some(source),
+                _ => None,
+            };
+            if let Some(target) = self.local_profile_picker(ui, local, source) {
+                return Some(Step::Switch(Box::new(Action::Local(target))));
+            }
             let mut available = BTreeMap::new();
             for item in self.stored_choices() {
                 available
@@ -151,7 +164,10 @@ impl App {
                     .or_insert_with(Vec::new)
                     .push(item);
             }
-            if available.is_empty() {
+            if available.is_empty()
+                && self.linkable_keys(false).is_empty()
+                && self.linkable_keys(true).is_empty()
+            {
                 caption(
                     ui,
                     tr("Connect a device and store its profiles in Onboard Profiles first."),

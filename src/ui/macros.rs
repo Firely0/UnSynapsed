@@ -365,6 +365,7 @@ impl App {
             "Resolve the local library error before saving"
         );
         let model = route(self.pid).model;
+        lib.retire_switches();
         lib.folders.record_new(&self.library, &lib.macros);
         crate::game_input::quick::Keyboard::initialize_devices(&self.library, &mut lib);
         self.preserve_local_playback(&lib)?;

@@ -4,6 +4,8 @@ use super::*;
 use std::collections::BTreeSet;
 
 pub(super) struct Record {
+    // Intake scope only. Never copy the account path to the local library.
+    pub scope: std::sync::Arc<str>,
     pub data: Value,
     pub active: bool,
 }
@@ -85,6 +87,7 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
     let mut choices = 0;
     for folder in folders {
         let root = folder["path"].as_str().unwrap();
+        let scope: std::sync::Arc<str> = root.strip_suffix(&suffix).unwrap().into();
         let device = root.strip_suffix("profiles/").unwrap();
         let active = active_ids(docs, device);
         choices += active.len();
@@ -149,6 +152,7 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
                         }
                     }
                     records.push(Record {
+                        scope: scope.clone(),
                         data,
                         active: active.contains(id),
                     });

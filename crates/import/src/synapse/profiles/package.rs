@@ -347,6 +347,7 @@ impl Package {
             }
             apply_assignments(&mut data, options.model, choice);
             records.push(records::Record {
+                scope: Default::default(),
                 data,
                 active: false,
             });
@@ -356,6 +357,7 @@ impl Package {
         let mut batch = Batch::new(lib, choices);
         batch.fields = review;
         let pid = options.model;
+        batch.links.register(pid, &records);
         if matches!(pid, WIRED | DOCK) {
             let target = if pid == WIRED {
                 Target::Mouse
@@ -367,6 +369,7 @@ impl Package {
             let p = PRODUCTS.get(&pid).context("Unknown product")?;
             merge_catalog(p, &records, &self.macros, &mut batch)?;
         }
+        batch.links_done()?;
         batch.session.verify()?;
         ensure!(
             batch.accepted > 0,

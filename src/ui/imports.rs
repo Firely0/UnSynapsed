@@ -219,7 +219,7 @@ impl Dialog {
                     .horizontal_wrapped(|ui| {
                         if command(ui, tr("Cancel")).clicked() {
                             Action::Close
-                        } else if primary(ui, tr("Rename"), true) {
+                        } else if primary(ui, plan.review_action(), true) {
                             Action::SaveFile
                         } else {
                             Action::Wait

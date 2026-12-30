@@ -116,6 +116,13 @@ impl Selection {
                 .as_millis()
         ));
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut copies = macros.to_vec();
+        let warning = if crate::bindings::switch::clear_local_approvals(&mut copies) {
+            crate::bindings::switch::REVIEW_LOCAL
+        } else {
+            ""
+        };
+        let macros = copies.as_slice();
         editing::write_organized_backup(&mut temp, macros, folders.clone())?;
         temp.as_file().sync_all()?;
         ensure!(
@@ -124,7 +131,7 @@ impl Selection {
         );
         synapse::verify_backup(temp.path(), macros, folders)?;
         temp.persist_noclobber(&out)?;
-        Ok((out, ""))
+        Ok((out, warning))
     }
 }
 
@@ -360,6 +367,40 @@ mod tests {
         assert_eq!(saved.preview()?.len(), 3);
         app.open_files();
         assert!(app.editor.xml_review.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn json_exchange_keeps_the_profile_suggestion_and_forgets_approvals_in_both_directions()
+    -> Result<()> {
+        use crate::bindings::switch::{Local, REVIEW_LOCAL};
+        let dir = tempfile::tempdir()?;
+        let mut app = App::workspace(&Context::default());
+        let action = Action::Local(Box::new(Local {
+            model: WIRED,
+            name: "Custom".into(),
+            program: [6; 32],
+            approval: [5; 32],
+            scene: None,
+        }));
+        app.library.macros.push(Sequence {
+            name: "Select".into(),
+            steps: vec![Step::Switch(Box::new(action))],
+        });
+        let original = app.library.clone();
+        let (path, note) = app
+            .macro_selection(false)?
+            .export_in(dir.path(), false, None)?;
+        assert_eq!(note, REVIEW_LOCAL);
+        let body = std::fs::read_to_string(&path)?;
+        assert!(body.contains("Custom") && !body.contains("program") && !body.contains("approval"));
+        let restored = synapse::read_group(std::slice::from_ref(&path))?;
+        assert!(matches!(&restored.drafts[0].steps[0],
+            Step::Switch(a) if matches!(a.as_ref(),Action::Choose{source,lighting:false} if source["localProfile"]=="Custom")));
+        std::fs::write(&path, serde_json::to_vec(&original.macros)?)?;
+        let forced = synapse::read_group(&[path])?;
+        assert_eq!(forced.drafts, restored.drafts);
+        assert_eq!(app.library, original);
         Ok(())
     }
 

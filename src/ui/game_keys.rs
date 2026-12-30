@@ -137,6 +137,7 @@ pub(super) struct State {
     access: DesktopAccess,
     selected: Option<String>,
     armed: Option<Session>,
+    shortcut: Option<linked::Active>,
     linked: Vec<Session>,
     session_only: bool,
     retry_link: Option<(String, Instant)>,
@@ -186,6 +187,7 @@ impl App {
             || self.game_keys.tester.as_ref().is_some_and(|t| t.pid == pid)
     }
     fn stop_local_keys(&mut self) {
+        self.game_keys.shortcut = None;
         if let Some(mut s) = self.game_keys.armed.take()
             && let Err(e) = s.stop()
         {
@@ -1368,6 +1370,9 @@ impl App {
         }
         self.poll_keyboard_blocks(ctx);
         self.poll_pad_test(ctx);
+        if self.poll_local_shortcut(ctx) {
+            return;
+        }
         self.poll_linked_keys(ctx);
         let Some(s) = self.game_keys.armed.as_ref() else {
             return;

@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 pub(super) struct Devices(BTreeMap<Output, Option<(u16, Unit)>>);
 
 impl Devices {
-    fn capture(app: &App) -> Self {
+    pub(super) fn capture(app: &App) -> Self {
         let mut devices = Self::default();
         let hw = &app.hardware;
         if hw.inventory_failed() {
@@ -89,21 +89,39 @@ impl App {
         }
     }
 
-    pub(super) fn perform_macro_control(&mut self, r: playback::controls::Request, focused: bool) {
+    pub(super) fn perform_macro_control(
+        &mut self,
+        r: playback::controls::Request,
+        session: &playback::Session,
+    ) {
         if self.hardware.lighting_disabled && r.action.lighting()
             || matches!(&r.action, Action::Lighting{target,..} if self.output_paused(*target))
         {
             r.complete(Ok(()));
             return;
         }
-        match self.issue_macro_control(&r.action, focused) {
+        if let Action::Local(local) = &r.action {
+            let result = self.run_local_macro(local, session);
+            r.complete(result);
+            return;
+        }
+        match self.issue_macro_control(&r.action, session.target.active()) {
             Ok(id) => self.shortcuts.device_step = Some((id, r)),
             Err(e) => r.complete(Err(e)),
         }
     }
-    fn checked_macro_scene(
+    pub(super) fn checked_macro_scene(
         &self,
         target: crate::studio::Output,
+        name: &str,
+        revision: [u8; 32],
+    ) -> Result<crate::studio::Program> {
+        self.checked_switch_scene(&self.shortcuts.devices, target, name, revision)
+    }
+    pub(super) fn checked_switch_scene(
+        &self,
+        devices: &Devices,
+        target: Output,
         name: &str,
         revision: [u8; 32],
     ) -> Result<crate::studio::Program> {
@@ -116,7 +134,7 @@ impl App {
             "Connect the selected lighting device first."
         );
         ensure!(
-            self.shortcuts.devices.accepts(self, target),
+            devices.accepts(self, target),
             "Lighting target changed. Refresh the device"
         );
         ensure!(
@@ -144,7 +162,7 @@ impl App {
         );
         action.validate()?;
         let choice = match action {
-            Action::Choose { .. } => bail!("Choose a local target first."),
+            Action::Choose { .. } | Action::Local(_) => bail!("Choose a local target first."),
             Action::Lighting {
                 target,
                 name,

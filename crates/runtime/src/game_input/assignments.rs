@@ -123,7 +123,7 @@ impl Table {
 }
 impl Config {
     pub fn reviewed(p: &Product, store: Option<&Profiles>, macros: &[Sequence]) -> Result<Self> {
-        Self::compile(p, store, macros, None)
+        Self::compile(p, store, macros, None, false)
     }
     pub fn linked(
         p: &Product,
@@ -131,25 +131,51 @@ impl Config {
         macros: &[Sequence],
         sources: Sources<'_>,
     ) -> Result<Self> {
+        Self::compile(p, Some(store), macros, Some(sources), false)
+    }
+    /// An explicit desktop shortcut may activate this foreground mapping.
+    /// It is never permission to change a plate, arm legacy M-key mode, enter
+    /// switch travel mode or send a DPI request.
+    pub fn shortcut(
+        p: &Product,
+        store: &Profiles,
+        macros: &[Sequence],
+        sources: Sources<'_>,
+    ) -> Result<Self> {
+        let config = Self::compile(p, Some(store), macros, Some(sources), true)?;
         ensure!(
-            linkable_profile(p, p.family == "Mouse", store, &store.selected),
-            "No local input assignments on this device"
+            config.live_buttons.is_none()
+                && config.live_dpi.is_none()
+                && config.travel.is_none()
+                && config.legacy_macros().is_none(),
+            "Test analogue assignments on the device page"
         );
-        Self::compile(p, Some(store), macros, Some(sources))
+        Ok(config)
     }
     fn compile(
         p: &Product,
         store: Option<&Profiles>,
         macros: &[Sequence],
         sources: Option<Sources<'_>>,
+        software_only: bool,
     ) -> Result<Self> {
+        if let Some(store) = store
+            && sources.is_some()
+        {
+            ensure!(
+                linkable_profile(p, p.family == "Mouse", store, &store.selected),
+                "No local input assignments on this device"
+            );
+        }
         let mut config = Self::saved(p, store)?;
         let Some(set) = store.filter(|_| sources.is_some() || supported(p)) else {
             return Ok(config);
         };
         let row = FunctionRow::for_profile(p, Some((set, &set.selected)), None);
         let layers = set.entries.get(&set.selected).context("Select a profile")?;
-        if let Some(s) = sources {
+        if let Some(s) = sources
+            && !software_only
+        {
             config.live_buttons = ButtonPlan::for_profile(p, layers, s.plate)?;
         }
         let mut table = Table::default();
@@ -221,6 +247,15 @@ impl Config {
                 }
                 continue;
             };
+            if software_only && matches!(p.pid, 0x011a | 0x011b) && (104..=108).contains(&key) {
+                if assigned {
+                    table.skipped.push(format!(
+                        "{} · No matching local input on this device or plate",
+                        b.label
+                    ));
+                }
+                continue;
+            }
             if config.sources().any(|&s| s == key) {
                 if layers.iter().any(|m| m.contains_key(&b.id)) {
                     table
@@ -368,6 +403,9 @@ impl Config {
     }
     pub fn legacy_macros(&self) -> Option<(u16, u8)> {
         self.assignments.legacy_macros
+    }
+    pub fn presses(&self, key: u8) -> bool {
+        self.assignments.actions.presses(key)
     }
     pub fn conflicts_with(&self, key: u8) -> bool {
         #[cfg(windows)]
@@ -671,6 +709,55 @@ mod tests {
                 .flatten()
                 .any(|i| *i == 0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_local_shortcuts_exclude_hardware_changes_and_detect_nested_trigger_cycles()
+    -> Result<()> {
+        let mut store = Profiles::default();
+        let name = &store.selected;
+        let first = &mut store.entries.get_mut(name).unwrap()[0];
+        first.insert("KEY_A".into(), assigned(ActionKind::Shortcut, 5));
+        first.insert("DKM_M_01".into(), assigned(ActionKind::Shortcut, 7));
+        first.insert(
+            "KEY_B".into(),
+            Assignment {
+                name: Some("Outer".into()),
+                binding: Binding {
+                    count: 1,
+                    ..Binding::new(ActionKind::MacroRepeat)
+                },
+            },
+        );
+        let macros = [
+            Sequence {
+                name: "Outer".into(),
+                steps: vec![Step::Macro("Inner".into())],
+            },
+            Sequence {
+                name: "Inner".into(),
+                steps: vec![Step::Down(6), Step::Up(6)],
+            },
+        ];
+        let cfg = Config::shortcut(&PRODUCTS[&0x011a], &store, &macros, Sources::default())?;
+        assert!(cfg.uses(4) && cfg.uses(5) && cfg.presses(5) && cfg.presses(6));
+        assert!(!cfg.uses(104) && !cfg.presses(7) && cfg.legacy_macros().is_none());
+        assert_eq!(cfg.skipped().len(), 1);
+        let mut mouse = Profiles::default();
+        mouse.entries.get_mut(&mouse.selected).unwrap()[0]
+            .insert("side-2-KEY_2".into(), assigned(ActionKind::Shortcut, 33));
+        let ignored = Config::shortcut(
+            &PRODUCTS[&0xa7],
+            &mouse,
+            &[],
+            Sources {
+                plate: Some(6),
+                live: None,
+            },
+        )?;
+        assert!(ignored.empty() && ignored.live_buttons.is_none() && !ignored.uses(31));
+        assert_eq!(ignored.skipped().len(), 1);
         Ok(())
     }
 

@@ -65,6 +65,18 @@ pub struct Game {
     pub audio: crate::catalog::game_audio::Rules,
 }
 impl Game {
+    /// Do not write a local executable path into a macro. Resolve exactly
+    /// one approved program again when a shortcut is invoked.
+    pub fn shortcut_id(&self) -> Option<[u8; 32]> {
+        use ring::digest::{SHA256, digest};
+        let program = self.program.as_ref()?;
+        if self.removed || !program.is_absolute() {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&("local-switch-v1", program, &self.package)).ok()?;
+        digest(&SHA256, &bytes).as_ref().try_into().ok()
+    }
+
     /// Ordinary link edits cannot grant permission or revive a removed link.
     pub fn retain_approval(&mut self, previous: Option<&Self>) {
         self.local_approval = previous

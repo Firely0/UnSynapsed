@@ -2,7 +2,8 @@
 //! missing target of a local shortcut, lighting or playback approval.
 use super::*;
 use crate::bindings::switch::Action;
-use crate::model::NAGA_V2;
+use crate::model::{NAGA_V2, switches};
+mod pending;
 
 pub struct Destination<'a> {
     pub library: &'a Library,
@@ -32,6 +33,15 @@ struct Links {
 impl Links {
     fn collect(lib: &Library, macros: &mut BTreeSet<String>) -> Self {
         let mut links = Self::default();
+        for hint in &lib.pending_switches {
+            for local in std::iter::once(&hint.source).chain(&hint.suggestion) {
+                links
+                    .profiles
+                    .entry(local.model)
+                    .or_default()
+                    .insert(local.name.clone());
+            }
+        }
         for p in &lib.profiles {
             macros.extend(p.macro_names.values().cloned());
         }
@@ -70,6 +80,16 @@ impl Links {
                     macros.insert(n.clone());
                 }
                 Step::Switch(a) => match a.as_ref() {
+                    Action::Local(local) => {
+                        links
+                            .profiles
+                            .entry(local.model)
+                            .or_default()
+                            .insert(local.name.clone());
+                        if let Some(s) = &local.scene {
+                            links.scenes.insert(s.name.clone());
+                        }
+                    }
                     Action::Profile {
                         model, name, scene, ..
                     } => {
@@ -189,6 +209,7 @@ impl Restore {
         checkpoint(&cancelled)?;
         let mut decisions = Placements::default();
         let prior = destination.library;
+        let pending = pending::Index::new(&self.library.pending_switches, &prior.pending_switches)?;
         let links = Links::collect(prior, &mut destination.macro_links);
         let mut library = prior.clone();
         let aliases = library.merge_avoiding(&self.library.macros, destination.macro_links)?;
@@ -227,7 +248,13 @@ impl Restore {
                     saved.target == p.target && saved.name.eq_ignore_ascii_case(name)
                 });
                 match same.next() {
-                    Some(saved) if saved == p.as_ref() && same.next().is_none() => Candidate::Same,
+                    Some(saved)
+                        if saved == p.as_ref()
+                            && same.next().is_none()
+                            && pending.same(id, &original, name) =>
+                    {
+                        Candidate::Same
+                    }
                     Some(_) => Candidate::Occupied,
                     None if claimed(id, name) => Candidate::Occupied,
                     None => Candidate::Free,
@@ -252,7 +279,11 @@ impl Restore {
                 item.relink(&aliases)?;
                 group.profiles.push(item);
             }
-            group.resolve_banks_with(prior, |from, to| banks.push((id, from.into(), to.into())))?;
+            group.resolve_banks_with(
+                prior,
+                |from, to| pending.same(id, from, to),
+                |from, to| banks.push((id, from.into(), to.into())),
+            )?;
             let set = library.products.entry(id).or_insert_with(|| Profiles {
                 entries: BTreeMap::new(),
                 ..Default::default()
@@ -265,7 +296,10 @@ impl Restore {
                 let base = c.name.clone();
                 let added = decisions.choose(Kind::catalog(id), original, &base, |name| {
                     name.clone_into(&mut c.name);
-                    if set.entries.contains_key(name) && c.matches(set) {
+                    if set.entries.contains_key(name)
+                        && c.matches(set)
+                        && pending.same(id, original, name)
+                    {
                         Candidate::Same
                     } else if set.entries.keys().any(|n| n.eq_ignore_ascii_case(name))
                         || claimed(id, name)
@@ -300,6 +334,7 @@ impl Restore {
             |n| destination.scenes.contains_key(n) || new_scenes.contains_key(n) || linked(n),
             &cancelled,
         )?;
+        decisions.append_pending(&mut library, self.library.pending_switches)?;
         let mut report = self.report;
         decisions.finish(&mut report)?;
         checkpoint(&cancelled)?;

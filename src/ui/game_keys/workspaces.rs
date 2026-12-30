@@ -82,6 +82,9 @@ impl App {
         if self.game_keys.access == next {
             return Ok(());
         }
+        if self.game_keys.shortcut.is_some() {
+            self.stop_local_keys();
+        }
         let mut result = if next == DesktopAccess::Selected {
             Ok(())
         } else {

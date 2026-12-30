@@ -710,7 +710,16 @@ impl Session {
         Some(crate::catalog::buttons::live::Request { plan, focus })
     }
     pub fn poll(&mut self, gaming_active: bool) -> Result<()> {
-        let result = self.poll_inner(gaming_active);
+        self.poll_checked(gaming_active, None)
+    }
+    /// A shortcut is a one-shot request for the window at the original press.
+    /// A second window of the same executable needs a new press.
+    pub fn poll_window(&mut self, gaming_active: bool, expected: &Target) -> Result<bool> {
+        self.poll_checked(gaming_active, Some(expected))?;
+        Ok(self.active.as_ref().is_some_and(|(t, _)| t == expected))
+    }
+    fn poll_checked(&mut self, gaming_active: bool, expected: Option<&Target>) -> Result<()> {
+        let result = self.poll_inner(gaming_active, expected);
         if result.is_err() {
             // A failed filter or stream transition must not retain live
             // mouse leases or an old keyboard guard until the next poll.
@@ -718,7 +727,7 @@ impl Session {
         }
         result
     }
-    fn poll_inner(&mut self, gaming_active: bool) -> Result<()> {
+    fn poll_inner(&mut self, gaming_active: bool, expected: Option<&Target>) -> Result<()> {
         #[cfg(feature = "test-support")]
         if let Some(result) = script::poll(self) {
             return result;
@@ -757,7 +766,8 @@ impl Session {
             }
         }
         if let Some((target, guard)) = &mut self.active {
-            if target.focused()
+            if expected.is_none_or(|t| t == target)
+                && target.focused()
                 && target.matches_program(&self.path)
                 && guard
                     .as_mut()
@@ -777,7 +787,8 @@ impl Session {
             }
             self.release_focus()?;
         }
-        let Some(target) = crate::foreground::target().filter(|t| t.matches_program(&self.path))
+        let Some(target) = crate::foreground::target()
+            .filter(|t| expected.is_none_or(|v| t == v) && t.matches_program(&self.path))
         else {
             self.release_focus()?;
             if let Some(stream) = &mut self.stream {

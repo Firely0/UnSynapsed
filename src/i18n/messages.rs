@@ -783,6 +783,26 @@ mod tests {
     use crate::i18n::trf;
 
     #[test]
+    fn imported_switch_warnings_translate_the_status_but_preserve_the_name_and_pid() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            for pattern in [
+                "{0} · Review the imported profile switch in Customize.",
+                "{0} · Missing or ambiguous profile switch target. Choose a local profile in Customize.",
+            ] {
+                let source = "00E7 · Macro · Settings";
+                assert_eq!(
+                    notice(pattern.replace("{0}", source)),
+                    tr(pattern).replace("{0}", source),
+                    "{lang:?}"
+                );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
     fn polling_import_retains_the_profile_name_and_the_activation_boundary() {
         let previous = Language::current();
         for &lang in Language::ALL {

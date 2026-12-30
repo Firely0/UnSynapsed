@@ -17,6 +17,8 @@ use crate::bindings::combined::Combined;
 mod controls;
 pub(super) mod dials;
 mod launch;
+mod local;
+pub(super) use local::Initiator;
 mod play;
 use crate::bindings::playback::Playback;
 mod on_the_fly;
@@ -52,6 +54,7 @@ pub(super) enum Destination {
     WheelButton(Box<sensitivity::WheelButton>),
     Mic(crate::catalog::levels::MicAction),
     Speakers(crate::catalog::levels::outputs::Action),
+    Local(Box<crate::bindings::switch::Local>),
     Profile {
         model: u16,
         slot: Slot,
@@ -130,6 +133,11 @@ fn local_map_title(pid: u16, action: MapAction) -> String {
 }
 
 impl Link {
+    pub(super) fn local_switch_trigger(&self, model: u16, name: &str) -> Option<String> {
+        matches!(&self.action,Destination::Local(l) if l.model==model && l.name==name)
+            .then(|| self.chord.label())
+    }
+
     pub(super) fn macro_name(&self) -> Option<&str> {
         match &self.action {
             Destination::Macro { name, .. } => Some(name),
@@ -157,6 +165,12 @@ impl Link {
             .collect()
     }
     pub(super) fn rename_scene(&mut self, old: &str, new: &str) {
+        if let Destination::Local(local) = &mut self.action
+            && let Some(scene) = &mut local.scene
+            && scene.name == old
+        {
+            scene.name = new.into();
+        }
         if let Destination::Lighting { name, .. }
         | Destination::Room(studio::Choose::Specific(name))
         | Destination::Profile {
@@ -170,10 +184,12 @@ impl Link {
     }
     pub(super) fn uses_scene(&self, scene: &str) -> bool {
         matches!(&self.action,Destination::Room(studio::Choose::Specific(name))|Destination::Lighting{name,..}|Destination::Profile{scene:Some((_,name)),..} if name==scene)
+            || matches!(&self.action, Destination::Local(target) if target.scene.as_ref().is_some_and(|s| s.name == scene))
     }
     pub(super) fn uses_output(&self, o: crate::studio::Output) -> bool {
         self.enabled
             && (matches!(&self.action, Destination::Room(_))
+                || matches!(&self.action, Destination::Local(target) if target.scene.as_ref().is_some_and(|s| s.target == o))
                 || matches!(&self.action,Destination::Lighting{target,..}|Destination::Profile{scene:Some((target,_)),..} if *target==o))
     }
     pub(super) fn valid(links: &[Self]) -> bool {
@@ -183,6 +199,7 @@ impl Link {
                 e.chord.valid()
                     && seen.insert(e.chord)
                     && match &e.action {
+                        Destination::Local(local) => local.validate().is_ok(),
                         Destination::Profile { slot, scene, .. } => {
                             slot.id > 0 && scene.as_ref().is_none_or(|(_, s)| !s.trim().is_empty())
                         }
@@ -706,6 +723,7 @@ impl App {
                             })
                         }
                         Destination::MouseButton6 { model } => self.button6_available(*model),
+                        Destination::Local(local) => self.shortcut_model_online(local.model),
                         Destination::HorizontalScroll { model, .. } => {
                             self.shortcut_model_online(*model)
                         }
@@ -987,6 +1005,7 @@ impl App {
             || matches!(
                 action,
                 Destination::Launch(_)
+                    | Destination::Local(_)
                     | Destination::Hypershift { .. }
                     | Destination::LocalKeymap { .. }
                     | Destination::Macro { .. }
@@ -1011,6 +1030,12 @@ impl App {
             return;
         }
         let selected = match action {
+            Local(local) => {
+                if let Err(e) = self.run_local_shortcut(*local, key, at, expected) {
+                    self.info(format!("{e:#}"));
+                }
+                return;
+            }
             Profile { model, slot, scene } => {
                 let mut matched = self
                     .stored_choices()
@@ -1393,7 +1418,8 @@ impl App {
                 if own_window
                     && matches!(
                         link.action,
-                        Destination::Macro { .. }
+                        Destination::Local(_)
+                            | Destination::Macro { .. }
                             | Destination::HorizontalScroll { .. }
                             | Destination::Combined(_)
                             | Destination::Text(_)
@@ -1438,7 +1464,8 @@ impl App {
                     // the original window through startup and queue playback.
                     let needs_window = matches!(
                         link.action,
-                        Destination::Macro { .. }
+                        Destination::Local(_)
+                            | Destination::Macro { .. }
                             | Destination::HorizontalScroll { .. }
                             | Destination::Combined(_)
                             | Destination::Text(_)
@@ -1533,12 +1560,18 @@ impl App {
                 Vec::new()
             };
         let mixer = self.mixer_presets().clone();
+        let local_programs = self
+            .game_links()
+            .iter()
+            .filter_map(|(id, game)| Some((game.shortcut_id()?, game.title(id).to_owned())))
+            .collect::<BTreeMap<_, _>>();
         let available = |a: &Destination| {
             actions
                 .iter()
                 .find(|(d, _)| d == a)
                 .map(|(_, n)| n.clone())
                 .unwrap_or_else(|| match a {
+                    Destination::Local(local) => local::title(local, local_programs.get(&local.program).map(String::as_str)),
                     Destination::Profile {
                         model,
                         slot,
@@ -1713,6 +1746,32 @@ impl App {
                 next.remove(i);
                 self.shortcuts.editing = None;
             }
+            if self.shortcuts.editing.is_some()
+                && let Some(local) = self.local_profile_picker(
+                    ui,
+                    self.shortcuts
+                        .editing
+                        .as_ref()
+                        .and_then(|d| match &d.action {
+                            Some(Destination::Local(target)) => Some(target.as_ref()),
+                            _ => None,
+                        }),
+                    None,
+                )
+                && let Some(d) = &mut self.shortcuts.editing
+            {
+                d.action = Some(Destination::Local(local));
+                d.picker = None;
+            }
+            let local_ok = self.shortcuts.editing.as_ref().is_none_or(|d| {
+                if let Some(Destination::Local(target)) = &d.action
+                    && let Err(err) = self.check_local_profile(target, Some(d.key))
+                {
+                    caption(ui, notice(format!("{err:#}")));
+                    return false;
+                }
+                true
+            });
             if let Some(mut draft) = self.shortcuts.editing.take() {
                 let d = &mut draft;
                 ui.separator();
@@ -1931,6 +1990,10 @@ impl App {
                     approved
                 };
                 #[cfg(target_os = "linux")]
+                if portal && d.key.mods != 0 && matches!(d.action, Some(Destination::Local(_))) {
+                    caption(ui, tr("Choose a function key without modifiers."));
+                }
+                #[cfg(target_os = "linux")]
                 let approved = approved
                     && (!portal
                         || d.action
@@ -1946,6 +2009,7 @@ impl App {
                                 ui,
                                 tr("Save"),
                                 d.picker.is_none()
+                                    && local_ok
                                     && valid_clutch
                                     && text_ok
                                     && approved
@@ -2050,6 +2114,7 @@ impl Destination {
             Self::MouseButton6 { .. } => Some(Kind::Mouse),
             Self::Launch(_) => Some(Kind::Launch),
             Self::Text(_) => Some(Kind::Text),
+            Self::Local(_) => Some(Kind::Commands),
             Self::Profile { .. } | Self::Cycle { .. } => Some(Kind::Profile),
             Self::Room(_)
             | Self::Lighting { .. }

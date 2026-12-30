@@ -48,6 +48,67 @@ fn sample() -> Library {
 }
 
 #[test]
+fn a_desktop_profile_action_never_transfers_its_program_or_device_approval() -> Result<()> {
+    use crate::bindings::switch::{Action, Local, Scene};
+    let dir = tempfile::tempdir()?;
+    let mut source = sample();
+    let local = Step::Switch(Box::new(Action::Local(Box::new(Local {
+        model: NAGA_V2,
+        name: "Alternate".into(),
+        program: [3; 32],
+        approval: [5; 32],
+        scene: Some(Scene {
+            target: unsynapsed_engine::studio::Output::Mouse,
+            name: "Green".into(),
+            revision: [4; 32],
+        }),
+    }))));
+    source.macros[1].steps = vec![local.clone()];
+    let export = File::library(&source, WIRED)?;
+    assert_eq!(
+        export.options.warnings,
+        [crate::bindings::switch::REVIEW_LOCAL]
+    );
+    let path = export.export(dir.path())?;
+    let mut bytes: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for word in ["program", "approval", "revision"] {
+        assert!(!bytes["macros"].to_string().contains(word));
+    }
+    let expected = Step::Switch(Box::new(Action::Choose {
+        lighting: false,
+        source: json!({
+            "targetModel": NAGA_V2, "localProfile": "Alternate", "localLighting": "Green",
+        }),
+    }));
+    for explicit in [false, true] {
+        if explicit {
+            let tap = bytes["macros"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["name"] == "Tap")
+                .unwrap();
+            tap["steps"] = json!([local]);
+            fs::write(&path, serde_json::to_vec(&bytes)?)?;
+        }
+        let file = File::open(&path, None)?;
+        assert_eq!(
+            file.options.warnings,
+            [crate::bindings::switch::REVIEW_LOCAL]
+        );
+        let (copy, _) = file.merge(&Library::default(), route(WIRED).model)?;
+        assert_eq!(
+            copy.macros.iter().find(|m| m.name == "Tap").unwrap().steps,
+            std::slice::from_ref(&expected)
+        );
+        let (again, _) = File::open(&path, None)?.merge(&copy, route(WIRED).model)?;
+        assert_eq!(again, copy);
+    }
+    assert_eq!(source.macros[1].steps, [local]);
+    Ok(())
+}
+
+#[test]
 fn the_profile_limit_applies_to_the_selected_file_and_never_to_the_library() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut source = Library::default();

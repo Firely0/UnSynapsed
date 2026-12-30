@@ -201,7 +201,7 @@ fn read_one(
     if records.first().is_some_and(|x| x.get("steps").is_some()) {
         // Local drafts may be unfinished, including temporarily unpaired keys.
         // Validate hardware constraints only when checking or writing to a mouse.
-        let drafts: Vec<Sequence> = serde_json::from_value(Value::Array(records.clone()))?;
+        let mut drafts: Vec<Sequence> = serde_json::from_value(Value::Array(records.clone()))?;
         ensure!(
             drafts
                 .iter()
@@ -214,6 +214,9 @@ fn read_one(
                 .with_context(|| format!("Macro “{}”", draft.name))?;
         }
         Sequence::dependency_order(&drafts, &drafts)?;
+        if crate::bindings::switch::clear_local_approvals(&mut drafts) {
+            warnings.push(crate::bindings::switch::REVIEW_LOCAL.into());
+        }
         if let Some(folder_data) = doc.get("folders") {
             let source: Folders = serde_json::from_value(folder_data.clone())?;
             source.validate(&drafts)?;

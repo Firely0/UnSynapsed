@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub mod folders;
 pub mod recovery;
 pub mod reuse;
+pub mod switches;
 
 pub use crate::routes::{Connection, ROUTES, default_route, route};
 pub use naga_v3_pro::{DOCK, DONGLE, WIRED};
@@ -486,6 +487,10 @@ impl Slot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Library {
+    /// References imported for review only. Never a hardware mapping or a
+    /// shortcut grant, and never included in portable shares or backups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_switches: Vec<switches::Hint>,
     #[serde(default, skip_serializing_if = "folders::Folders::is_empty")]
     pub folders: folders::Folders,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -607,6 +612,8 @@ impl Library {
         Self::decode(model, data.as_deref())
     }
     fn clear_hardware_history(&mut self) {
+        self.pending_switches.clear();
+        crate::bindings::switch::clear_local_approvals(&mut self.macros);
         self.onboard.clear();
         self.stored_slots.clear();
         for book in self.products.values_mut() {
@@ -632,6 +639,7 @@ impl Library {
 
     pub fn validate(&self, model: &Model) -> Result<()> {
         use anyhow::Context as _;
+        switches::validate(&self.pending_switches)?;
         self.folders.validate(&self.macros)?;
         for (i, seq) in self.macros.iter().enumerate() {
             seq.validate_structure()
@@ -790,6 +798,47 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_unit_needs_fresh_review_of_local_switches() {
+        use crate::bindings::{
+            Sequence, Step,
+            switch::{Action, Local},
+        };
+        let local = Local {
+            model: WIRED,
+            name: "Desk".into(),
+            program: [1; 32],
+            approval: [2; 32],
+            scene: None,
+        };
+        let expected = local.unapproved(Some("Desk"));
+        let mut lib = Library::default();
+        lib.macros.push(Sequence {
+            name: "Switch".into(),
+            steps: vec![Step::Switch(Box::new(Action::Local(Box::new(local))))],
+        });
+        lib.pending_switches.push(switches::Hint {
+            source: switches::Local {
+                model: WIRED,
+                name: "Office".into(),
+            },
+            source_id: Some("office".into()),
+            button: switches::Button::Mouse(3),
+            target: switches::Reference {
+                model: WIRED,
+                id: "desk".into(),
+                lighting: None,
+            },
+            suggestion: None,
+        });
+        let mut copy = lib.clone();
+        copy.clear_hardware_history();
+        assert!(copy.pending_switches.is_empty());
+        assert_eq!(copy.macros[0].steps, [Step::Switch(Box::new(expected))]);
+        assert_eq!(lib.pending_switches.len(), 1);
+        assert_ne!(copy.macros, lib.macros);
+    }
+
     #[test]
     fn separate_libraries_keep_drafts_but_drop_hardware_slot_claims() {
         use crate::catalog::turn::Game;

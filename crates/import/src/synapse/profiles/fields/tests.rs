@@ -157,6 +157,7 @@ fn bounded_catalog_review_never_replaces_a_source_or_creates_a_profile() {
         "switchOffLighting":{"isIdleEnabled":false,"idleMinutes":9}
     });
     let record = records::Record {
+        scope: Default::default(),
         data: data.clone(),
         active: false,
     };

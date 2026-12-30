@@ -217,6 +217,7 @@ pub(in crate::ui) struct Change {
     selection: selection::Selection,
     picker: installed::Picker,
     fields: fields::Panel,
+    switches: profiles::pending::Review,
     original: Option<Box<Original>>,
     rows: Vec<Match>,
     match_page: usize,
@@ -285,6 +286,7 @@ impl Change {
             selection: Default::default(),
             picker,
             fields,
+            switches: Default::default(),
             original,
             rows,
             match_page: 0,
@@ -317,6 +319,9 @@ impl Change {
         for review in &self.sticks {
             review.apply(&mut self.after)?;
         }
+
+        self.switches
+            .apply(&mut self.after, self.before.pending_switches.len())?;
         Ok(())
     }
 
@@ -382,6 +387,14 @@ impl Change {
         self.rows
             .retain(|row| self.choices.0.contains_key(&row.incoming));
         self.rows.extend(available);
+        // Names can be reassigned across account roots or by a different
+        // macro reuse choice. Never redirect an earlier manual destination.
+        if after.pending_switches != self.after.pending_switches
+            || after.products != self.after.products
+            || after.profiles != self.after.profiles
+        {
+            self.switches = Default::default();
+        }
         self.fields.review = fields;
         self.report = report;
         self.oversized = oversized_keys(&self.before, &after);
@@ -549,6 +562,9 @@ impl Change {
             for review in &mut self.sticks {
                 review.show(ui, &self.after, expanded);
             }
+
+            self.switches
+                .show(ui, &self.after, self.before.pending_switches.len(), true);
             self.fields.show(ui);
             let details = self.selection.details(&self.report);
             if !details.is_empty() {

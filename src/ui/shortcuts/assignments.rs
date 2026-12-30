@@ -342,6 +342,12 @@ impl App {
     }
     pub(super) fn shortcut_title(&self, a: &Destination) -> String {
         match a {
+            Destination::Local(target) => local::title(
+                target,
+                self.game_links().iter().find_map(|(id, game)| {
+                    (game.shortcut_id() == Some(target.program)).then(|| game.title(id))
+                }),
+            ),
             Destination::Profile { model, slot, scene } => {
                 let name = if *model == WIRED {
                     self.library.onboard.get(&slot.id)
@@ -1025,6 +1031,9 @@ impl App {
                     }
                 }
                 Extra::Profiles => {
+                    if let Some(target) = self.switch_profile_picker(ui, model) {
+                        chosen = Some(Destination::Local(target));
+                    }
                     let targets = self
                         .stored_choices()
                         .into_iter()
@@ -1236,6 +1245,11 @@ impl App {
                 Extra::Devices | Extra::Lighting => {
                     caption(ui, tr("Choose an action. UnSynapsed must be running."));
                     let mut found = false;
+                    if matches!(panel, Extra::Devices)
+                        && let Some(target) = self.switch_profile_picker(ui, model)
+                    {
+                        chosen = Some(Destination::Local(target));
+                    }
                     for (action, title) in
                         self.destinations()
                             .into_iter()
@@ -1739,6 +1753,12 @@ impl App {
                 .is_some_and(|kind| self.shortcuts.registry.approved(link.chord, kind))
         {
             self.info("Approve the suggested Wayland shortcut before saving.");
+            return None;
+        }
+        if let Destination::Local(local) = &link.action
+            && let Err(e) = self.check_local_profile(local, Some(link.chord))
+        {
+            self.info(format!("{e:#}"));
             return None;
         }
         if let Destination::Macro { name, revision, .. } = &link.action

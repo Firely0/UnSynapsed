@@ -162,13 +162,26 @@ impl Portable {
         lib: &Library,
         messages: &mut Vec<String>,
     ) -> Result<()> {
-        self.resolve_banks_with(lib, |base, bank| {
-            messages.push(format!("Keymaps · {base} → {bank}"));
-        })
+        // Shared files carry no pending local profile switches. A bank
+        // awaiting a decision is a different bank even if its keys match.
+        let pending = lib
+            .pending_switches
+            .iter()
+            .filter(|h| h.source.model == self.model)
+            .map(|h| h.source.name.as_str())
+            .collect::<BTreeSet<_>>();
+        self.resolve_banks_with(
+            lib,
+            |_, name| !pending.contains(name),
+            |base, bank| {
+                messages.push(format!("Keymaps · {base} → {bank}"));
+            },
+        )
     }
     pub(super) fn resolve_banks_with(
         &mut self,
         lib: &Library,
+        compatible: impl Fn(&str, &str) -> bool,
         mut renamed: impl FnMut(&str, &str),
     ) -> Result<()> {
         let Some(set) = lib
@@ -207,7 +220,7 @@ impl Portable {
                         let Some(name) = members.get(&m.id) else {
                             return false;
                         };
-                        if !numbered_copy(name, &source.name) {
+                        if !numbered_copy(name, &source.name) || !compatible(&source.name, name) {
                             return false;
                         }
                         let mut candidate = (*source).clone();

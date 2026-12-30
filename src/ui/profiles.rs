@@ -4,6 +4,7 @@ use crate::catalog::PRODUCTS;
 use std::collections::BTreeSet;
 pub(super) mod menu;
 pub(super) mod names;
+pub(super) mod pending;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
@@ -936,7 +937,7 @@ impl App {
             heading(ui, tr("Remove local profile?"));
             ui.label(format!("{device}  ·  {name}"));
             if let Some(reason)=used{ ui.label(notice(reason));return (command(ui,tr("Close")).clicked(),false); }
-            caption(ui, tr("This removes the profile and its assignments from this computer. Your macros, other devices and onboard settings stay unchanged."));
+            caption(ui, tr("This removes the profile and its assignments from this computer. Onboard settings stay unchanged. Review affected shortcuts and macros before removal."));
             if legacy {
                 caption(ui, tr("This also removes the older preview copy of this profile."));
             }
@@ -991,6 +992,7 @@ impl App {
             }
         });
         let mut load = None;
+        self.pending_profile_switches(ui);
         compact_card(ui, |ui| {
             heading(ui, tr("Devices"));
             let mut groups = std::collections::BTreeMap::<DeviceCategory, Vec<u16>>::new();

@@ -273,6 +273,12 @@ The lighting page offers a [single picture](guide.md#send-one-picture-from-studi
 - [The still table](../devices/led-stills.tsv) covers 101 edition and layout combinations across 56 diagrams. Gaps are black. The checker compares the exact wire order and dimensions for each edition. `0211` layout 1 has conflicting edition records, `0216` layout 12 addresses column 22 beyond the row, `0221` layout 9 has hidden cells and layout 12 shares one address between keys. All four are excluded.
 - A unit change, receiver, opt-out or missing, dark or changed brightness rejects the picture. A lost row, a lost activation response or a lighting handoff stops the operation. A partial picture can remain. Tests cover simulated reports and manual recovery instructions. No color readback or automatic retry is assumed.
 
+### Imported profile switches
+
+The [Naga V3 Pro task module](https://apps.razer.com/synapse/products/231/mw/763.b616abf7ba015beda730.js) routes a specific profile by GUID with optional `lightpacId`. Its inter-device action carries the target `interPID` and a nested navigation group. UnSynapsed keeps these fields as inert suggestions only. The importer stages the final local names first, then matches the original ID within one account and model. Serial numbers, container IDs, paths and application grants play no part. A separate numeric slot keeps its existing validation.
+
+The synthetic package tests cover the dedicated 00E7 and catalog 00A7 paths, matching and missing destinations, name collisions, both plate and body controls and local export privacy. Installed-store tests also cover 0257 inter-device actions, two account roots with the same GUIDs and excluded targets. The frequency of these records in real libraries is unknown.
+
 ### Studio import and offline layouts
 
 The Synapse 3 `.ChromaEffects` importer reads visual rows and columns from XML. Synapse Studio’s migration code (`main.0b34ec4f.js`, modules 8480, 2904 and 6257) establishes layer order, group visibility, timing units, the two left Shift positions and the Firefly V2 Pro column offset. The [lighting import guide](guide.md#import-studio-lighting) covers approximations and review.

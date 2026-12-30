@@ -341,6 +341,7 @@ impl View<'_> {
 pub(super) struct Prepared<'a> {
     pub view: View<'a>,
     pub layers: Layers,
+    pub switches: super::links::Draft,
     pub settings: Settings,
     pub member: Option<maps::Member>,
     pub reuse: Option<String>,
@@ -356,6 +357,7 @@ pub(super) fn resolve(
     totals: &mut super::CatalogSummary,
     warnings: &mut Vec<String>,
     mut fields: Option<&mut super::FieldReview>,
+    compatible: impl Fn(&str, &super::links::Draft) -> bool,
 ) -> anyhow::Result<()> {
     use crate::bindings::keymaps::Action;
     let Some(table) = rows.first().and_then(|row| row.view.table.as_deref()) else {
@@ -408,6 +410,7 @@ pub(super) fn resolve(
                     .is_some_and(|n| {
                         profiles.entries.get(n) == Some(&r.layers)
                             && r.settings.matches_map(profiles, n)
+                            && compatible(n, &r.switches)
                     })
             })
         {
@@ -512,6 +515,57 @@ mod switching_tests {
             assert_eq!(set.entries["Other"][0]["KEY_UP_DPAD"].binding.value, 6);
             assert_eq!(convert_buttons(p, &copy, &changed, &[])?.0, copy);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_only_an_unresolved_switch_keeps_the_original_bank_intact() -> anyhow::Result<()> {
+        let pid = 0x244;
+        let p = &PRODUCTS[&pid];
+        let root = format!("/account/devices/{pid}/");
+        let from = |destination: &str| {
+            vec![
+                json!({"path":format!("{root}profiles/"),"common":{"itemsMap":{"p":true}}}),
+                doc(
+                    &format!("{root}profiles/p"),
+                    json!({
+                        "guid":"p","name":"Maps","activeKeymapId":"a","directionMode":1,
+                        "keymaps":[
+                          {"slot":"1","guid":"a","name":"First","mappings":[
+                            {"inputID":"KEY_2","outputType":"keymapGroup","keymapGroup":{"type":"specificKeymap","guid":"b"}}
+                          ]},
+                          {"slot":"2","guid":"b","name":"Second","mappings":[
+                            {"inputID":"KEY_3","outputType":"profileNavigationGroup",
+                             "profileNavigationGroup":{"profileNavigationAssignment":"Specific","guid":destination}}
+                          ]}
+                        ]
+                    }),
+                ),
+                doc(
+                    &format!("{root}deviceMetadatas/1"),
+                    json!({"activeProfileGuid":"p"}),
+                ),
+            ]
+        };
+        let (first, _) = convert_buttons(p, &Library::default(), &from("outside"), &[])?;
+        assert_eq!(first.pending_switches.len(), 1);
+        assert_eq!(first.pending_switches[0].source.name, "Maps · Second");
+        assert_eq!(convert_buttons(p, &first, &from("outside"), &[])?.0, first);
+        let (both, _) = convert_buttons(p, &first, &from("new"), &[])?;
+        let set = &both.products[&pid];
+        assert_eq!(both.pending_switches.len(), 2);
+        for (i, (bank, target)) in [("import/p", "outside"), ("import/p (2)", "new")]
+            .into_iter()
+            .enumerate()
+        {
+            let members = keymaps::members(set, bank)?;
+            assert_eq!(members.len(), 2);
+            let hint = &both.pending_switches[i];
+            assert_eq!(members[&2], hint.source.name);
+            assert_eq!(hint.target.id, target);
+            assert!(!set.entries[&members[&2]][0].contains_key("KEY_3"));
+        }
+        assert_eq!(convert_buttons(p, &both, &from("new"), &[])?.0, both);
         Ok(())
     }
 
