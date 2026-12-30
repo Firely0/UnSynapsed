@@ -4,6 +4,7 @@
 pub mod adaptive;
 pub mod ambient;
 mod cadence;
+pub mod classic;
 #[cfg(target_os = "linux")]
 pub use crate::screencast::consent::{remember_display, set_remember_display};
 pub use ambient::Batch as AmbientBatch;
@@ -470,7 +471,10 @@ pub fn ambient_candidate(pid: u16) -> bool {
 /// Catalog game players still need live zone validation. Dedicated devices
 /// use the worker's current link instead of opening a catalog endpoint.
 pub fn game_candidate(pid: u16) -> bool {
-    candidate(pid) || super::nxp::known(pid) || super::kraken::game_candidate(pid)
+    candidate(pid)
+        || classic::candidate(pid)
+        || super::nxp::known(pid)
+        || super::kraken::game_candidate(pid)
 }
 fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
     ensure!(candidate(pid), "No Chroma discovery endpoint");
@@ -1647,6 +1651,9 @@ impl Player {
         }
         self.check_arrival()?;
         self.key.check(&mut self.link, true)?;
+        if let Some(rgb) = self.game.as_mut().and_then(|g| g.classic.take()) {
+            return rgb.stop(&mut self.link);
+        }
         if let Some(s) = self.elite.take() {
             return s.stop(&mut self.link);
         }

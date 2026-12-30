@@ -29,9 +29,14 @@ The desktop can report eligible arrivals for the following model queries. Each p
 | Class | Models and connection IDs |
 | --- | --- |
 | Keyboard | Ornata Chroma `021E`, Huntsman `0227`, BlackWidow Elite `0228` |
-| Mouse | DeathAdder Elite `005C` |
+| Mouse | DeathAdder Elite `005C`, DeathAdder Chroma `0043` and wired Naga Epic Chroma `003E` |
+| Keypad | Tartarus Chroma `0208` |
 | Headset | Kraken 7.1 Chroma `0504`, Kraken 7.1 V2 `0510`, Nommo Chroma `0517`, Nommo Pro `0518` |
 | Chroma Link | Chroma HDK `0F09`, Kraken Kitty's separate lighting controller `0F19` |
+
+**DeathAdder Chroma, wired Naga Epic Chroma and Tartarus Chroma** require a live check first. Connect directly over USB with static lighting on. The wheel and logo (`0043`), wheel and number pad (`003E`) or backlight (`0208`) must each return a stable, lit color and brightness. Game lighting can then update those colors up to four times a second. It leaves the mode, brightness and saved settings alone. On exit it restores only colors it still owns.
+
+If a check fails, check the lights and reconnect the device or restart game lighting. The Naga Epic Chroma dock (`003F`) has a different connection and stays out of this list.
 
 If a query returns zero, check lighting management, the current connection and app permissions. Some earlier Chroma devices only acknowledge effect changes. For example, BlackWidow Chroma `0203` can receive a reviewed preset but cannot report the previous effect for automatic restoration. It stays out of the game inventory. A successful REST command can still set a color on an offline canvas.
 

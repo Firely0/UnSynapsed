@@ -55,14 +55,14 @@ fn sdk_button_light_needs_an_authorized_worker_and_fresh_focus_through_the_trans
                 let m = mouse();
                 let before = m.borrow().effects.clone();
                 let mut bank = scenes::Bank::default();
-                assert!(bank.begin_elite(link(&m), &paint).is_err());
+                assert!(bank.begin_discrete(PID, link(&m), &paint).is_err());
                 assert_eq!(m.borrow().reports, 0);
                 let mut player = Player::new(ticket);
                 player.simulate(|| Ok(true));
                 player
                     .render(PID, &mut paint, |u| u == source || u == unit())
                     .unwrap();
-                bank.begin_elite(link(&m), &paint).unwrap();
+                bank.begin_discrete(PID, link(&m), &paint).unwrap();
                 if cancel {
                     assert!(!focus.update(false));
                 }
@@ -96,7 +96,7 @@ fn the_two_cells_keep_the_original_effects_through_game_handoff() -> Result<()> 
         let mut bank = scenes::Bank::default();
         let out = Output::Product(PID);
         let mut colors = paint(0x332211, 0x665544);
-        bank.begin_elite(link(&m), &colors)?;
+        bank.begin_discrete(PID, link(&m), &colors)?;
         assert_eq!(bank.game_owner(out), Some(1));
         assert!(bank.tokens().next().is_none());
         assert!(bank.animated());
@@ -185,13 +185,13 @@ fn both_lit_static_capable_zones_and_one_selected_direct_mouse_are_required() {
     Scope::Device(unit()).run(|| {
         let mut bank = scenes::Bank::default();
         let keyboard = fixture(Kind::Keyboard, json!({"effect":"CHROMA_NONE"}));
-        assert!(bank.begin_elite(link(&m), &keyboard).is_err());
+        assert!(bank.begin_discrete(PID, link(&m), &keyboard).is_err());
         let mut wrong = link(&m);
         wrong.pid = 0x0046;
         let mut colors = paint(1, 2);
-        assert!(bank.begin_elite(wrong, &colors).is_err());
+        assert!(bank.begin_discrete(PID, wrong, &colors).is_err());
         colors.owner = 0;
-        assert!(bank.begin_elite(link(&m), &colors).is_err());
+        assert!(bank.begin_discrete(PID, link(&m), &colors).is_err());
     });
     assert_eq!(m.borrow().reports, 0);
 }
@@ -216,7 +216,7 @@ fn between_zone_edits_a_level_peer_or_permission_change_prevents_all_further_wri
             scenes::with_device_lighting(Default::default(), || -> Result<()> {
                 scenes::device_lighting_routes([(PID, unit())].into());
                 let mut bank = scenes::Bank::default();
-                bank.begin_elite(link(&m), &paint(1, 2))?;
+                bank.begin_discrete(PID, link(&m), &paint(1, 2))?;
                 assert!(bank.tick().is_err());
                 assert!(bank.game_owner(Output::Product(PID)).is_none());
                 bank.end_games(&Default::default())
@@ -266,7 +266,7 @@ fn neither_a_missing_reply_nor_a_peer_mutation_allows_an_unverified_retry() -> R
             m.borrow_mut().lost_ack = true;
             m.borrow_mut().change_other = !ignored;
             let mut bank = scenes::Bank::default();
-            bank.begin_elite(link(&m), &paint(1, 2))?;
+            bank.begin_discrete(PID, link(&m), &paint(1, 2))?;
             assert!(bank.tick().is_err());
             bank.end_games(&Default::default())?;
             assert_eq!(m.borrow().writes.len(), 1);
@@ -290,7 +290,7 @@ fn revoked_permission_or_a_new_arrival_also_blocks_cleanup() -> Result<()> {
                 scenes::with_device_lighting(policy.clone(), || -> Result<()> {
                     scenes::device_lighting_routes([(PID, unit())].into());
                     let mut bank = scenes::Bank::default();
-                    bank.begin_elite(link(&m), &paint(1, 2))?;
+                    bank.begin_discrete(PID, link(&m), &paint(1, 2))?;
                     bank.tick()?;
                     let reports = m.borrow().reports;
                     match action {

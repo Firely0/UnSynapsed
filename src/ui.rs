@@ -1145,9 +1145,14 @@ impl App {
                 Reply::OnboardReview(review) => self.onboard_reviewed(completed, review),
                 Reply::OnboardStored(review) => self.remember_onboard(*review),
                 Reply::Panel(pid, result) => self.panel_result(pid, result),
-                Reply::LightingRules { adaptive, reset } => {
+                Reply::LightingRules {
+                    adaptive,
+                    reset,
+                    classic,
+                } => {
                     self.hardware.lighting_rules = adaptive;
                     self.hardware.game_lighting_holds = reset;
+                    self.hardware.classic_lights = classic;
                 }
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 Reply::DesktopPowerCapabilities(caps) => {

@@ -9,6 +9,16 @@ use std::collections::BTreeSet;
 pub(super) struct Layer {
     paint: Paint,
     pub(super) stream: Option<matrix::Stream>,
+    pub(super) classic: Option<classic::Playback>,
+}
+impl Layer {
+    fn plain(paint: &Paint) -> Self {
+        Self {
+            paint: paint.clone(),
+            stream: None,
+            classic: None,
+        }
+    }
 }
 
 impl Zone {
@@ -38,10 +48,7 @@ impl Player {
         if let Some(hub) = &self.kraken {
             hub.attach_game(&mut self.link, &self.program, self.scale, &paint.frame)?;
             self.ambient.interrupt();
-            self.game = Some(Layer {
-                paint: paint.clone(),
-                stream: None,
-            });
+            self.game = Some(Layer::plain(paint));
             return Ok(());
         }
         // Custom mode switches all hardware regions at once. If any are
@@ -88,8 +95,8 @@ impl Player {
             stream.stop_fast();
         }
         self.game = Some(Layer {
-            paint: paint.clone(),
             stream,
+            ..Layer::plain(paint)
         });
         Ok(())
     }
@@ -107,6 +114,9 @@ impl Player {
             return Ok(());
         }
         let frame = &game.paint.frame;
+        if let Some(rgb) = &mut game.classic {
+            return rgb.show(&mut self.link, frame, Instant::now());
+        }
         if let Some(mouse) = &mut self.elite {
             return mouse.show(&mut self.link, frame, Instant::now());
         }
@@ -169,21 +179,34 @@ pub(super) fn initial(pid: u16) -> (Program, Group) {
 }
 
 impl Bank {
-    // This direct-only route has no general Chroma command endpoint or
+    // These direct-only routes have no general Chroma command endpoint or
     // profile selector. Never let a partial probe reach the matrix player.
-    pub(in crate::catalog) fn begin_elite(&mut self, mut link: Link, paint: &Paint) -> Result<()> {
-        let pid = elite_lighting::PID;
+    pub(in crate::catalog) fn begin_discrete(
+        &mut self,
+        pid: u16,
+        mut link: Link,
+        paint: &Paint,
+    ) -> Result<()> {
         let target = Output::Product(pid);
         ensure!(
             link.pid == pid
                 && link.io.paired_receiver().is_none()
                 && paint.owner != 0
                 && paint.can_paint(pid, super::super::units::selected())
-                && paint.frame.kind == crate::chroma::Kind::Mouse
+                && PRODUCTS
+                    .get(&pid)
+                    .is_some_and(|p| paint.frame.kind == crate::chroma::Kind::for_product(p))
                 && !self.0.contains_key(&target),
             "Lighting connection changed"
         );
-        let mouse = elite_lighting::Playback::open(&mut link)?;
+        let (elite, classic) = if pid == elite_lighting::PID {
+            (
+                Some(Box::new(elite_lighting::Playback::open(&mut link)?)),
+                None,
+            )
+        } else {
+            (None, Some(classic::Playback::open(&mut link)?))
+        };
         let (program, group) = initial(pid);
         self.0.insert(
             target,
@@ -203,10 +226,10 @@ impl Bank {
                 shared_argb_ports: None,
                 nommo: None,
                 kraken: None,
-                elite: Some(Box::new(mouse)),
+                elite,
                 game: Some(Layer {
-                    paint: paint.clone(),
-                    stream: None,
+                    classic,
+                    ..Layer::plain(paint)
                 }),
             },
         );
@@ -242,7 +265,7 @@ impl Bank {
         if pid == kraken::HUB {
             ensure!(receiver.is_none(), "Unexpected headset lighting target");
         }
-        if pid == elite_lighting::PID || frame_effects_only(pid) {
+        if pid == elite_lighting::PID || classic::candidate(pid) || frame_effects_only(pid) {
             ensure!(
                 arrival.is_some() && receiver.is_none(),
                 "Lighting connection changed"
@@ -286,18 +309,12 @@ impl Bank {
                     );
                     mouse.can_cover(&mut p.link)?;
                     p.ambient.interrupt();
-                    p.game = Some(Layer {
-                        paint: paint.clone(),
-                        stream: None,
-                    });
+                    p.game = Some(Layer::plain(paint));
                 } else if p.kraken.is_some() {
                     let panel = kraken::panel(&p.link, routes)?;
                     p.attach_game(&panel, paint)?;
                 } else if p.nommo.is_some() {
-                    p.game = Some(Layer {
-                        paint: paint.clone(),
-                        stream: None,
-                    });
+                    p.game = Some(Layer::plain(paint));
                 } else {
                     let zones = p.zones.iter().map(|(id, z)| (*id, z.region)).collect();
                     let panel = Panel {
@@ -312,8 +329,8 @@ impl Bank {
                 }
             }
         } else if begin {
-            if pid == elite_lighting::PID {
-                return self.begin_elite(radio::controls(pid, routes)?, paint);
+            if pid == elite_lighting::PID || classic::candidate(pid) {
+                return self.begin_discrete(pid, radio::controls(pid, routes)?, paint);
             }
             let (program, group) = initial(pid);
             let panel = Panel::probe(pid, routes)?;
@@ -325,6 +342,16 @@ impl Bank {
     }
 
     pub fn end_games(&mut self, keep: &BTreeSet<Output>) -> Result<()> {
+        self.finish_games(keep, |_| {})
+    }
+
+    /// Retire a connection's game capability if its snapshot could no
+    /// longer be restored. Other units can continue using their own proof.
+    pub fn finish_games(
+        &mut self,
+        keep: &BTreeSet<Output>,
+        mut failed_restore: impl FnMut(u16),
+    ) -> Result<()> {
         let mut error = None;
         if !keep.contains(&cooler::TARGET)
             && let Some(c) = self.1.as_mut()
@@ -375,10 +402,12 @@ impl Bank {
             }
         }
         for t in remove {
-            if let Some(p) = self.0.remove(&t)
-                && let Err(e) = p.restore()
-            {
-                error = Some(e);
+            if let Some(p) = self.0.remove(&t) {
+                let pid = p.link.pid;
+                if let Err(e) = p.restore() {
+                    failed_restore(pid);
+                    error = Some(e);
+                }
             }
         }
         error.map_or(Ok(()), Err)

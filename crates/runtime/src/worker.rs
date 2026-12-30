@@ -323,6 +323,7 @@ pub enum Reply {
     LightingRules {
         adaptive: scenes::adaptive::Status,
         reset: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
+        classic: BTreeMap<crate::catalog::units::Unit, scenes::classic::Ready>,
     },
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     DesktopPowerCapabilities(unsynapsed_base::power_events::Capabilities),
@@ -1178,6 +1179,7 @@ impl Worker {
             let mut last_tokens = BTreeMap::new();
             let mut last_rules = BTreeMap::new();
             let mut last_resets = std::collections::BTreeSet::new();
+            let mut last_classic = BTreeMap::new();
             let mut last_power = BTreeMap::new();
             let mut last_cooling = BTreeMap::new();
             let mut last_fans = BTreeMap::new();
@@ -1252,12 +1254,17 @@ impl Worker {
                     send(Reply::PowerRules(power));
                 }
                 let rules = state.adaptive.status();
-                if rules != last_rules || state.reset_lighting != last_resets {
+                if rules != last_rules
+                    || state.reset_lighting != last_resets
+                    || state.games.classic != last_classic
+                {
                     last_rules.clone_from(&rules);
                     last_resets.clone_from(&state.reset_lighting);
+                    last_classic.clone_from(&state.games.classic);
                     send(Reply::LightingRules {
                         adaptive: rules,
                         reset: last_resets.clone(),
+                        classic: last_classic.clone(),
                     });
                 }
                 let button_wake = if state.buttons.is_empty() {

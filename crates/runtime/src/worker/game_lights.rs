@@ -3,10 +3,13 @@
 //! another controller takes over or validation fails, don't keep retrying.
 use super::*;
 use crate::catalog::{PRODUCTS, kraken, nxp, onboard::Request as Memory};
+use crate::catalog::{scenes::classic, units::Unit};
 use crate::chroma::{Feed, Kind, Paint};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+mod classic_tests;
 mod dock;
 #[cfg(test)]
 mod reactive;
@@ -41,6 +44,9 @@ impl Claim {
 
 #[derive(Default)]
 pub(super) struct Games {
+    generation: Option<u64>,
+    checked: BTreeSet<Unit>,
+    pub(super) classic: BTreeMap<Unit, classic::Ready>,
     current: BTreeMap<Output, Claim>,
     yielded: BTreeSet<(Output, u16, u64)>,
     base: Option<crate::device::DockGame>,
@@ -147,6 +153,7 @@ impl Games {
             if owner == Some(claim.owner) {
                 return true;
             }
+            self.classic.retain(|u, _| u.pid != claim.pid);
             claim.dismiss(out, &mut self.yielded);
             false
         });
@@ -164,6 +171,8 @@ impl Games {
         self.yielded.retain(|(out, _, _)| *out != Output::Mouse);
     }
     pub fn retain(&mut self, pids: &[u16]) {
+        self.checked.retain(|u| pids.contains(&u.pid));
+        self.classic.retain(|u, _| pids.contains(&u.pid));
         if self
             .reactive
             .as_ref()
@@ -290,7 +299,9 @@ impl Session {
     fn end_game_lights(&mut self, keep: &BTreeSet<Output>) -> Result<()> {
         let base = self.finish_base(keep);
         let legacy = self.legacy_headsets.end_games(keep);
-        let panels = self.panels.end_games(keep);
+        let panels = self.panels.finish_games(keep, |pid| {
+            self.games.classic.retain(|unit, _| unit.pid != pid);
+        });
         let headset = self.headset_lights.end_games(keep);
         if let Some(link) = self.link.as_mut() {
             self.live.end_games(link, keep)?;
@@ -325,10 +336,53 @@ impl Session {
         }
     }
 
+    // Presence alone cannot establish that an older LED has a recoverable
+    // color. Probe once per direct arrival when game lighting is enabled.
+    fn check_classic(&mut self, feed: &Feed, blocked: &AtomicBool) {
+        let generation = feed.generation();
+        if self.games.generation != generation {
+            self.games.generation = generation;
+            self.games.checked.clear();
+            self.games.classic.clear();
+        }
+        if generation.is_none() {
+            return;
+        }
+        let mut candidates = BTreeSet::new();
+        for &pid in &self.usb {
+            if !classic::candidate(pid) || self.radios.contains_key(&pid) {
+                continue;
+            }
+            let Some(unit) = self.arrival(pid) else {
+                continue;
+            };
+            if self.reset_lighting.contains(&(pid, unit)) {
+                continue;
+            }
+            let Ok(scope) = self.catalog_lighting_scope(pid, Some(unit)) else {
+                continue;
+            };
+            candidates.insert(unit);
+            if !blocked.load(Ordering::Acquire)
+                && self.games.checked.insert(unit)
+                && let Ok(ready) = scope.run(|| classic::probe(pid, &self.radios))
+                && !blocked.load(Ordering::Acquire)
+                && generation == feed.generation()
+            {
+                self.games.classic.insert(unit, ready);
+            }
+        }
+        self.games.checked.retain(|unit| candidates.contains(unit));
+        self.games
+            .classic
+            .retain(|unit, _| candidates.contains(unit));
+    }
+
     pub(super) fn game_lights(&mut self, feed: &Feed, blocked: &AtomicBool) -> Result<()> {
         if self.lighting_disabled {
             return Ok(());
         }
+        self.check_classic(feed, blocked);
         let frames = feed.snapshot();
         if !frames.active() && !self.games.active() && self.games.reactive.is_none() {
             return Ok(());
@@ -353,6 +407,10 @@ impl Session {
             let mut ambiguous = BTreeSet::new();
             for &pid in self.usb.iter().chain(self.radios.keys()) {
                 if !scenes::game_candidate(pid)
+                    || (classic::candidate(pid)
+                        && self
+                            .arrival(pid)
+                            .is_none_or(|u| !self.games.classic.contains_key(&u)))
                     || !self.device_lighting_allowed(pid)
                     || self
                         .arrival(pid)
@@ -481,6 +539,7 @@ impl Session {
                     self.games.reactive = None;
                 }
                 self.games.stop(out);
+                self.games.classic.retain(|u, _| u.pid != pid);
                 feed.warn(paint.owner, format!("{} · {e:#}", out.name()));
             }
         }

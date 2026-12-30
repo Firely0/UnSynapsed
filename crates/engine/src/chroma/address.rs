@@ -120,7 +120,8 @@ impl Inventory {
     /// exact catalog game route here, even when a model has a known GUID.
     /// Dedicated players and virtual streams use separate canvas counts.
     pub fn add(&mut self, product: &crate::catalog::Product) {
-        if crate::catalog::scenes::game_candidate(product.pid)
+        if !crate::catalog::scenes::classic::candidate(product.pid)
+            && crate::catalog::scenes::game_candidate(product.pid)
             && let Some(catalog) = crate::catalog::PRODUCTS.get(&product.pid)
             && catalog.model == product.model
         {
@@ -130,6 +131,12 @@ impl Inventory {
 
     // Address and selector tests can populate a hypothetical inventory
     // without changing what can ever appear in the desktop inventory.
+    pub fn add_classic(&mut self, ready: crate::catalog::scenes::classic::Ready) {
+        if let Some(product) = crate::catalog::PRODUCTS.get(&ready.unit().pid) {
+            self.add_model(product);
+        }
+    }
+
     pub(super) fn add_model(&mut self, product: &crate::catalog::Product) {
         let kind = Kind::for_product(product);
         self.classes |= kind.bit();

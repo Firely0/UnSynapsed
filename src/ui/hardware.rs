@@ -72,6 +72,10 @@ pub(super) struct Browser {
     // The worker releases a reset hold on a manual lighting edit. The UI's
     // separate startup guard must still prevent old scenes from resuming.
     pub game_lighting_holds: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
+    pub classic_lights: std::collections::BTreeMap<
+        crate::catalog::units::Unit,
+        crate::catalog::scenes::classic::Ready,
+    >,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub desktop_power_capabilities: unsynapsed_base::power_events::Capabilities,
     pub power_rules: crate::catalog::system::follow::Active,

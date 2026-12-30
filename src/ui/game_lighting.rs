@@ -75,6 +75,16 @@ impl hardware::Browser {
             if self.game_lighting_holds.contains(&(pid, unit)) {
                 continue;
             }
+            if crate::catalog::scenes::classic::candidate(pid)
+                && (unit.pid != pid
+                    || self.radios.contains_key(&pid)
+                    || self
+                        .classic_lights
+                        .get(&unit)
+                        .is_none_or(|r| r.unit() != unit))
+            {
+                continue;
+            }
             if ROUTES.iter().any(|r| r.pid == pid) {
                 // The selected dock editor owns both canvases. Never
                 // bypass its sleep, slot or owner checks with a second
@@ -118,7 +128,15 @@ impl hardware::Browser {
         // Count shared observations once, keeping distinct radio children.
         for (unit, product) in products.into_values().flatten() {
             if seen.insert((unit, product.pid)) {
-                inventory.add(product);
+                if let Some(&ready) = self
+                    .classic_lights
+                    .get(&unit)
+                    .filter(|r| r.unit() == unit && unit.pid == product.pid)
+                {
+                    inventory.add_classic(ready);
+                } else {
+                    inventory.add(product);
+                }
             }
         }
     }
@@ -502,6 +520,25 @@ mod tests {
                     check(inventory, expected);
                 };
                 arrive(&app, expected);
+                let needs_read = matches!(pid, 0x0043 | 0x003e | 0x0208);
+                if needs_read {
+                    let mut new = Unit::new(pid, b"tested USB unit", 2);
+                    app.hardware
+                        .classic_lights
+                        .insert(unit, crate::catalog::scenes::classic::Ready::simulated(new));
+                    arrive(&app, false);
+                    app.hardware.classic_lights.insert(
+                        unit,
+                        crate::catalog::scenes::classic::Ready::simulated(unit),
+                    );
+                    arrive(&app, true);
+                    new.bluetooth = true;
+                    app.hardware.arrivals.insert(pid, new);
+                    arrive(&app, false);
+                    app.hardware.arrivals.insert(pid, unit);
+                }
+                let expected = expected || needs_read;
+                arrive(&app, expected);
                 let status = send(port, "GET", "/chromasdk/status", &Value::Null);
                 assert_eq!(
                     status["connected_mask"],
@@ -534,7 +571,7 @@ mod tests {
             );
             assert!(!feed.snapshot().active());
         });
-        assert_eq!((cases, guids.len(), available.len()), (43, 34, 10));
+        assert_eq!((cases, guids.len(), available.len()), (43, 34, 13));
     }
 
     #[test]
