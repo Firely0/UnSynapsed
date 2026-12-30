@@ -10849,6 +10849,7 @@
   "Windows declined the input event. Check the target app's permissions.": "Windows 拒絕了輸入事件。請檢查目標應用程式的權限。",
   "Windows declined the key change. Local key playback stopped.": "Windows 拒絕了按鍵狀態變更。已停止本機按鍵播放。",
   "Windows declined the key pair. Stop local playback in this game.": "Windows 拒絕了放開一個按鍵並按下另一個按鍵的操作。請停止此遊戲中的本機播放。",
+  "Windows denied access to display brightness. Use the brightness slider in Windows Settings.": "Windows 拒絕了調整螢幕亮度的要求。請使用 Windows 設定中的亮度滑桿。",
   "Windows did not confirm that audio device.": "Windows 未確認此音訊裝置。",
   "Windows did not confirm the app output. Check Volume Mixer.": "Windows 無法確認 App 的輸出。請檢查音量混音程式。",
   "Windows did not enable the selected shortcuts.": "Windows 未啟用選取的快速鍵。",

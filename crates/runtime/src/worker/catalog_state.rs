@@ -1391,6 +1391,24 @@ impl Devices {
     pub fn has_power_rule(&self, pid: u16) -> bool {
         self.power.contains_key(&pid)
     }
+    pub(super) fn backlight(
+        &mut self,
+        request: backlight::Request,
+        memory: &mut backlight::Memory,
+        routes: &crate::pairing::radio::Routes,
+        supply: impl FnOnce() -> Supply,
+    ) -> Result<u8> {
+        let pid = request.pid;
+        let Some(rule) = self.power.get_mut(&pid) else {
+            return memory.apply(request, routes);
+        };
+        anyhow::ensure!(!routes.contains_key(&pid), "Keyboard connection changed");
+        let editor = self
+            .linked
+            .get_mut(&pid)
+            .context("Read the system lights first.")?;
+        rule.backlight(editor, memory, request, supply)
+    }
     pub fn stop_power(&mut self, pid: u16) -> Result<()> {
         if let Some(mut old) = self.power.remove(&pid) {
             old.restore(self.get(pid))?;

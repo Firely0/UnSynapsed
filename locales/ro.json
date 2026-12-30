@@ -10849,6 +10849,7 @@
   "Windows declined the input event. Check the target app's permissions.": "Windows a refuzat evenimentul de intrare. Verificați permisiunile aplicației țintă.",
   "Windows declined the key change. Local key playback stopped.": "Windows a refuzat schimbarea tastei. Redarea tastelor locale a fost oprită.",
   "Windows declined the key pair. Stop local playback in this game.": "Windows a refuzat perechea de taste. Opriți redarea locală în acest joc.",
+  "Windows denied access to display brightness. Use the brightness slider in Windows Settings.": "Windows a refuzat accesul la reglarea luminozității ecranului. Folosește glisorul de luminozitate din setările Windows.",
   "Windows did not confirm that audio device.": "Windows nu a confirmat acel dispozitiv audio.",
   "Windows did not confirm the app output. Check Volume Mixer.": "Windows nu a confirmat ieșirea aplicației. Verificați setările din „Mixer de volum”.",
   "Windows did not enable the selected shortcuts.": "Windows nu a activat comenzile rapide selectate.",

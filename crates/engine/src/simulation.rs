@@ -307,15 +307,29 @@ pub fn keyboard(slot: u8, mut level: u8, mut observe: impl FnMut(&[u8; 90]) + 's
 }
 
 /// The Blade power rule darkens the live selector, never the stored one.
-pub fn blade_backlight(mut live: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+pub fn blade_backlight(live: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+    blade_levels(live, 127, move |d| {
+        if d[6..8] == [3, 3] {
+            assert_eq!(
+                d[8], 0,
+                "idle rule attempted to change the stored brightness"
+            );
+        }
+        observe(d);
+    })
+}
+
+/// A deliberate key press changes the stored value independently of idle.
+pub fn blade_levels(live: u8, stored: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+    let mut levels = [live, stored];
     let mut link = intercept(move |endpoint, d| {
         assert_eq!(d[88], checksum(d));
         observe(d);
         let data = match (d[6], d[7]) {
-            (3, 0x83) if d[9] == 5 => vec![d[8], 5, if d[8] == 0 { live } else { 127 }],
+            (3, 0x83) if d[9] == 5 => vec![d[8], 5, levels[usize::from(d[8])]],
             (3, 3) => {
-                assert_eq!([d[1], d[8], d[9]], [0x1f, 0, 5]);
-                live = d[10];
+                assert_eq!([d[1], d[9]], [0x1f, 5]);
+                levels[usize::from(d[8])] = d[10];
                 d[8..11].to_vec()
             }
             (_, op) if op >= 128 => vec![],

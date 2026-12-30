@@ -529,6 +529,8 @@ mod tests {
         }
         app.shortcuts.waiting.push_back(Waiting {
             at: Instant::now(),
+            #[cfg(any(windows, target_os = "linux"))]
+            media_owner: None,
             link: Link {
                 chord: key,
                 enabled: true,
@@ -711,6 +713,8 @@ mod tests {
         ));
         app.shortcuts.waiting.push_back(Waiting {
             at: Instant::now(),
+            #[cfg(any(windows, target_os = "linux"))]
+            media_owner: None,
             link: Link {
                 chord: Chord {
                     usage: 106,

@@ -215,9 +215,66 @@ fn opt_out_during_editor_preflight_cancels_direct_and_quick_lighting_writes() ->
 }
 
 #[test]
+fn keyboard_shortcuts_pin_the_direct_or_paired_usb_arrival() {
+    use crate::catalog::units::selected;
+    for (pid, master) in [(0x02b7, 0x02b7), (KEYBOARD, KEYBOARD), (0x025c, DOCK)] {
+        let unit = Unit::new(master, b"original", 1);
+        let mut state = Session {
+            usb: vec![master],
+            arrivals: BTreeMap::from([(master, unit)]),
+            ..Default::default()
+        };
+        if master != pid {
+            state.radios.insert(pid, master);
+        }
+        let request = |arrival| {
+            let job = Job::Backlight(backlight::Request {
+                pid,
+                action: backlight::Action::Up,
+                expected: None,
+            });
+            assert_eq!(job.arrival_pid(), Some(pid));
+            assert_eq!(job.lighting_pid(None), Some(pid));
+            Request {
+                id: RequestId(1),
+                job,
+                arrival,
+            }
+        };
+        let current = request(state.arrival(pid));
+        assert!(state.current_request(&current));
+        on_unit(current.arrival, || assert_eq!(selected(), Some(unit)));
+        let rejected = |state: &Session, arrival| {
+            with_control_links(vec![], || {
+                assert!(
+                    state
+                        .preflight(request(arrival), (false, 0), &|_, reply| {
+                            assert!(matches!(reply, Reply::Backlight(p, Err(_)) if p == pid))
+                        })
+                        .is_none()
+                );
+            });
+        };
+        rejected(&state, None);
+        rejected(&state, Some(Unit::new(master, b"second", 1)));
+        state.usb.push(pid);
+        rejected(&state, Some(unit));
+        state.usb.pop();
+        state
+            .arrivals
+            .insert(master, Unit::new(master, b"original", 2));
+        rejected(&state, Some(unit));
+        state.arrivals.remove(&master);
+        rejected(&state, Some(unit));
+    }
+}
+
+#[test]
 fn opt_out_during_shortcut_read_cancels_the_toggle() -> Result<()> {
     let mut state = Session::default();
+    let unit = Unit::new(KEYBOARD, b"keyboard", 1);
     state.usb.push(KEYBOARD);
+    state.arrivals.insert(KEYBOARD, unit);
     let link = revoke_on_read(&state, Rc::new(Cell::new(true)));
     let job = Job::Backlight(backlight::Request {
         pid: KEYBOARD,
@@ -225,8 +282,10 @@ fn opt_out_during_shortcut_read_cancels_the_toggle() -> Result<()> {
         expected: Some(2),
     });
     state.before_lighting_change(&job)?;
-    let reply = with_control_links(vec![link], || {
-        state.dispatch_editor(job, &|_| unreachable!()).0
+    let reply = on_unit(Some(unit), || {
+        with_control_links(vec![link], || {
+            state.dispatch_editor(job, &|_| unreachable!()).0
+        })
     })?;
     assert!(state.lighting_revoked.load(Ordering::Acquire));
     assert!(matches!(reply, Reply::Backlight(KEYBOARD, Err(_))));

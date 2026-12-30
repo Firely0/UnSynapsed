@@ -39,7 +39,6 @@ impl Job {
     /// carry their own per-output arrival checks.
     pub fn lighting_pid(&self, active: Option<u16>) -> Option<u16> {
         match self {
-            Self::Backlight(r) => Some(r.pid),
             Self::Switchblade(unit, _) => Some(unit.pid),
             Self::Apply(..) | Self::ReviewOnboard(_) | Self::StoreOnboard(_) => active,
             _ => self.arrival_pid(),
@@ -576,7 +575,7 @@ impl Session {
         }
         #[cfg(windows)]
         match job {
-            Job::Backlight(r) => self.require_app_lighting(r.pid)?,
+            Job::Backlight(r) => self.require_lighting_route(r.pid, None)?,
             Job::LightingRule(r) if r.target.is_some() => self.require_app_lighting(r.pid)?,
             Job::Emote(Some(_)) => self.require_app_lighting(crate::catalog::emote::PID)?,
             Job::Switchblade(unit, _) => self.require_app_lighting(unit.pid)?,
@@ -650,7 +649,8 @@ impl Session {
             }
             Job::Backlight(r) => {
                 self.global.forget(r.pid);
-                self.extra.stop_power(r.pid)?;
+                // A following Blade verifies the key on its retained
+                // editor. Do not disarm the lid and idle rules here.
                 return self.adaptive.release(r.pid, &mut self.panels);
             }
             Job::Change(c) if c.control == Control::CoolingLights => {

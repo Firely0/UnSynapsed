@@ -2,7 +2,10 @@
 //! No driver calls are needed on an unchanged power source. Idle uses the
 //! temporary LED selector and must never change the stored keyboard level.
 use super::{banks::*, *};
-use crate::{activity::Activity, catalog::Session};
+use crate::{
+    activity::Activity,
+    catalog::{Session, backlight, units},
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +64,7 @@ impl Tracked {
 
 pub struct Rule {
     pid: u16,
+    unit: Option<units::Unit>,
     profile: String,
     controls: Vec<Tracked>,
     last: Option<Source>,
@@ -103,6 +107,47 @@ impl Rule {
             Self::set_live(self.link(s)?, 0, raw).context("Check the keyboard brightness")?;
         }
         Ok(())
+    }
+
+    /// A deliberate shortcut edits the current brightness only. Keep the
+    /// saved banks, the next source transition and the idle rule intact.
+    pub fn backlight(
+        &mut self,
+        s: &mut Session,
+        memory: &mut backlight::Memory,
+        request: backlight::Request,
+        supply: impl FnOnce() -> Supply,
+    ) -> Result<u8> {
+        let unit = self.unit.context("Keyboard connection changed")?;
+        ensure!(self.pid == request.pid, "System connection changed");
+        // Only the normal wake path may undo a temporary blackout.
+        ensure!(self.dark.is_none(), "Live keyboard lighting unavailable");
+        let source = self.last.context("Power source unavailable")?;
+        let (link, rows) = s.0.as_mut().context("Read the system lights first.")?;
+        let keyboard = Control::BladeBrightness;
+        let (_, value) = rows
+            .iter_mut()
+            .find(|(c, _)| *c == keyboard)
+            .context("Read lighting again before making this change.")?;
+        let tracked = self.controls.iter_mut().find(|t| t.control == keyboard);
+        let level = memory.on_blade(link, request, unit, |before| {
+            ensure!(
+                before == *value && tracked.as_ref().is_none_or(|t| t.last == before),
+                "Keyboard lighting changed outside UnSynapsed"
+            );
+            let power = supply();
+            ensure!(power.source == Some(source), "Power source changed");
+            Ok(if tracked.as_ref().is_some_and(|t| t.settings.linked) {
+                Source::Shared
+            } else {
+                source
+            })
+        })?;
+        *value = Value::Brightness(level);
+        if let Some(t) = tracked {
+            t.last = *value;
+        }
+        Ok(backlight::percent(level))
     }
     fn apply(
         &mut self,
@@ -212,6 +257,7 @@ impl Rule {
         }
         Self {
             pid,
+            unit: units::selected(),
             profile,
             controls: Vec::new(),
             last: power.source,

@@ -2363,7 +2363,17 @@ impl Control {
                 keyswitch::write(l, slot, gaming)?
             }
             (Self::BladeBrightness, Value::Brightness(raw)) if system::dual_power(l.pid) => {
-                system::set_level(l, 1, raw)?
+                if let Err(error) = system::set_level(l, 1, raw) {
+                    // A missing acknowledgement can follow a successful
+                    // SET. Only accept the exact level on this same bank.
+                    if error.is::<crate::link::NoMatchingReply>()
+                        && settled_value(old, || self.read_checked(l, Some(slot)))
+                            .is_ok_and(|actual| actual == new)
+                    {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
             }
             (Self::BladeBrightness, Value::Brightness(raw)) => {
                 l.request(0xff, 14, 4, 2, &[1, raw])?;
@@ -2422,6 +2432,9 @@ impl Control {
                 settled_value(old, || route.read(l))
             }
             _ if self.keyboard_backlight(l.pid) => self.backlight_after_write(l, slot, old),
+            Self::BladeBrightness if system::dual_power(l.pid) => {
+                settled_value(old, || self.read_checked(l, Some(slot)))
+            }
             Self::Polling(_)
             | Self::ProfilePolling(_)
             | Self::FastPolling { .. }
@@ -6866,8 +6879,11 @@ mod tests {
                 action: Action::Toggle,
                 expected: Some(reviewed),
             };
-            let outcome = crate::simulation::with_control_links(vec![link], || {
-                Memory::default().apply(request, &Default::default())
+            let unit = units::Unit::new(pid, b"keyboard", 1);
+            let outcome = units::Scope::Device(unit).run(|| {
+                crate::simulation::with_control_links(vec![link], || {
+                    Memory::default().apply(request, &Default::default())
+                })
             });
             if reviewed == 1 {
                 assert!(outcome.is_err());

@@ -10849,6 +10849,7 @@
   "Windows declined the input event. Check the target app's permissions.": "Windows отклонила событие ввода. Проверьте разрешения целевого приложения.",
   "Windows declined the key change. Local key playback stopped.": "Windows отклонила изменение состояния клавиши. Локальное воспроизведение нажатий остановлено.",
   "Windows declined the key pair. Stop local playback in this game.": "Windows отклонила отпускание одной клавиши и нажатие другой. Остановите локальное воспроизведение в этой игре.",
+  "Windows denied access to display brightness. Use the brightness slider in Windows Settings.": "Windows запретила доступ к регулировке яркости экрана. Используйте ползунок яркости в параметрах Windows.",
   "Windows did not confirm that audio device.": "Windows не подтвердила это аудиоустройство.",
   "Windows did not confirm the app output. Check Volume Mixer.": "Windows не подтвердила выход приложения. Проверьте микшер громкости.",
   "Windows did not enable the selected shortcuts.": "Windows не включила выбранные сочетания клавиш.",

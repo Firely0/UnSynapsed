@@ -10849,6 +10849,7 @@
   "Windows declined the input event. Check the target app's permissions.": "Windows에서 입력 이벤트를 거부했습니다. 대상 앱의 권한을 확인하세요.",
   "Windows declined the key change. Local key playback stopped.": "Windows에서 키 상태 변경을 거부했습니다. 로컬 키 재생을 중지했습니다.",
   "Windows declined the key pair. Stop local playback in this game.": "Windows에서 한 키를 떼고 다른 키를 누르는 동작을 거부했습니다. 이 게임에서 로컬 재생을 중지하세요.",
+  "Windows denied access to display brightness. Use the brightness slider in Windows Settings.": "Windows에서 화면 밝기 조절을 허용하지 않았습니다. Windows 설정의 밝기 슬라이더를 사용하세요.",
   "Windows did not confirm that audio device.": "Windows에서 이 오디오 장치를 확인하지 못했습니다.",
   "Windows did not confirm the app output. Check Volume Mixer.": "Windows에서 앱 출력을 확인할 수 없습니다. 볼륨 믹서를 확인하세요.",
   "Windows did not enable the selected shortcuts.": "Windows에서 선택한 바로 가기를 활성화하지 못했습니다.",

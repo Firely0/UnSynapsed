@@ -10849,6 +10849,7 @@
   "Windows declined the input event. Check the target app's permissions.": "System Windows odrzucił zdarzenie wejściowe. Sprawdź uprawnienia aplikacji docelowej.",
   "Windows declined the key change. Local key playback stopped.": "System Windows odrzucił zmianę stanu klawisza. Zatrzymano lokalne odtwarzanie klawiszy.",
   "Windows declined the key pair. Stop local playback in this game.": "System Windows odrzucił zwolnienie jednego klawisza i naciśnięcie drugiego. Zatrzymaj lokalne odtwarzanie w tej grze.",
+  "Windows denied access to display brightness. Use the brightness slider in Windows Settings.": "System Windows odmówił dostępu do regulacji jasności ekranu. Użyj suwaka jasności w ustawieniach systemu Windows.",
   "Windows did not confirm that audio device.": "System Windows nie potwierdził tego urządzenia audio.",
   "Windows did not confirm the app output. Check Volume Mixer.": "System Windows nie potwierdził wyjścia aplikacji. Sprawdź Mikser głośności.",
   "Windows did not enable the selected shortcuts.": "System Windows nie włączył wybranych skrótów.",

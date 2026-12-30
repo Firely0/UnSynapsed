@@ -1273,6 +1273,8 @@ impl App {
                             at,
                             link: link.clone(),
                             targets: Targets::capture(self),
+                            #[cfg(any(windows, target_os = "linux"))]
+                            media_owner: None,
                         };
                         self.shortcuts.waiting.push_back(waiting);
                     }
@@ -1874,6 +1876,8 @@ struct Waiting {
     at: std::time::Instant,
     link: Link,
     targets: Targets,
+    #[cfg(any(windows, target_os = "linux"))]
+    media_owner: Option<(crate::catalog::units::Unit, String)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1911,6 +1915,14 @@ impl Targets {
     }
 }
 impl Waiting {
+    fn still_assigned(&self, app: &App) -> bool {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(owner) = &self.media_owner {
+            return app.current_media_backlight(owner, &self.link);
+        }
+        app.global_links().contains(&self.link)
+    }
+
     fn current(&self, app: &App) -> bool {
         #[cfg(target_os = "linux")]
         if crate::hotkeys::wayland::session()
@@ -1922,7 +1934,7 @@ impl Waiting {
         }
         self.at.elapsed() < crate::hotkeys::TRIGGER_LIFETIME
             && app.shortcuts.registry.registered(self.link.chord)
-            && app.global_links().contains(&self.link)
+            && self.still_assigned(app)
             && self.targets == Targets::capture(app)
     }
 }

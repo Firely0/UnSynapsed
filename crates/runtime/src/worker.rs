@@ -440,10 +440,11 @@ pub fn smart_dimming_arrival(
 }
 
 impl Job {
-    // Polling can change a stored bank, and calibration opens a second
-    // input collection. Neither operation can fall back to PID-only access.
-    fn catalog_rate_or_surface(&self) -> Option<u16> {
+    // Polling can change a stored bank. Calibration and backlight keys
+    // open another handle. None may fall back to PID-only access.
+    fn catalog_usb_target(&self) -> Option<u16> {
         match self {
+            Self::Backlight(r) => Some(r.pid),
             Self::ManualRate(c, _) => Some(c.pid),
             Self::Change(c)
                 if c.control.polling_control()
@@ -554,6 +555,7 @@ impl Job {
             Self::SystemAudio(r) => Some(r.pid),
             Self::Emote(Some(_)) => Some(crate::catalog::emote::PID),
             Self::Fans(r) => Some(r.pid),
+            Self::Backlight(r) => Some(r.pid),
             Self::LightingRule(r) => Some(r.pid),
             Self::Polling(r, _) | Self::ReviseRate(_, r) => Some(r.pid),
             Self::StopRate(pid, _) => Some(*pid),
@@ -2405,7 +2407,7 @@ impl Session {
                     == smart_dimming_arrival(c.pid, &self.usb, &self.radios, &self.arrivals)
                 && self.catalog_lighting_scope(c.pid, request.arrival).is_ok();
         }
-        if let Some(pid) = request.job.catalog_rate_or_surface() {
+        if let Some(pid) = request.job.catalog_usb_target() {
             let Some(unit) = request.arrival else {
                 return false;
             };
@@ -2418,6 +2420,10 @@ impl Session {
                     !self.usb.contains(&pid) && crate::pairing::supports(master, pid)
                 })
                 && match &request.job {
+                    Job::Backlight(_) => {
+                        backlight::supported(pid)
+                            && self.usb.iter().filter(|&&id| id == unit.pid).count() == 1
+                    }
                     Job::ReviseRate(prior, _) => prior.rule.pid == pid,
                     Job::RestoreSettings(r) => {
                         unit.endpoint(pid) == r.unit
@@ -2990,8 +2996,13 @@ impl Session {
                             .into(),
                     )
                 } else {
-                    self.backlight
-                        .apply(r, &self.radios)
+                    self.extra
+                        .backlight(
+                            r,
+                            &mut self.backlight,
+                            &self.radios,
+                            crate::catalog::system::banks::Supply::sample,
+                        )
                         .map_err(|e| device_error(e, status))
                 };
                 return Ok(Reply::Backlight(r.pid, result));

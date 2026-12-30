@@ -10849,6 +10849,7 @@
   "Windows declined the input event. Check the target app's permissions.": "Windows giriş olayını reddetti. Hedef uygulamanın izinlerini kontrol edin.",
   "Windows declined the key change. Local key playback stopped.": "Windows tuş durumu değişikliğini reddetti. Yerel tuş oynatma durduruldu.",
   "Windows declined the key pair. Stop local playback in this game.": "Windows bir tuşun bırakılıp diğerine basılmasını reddetti. Bu oyunda yerel oynatmayı durdurun.",
+  "Windows denied access to display brightness. Use the brightness slider in Windows Settings.": "Windows ekran parlaklığı ayarına erişimi reddetti. Windows Ayarları’ndaki parlaklık kaydırıcısını kullanın.",
   "Windows did not confirm that audio device.": "Windows bu ses cihazını doğrulamadı.",
   "Windows did not confirm the app output. Check Volume Mixer.": "Windows, uygulamanın çıkışını doğrulamadı. Ses düzeyi karıştırıcısını kontrol edin.",
   "Windows did not enable the selected shortcuts.": "Windows seçilen kısayolları etkinleştirmedi.",

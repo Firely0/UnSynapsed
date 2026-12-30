@@ -10849,6 +10849,7 @@
   "Windows declined the input event. Check the target app's permissions.": "Windows ปฏิเสธเหตุการณ์อินพุต โปรดตรวจสอบสิทธิ์ของแอปเป้าหมาย",
   "Windows declined the key change. Local key playback stopped.": "Windows ปฏิเสธการเปลี่ยนสถานะปุ่ม หยุดการเล่นปุ่มในเครื่องแล้ว",
   "Windows declined the key pair. Stop local playback in this game.": "Windows ปฏิเสธการปล่อยปุ่มหนึ่งแล้วกดอีกปุ่ม โปรดหยุดการเล่นในเครื่องสำหรับเกมนี้",
+  "Windows denied access to display brightness. Use the brightness slider in Windows Settings.": "Windows ปฏิเสธการเข้าถึงการปรับความสว่างของหน้าจอ ให้ใช้แถบเลื่อนความสว่างในการตั้งค่า Windows",
   "Windows did not confirm that audio device.": "Windows ไม่ได้ยืนยันอุปกรณ์เสียงนี้",
   "Windows did not confirm the app output. Check Volume Mixer.": "Windows ยืนยันเอาต์พุตของแอปไม่ได้ โปรดตรวจสอบตัวปรับระดับเสียง",
   "Windows did not enable the selected shortcuts.": "Windows ไม่ได้เปิดใช้ทางลัดที่เลือก",

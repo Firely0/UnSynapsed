@@ -10849,6 +10849,7 @@
   "Windows declined the input event. Check the target app's permissions.": "Windows が入力イベントを拒否しました。対象アプリのアクセス許可を確認してください。",
   "Windows declined the key change. Local key playback stopped.": "Windows がキーの状態変更を拒否しました。キーのローカル再生を停止しました。",
   "Windows declined the key pair. Stop local playback in this game.": "Windows がキーを離して別のキーを押す操作を拒否しました。このゲームでのローカル再生を停止してください。",
+  "Windows denied access to display brightness. Use the brightness slider in Windows Settings.": "Windows によって画面の明るさの調整が拒否されました。Windows の設定で明るさのスライダーを使用してください。",
   "Windows did not confirm that audio device.": "Windows でこのオーディオデバイスを確認できませんでした。",
   "Windows did not confirm the app output. Check Volume Mixer.": "Windows でアプリの出力を確認できませんでした。音量ミキサーを確認してください。",
   "Windows did not enable the selected shortcuts.": "Windows で選択したショートカットが有効になりませんでした。",
