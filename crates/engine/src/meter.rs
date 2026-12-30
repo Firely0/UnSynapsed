@@ -321,6 +321,21 @@ impl Meter {
         current.check(Instant::now()).frame(true)?;
         Ok(Self(Source::Selected(Arc::downgrade(run))))
     }
+    /// Validate the original source again just before a rendered lighting
+    /// frame leaves the computer. Silence is valid once a session is live.
+    pub fn check_network_frame(&self) -> Result<()> {
+        match &self.0 {
+            #[cfg(windows)]
+            Source::Passive(_) => Ok(()),
+            Source::Selected(run) => {
+                let state = run.upgrade().context(STOPPED)?;
+                let mut current = state.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
+                ensure!(current.network, PRIVATE);
+                current.check(Instant::now()).frame(false)?;
+                Ok(())
+            }
+        }
+    }
 
     pub fn frame(&mut self) -> Result<Signal> {
         match &mut self.0 {

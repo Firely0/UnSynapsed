@@ -243,7 +243,12 @@ impl Player {
                 .transpose()?
                 .unwrap_or_default();
             let game = out.link.frame();
-            board.render(t, ms, level, game.as_deref(), |b| out.transmit(b))?;
+            board.render(t, ms, level, game.as_deref(), |b| {
+                if let Some(meter) = &self.meter {
+                    meter.check_network_frame()?;
+                }
+                out.transmit(b)
+            })?;
         }
         Ok(())
     }

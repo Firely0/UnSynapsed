@@ -77,6 +77,10 @@ fn users_must_start_a_fresh_run_before_any_effect_can_join() -> Result<()> {
     assert!(Meter::join(&granted.0, false).is_err());
     granted.0.lock().unwrap().status = ready();
     let mut first = granted.during(open)?;
+    assert_eq!(
+        first.check_network_frame().unwrap_err().to_string(),
+        PRIVATE
+    );
     assert!(granted.during(open_network).is_err());
     granted.0.lock().unwrap().network = true;
     let mut second = granted.during(open_network)?;
@@ -89,7 +93,9 @@ fn users_must_start_a_fresh_run_before_any_effect_can_join() -> Result<()> {
     };
     assert!(Meter::join(&granted.0, false).is_err());
     assert_eq!(first.peak()?, 0.);
+    second.check_network_frame()?;
     assert!(granted.update(false).ended());
+    assert!(second.check_network_frame().is_err());
     assert!(granted.update(true).ended());
     assert!(first.frame().is_err() && second.frame().is_err());
 

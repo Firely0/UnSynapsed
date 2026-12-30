@@ -30,6 +30,7 @@ fn config(app: &str, client: Arc<Zeroizing<[u8; 16]>>) -> Config {
     }
 }
 
+#[derive(Default)]
 struct State {
     stop: AtomicBool,
     active: AtomicBool,
@@ -55,12 +56,8 @@ impl Session {
         area.available(&area)?;
         show.check_meter()?;
         let state = Arc::new(State {
-            stop: false.into(),
-            active: false.into(),
             level: level.into(),
-            link: GameLink::default(),
-            effect: Mutex::default(),
-            playing: Mutex::default(),
+            ..Default::default()
         });
         let s = state.clone();
         let task = thread::Builder::new()
@@ -72,7 +69,7 @@ impl Session {
         })
     }
     pub fn active(&self) -> bool {
-        self.state.active.load(Ordering::Acquire)
+        self.state.active.load(Ordering::Acquire) && !self.stopping()
     }
     pub fn stopping(&self) -> bool {
         self.state.stopped()
@@ -88,7 +85,8 @@ impl Session {
         self.state.level.store(value.min(100), Ordering::Relaxed);
     }
     pub fn playing(&self) -> Option<Track> {
-        self.state.playing.lock().ok()?.clone()
+        let playing = self.state.playing.lock().ok()?;
+        if self.active() { playing.clone() } else { None }
     }
     pub fn effect(&self, show: Show) -> Result<()> {
         ensure!(
@@ -129,6 +127,9 @@ impl State {
     }
 }
 fn run(b: &Bridge, area: &Area, show: Show, state: Arc<State>) -> Result<()> {
+    if state.stopped() {
+        return Ok(());
+    }
     let meter = show.meter()?;
     let app = b.application()?;
     let key = b
@@ -145,6 +146,9 @@ fn run(b: &Bridge, area: &Area, show: Show, state: Arc<State>) -> Result<()> {
         return Ok(());
     }
     show.check_meter()?;
+    if state.stopped() {
+        return Ok(());
+    }
     b.action(area, true)?;
     let outcome = runtime.block_on(async {
         if state.stopped() {
@@ -171,6 +175,44 @@ fn run(b: &Bridge, area: &Area, show: Show, state: Arc<State>) -> Result<()> {
         (result, other) => result.and(other),
     }
 }
+struct AreaWatch {
+    checked: Instant,
+    pending: Option<tokio::task::JoinHandle<Result<Area>>>,
+}
+
+impl AreaWatch {
+    fn refresh(&mut self, bridge: &Bridge, area: &Area) {
+        if self.pending.is_none() && self.checked.elapsed() >= Duration::from_secs(3) {
+            let bridge = bridge.clone();
+            let area = area.clone();
+            self.pending = Some(tokio::task::spawn_blocking(move || bridge.current(&area)));
+        }
+    }
+
+    // A completed check must take effect before the next datagram, even
+    // when its result arrived during audio capture or frame rendering.
+    async fn ready(&mut self, area: &Area, app: &str, state: &State) -> Result<bool> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            let current = self
+                .pending
+                .take()
+                .unwrap()
+                .await
+                .context("Hue state check stopped")??;
+            ensure!(
+                current.owns(app) && area.same_layout(&current),
+                "The active Hue controller or area has changed."
+            );
+            self.checked = Instant::now();
+        }
+        Ok(!state.stopped())
+    }
+}
+
 async fn play(
     connection: &DTLSConn,
     b: &Bridge,
@@ -188,8 +230,10 @@ async fn play(
         current.owns(app) && area.same_layout(&current),
         "The bridge did not confirm this area for UnSynapsed."
     );
-    let mut watch = None;
-    let mut checked = Instant::now();
+    let mut watch = AreaWatch {
+        checked: Instant::now(),
+        pending: None,
+    };
     let layout = area.layout();
     let mut packet = Vec::with_capacity(52 + 7 * area.points.len());
     let mut seq = 0u8;
@@ -202,12 +246,13 @@ async fn play(
         if state.stopped() {
             break;
         }
-        if let Some(next) = state
+        watch.refresh(b, area);
+        let queued = state
             .effect
             .lock()
             .map_err(|_| anyhow::anyhow!("Hue stream stopped"))?
-            .take()
-        {
+            .take();
+        if let Some(next) = queued {
             meter = next.meter()?;
             show = next;
             start = Instant::now();
@@ -230,11 +275,20 @@ async fn play(
             game.as_deref(),
             (ms, seq, level, peak),
         )?;
+        if let Some(meter) = &meter {
+            meter.check_network_frame()?;
+        }
+        if !watch.ready(area, app, state).await? {
+            break;
+        }
         let len = connection
             .write(&packet, Some(Duration::from_millis(650)))
             .await
             .map_err(|_| anyhow::anyhow!("The Hue stream was interrupted"))?;
         ensure!(len == packet.len(), "Hue frame was incomplete");
+        if !watch.ready(area, app, state).await? {
+            break;
+        }
         if changed {
             *state
                 .playing
@@ -244,26 +298,6 @@ async fn play(
         }
         state.active.store(true, Ordering::Release);
         seq = seq.wrapping_add(1);
-        if watch
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
-            let current: Area = watch
-                .take()
-                .unwrap()
-                .await
-                .context("Hue state check stopped")??;
-            ensure!(
-                current.owns(app) && area.same_layout(&current),
-                "The active Hue controller or area has changed."
-            );
-            checked = Instant::now();
-        }
-        if watch.is_none() && checked.elapsed() >= Duration::from_secs(3) {
-            let b = b.clone();
-            let area = area.clone();
-            watch = Some(tokio::task::spawn_blocking(move || b.current(&area)));
-        }
     }
     Ok(())
 }
@@ -392,17 +426,53 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_area_check_or_stop_cancels_the_frame_before_send_and_publish() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        rt.block_on(async {
+            let state = State::default();
+            let selected = area(room(), [1; 32])?;
+            let active = Area {
+                owner: Some(APP_ID.into()),
+                busy: true,
+                ..selected.clone()
+            };
+            let mut watch = AreaWatch {
+                checked: Instant::now(),
+                pending: None,
+            };
+            for case in 0..4 {
+                let mut current = active.clone();
+                match case {
+                    1 => current.owner = Some(AREA_ID.into()),
+                    2 => current.points[0].1[0] += 1,
+                    3 => state.stop.store(true, Ordering::Release),
+                    _ => {}
+                }
+                let next = tokio::spawn(async move { Ok(current) });
+                while !next.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+                watch.pending = Some(next);
+                let ready = watch.ready(&selected, APP_ID, &state).await;
+                match case {
+                    0 => assert!(ready?),
+                    3 => assert!(!ready?),
+                    _ => assert!(ready.is_err()),
+                }
+                assert!(watch.pending.is_none());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn an_area_can_grant_link_only_while_live_and_releases_it_on_stop() {
         use unsynapsed_engine::chroma::testing::{send, with_server};
         let session = Session {
             task: None,
             state: Arc::new(State {
-                stop: false.into(),
-                active: false.into(),
                 level: 100.into(),
-                link: GameLink::default(),
-                effect: Mutex::default(),
-                playing: Mutex::default(),
+                ..Default::default()
             }),
         };
         assert!(session.game_link().is_none());
@@ -414,6 +484,7 @@ mod tests {
             grant.follow(Some(feed));
             assert!(grant.enabled());
             session.stop();
+            assert!(!session.active() && session.playing().is_none());
             assert!(!grant.enabled() && session.game_link().is_none());
         });
     }
