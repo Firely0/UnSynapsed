@@ -185,6 +185,7 @@ impl Art {
 pub(super) struct Drawing<'a> {
     base: &'a Art,
     enter: Option<(u16, Area)>,
+    media_buttons: Option<u16>,
 }
 impl Drawing<'_> {
     fn light(&self, id: u16) -> Option<&Area> {
@@ -196,19 +197,30 @@ impl Drawing<'_> {
     fn selector(&self, id: u16) -> Option<&Area> {
         self.base.hits.get(&id).or_else(|| self.light(id))
     }
+    // A shared media light can outline two or three separate round
+    // buttons. Their faces are selectable even though only the rims
+    // light up. Keep the gap between the buttons and any explicit
+    // selection geometry intact.
+    fn button_face(&self, id: u16, area: &Area, p: Pos2) -> bool {
+        self.media_buttons == Some(id)
+            && area.bounds.contains(p)
+            && area
+                .rings
+                .iter()
+                .any(|path| crate::ui::plates::inside_cap(path, p))
+    }
     pub fn hit(&self, id: u16, rect: Rect, at: Pos2, view: View) -> bool {
         if let Some(area) = self.selector(id) {
-            area.contains(view.local(at))
+            let p = view.local(at);
+            area.contains(p) || self.button_face(id, area, p)
         } else {
             rect.contains(at)
         }
     }
     pub fn intersects(&self, id: u16, rect: Rect, marquee: Rect, view: View) -> bool {
         if let Some(area) = self.selector(id) {
-            area.intersects(Rect::from_two_pos(
-                view.local(marquee.min),
-                view.local(marquee.max),
-            ))
+            let r = Rect::from_two_pos(view.local(marquee.min), view.local(marquee.max));
+            area.intersects(r) || self.button_face(id, area, r.center())
         } else {
             rect.intersects(marquee)
         }
@@ -304,6 +316,14 @@ pub(super) fn for_layout(map: &Layout) -> Drawing<'static> {
     Drawing {
         base,
         enter: base.enter(map),
+        media_buttons: base.light.iter().find_map(|(&id, area)| {
+            (area.rings.len() >= 4
+                && !base.hits.contains_key(&id)
+                && map
+                    .visible()
+                    .any(|c| c.id == id && c.groups & (1 << 7) != 0))
+            .then_some(id)
+        }),
     }
 }
 #[cfg(test)]
@@ -420,8 +440,50 @@ mod tests {
     }
 
     #[test]
+    fn grouped_media_buttons_select_their_centers_without_filling_the_gap() {
+        let mut checked = 0;
+        for model in layout::models() {
+            for (id, map) in layout::variants(model) {
+                let art = for_layout(map);
+                let Some(media) = art.media_buttons else {
+                    continue;
+                };
+                let area = art.light(media).unwrap();
+                let mut centers = Vec::new();
+                for rim in &area.rings {
+                    let r = Rect::from_points(rim);
+                    if !centers.iter().any(|&p| r.contains(p)) {
+                        centers.push(r.center());
+                    }
+                }
+                assert!(centers.len() >= 2, "{model:04X}.{id}");
+                centers.sort_by(|a, b| a.x.total_cmp(&b.x));
+                for turn in Orientation::ALL {
+                    let v = View::centered(pos2(160., 60.), area.bounds, 0.14, turn);
+                    for &pt in &centers {
+                        let p = v.point(pt);
+                        let click = Rect::from_center_size(p, Vec2::splat(1.));
+                        assert!(!area.contains(pt), "{model:04X}.{id}");
+                        assert!(art.hit(media, Rect::NOTHING, p, v));
+                        assert!(art.intersects(media, Rect::NOTHING, click, v));
+                    }
+                    for pair in centers.windows(2) {
+                        let gap = v.point(pair[0].lerp(pair[1], 0.5));
+                        assert!(
+                            !art.hit(media, Rect::EVERYTHING, gap, v),
+                            "{model:04X}.{id}"
+                        );
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 60, "checked {checked} media selectors");
+    }
+
+    #[test]
     fn signature_edition_can_select_a_single_volume_ring_by_its_center() {
-        for edition in [1, 3, 4, 6, 9, 12] {
+        for edition in [1, 3, 4, 6, 8, 9, 12] {
             let map = layout::design::find(0x02d8, edition).unwrap();
             let art = for_layout(map);
             let [x, y, w, _] = map
@@ -457,6 +519,7 @@ mod tests {
         let a = Drawing {
             base: &base,
             enter: None,
+            media_buttons: None,
         };
         let v = View {
             origin: pos2(20., 10.),

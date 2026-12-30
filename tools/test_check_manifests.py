@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from check_manifests import (BLACKWIDOW_MEDIA, JIS_ENTER, MINI_MAPS, SELECTIONS, blackwidow_media,
-                             board_headers, changes, digest, joined_enter, light_positions, mini_omissions, scan,
-                             settings_only_headset)
+                             board_headers, changes, digest, joined_enter, light_positions, mini_omissions,
+                             regional_digest, regional_drawings_match, scan, settings_only_headset, wrist_rest_matches)
 
 
 class ManifestCheck(unittest.TestCase):
@@ -232,6 +232,56 @@ class ManifestCheck(unittest.TestCase):
                         self.assertFalse(blackwidow_media(doc, pid, 128, frames))
                 frames[pid, index][1].clear()
                 self.assertFalse(blackwidow_media(doc, pid, 128, frames))
+
+    def test_regional_shape_reuse_requires_the_same_inputs_and_wire_positions(self):
+        source = dict(self.layout, PID=0x02D8, EID=0, LedInputMap=[{"MatrixPos": [1, 2]}],
+                      LedMatrix=[{"MatrixPos": [1, 2], "DevicePos": [0, 3]}])
+        target = dict(source, Layout=8)
+        doc = {"svg": {"svg_0_1": "existing"},
+               "ledConfig": {"ledConfig_0_1": source, "ledConfig_0_8": target}}
+        self.assertTrue(regional_drawings_match(doc, 0x02D8))
+        for field, value in [("PID", 0x02D0), ("Layout", 1), ("EID", 128), ("LedInputMap", []),
+                             ("LedMatrix", [{"MatrixPos": [1, 2], "DevicePos": [0, 4]}])]:
+            with patch.dict(target, {field: value}):
+                self.assertFalse(regional_drawings_match(doc, 0x02D8))
+        with patch.dict(doc["svg"], {"svg_0_8": "a new dedicated drawing"}):
+            self.assertFalse(regional_drawings_match(doc, 0x02D8))
+        with patch.dict(source, {"PID": 0x02D0}), patch.dict(target, {"PID": 0x02D0}):
+            self.assertFalse(regional_drawings_match(doc, 0x02D8))
+        doc["svg"].clear()
+        self.assertFalse(regional_drawings_match(doc, 0x02D8))
+
+    def test_blade_zone_digest_detects_new_art_or_changed_scans(self):
+        layout = dict(self.layout, PID=0x024D, EID=0, Layout=12, LedInputMap=[{"InputData": [28, 0]}])
+        doc = {"ledConfig": {"ledConfig_0_12": layout}, "svg": {}}
+        original = digest([[layout, None]])
+        self.assertEqual(regional_digest(doc, 0, (12,)), original)
+        with patch.dict(doc["svg"], {"svg_0_12": "dedicated"}):
+            self.assertNotEqual(regional_digest(doc, 0, (12,)), original)
+        layout["LedInputMap"][0]["InputData"] = [43, 0]
+        self.assertNotEqual(regional_digest(doc, 0, (12,)), original)
+
+    def test_wrist_rest_requires_all_twenty_ordered_lamps_and_the_same_layout_two_inputs(self):
+        points = [(9, 0), (10, 0), (11, 0), (12, 0),
+                  (13, 1), (13, 3), (13, 5), (13, 7), (13, 9), (13, 11),
+                  (13, 14), (13, 16), (13, 18), (13, 20), (13, 22), (13, 24),
+                  (12, 25), (11, 25), (10, 25), (9, 25)]
+        matrix = [{"MatrixPos": list(p), "DevicePos": [7, i]} for i, p in enumerate(points)]
+        base = dict(self.layout, PID=0x028D, DeviceMaxRow=8, DeviceMaxCol=24,
+                    MatrixMaxRow=14, MatrixMaxCol=26, LedMatrix=matrix)
+        layouts = {f"ledConfig_128_{i}": dict(base, Layout=i) for i in (*range(1, 13), *range(15, 19))}
+        doc = {"ledConfig": layouts, "svg": {f"svg_128_{i}": str(i) for i in (2, 8, 9)}}
+        self.assertFalse(wrist_rest_matches(doc, 128))
+        with patch("check_manifests.WRIST_DRAWINGS", digest(["2", "8", "9"])):
+            self.assertTrue(wrist_rest_matches(doc, 128))
+            for obj, field, value in [
+                    (layouts["ledConfig_128_2"], "LedInputMap", []),
+                    (layouts["ledConfig_128_1"], "LedInputMap", [{"MatrixPos": [9, 0]}]),
+                    (layouts["ledConfig_128_8"], "LedMatrix", matrix[:-1]),
+                    (layouts["ledConfig_128_18"], "LedMatrix", matrix + matrix[:1]),
+                    (matrix[19], "DevicePos", [7, 17]), (doc["svg"], "svg_128_9", "different")]:
+                with patch.dict(obj, {field: value}):
+                    self.assertFalse(wrist_rest_matches(doc, 128))
 
     def test_live_addresses_check_direction_visual_bounds_and_wire_bounds(self):
         (self.root / "leds.tsv").write_text(

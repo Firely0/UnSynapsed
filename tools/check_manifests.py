@@ -245,6 +245,11 @@ BLACKWIDOW_MEDIA = {
 }
 
 
+def regional_digest(doc, edition, indices):
+    return digest([[doc["ledConfig"].get(f"ledConfig_{edition}_{i}"),
+                    doc.get("svg", {}).get(f"svg_{edition}_{i}")] for i in indices])
+
+
 def blackwidow_media(doc, pid, edition, frames):
     entry = BLACKWIDOW_MEDIA.get((pid, edition))
     driver = doc.get("rzDeviceConfig", {})
@@ -255,9 +260,7 @@ def blackwidow_media(doc, pid, edition, frames):
             or driver.get("claimInterface") != (2 if pid == 0x0228 else 3)):
         return {}
     indices, fingerprint = entry
-    reviewed = [[doc["ledConfig"].get(f"ledConfig_{edition}_{i}"),
-                 doc.get("svg", {}).get(f"svg_{edition}_{i}")] for i in indices]
-    if digest(reviewed) != fingerprint:
+    if regional_digest(doc, edition, indices) != fingerprint:
         return {}
     omitted = {((0, 19), (0, 18)), ((0, 19), (0, 20))} if pid == 0x0228 else {
         ((0, 19), (0, 19)), ((0, 20), (0, 20))}
@@ -268,6 +271,98 @@ def blackwidow_media(doc, pid, edition, frames):
             return {}
         reduced[i] = (wire[0], wire[1] - omitted)
     return reduced
+
+
+# Missing drawings can share a compiled outline with another region on
+# the same product only when the complete numeric definitions agree.
+# Keep the rows separate in leds.tsv to preserve playback eligibility.
+REGIONAL_DRAWINGS = {
+    0x024D: {1: (9,), 6: (4, 7)},
+    0x026F: {3: (16,)},
+    0x028F: {3: (13, 14)},
+    0x0294: {3: (13, 14)},
+    0x02A1: {3: (13, 14)},
+    0x02A2: {3: (13, 14)},
+    0x02A3: {3: (10, 20)},
+    0x02A6: {1: (2,)},
+    0x02CD: {4: (13, 14)},
+    0x02CF: {1: (2,), 3: (7,)},
+    0x02D0: {1: (8,)},
+    0x02D4: {1: (2, 5, 8, 11, 19, 20, 21), 3: (10, 13, 14, 15, 17, 18)},
+    0x02D8: {1: (8,)},
+}
+
+
+def regional_drawings_match(doc, pid):
+    layouts = doc.get("ledConfig", {})
+    shapes = doc.get("svg", {})
+    for source, targets in REGIONAL_DRAWINGS[pid].items():
+        ref = layouts.get(f"ledConfig_0_{source}")
+        if (not ref or (ref.get("VID"), ref.get("PID"), ref.get("EID"), ref.get("Layout"))
+                != (0x1532, pid, 0, source) or not shapes.get(f"svg_0_{source}")):
+            return False
+        for index in targets:
+            if (shapes.get(f"svg_0_{index}")
+                    or layouts.get(f"ledConfig_0_{index}") != dict(ref, Layout=index)):
+                return False
+    return True
+
+
+# Pin the complete maps and selectors behind each repaired drawing.
+# The zone-only Blade 15 diagrams have an Enter selector at (2, 14).
+# Japanese punctuation follows the scan-code rows. The complete numeric
+# tables of 024B and 024D match except for PID in all seven regions.
+KEY_DRAWINGS = {
+    0x0233: ((12,), "b27f00d13b333d95912e5cfee87cb351e0069606e4903e2c796957338b6933e7"),
+    0x023A: ((12,), "9b3d478771f22cd1b492f01abc7971a5790631d0f50e017d5caba7c5039e84ca"),
+    0x0240: ((12,), "b19cf3f285cc776421ef8c3f2a888c5c6213e619b06012b804e2fad05daf355a"),
+    0x0245: ((3, 4, 6, 7, 12), "17f9087192ef0cb827e7e349301bfb92576c0e382ef339f7a564fff3496a56d4"),
+    0x024B: ((1, 3, 4, 6, 7, 9, 12), "f5cc8b16b991a4076801f70b12b74a629b4075cbbc9e797be9713232aae3ab44"),
+    0x024D: ((1, 3, 4, 6, 7, 9, 12), "fdc6b16b8de50648820d94dd472bbce295f88f1653fb8cb082757274e0ad03bf"),
+    # The Huntsman TKL keeps its own key IDs and LED addresses. Its
+    # right Shift shape matches layout 4 and its JIS drawing matches 02D0.
+    0x02D0: ((12,), "4132aa9dea911821c4e3b2a37f6182ef4780079045d2056fbdea3bb79baa10f4"),
+    0x02E5: ((4, 6, 12), "613639fe000acc86e58aac86309bae424ba2276790105f949b6f01b247bc3ca0"),
+}
+
+
+# On the BlackWidow V4 Pro the rest is one continuous row of twenty
+# addresses. Layout 2 has every selector but omits the lamp shapes.
+# Layouts 8 and 9 number them explicitly. Pin those three diagrams.
+WRIST_DRAWINGS = "88bcfaa7daabc5cc87a5d5f26cf29c8827e58f0c0a3987eec6a3886556eef7ad"
+WRIST_ORDER = ([(row, 0) for row in range(9, 13)]
+               + [(13, col) for col in (*range(1, 12, 2), *range(14, 25, 2))]
+               + [(row, 25) for row in range(12, 8, -1)])
+
+
+def wrist_rest_matches(doc, edition):
+    layouts = doc.get("ledConfig", {})
+    if edition in (0, 128):
+        regions = (*range(1, 13), *range(15, 19))
+        shapes = doc.get("svg", {})
+        source = layouts.get(f"ledConfig_{edition}_9")
+        if (not source or source.get("Layout") != 9
+                or layouts.get(f"ledConfig_{edition}_2") != dict(source, Layout=2)
+                or digest([shapes.get(f"svg_{edition}_{i}") for i in (2, 8, 9)]) != WRIST_DRAWINGS):
+            return False
+    elif edition in (129, 130):
+        regions = (1,)
+    else:
+        return False
+    expected = {(pos, (7, n)) for n, pos in enumerate(WRIST_ORDER)}
+    for i in regions:
+        layout = layouts.get(f"ledConfig_{edition}_{i}")
+        if (not layout or (layout["VID"], layout["PID"], layout["EID"]) != (0x1532, 0x028D, edition)
+                or (layout["DeviceMaxRow"], layout["DeviceMaxCol"],
+                    layout["MatrixMaxRow"], layout["MatrixMaxCol"]) != (8, 24, 14, 26)):
+            return False
+        rest = [(tuple(c["MatrixPos"]), tuple(c["DevicePos"])) for c in layout["LedMatrix"]
+                if c["MatrixPos"][0] >= 9 or c["DevicePos"][0] == 7]
+        if (len(rest) != len(expected) or set(rest) != expected
+                or any(c["MatrixPos"][0] >= 9 for c in layout.get("LedInputMap", []))
+                or any(c["MatrixPos"][0] >= 9 for r in layout.get("LedRegion", []) for c in r["RegionMatrix"])):
+            return False
+    return True
 
 
 def light_positions(layout, size, wire, name, findings, skip=()):
@@ -408,6 +503,14 @@ def lighting(root, model, pid, edition, frames, previews, stills, findings):
             findings.add(f"{label} check the independent selection diagram and offline cells")
     config = doc.get("ledConfig", {})
     require(isinstance(config, dict), "invalid lighting layouts")
+    if pid == model and edition == 0 and pid in REGIONAL_DRAWINGS and not regional_drawings_match(doc, pid):
+        findings.add(f"{label} recheck regional drawing sources and input maps")
+    if edition == 0 and pid in KEY_DRAWINGS:
+        indices, fingerprint = KEY_DRAWINGS[pid]
+        if model != pid or regional_digest(doc, edition, indices) != fingerprint:
+            findings.add(f"{label} recheck regional key shapes, scans and LED addresses")
+    if pid == 0x028D and (model != pid or not wrist_rest_matches(doc, edition)):
+        findings.add(f"{label} check BlackWidow V4 Pro wrist rest order and selectors")
     reduced = {}
     if (pid, edition) in BLACKWIDOW_MEDIA:
         if model == pid:

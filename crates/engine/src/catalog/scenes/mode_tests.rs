@@ -5,6 +5,7 @@ use crate::{catalog::tests::fake, link::Transport};
 use std::{cell::RefCell, rc::Rc};
 
 mod blackwidow;
+mod wrist;
 
 pub(super) struct State {
     pub(super) mode: Vec<u8>,
@@ -504,6 +505,52 @@ fn check_rows(rows: &[Vec<u8>], width: usize, keys: &[(u16, usize)]) {
             assert_eq!(rgb, color);
         }
     }
+}
+
+#[test]
+fn huntsman_tkl_reused_key_shapes_keep_their_own_positions_and_reports() -> Result<()> {
+    use crate::studio::layout;
+    const PID: u16 = 0x02e5;
+    let routes = radio::Routes::new();
+    // DeviceManifest_741_0. Right Shift is drawn as 40C on both ISO
+    // diagrams, but layout 6 has the key and LED at 40D. The Japanese
+    // extra key shares the drawing in 720_0 while moving from 30D to 30E.
+    assert!(!layout::same_frame_map(PID, 6, 4));
+    for (id, source, key, old, usage, wire) in [
+        (6, (PID, 4), 0x40d, 0x40c, 0xe5, 0x8d),
+        (12, (0x02d0, 12), 0x30e, 0x30d, 0x31, 0x6d),
+    ] {
+        let map = layout::find(PID, id).unwrap();
+        let reference = layout::find(source.0, source.1).unwrap();
+        let shape = reference.visible().find(|c| c.id == old).unwrap();
+        let cell = map.visible().find(|c| c.id == key).unwrap();
+        assert_eq!(cell.bounds, shape.bounds);
+        assert_eq!(cell.key, Some(usage));
+        assert_eq!(cell.leds, [wire]);
+        assert!(map.cells.iter().all(|c| c.id != old));
+        let keys = [(key, usize::from(wire))];
+        let (program, group) = sampled_keys(PID, id, &keys);
+        let (mut link, state) = device(PID, &[3]);
+        state.borrow_mut().edition = id;
+        state.borrow_mut().regions = vec![5, 1, 3, 6, 22];
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        assert_eq!(panel.lighting_map(), Some((id, true)));
+        let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+        player.frame()?;
+        player.restore()?;
+        let writes = &state.borrow().writes;
+        assert_eq!(writes[0], [15, 2, 0, 0, 8, 0, 0, 0]);
+        assert_eq!(writes[1], [15, 4, 0, 5, 89]);
+        check_rows(&writes[2..8], 22, &keys);
+        assert_eq!(
+            &writes[8..],
+            [
+                vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0],
+                vec![15, 4, 0, 5, 127],
+            ]
+        );
+    }
+    Ok(())
 }
 
 #[test]

@@ -221,6 +221,143 @@ fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
 }
 
 #[test]
+fn wrist_rest_selectors_reach_only_the_assigned_light_after_a_rotation() {
+    for (id, map) in layout::variants(0x028d) {
+        let art = art::for_layout(map);
+        for turn in crate::studio::Orientation::ALL {
+            for scale in [0.08, 0.36] {
+                let view =
+                    art::View::centered(pos2(220., 180.), art.bounds().unwrap(), scale, turn);
+                let rects: Vec<_> = map.visible().map(|c| (c, chip(c, view))).collect();
+                let mut reached = BTreeSet::new();
+                for (cell, rect) in &rects {
+                    if cell.id < 0x900 {
+                        continue;
+                    }
+                    // Rounded corners have their own curved hit area.
+                    let hit = [0.5, 0.25, 0.75, 0.1, 0.9].into_iter().any(|x| {
+                        [0.5, 0.25, 0.75, 0.1, 0.9].into_iter().any(|y| {
+                            let p = rect.min + rect.size() * vec2(x, y);
+                            let probe = Rect::from_center_size(p, Vec2::splat(0.5));
+                            hit_cell(&rects, &art, p, view) == Some(*cell)
+                                && art.intersects(cell.id, *rect, probe, view)
+                                && !rects.iter().any(|(other, r)| {
+                                    other.id != cell.id && art.intersects(other.id, *r, probe, view)
+                                })
+                        })
+                    });
+                    assert!(hit, "028D.{id} {:X} {turn:?}", cell.id);
+                    reached.insert(cell.leds[0]);
+                }
+                assert_eq!(reached, (0xe0..=0xf3).collect());
+            }
+        }
+    }
+}
+
+#[test]
+fn regional_grids_keep_every_light_reachable_at_four_rotations() {
+    for (model, id) in [
+        (0x028f, 13),
+        (0x02a1, 14),
+        (0x02a3, 20),
+        (0x02a6, 2),
+        (0x02cf, 2),
+        (0x02cf, 7),
+        (0x02d0, 8),
+        (0x02d8, 8),
+        (0x02d4, 2),
+        (0x02d4, 10),
+        (0x02c4, 13),
+        (0x02c4, 14),
+    ] {
+        let map = layout::find(model, id).unwrap();
+        let art = art::for_layout(map);
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(map.size[0] as f32, map.size[1] as f32));
+        for turn in crate::studio::Orientation::ALL {
+            for scale in [0.08, 0.36] {
+                let view = art::View::centered(pos2(220., 180.), bounds, scale, turn);
+                let rects: Vec<_> = map.visible().map(|c| (c, chip(c, view))).collect();
+                for (cell, rect) in &rects {
+                    let reached = [0.5, 0.25, 0.75].into_iter().any(|x| {
+                        [0.5, 0.25, 0.75].into_iter().any(|y| {
+                            let pt = rect.min + rect.size() * vec2(x, y);
+                            hit_cell(&rects, &art, pt, view) == Some(*cell)
+                        })
+                    });
+                    assert!(reached, "{model:04X}.{id} cell {:X} {turn:?}", cell.id);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_keyboard_positions_are_labeled_in_every_language_without_changing_the_selection() {
+    use crate::i18n::Language;
+    let old = Language::current();
+    let ctx = Context::default();
+    for &language in Language::ALL {
+        language.activate();
+        crate::ui::configure_fonts(&ctx);
+        let note = tr("Light positions on this grid are approximate.");
+        if language.code() == "de" {
+            assert_eq!(
+                note,
+                "Die Lichtpositionen in diesem Raster sind ungefähre Angaben."
+            );
+        }
+        for (model, id, live, generic) in [
+            (0x02c4, 13, true, true),
+            (0x02c4, 14, false, true),
+            (0x02d4, 13, true, false),
+            (0x02a6, 2, false, false),
+        ] {
+            let target = Output::Product(model);
+            let cell = layout::find(model, id).unwrap().visible().next().unwrap();
+            let mut editor = Editor::default();
+            let layer = &mut editor.draft.layers[0];
+            layer.target = Some(target);
+            layer.pixels = Some(Selection {
+                layout: id,
+                cells: [cell.id].into(),
+            });
+            let before = editor.draft.clone();
+            let mut maps = Maps::new();
+            let mut zones = Zones::new();
+            if live {
+                zones.insert(target, vec![(5, "Backlight")]);
+                maps.insert(
+                    target,
+                    StudioMap {
+                        id: Some(id),
+                        frames: Ok(()),
+                        ports: None,
+                    },
+                );
+            }
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390., 920.))),
+                    ..Default::default()
+                },
+                |ui| editor.canvas(ui, &zones, &maps, None),
+            );
+            let shown = frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Text(t)
+                if t.galley.text() == note && t.visual_bounding_rect().right() <= 391.)
+            });
+            assert_eq!(shown, generic, "{} {model:04X}.{id}", language.code());
+            assert_eq!(editor.draft, before);
+            assert_eq!(editor.canvas.retry_lighting, None);
+            assert_eq!(editor.quick_board(&zones, &maps).unwrap().id, id);
+        }
+    }
+    old.activate();
+}
+
+#[test]
 fn regional_previews_stay_local_on_a_connected_backlight() {
     use crate::i18n::Language;
     let ctx = Context::default();

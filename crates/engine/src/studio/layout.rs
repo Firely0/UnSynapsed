@@ -438,6 +438,101 @@ mod tests {
     }
 
     #[test]
+    fn regional_drawings_preserve_the_original_playback_and_selection_boundaries() {
+        // Each source is a complete map for the same product. Only Layout
+        // differs in the published numeric definition. Separate rows keep
+        // the pre-existing eligibility of saved effects on a live device.
+        let mut frames = 0;
+        let mut zones = 0;
+        for (model, source, regions) in [
+            (0x024d, 6, &[4, 7][..]),
+            (0x024d, 1, &[9]),
+            (0x026f, 3, &[16]),
+            (0x028f, 3, &[13, 14]),
+            (0x0294, 3, &[13, 14]),
+            (0x02a1, 3, &[13, 14]),
+            (0x02a2, 3, &[13, 14]),
+            (0x02a3, 3, &[10, 20]),
+            (0x02a6, 1, &[2]),
+            (0x02cd, 4, &[13, 14]),
+            (0x02cf, 1, &[2]),
+            (0x02cf, 3, &[7]),
+            (0x02d0, 1, &[8]),
+            (0x02d4, 1, &[2, 5, 8, 11, 19, 20, 21]),
+            (0x02d4, 3, &[10, 13, 14, 15, 17, 18]),
+            (0x02d8, 1, &[8]),
+        ] {
+            let original = find(model, source).unwrap();
+            for &id in regions {
+                let map = find(model, id).unwrap();
+                assert_eq!(map, original, "{model:04X}.{id}");
+                assert_eq!(map.visible().count(), map.cells.len());
+                assert_ne!(map.outline, 36);
+                assert!(!same_frame_map(model, source, id));
+                assert_eq!(same_frame_map(model, id, regions[0]), map.frames);
+                if map.frames {
+                    frames += 1;
+                } else {
+                    assert!(!map.individual_lights());
+                    zones += 1;
+                }
+            }
+        }
+        assert_eq!((frames, zones), (24, 10));
+        // The Pro Type Ergo has mutually incompatible physical drawings
+        // for its ten-zone definitions. Keep its generic grid.
+        for id in [13, 14] {
+            let map = find(0x02c4, id).unwrap();
+            assert_eq!((map.outline, map.visible().count()), (36, 10));
+        }
+    }
+
+    #[test]
+    fn blade_15_enter_and_punctuation_stay_in_one_backlight_zone() {
+        // The tall lamp was assigned to ISO backslash or JIS bracket.
+        // The Enter selector and scan 1C both identify 20E.
+        for (model, ids) in [
+            (0x0233, &[12][..]),
+            (0x023a, &[12]),
+            (0x0240, &[12]),
+            (0x0245, &[3, 4, 6, 7, 12]),
+            (0x024b, &[3, 4, 6, 7, 12]),
+            (0x024d, &[3, 4, 6, 7, 12]),
+        ] {
+            for &id in ids {
+                let map = find(model, id).unwrap();
+                assert_eq!((map.rows, map.cols, map.outline), (6, 16, 53));
+                assert!(!map.individual_lights());
+                assert_eq!(map.visible().count(), if id == 12 { 84 } else { 81 });
+                assert!(map.cells.iter().all(|c| c.visible() && c.region == 0));
+                let key = |id, usage, wire| {
+                    let cell = map.visible().find(|c| c.id == id).unwrap();
+                    assert_eq!(cell.key, Some(usage));
+                    assert_eq!(cell.leds, [wire]);
+                    cell.bounds
+                };
+                let [x, y, w, h] = key(0x20e, 0x28, 0x4e);
+                let [left, row, ..] = key(0x30c, 0x31, 0x6d);
+                assert!(w < h && left < x && row > y && row < y + h / 2);
+                if id == 12 {
+                    assert!(key(0x40d, 0x87, 0x8e)[1] > row);
+                    assert!(key(0x509, 0x88, 0xa9)[0] < key(0x50a, 0xe4, 0xaa)[0]);
+                } else {
+                    let [iso, shift, ..] = key(0x401, 0x64, 0x82);
+                    assert!(iso < x / 4 && shift > row);
+                }
+                let mut layer = Layer::new(crate::studio::Kind::Static, 1000);
+                layer.target = Some(Output::Product(model));
+                layer.pixels = Some(Selection {
+                    layout: id,
+                    cells: [0x20e].into(),
+                });
+                assert!(validate(&[layer]).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn huntsman_mini_layout_four_keeps_all_iso_keys_and_only_four_wasd_keys() {
         // Each product's LedMatrix and LedInputMap match its own layout 3
         // exactly. The diagrams have an ANSI return (0282) or a shifted

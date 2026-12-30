@@ -180,6 +180,21 @@ fn saved_layout(t: &Timeline, target: Output) -> Option<u8> {
         .find_map(|l| l.pixels.as_ref().map(|p| p.layout))
 }
 
+// A keyboard can have a complete LED table without a corresponding
+// physical drawing. Uniform square cells on an empty background convey
+// logical order. This distinction does not alter the live frame check.
+fn generic_keyboard_grid(pid: u16, map: &Layout) -> bool {
+    crate::catalog::PRODUCTS
+        .get(&pid)
+        .is_some_and(|p| matches!(p.family, "Keyboard" | "Laptop"))
+        && map.cells.len() > 1
+        && map.cells.iter().all(|cell| {
+            let [_, _, w, h] = cell.bounds;
+            w != 0 && w == h && w == map.cells[0].bounds[2]
+        })
+        && art::for_layout(map).bounds().is_none()
+}
+
 // A zone-only timeline has no saved regional layout ID. Offer a drawing
 // only when every variant shares the same geometry. The separate swatches
 // below need only the same zone IDs, even if the key shapes differ.
@@ -869,6 +884,19 @@ fn chip(cell: &Cell, view: art::View) -> Rect {
     )
 }
 
+fn hit_cell<'a>(
+    rects: &[(&'a Cell, Rect)],
+    art: &art::Drawing<'_>,
+    at: Pos2,
+    view: art::View,
+) -> Option<&'a Cell> {
+    rects
+        .iter()
+        .filter(|(c, r)| art.hit(c.id, *r, at, view))
+        .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
+        .map(|(c, _)| *c)
+}
+
 // Default positions span a normalized 2000-point field. Leave enough room
 // for both its edge insets and a gap between adjacent default cards.
 fn overview_half_extent(extent: f32, count: usize, cap: f32) -> f32 {
@@ -1180,13 +1208,7 @@ impl Canvas {
             .visible()
             .map(|cell| (cell, chip(cell, view)))
             .collect::<Vec<_>>();
-        let hit_at = |pt: Pos2| {
-            rects
-                .iter()
-                .filter(|(c, r)| art.hit(c.id, *r, pt, view))
-                .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
-                .map(|(c, _)| *c)
-        };
+        let hit_at = |pt: Pos2| hit_cell(&rects, &art, pt, view);
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let hot = response.hover_pos().and_then(hit_at);
         let centering =
@@ -1603,6 +1625,9 @@ impl Editor {
                 .any(|cell| items.iter().any(|p| p.0 == cell.region))
         {
             return;
+        }
+        if generic_keyboard_grid(snap.pid, ready.map) {
+            ui.weak(tr("Light positions on this grid are approximate."));
         }
         let board = Board {
             target,

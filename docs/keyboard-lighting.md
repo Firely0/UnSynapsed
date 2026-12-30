@@ -10,6 +10,8 @@ For Japanese layout 12 of the Mini Analog, Studio places the 65 matching keys at
 
 On the [Huntsman Signature Edition](https://apps.razer.com/synapse/products/728/mw/lighting-manifests/DeviceManifest_728_0.json), click the volume wheel to select both lights around it. Layouts 9 and 12 share a drawing file with layout 3. Their actual key and LED tables differ and match the corresponding [Huntsman V3 Pro Tenkeyless](https://apps.razer.com/synapse/products/720/mw/lighting-manifests/DeviceManifest_720_0.json) tables. Studio uses those tables for the distinct key positions. The Signature Edition's Japanese drawing keeps Menu next to Fn.
 
+On the [Huntsman V3 Tenkeyless 8KHz](https://apps.razer.com/synapse/products/741/mw/lighting-manifests/DeviceManifest_741_0.json), layout 6 has the same right Shift outline and selector as layout 4. Its key and LED tables place Shift at (4, 13), one column before the layout 4 LED address. Japanese layout 12 uses the exact drawing of the Pro model above. The punctuation under Enter moves to visual position (3, 14) and keeps LED (3, 13). Studio follows the local LED tables in both cases. The Japanese drawing has no separate Menu selector.
+
 | USB ID | Keyboard and Razer lighting definition | Rows × columns | Layouts | Transaction |
 | --- | --- | --- | --- | --- |
 | `021E` | [Ornata Chroma](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_542_0.json) | 6 × 22 | 18 | `3F` |
@@ -62,3 +64,46 @@ The base Elite maps a single media selection to columns 18, 19 and 20. The base 
 V3 edition 131 layout 1 has different key assignments. Layout 5 of editions 129 and 134 identifies a different product. These layouts and conflicting Huntsman V2, DeathStalker V2 and Huntsman V3 Pro Mini maps keep whole-zone lighting available. The [simulated report tests](../crates/engine/src/catalog/scenes/mode_tests.rs) and [media checks](../crates/engine/src/catalog/scenes/mode_tests/blackwidow.rs) cover regional selection, row order, interrupted frames and restoration. Physical testing remains open.
 
 The published definitions do not cover every possible combination of edition and region. For example, [Huntsman edition 130](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_551_130.json) defines layout 1 but leaves 15 regional definitions and their drawings empty. An empty record cannot establish a new layout or a different set of media LEDs. Existing regional checks stay in place where a specific edition has no separate table.
+
+## Regional drawings
+
+Some regions have a complete LED definition but lack a drawing. Studio reuses an existing outline from the same model when the entire numeric definition matches, including visual positions, wire order, zones and input assignments. Only the regional layout number differs. The following rows identify the source layouts in [the compiled LED table](../devices/leds.tsv) and the existing shape sets in [the outline table](../devices/light-shapes.tsv).
+
+| Model | Regional layouts | Source layout on that model | Shape set |
+| --- | --- | --- | --- |
+| `024D` | 4, 7 | 6 | 53 |
+| `024D` | 9 | 1 | 52 |
+| `026F` | 16 | 3 | 55 |
+| `028F` | 13, 14 | 3 | 109 |
+| `0294`, `02A2` | 13, 14 | 3 | 121 |
+| `02A1` | 13, 14 | 3 | 132 |
+| `02A3` | 10, 20 | 3 | 136 |
+| `02A6`, `02CF` | 2 | 1 | 141 |
+| `02CD` | 13, 14 | 4 | 180 |
+| `02CF` | 7 | 3 | 182 |
+| `02D0` | 8 | 1 | 183 |
+| `02D4` | 2, 5, 8, 11, 19, 20, 21 | 1 | 188 |
+| `02D4` | 10, 13, 14, 15, 17, 18 | 3 | 189 |
+| `02D8` | 8 | 1 | 196 |
+
+The [manifest checker](../tools/check_manifests.py) flags a new dedicated drawing or a changed match. The 34 layouts keep their original playback identities. The 10 layouts on `024D`, `026F`, `0294`, `02A2` and `02CD` retain whole-zone controls. The measurements and positions of the reused drawings have not been checked on physical keyboards.
+
+Pro Type Ergo `02C4` layouts 13 and 14 keep a generic ten-light grid. Their other ten-zone drawings disagree on physical placement. The grid identifies selectable lights and their order, and the spacing is approximate.
+
+When several round media buttons share one light, clicking a button face or drawing a selection inside it selects the group. The preview still colors only the illuminated rims. The gaps between buttons stay outside the selection.
+
+### Blade 15 backlight
+
+The Blade 15 diagrams here control the backlight as a single zone. On ISO layouts 3, 4, 6 and 7 of [`0245`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_581_0.json) and [`024B`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_587_0.json), and layout 3 of [`024D`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_589_0.json), the Enter lamp and ISO backslash share a drawing label. The separate selectors and input codes place Enter at (2, 14) and backslash at (4, 1). Studio uses shape set 53 from layout 6 of `024D`. The outline matches set 63 exactly when assigned to Enter.
+
+Japanese layout 12 of `024B` has the same Enter issue in shape set 70. Its drawing also gives Kana and right Ctrl the same label. Their distinct positions match layout 12 of `0245`. On these boards and [`0233`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_563_0.json), [`023A`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_570_0.json) and [`0240`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_576_0.json), Studio places the punctuation under Enter and the Ro key on their assigned rows, following scan codes `2B` and `73`.
+
+The Studio Edition `024D` lacks a Japanese drawing. Its seven numeric layouts match `024B` in every field except product ID. Studio uses the same 84 positions on layout 12. These changes leave the scan codes, LED addresses and zone controls intact. The diagrams still need a physical check.
+
+### BlackWidow V4 Pro wrist rest
+
+The `028D` frame uses eight rows of 24 columns. Row 7 carries 20 wrist rest lights. The left side runs down to the lower left corner, the front runs from left to right, and the right side runs back up. The last four columns stay dark. The 9 × 24 live region report does not add a ninth frame row.
+
+All 34 regional definitions across editions [0](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_653_0.json), [128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_653_128.json), [129](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_653_129.json) and [130](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_653_130.json) agree on the 20 visual and wire address pairs. Layouts 8 and 9 number the lamps 1 through 20 in that order. The selection positions agree with the lamp positions in both drawings. Layout 2 includes the 20 selectors but omits their lamp shapes. Its complete numeric table matches layout 9, apart from the layout number.
+
+Studio uses the wrist rest geometry from layout 9, shape set 105, for these shared positions. This also aligns regions where the original lamp drawings and hit areas disagree. The key positions and addresses stay unchanged. Older settings readers preserve new wrist selections on layout 2 in the lighting extension. The [report tests](../crates/engine/src/catalog/scenes/mode_tests/wrist.rs) exercise each address and the restore sequence in simulation. The physical order and colors still need a hardware check.
