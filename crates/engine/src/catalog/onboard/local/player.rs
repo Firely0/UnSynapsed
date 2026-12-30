@@ -914,15 +914,20 @@ impl<S: Sink> Player<S> {
         // The last owner releases shared keys. Continue even when sending
         // one release fails, so a failing button cannot strand a modifier.
         let mut result = self.pressure(&Default::default());
-        for voice in &self.voices {
-            for key in voice.held.iter().rev() {
-                if self.owners.remove(key).is_none() {
+        for voice in &mut self.voices {
+            for key in voice.held.drain(..).rev() {
+                let Some(owners) = self.owners.get_mut(&key) else {
+                    continue;
+                };
+                if *owners > 1 {
+                    *owners -= 1;
                     continue;
                 }
-                let mut sent = self.sink.send(*key, false);
+                self.owners.remove(&key);
+                let mut sent = self.sink.send(key, false);
                 if sent.is_err() && !matches!(key, Key::Pad(_)) {
                     // Cancellation has no later tick to retry a declined key-up.
-                    sent = self.sink.send(*key, false);
+                    sent = self.sink.send(key, false);
                 }
                 result = result.and(sent);
             }

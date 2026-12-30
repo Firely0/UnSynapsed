@@ -57,6 +57,36 @@ fn desktop_button6_holds_until_release_and_cleans_up_on_cancellation() -> Result
 }
 
 #[test]
+fn cancellation_releases_both_layer_chords_before_their_shared_modifier() -> Result<()> {
+    for modifier in [224, 225] {
+        let sink = Trace::default();
+        let mut p = Player::new(&sink, 2);
+        let layered = Program::Layers(Box::new([
+            Program::Chord(vec![modifier, 4]),
+            Program::Chord(vec![modifier, 5]),
+        ]));
+        p.event(0, &layered, true)?;
+        p.external_shift(true)?;
+        p.event(1, &layered, true)?;
+        p.external_shift(false)?;
+        p.release_all()?;
+        drop(p);
+        assert_eq!(
+            *sink.0.borrow(),
+            [
+                (Keyboard(modifier), true),
+                (Keyboard(4), true),
+                (Keyboard(5), true),
+                (Keyboard(4), false),
+                (Keyboard(5), false),
+                (Keyboard(modifier), false),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn cancellation_retries_only_declined_releases_and_continues() -> Result<()> {
     #[derive(Default)]
     struct Interrupted {
