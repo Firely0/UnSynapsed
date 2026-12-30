@@ -19,7 +19,7 @@ fn connect(app: &mut App, pid: u16, arrival: u64) -> Unit {
 }
 
 fn report(app: &App, pid: u16) -> String {
-    app.report_lines(Some(app.catalog_device(pid))).join("\n")
+    app.catalog_report_text(pid)
 }
 
 fn deliver(app: &mut App, job: Job, reply: Reply) {

@@ -28,7 +28,7 @@ pub struct Backup {
 }
 impl Backup {
     pub fn supports_version(version: u64) -> bool {
-        matches!(version, 1..=4)
+        matches!(version, 1..=5)
     }
     fn has_extra_gain(timelines: &BTreeMap<String, Timeline>) -> bool {
         timelines
@@ -51,7 +51,9 @@ impl Backup {
         }
         // Older readers ignore unknown timeline fields. Only require the new
         // format when importing as v1 would silently lose part of the scene.
-        let version = if Self::has_extra_gain(&timelines) {
+        let version = if timelines.values().any(Timeline::has_orientation) {
+            5
+        } else if Self::has_extra_gain(&timelines) {
             4
         } else if Self::has_key_toggles(&timelines) {
             3
@@ -66,6 +68,7 @@ impl Backup {
     pub fn into_timelines(self) -> Result<BTreeMap<String, Timeline>> {
         ensure!(
             Self::supports_version(self.version.into())
+                && (self.version >= 5 || !self.timelines.values().any(Timeline::has_orientation))
                 && (self.version >= 4 || !Self::has_extra_gain(&self.timelines))
                 && (self.version >= 3 || !Self::has_key_toggles(&self.timelines)),
             "Unsupported lighting backup version."

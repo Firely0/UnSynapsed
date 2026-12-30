@@ -159,10 +159,23 @@ impl Canvas {
         });
         self.placement = Some(focus);
         let count = origins.len();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Rotate"));
+            for (label, turn) in [
+                (tr("Counterclockwise"), crate::studio::Orientation::Left),
+                (tr("Clockwise"), crate::studio::Orientation::Right),
+            ] {
+                if small(ui, label).clicked() {
+                    t.rotate(focus, turn);
+                    origins = self.origins(t, zones);
+                }
+            }
+            ui.weak(format!("{}°", t.orientation(focus).degrees()));
+        });
         let extent = |target, t: &Timeline| {
             default_extent(
                 self.arrangement_map(target, maps, t)
-                    .map_or([1, 1], |m| m.size),
+                    .map_or([1, 1], |m| t.orientation(target).size(m.size)),
                 count,
             )
         };
@@ -292,11 +305,12 @@ impl Canvas {
                 .arrangement_map(id, maps, t)
                 .filter(|l| !l.size.contains(&0))
             {
-                let scale =
-                    rect.size() / vec2(f32::from(layout.size[0]), f32::from(layout.size[1]));
+                let turn = t.orientation(id);
+                let [w, h] = turn.size(layout.size).map(f32::from);
+                let scale = rect.size() / vec2(w, h);
                 let clipped = painter.with_clip_rect(rect.intersect(canvas));
                 for cell in layout.visible() {
-                    let [x, y, w, h] = cell.bounds.map(f32::from);
+                    let [x, y, w, h] = turn.cell(layout.size, cell.bounds).map(f32::from);
                     let size = (vec2(w, h) * scale - Vec2::splat(1.)).max(Vec2::splat(1.));
                     let tile = Rect::from_center_size(rect.min + vec2(x, y) * scale, size);
                     clipped.rect_filled(

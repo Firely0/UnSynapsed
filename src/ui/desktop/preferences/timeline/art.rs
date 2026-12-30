@@ -1,6 +1,7 @@
 //! Native drawing and hit testing for non-rectangular lights. Contours are
 //! in the same normalized coordinates as the matrix, including bezels.
 use super::*;
+use crate::studio::Orientation;
 use std::sync::{LazyLock, OnceLock};
 
 type Path = Vec<Pos2>;
@@ -100,7 +101,7 @@ impl Art {
     }
     pub fn hit(&self, id: u16, rect: Rect, at: Pos2, view: View) -> bool {
         if let Some(area) = self.hits.get(&id).or_else(|| self.light.get(&id)) {
-            area.contains(((at - view.origin) / view.scale).to_pos2())
+            area.contains(view.local(at))
         } else {
             rect.contains(at)
         }
@@ -142,12 +143,28 @@ impl Art {
 }
 #[derive(Clone, Copy)]
 pub(super) struct View {
-    pub origin: Pos2,
+    origin: Pos2,
     pub scale: f32,
+    pub turn: Orientation,
 }
 impl View {
-    fn point(self, p: Pos2) -> Pos2 {
-        self.origin + p.to_vec2() * self.scale
+    pub fn centered(center: Pos2, bounds: Rect, scale: f32, turn: Orientation) -> Self {
+        let p = bounds.center();
+        let [x, y] = turn.vector([p.x, p.y]);
+        Self {
+            origin: center - vec2(x, y) * scale,
+            scale,
+            turn,
+        }
+    }
+    pub fn point(self, p: Pos2) -> Pos2 {
+        let [x, y] = self.turn.vector([p.x, p.y]);
+        self.origin + vec2(x, y) * self.scale
+    }
+    pub fn local(self, p: Pos2) -> Pos2 {
+        let local = (p - self.origin) / self.scale;
+        let [x, y] = self.turn.inverse().vector([local.x, local.y]);
+        pos2(x, y)
     }
 }
 
@@ -225,8 +242,15 @@ mod tests {
         let v = View {
             origin: pos2(20., 10.),
             scale: 4.,
+            turn: Orientation::Upright,
         };
         assert!(a.hit(1, Rect::NOTHING, pos2(24., 14.), v));
         assert!(!a.hit(1, Rect::EVERYTHING, pos2(36., 26.), v));
+        for turn in Orientation::ALL {
+            let v = View::centered(pos2(60., 50.), a.bounds.unwrap(), 3.5, turn);
+            assert_eq!(v.point(pos2(4., 4.)), pos2(60., 50.));
+            assert!(a.hit(1, Rect::NOTHING, v.point(pos2(1., 1.)), v));
+            assert!(!a.hit(1, Rect::EVERYTHING, v.point(pos2(4., 4.)), v));
+        }
     }
 }

@@ -98,6 +98,7 @@ impl Canvas {
         let geometry = Layout {
             frames: true,
             key_span: None,
+            horizontal_key_span: None,
             rows: h as u8,
             cols: w as u8,
             cells,

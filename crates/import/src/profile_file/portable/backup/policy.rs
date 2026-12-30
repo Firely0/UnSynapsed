@@ -79,6 +79,7 @@ pub(super) fn unsupported_output(t: &Timeline) -> Option<u16> {
         .filter_map(|l| l.target)
         .chain(t.positions.keys().copied())
         .chain(t.extents.keys().copied())
+        .chain(t.orientations.keys().copied())
         .find_map(|output| match output {
             Output::Product(id) if PRODUCTS.get(&id).is_none_or(|p| p.model != id) => Some(id),
             _ => None,

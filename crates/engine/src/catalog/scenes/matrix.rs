@@ -422,6 +422,7 @@ pub(super) struct Stream {
     id: u8,
     ids: Vec<u8>,
     pub(super) reactive: Option<reactive::Input>,
+    pub(super) timing: Box<cadence::Meter>,
     last: Vec<u8>,
     refresh: Option<Instant>,
     fade_at: Option<Duration>,
@@ -467,6 +468,10 @@ impl Stream {
             && legacy_matrix::find(l.pid).is_none()
             && legacy_matrix::staged(l.pid).is_none()
             && !direct_blackwidow_tkl(l)
+    }
+
+    pub(super) fn last_refresh(&self) -> Option<Instant> {
+        self.refresh
     }
 
     pub(super) fn sample_ms(
@@ -553,6 +558,7 @@ impl Stream {
             ports,
             coverage,
             reactive: None,
+            timing: Box::default(),
             layout,
             tx,
             id,
@@ -707,7 +713,7 @@ impl Stream {
             // Do not start a second sender until custom mode is confirmed.
             let elapsed = (start.elapsed().as_millis() % u128::from(t.length.max(1))) as u32;
             let image = self.render(t, elapsed, 0.)?;
-            self.update(l, key, zones, image, Some(level), full)?;
+            let _ = self.update(l, key, zones, image, Some(level), full)?;
             let (ports, output) = self
                 .ports
                 .as_ref()
@@ -798,8 +804,9 @@ impl Stream {
         image: Vec<u8>,
         level: Option<Levels>,
         full: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<cadence::Rows>> {
         self.stop_fast();
+        let mut sent = cadence::Rows::default();
         let staged = legacy_matrix::staged(l.pid).map(|_| image.as_slice());
         let refresh = full
             || (staged.is_some() && self.last != image)
@@ -807,7 +814,9 @@ impl Stream {
                 .refresh
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
         if refresh {
+            let start = Instant::now();
             self.verify_layout(l, zones)?;
+            sent.layout = Some(start.elapsed());
         }
         if frame_effects_only(l.pid) {
             // The brightness register on these devices belongs to
@@ -831,7 +840,7 @@ impl Stream {
                     self.refresh = Some(Instant::now());
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         // Staged keyboards check every register before staging their next
         // picture. Only an already confirmed custom mode may follow dimming.
@@ -842,7 +851,9 @@ impl Stream {
             && !zones.is_empty()
             && zones.values().all(Zone::unowned_level);
         if refresh && follow_levels {
+            let start = Instant::now();
             follow_unowned_levels(l, zones)?;
+            sent.ownership = Some(start.elapsed());
         }
         // The Tenkeyless needs one additional mode command for each changed
         // picture. A periodic ownership check alone is not a new picture.
@@ -862,6 +873,8 @@ impl Stream {
                 None => z.last.level,
             };
             if (refresh && !shared_refresh && !follow_levels) || z.last.level != level {
+                let verify =
+                    (refresh && z.last.level == level && z.last.color == CUSTOM).then(Instant::now);
                 let result = z.put(
                     l,
                     key,
@@ -879,6 +892,9 @@ impl Stream {
                     );
                 }
                 result?;
+                if let Some(start) = verify {
+                    *sent.ownership.get_or_insert(Duration::ZERO) += start.elapsed();
+                }
             }
         }
         if staged.is_some() {
@@ -886,7 +902,7 @@ impl Stream {
                 self.last = image;
                 self.refresh = Some(Instant::now());
             }
-            return Ok(());
+            return Ok(None);
         }
         if let Some((p, device)) = &self.ports {
             if refresh || self.last != image {
@@ -894,12 +910,11 @@ impl Stream {
                 self.last = image;
                 self.refresh = Some(Instant::now())
             }
-            return Ok(());
+            return Ok(None);
         }
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
         let resend = if latch { entering } else { refresh };
-        let mut changed = false;
         for (i, row) in image.chunks_exact(stride).enumerate() {
             let start = i * stride;
             let row = match self.coverage {
@@ -913,7 +928,7 @@ impl Stream {
                 key.check(l, false)?;
                 guard = Instant::now();
             }
-            if !changed {
+            if sent.count == 0 {
                 // Rows bypass the acknowledged command path. Check at the
                 // frame boundary before sending even a partial update.
                 crate::catalog::mode_slider::require_windows(l)?;
@@ -925,9 +940,9 @@ impl Stream {
                 eprintln!("[FRAME {:04X}] 0F/03 row={i} FAILED: {e:#}", l.pid);
             }
             result?;
-            changed = true;
+            sent.count += 1;
         }
-        if changed && latch {
+        if sent.count > 0 && latch {
             // Repeating the mode could take the lighting back from another
             // controller, so look right before every repeat.
             for (id, z) in zones.iter() {
@@ -943,7 +958,7 @@ impl Stream {
         if refresh {
             self.refresh = Some(Instant::now())
         }
-        Ok(())
+        Ok(Some(sent))
     }
 }
 
@@ -966,6 +981,154 @@ mod legacy;
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn direct_player(
+        pid: u16,
+        rows: u8,
+        cols: u8,
+    ) -> Result<(Player, Rc<RefCell<super::super::mode_tests::State>>)> {
+        let (mut link, state) = super::super::mode_tests::device(pid, &[3]);
+        state.borrow_mut().regions = vec![5, 1, 3, rows, cols];
+        let routes = radio::Routes::new();
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        let program = Program::Preset(Light {
+            effect: 6,
+            playback: crate::studio::Playback {
+                fps: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let target = Output::Product(PRODUCTS[&pid].model);
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 1,
+            targets: [(target, program.clone())].into(),
+            panels: [(pid, panel.clone())].into(),
+            replacing: Default::default(),
+            start: Instant::now(),
+        };
+        let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+        assert!(
+            player
+                .early_check(Instant::now() + Duration::from_millis(950), false)
+                .is_none()
+        );
+        player.frame()?;
+        Ok((player, state))
+    }
+
+    #[test]
+    fn early_checks_stagger_identity_but_keep_layout_and_owner_deadlines() -> Result<()> {
+        for (pid, rows, cols) in [(0x028d, 9, 24), (0x026c, 6, 22)] {
+            let (mut player, _) = direct_player(pid, rows, cols)?;
+            let now = Instant::now();
+            let ms = Duration::from_millis;
+            player.verified = now - ms(600);
+            player.stream.as_mut().unwrap().refresh = Some(now - ms(570));
+            assert!(player.early_check(now, false).is_some());
+            player.scale = 0;
+            assert!(player.early_check(now, false).is_none());
+            player.scale = 100;
+            player.frame()?;
+            let counts = |p: &Player| p.stream.as_ref().unwrap().timing.counts().unwrap();
+            let first = counts(&player);
+            assert_eq!((first.profiles, first.layouts), (1, 1));
+            assert!(player.early_check(Instant::now(), false).is_none());
+            player.verified = now - ms(480);
+            player.stream.as_mut().unwrap().refresh = Some(now - ms(1010));
+            player.frame()?;
+            let refreshed = counts(&player);
+            assert_eq!((refreshed.profiles, refreshed.layouts), (1, 2));
+            assert_eq!(refreshed.ownership, first.ownership + 1);
+            player.verified = Instant::now() - ms(960);
+            assert!(player.early_check(Instant::now(), false).is_some());
+            // A forced or late check must still validate everything.
+            player.verified -= ms(100);
+            player.frame()?;
+            let forced = counts(&player);
+            assert_eq!((forced.profiles, forced.layouts), (2, 3));
+            assert_eq!(forced.ownership, refreshed.ownership + 1);
+            player.restore()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_direct_streams_share_one_early_read_without_delaying_required_checks() -> Result<()> {
+        let mut bank = Bank::default();
+        let pro = Output::Product(0x028d);
+        let other = Output::Product(0x026c);
+        bank.0.insert(pro, direct_player(0x028d, 9, 24)?.0);
+        bank.0.insert(other, direct_player(0x026c, 6, 22)?.0);
+        let now = Instant::now();
+        for (target, player) in &mut bank.0 {
+            player.verified = now - Duration::from_millis(if *target == pro { 600 } else { 560 });
+            player.stream.as_mut().unwrap().refresh = Some(player.verified);
+        }
+        assert_eq!(bank.next_check(now), Some((pro, cadence::Check::Profile)));
+        bank.tick()?;
+        let profiles = |t| {
+            bank.0[&t]
+                .stream
+                .as_ref()
+                .unwrap()
+                .timing
+                .counts()
+                .unwrap()
+                .profiles
+        };
+        assert_eq!((profiles(pro), profiles(other)), (1, 0));
+        assert_eq!(
+            bank.next_check(Instant::now()),
+            Some((other, cadence::Check::Profile))
+        );
+        bank.tick()?;
+        let now = Instant::now();
+        for (target, player) in &mut bank.0 {
+            player.stream.as_mut().unwrap().refresh =
+                Some(now - Duration::from_millis(if *target == pro { 930 } else { 960 }));
+        }
+        assert_eq!(bank.next_check(now), Some((other, cadence::Check::Layout)));
+        for player in bank.0.values_mut() {
+            player.verified = now - Duration::from_secs(1);
+        }
+        assert!(bank.next_check(now).is_none());
+        bank.tick()?;
+        for player in bank.0.values() {
+            let counts = player.stream.as_ref().unwrap().timing.counts().unwrap();
+            assert_eq!((counts.profiles, counts.layouts), (2, 2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_identity_layout_mode_or_effect_stops_a_staggered_stream_before_rows() -> Result<()> {
+        for change in 0..4 {
+            let (mut player, state) = direct_player(0x028d, 9, 24)?;
+            let age = Duration::from_millis(580);
+            player.verified = Instant::now() - age;
+            player.stream.as_mut().unwrap().refresh = Some(player.verified);
+            if change == 0 {
+                state.borrow_mut().identity += 1;
+            } else {
+                player.frame()?;
+                player.stream.as_mut().unwrap().refresh =
+                    Some(Instant::now() - Duration::from_secs(1));
+                let mut state = state.borrow_mut();
+                match change {
+                    1 => state.regions = vec![5, 1, 3, 6, 22],
+                    2 => state.mode = vec![0, 1],
+                    _ => state.custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]),
+                }
+            }
+            let verified = state.borrow().writes.len();
+            assert!(player.frame().is_err(), "{change}");
+            assert_eq!(verified, state.borrow().writes.len(), "{change}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn generated_fades_ease_a_slow_check_and_return_to_the_same_clock() {
         let ms = Duration::from_millis;
@@ -1025,6 +1188,9 @@ mod tests {
         let before = state.borrow().writes.len();
         edit(&mut player, [4, 5, 6]);
         assert!(player.frame().is_err());
+        let counts = player.stream.as_ref().unwrap().timing.counts().unwrap();
+        // Never count a partial image or a row rejected at the latch.
+        assert_eq!((counts.submitted, counts.skipped, counts.rows), (2, 1, 7));
         let writes = &state.borrow().writes[before..];
         assert_eq!(writes.len(), 1);
         assert_eq!((writes[0][1], writes[0][4]), (3, 3));

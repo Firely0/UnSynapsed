@@ -34,9 +34,7 @@ fn quick(l: Light) -> Result<Program> {
         level: l.brightness(),
         length,
         layers: vec![layer],
-        positions: Default::default(),
-        extents: Default::default(),
-        ambient: None,
+        ..Default::default()
     };
     t.validate()?;
     Ok(Program::Layers(t))

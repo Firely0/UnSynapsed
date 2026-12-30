@@ -3,6 +3,7 @@
 //! devices with a known layout and release sequence have dedicated players.
 pub mod adaptive;
 pub mod ambient;
+mod cadence;
 #[cfg(target_os = "linux")]
 pub use crate::screencast::consent::{remember_display, set_remember_display};
 pub use ambient::Batch as AmbientBatch;
@@ -10,6 +11,7 @@ pub use ambient::{
     Display as AmbientDisplay, Monitor, Options as AmbientOptions, available as ambient_available,
     configured_plan as ambient_layers, monitors, plan as ambient_plan, select_display,
 };
+pub use cadence::{FrameCounts, FrameTiming};
 mod cooler;
 mod device_management;
 pub mod dock;
@@ -1423,28 +1425,47 @@ impl Player {
         self.frame_in(&mut ambient::Batch::default())
     }
     fn frame_in(&mut self, batch: &mut ambient::Batch) -> Result<()> {
-        self.frame_at(batch, false)
+        let early = self
+            .early_check(Instant::now(), false)
+            .map(|(_, check)| check);
+        self.frame_at(batch, false, early)
     }
-    fn frame_at(&mut self, batch: &mut ambient::Batch, solo: bool) -> Result<()> {
-        with_device_target(self.link.pid, || self.frame_managed(batch, solo))
+    fn frame_at(
+        &mut self,
+        batch: &mut ambient::Batch,
+        solo: bool,
+        early: Option<cadence::Check>,
+    ) -> Result<()> {
+        with_device_target(self.link.pid, || self.frame_managed(batch, solo, early))
     }
-    fn frame_managed(&mut self, batch: &mut ambient::Batch, solo: bool) -> Result<()> {
+    fn frame_managed(
+        &mut self,
+        batch: &mut ambient::Batch,
+        solo: bool,
+        early: Option<cadence::Check>,
+    ) -> Result<()> {
         require_management()?;
         self.check_arrival()?;
-        let full = self.verified.elapsed() >= Duration::from_secs(1);
+        let at = Instant::now();
+        let full = at.duration_since(self.verified) >= Duration::from_secs(1);
+        let profile_due = full || early == Some(cadence::Check::Profile);
         let debug = frame_debug(self.link.pid) && self.stream.is_some();
-        let result = self.key.check(&mut self.link, full);
+        let result = self.key.check(&mut self.link, profile_due);
+        let profile = at.elapsed();
         if debug && let Err(e) = &result {
             eprintln!(
-                "[FRAME {:04X}] profile check full={full} FAILED: {e:#}",
+                "[FRAME {:04X}] profile check full={profile_due} FAILED: {e:#}",
                 self.link.pid
             );
         }
         result?;
-        if full {
+        if profile_due {
             self.verified = Instant::now();
         }
         if self.game.is_some() {
+            if let Some(stream) = self.stream.as_mut() {
+                stream.timing.clear();
+            }
             self.ambient.interrupt();
             return self.game_frame(full);
         }
@@ -1518,14 +1539,33 @@ impl Player {
                 override_level: (!t.layers.iter().any(|l| l.quick.is_some())).then_some(raw),
                 scale: self.scale,
             };
-            return stream.update(
+            let completed = stream.update(
                 &mut self.link,
                 &self.key,
                 &mut self.zones,
                 data,
                 Some(level),
-                full,
-            );
+                full || early == Some(cadence::Check::Layout),
+            )?;
+            if let Some(rows) = completed
+                && self.scale != 0
+                && !self.program.screen()
+            {
+                stream.timing.record(
+                    self.link.pid,
+                    self.token,
+                    cadence::Cycle {
+                        at,
+                        interval: t.frame_interval(),
+                        profile,
+                        full: profile_due,
+                        rows,
+                    },
+                );
+            } else {
+                stream.timing.clear();
+            }
+            return Ok(());
         }
         let elapsed = elapsed.as_millis();
         for (i, (&id, zone)) in self.zones.iter_mut().enumerate() {
@@ -2261,25 +2301,34 @@ impl Bank {
             restore_failure = l.stop().err();
             self.1 = None;
         }
-        for (_, p) in self.0.extract_if(.., |t, p| match p.frame_at(batch, solo) {
-            Ok(()) => {
-                #[cfg(target_os = "linux")]
-                if error.is_none() {
-                    error = p.ambient.take_warning();
+        let early = self.next_check(Instant::now());
+        for (_, p) in self.0.extract_if(.., |t, p| {
+            match p.frame_at(
+                batch,
+                solo,
+                early
+                    .filter(|(target, _)| target == t)
+                    .map(|(_, check)| check),
+            ) {
+                Ok(()) => {
+                    #[cfg(target_os = "linux")]
+                    if error.is_none() {
+                        error = p.ambient.take_warning();
+                    }
+                    false
                 }
-                false
-            }
-            Err(e) => {
-                if frame_debug(p.link.pid) && p.stream.is_some() {
-                    eprintln!(
-                        "[FRAME {:04X}] token={} elapsed_ms={} FIRST FAILURE: {e:#}",
-                        p.link.pid,
-                        p.token,
-                        p.start.elapsed().as_millis()
-                    );
+                Err(e) => {
+                    if frame_debug(p.link.pid) && p.stream.is_some() {
+                        eprintln!(
+                            "[FRAME {:04X}] token={} elapsed_ms={} FIRST FAILURE: {e:#}",
+                            p.link.pid,
+                            p.token,
+                            p.start.elapsed().as_millis()
+                        );
+                    }
+                    error = Some(e.context(format!("Stopped lighting for {}", t.name())));
+                    true
                 }
-                error = Some(e.context(format!("Stopped lighting for {}", t.name())));
-                true
             }
         }) {
             let pid = p.link.pid;

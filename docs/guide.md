@@ -1020,6 +1020,8 @@ In **Quick Effects**, pick an effect and choose **Play** on one device or **Play
 
 **Speed** changes how quickly Spectrum, Dual breathing and Fire animate. **Frame rate** sets the target for software playback independently of speed. Leave **Speed** at **Default** and **Frame rate** at **Auto** to use the device effect where available. With a verified layout, Studio can render these effects at up to 30 fps. Transfer time and other active effects can lower the actual rate.
 
+For active matrix transfers, check the [submitted frame rate](#trace-lighting-playback) alongside the live controls. Direct USB Quick Effects can read the full profile identity early to spread periodic checks across frames. The app still checks the slot and mode before each frame and verifies the layout and lighting owner together. Shared sessions, receivers and devices with special transfer sequences can take longer.
+
 On Windows, **Audio Meter** follows the default audio output. It scales the keys separately from the wrist rest. Start at 100% **Sensitivity** and raise it until the loudest passages reach the top. At 800%, a peak of one eighth of full scale can fill the meter. Lower the setting if the lights stay full. The same range is available under **Gain** on audio layers and **Color boost** on supported devices. Choose **Play** again after editing a running effect.
 
 Lighting exports with audio layer gain above 200% require a reader that supports version 4 of the lighting format. Older builds can lose the extra gain when saving local settings.
@@ -1074,6 +1076,8 @@ In **Chroma Studio > Studio**, select a timeline or start a new one. Use **•�
 - Choose an effect on the left to add a layer. **More effects** includes Gradient, Tidal and Battery Level. **Ambient Awareness** opens the Ambient editor.
 - **Effect layers** and **Properties** show or hide the side panels. Drag a divider to resize a panel. Drag the divider above the timeline to adjust preview height. Double-click a divider to reset it. These changes leave the timeline intact.
 - Use **Selector** (S), **Pen** (P), **Paint Bucket** (B), **Move** (M) or **Clear Selection** (C). Hover over **?** for shortcuts. Press Esc to leave Move mode.
+- In **Move**, select a device and choose **Clockwise** or **Counterclockwise** to turn it 90°. The preview, pointer selection, moving colors, Audio Meter and spatial Ambient follow the orientation. Each light keeps its original device address.
+- For a Wheel, Tidal or Ripple layer with an LED selection, use **Set center** and click the device. Enable **Canvas center** to give several layers the same X and Y across the desk, even outside a particular device. Coordinates run from −1000 to 1000 with 0 at the middle. **Recenter** returns to the middle of that device. Lighting backups with rotation or a canvas center require version 5 of the lighting format.
 - Use **Clear Selection** on the toolbar to remove the effect from individual lights. Right-click the canvas and choose **Clear Selection** to clear the layer’s selection on that device. Choose **All** to select the full layout again. At least one enabled layer needs a selection to play the scene.
 - Right-click the canvas to copy or paste an effect, move a device, restore the effect’s defaults or refresh lighting controls.
 - In **Properties**, select a color stop or choose **Color 1** or **Color 2** on a two-color effect. Enter a six-digit hex color such as `#20D060` and choose **Set** or press Enter. **Shade** darkens or lightens that color. Set it to 50 to return to the original shade.
@@ -1518,6 +1522,10 @@ changes and restoration results where available. USB ARGB also reports frame
 statistics. For ARGB statistics alone, set `UNSYNAPSED_ARGB_FRAME_STATS=1` instead. Review output before sharing it. To disable the trace,
 exit the app and run `Remove-Item Env:UNSYNAPSED_FRAME_DEBUG` in PowerShell.
 Ordinary app startup can resume saved automations even when tracing is enabled. Use the read-only commands below for hardware checks.
+
+For matrix Quick Effects and Studio layers with row transfers, the live controls show the rate for each device after about two seconds. The local device report and trace include detailed counters while the effect plays. **Submitted** counts images with one or more accepted rows after all required rows and any mode latch succeeded. **Skipped** counts ticks that needed no new rows. The rate uses submitted images divided by elapsed time. Long gaps between ticks are reported separately, so missed deadlines never inflate either count. Compare the target interval and longest gap with the total time spent on routine guards, full profile reads, layout checks and periodic ownership checks. The last three totals include their check counts.
+
+These are host transfer measurements. They do not measure the LEDs' refresh rate. Paused or fully dimmed output, Ambient, game overrides, independent ports, staged transfers and devices with a separate frame protocol can have no sample.
 
 #### Run a diagnostic
 

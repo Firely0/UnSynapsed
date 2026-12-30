@@ -477,6 +477,71 @@ fn a_new_scene_explains_a_zone_only_connection_and_can_preview_individual_keys()
 }
 
 #[test]
+fn rotating_a_board_moves_real_contours_and_the_center_picker_together() {
+    use crate::studio::Orientation;
+    let target = Output::Product(619);
+    let map = layout::find(619, 1).unwrap();
+    let w = map.visible().find(|c| c.key == Some(26)).unwrap();
+    let [x, y, _, _] = w.bounds;
+    let expected = [x, y].map(f32::from);
+    for turn in Orientation::ALL {
+        let ctx = Context::default();
+        let mut e = keyboard();
+        let m = Modifiers::NONE;
+        e.draft.rotate(target, turn);
+        run(&ctx, &mut e, vec![], m);
+        let painted = run(&ctx, &mut e, vec![], m);
+        let point = label(&painted, "W");
+        click(&ctx, &mut e, point, m);
+        assert_eq!(selected(&e), [26], "{turn:?}");
+        let layer = &mut e.draft.layers[0];
+        layer.change(Kind::Wheel);
+        assert_eq!(layer.pixels.as_ref().unwrap().cells, Set::from([w.id]));
+        for room in [false, true] {
+            e.draft.layers[0].motion.canvas_center = room.then_some([0, 0]);
+            e.canvas.center = true;
+            let painted = run(&ctx, &mut e, vec![], m);
+            let point = label(&painted, "W");
+            click(&ctx, &mut e, point, m);
+            let picked = e.draft.local_center(&e.draft.layers[0], map);
+            for i in 0..2 {
+                assert!(
+                    (picked[i] - expected[i]).abs() < 40.,
+                    "{turn:?} {room} {picked:?} {expected:?}"
+                );
+            }
+            assert_eq!(e.draft.layers[0].motion.canvas_center.is_some(), room);
+            assert_eq!(selected(&e), [26]);
+        }
+    }
+}
+
+#[test]
+fn move_rotates_only_the_selected_device_and_undo_restores_its_dimensions() {
+    use crate::studio::Orientation;
+    let target = Output::Product(619);
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let m = Modifiers::NONE;
+    e.draft.positions.insert(target, [0, 0]);
+    e.draft.extents.insert(target, [530, 180]);
+    e.canvas.tool = Tool::Move;
+    run(&ctx, &mut e, vec![], m);
+    let painted = run(&ctx, &mut e, vec![], m);
+    click(&ctx, &mut e, label(&painted, tr("Clockwise")), m);
+    assert_eq!(e.draft.orientation(target), Orientation::Right);
+    assert_eq!(e.draft.extents[&target], [180, 530]);
+    run(
+        &ctx,
+        &mut e,
+        vec![key(Key::Z, Modifiers::COMMAND)],
+        Modifiers::COMMAND,
+    );
+    assert_eq!(e.draft.orientation(target), Orientation::Upright);
+    assert_eq!(e.draft.extents[&target], [530, 180]);
+}
+
+#[test]
 fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
     let ctx = Context::default();
     let mut e = keyboard();

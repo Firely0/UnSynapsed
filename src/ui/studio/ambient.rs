@@ -796,6 +796,7 @@ impl App {
         let scope = self.scene_command_scope(choices.keys().copied()).with((
             positions,
             &self.ambient_draft().extents,
+            &self.ambient_draft().orientations,
             self.snap.slot,
             self.pid,
         ));
@@ -832,6 +833,11 @@ impl App {
             spatial: controls.spatial,
             display: controls.displays.choice(wayland),
             tuning: controls.tuning,
+            orientations: draft
+                .orientations
+                .iter()
+                .filter_map(|(k, &v)| controls.checked.contains_key(k).then_some((*k, v)))
+                .collect(),
             extents: draft
                 .extents
                 .iter()

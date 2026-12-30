@@ -111,14 +111,16 @@ impl Player {
         }
         if let Some(stream) = self.stream.as_mut().or(game.stream.as_mut()) {
             let data = stream.game_image(frame)?;
-            return stream.update(
-                &mut self.link,
-                &self.key,
-                &mut self.zones,
-                data,
-                level,
-                full,
-            );
+            return stream
+                .update(
+                    &mut self.link,
+                    &self.key,
+                    &mut self.zones,
+                    data,
+                    level,
+                    full,
+                )
+                .map(|_| ());
         }
         let count = self.zones.len();
         for (index, (&id, zone)) in self.zones.iter_mut().enumerate() {

@@ -319,6 +319,7 @@ pub enum Reply {
     ),
     Panel(u16, Result<scenes::Panel, String>),
     SceneTokens(BTreeMap<Output, u64>),
+    SceneTimings(Vec<scenes::FrameTiming>),
     LightingRules {
         adaptive: scenes::adaptive::Status,
         reset: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
@@ -2228,13 +2229,22 @@ impl Worker {
                         if now >= colors || !state.panels.animated() {
                             let start = Instant::now();
                             let fast = state.panels.fast_matrix();
-                            let result = state.managed_lighting(|s| s.panels.tick_in(&mut batch));
+                            let result = state.managed_lighting(|s| {
+                                s.panels.tick_in(&mut batch)?;
+                                Ok::<Vec<_>, anyhow::Error>(s.panels.frame_timings().collect())
+                            });
                             let interval = state.panels.frame_interval();
                             let quiet =
-                                panel_quiet(interval, fast && matches!(result, Some(Ok(()))));
-                            if let Some(Err(e)) = result {
-                                state.games.interrupted(&state.live, &state.panels);
-                                send(Reply::Error(format!("{e:#}")));
+                                panel_quiet(interval, fast && matches!(result, Some(Ok(_))));
+                            match result {
+                                Some(Err(e)) => {
+                                    state.games.interrupted(&state.live, &state.panels);
+                                    send(Reply::Error(format!("{e:#}")));
+                                }
+                                Some(Ok(samples)) if !samples.is_empty() => {
+                                    send(Reply::SceneTimings(samples));
+                                }
+                                _ => {}
                             }
                             colors_floor = next_frame(start, Instant::now(), interval, quiet);
                         }

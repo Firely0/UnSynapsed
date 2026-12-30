@@ -130,13 +130,16 @@ struct Link {
 // invalidate a macro's saved revision. Centers still shape ordinary waves.
 fn same_playback(t: &crate::studio::Timeline, program: &Program) -> bool {
     matches!(program, Program::Layers(p)
-        if p.ambient.is_none() && p.extents.is_empty()
+        if p.ambient.is_none() && p.orientations == t.orientations
+        && (if t.has_canvas_center() { p.extents == t.extents } else { p.extents.is_empty() })
         && (p.length, p.level, &p.layers, &p.positions) == (t.length, t.level, &t.layers, &t.positions))
 }
 
 pub(super) fn saved_playback(t: &crate::studio::Timeline) -> Program {
     let mut playback = t.clone();
-    playback.extents.clear();
+    if !playback.has_canvas_center() {
+        playback.extents.clear();
+    }
     playback.ambient = None;
     Program::Layers(playback)
 }
@@ -192,6 +195,7 @@ pub(super) struct State {
     probing: Option<(u16, Unit)>,
     token: u64,
     current: BTreeMap<u64, Run>,
+    timings: BTreeMap<Output, scenes::FrameTiming>,
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
@@ -246,6 +250,7 @@ impl State {
             !run.targets.is_empty()
         };
         self.current.retain(|_, run| prune(run));
+        self.timings.retain(|_, s| allowed(&(s.pid, s.arrival)));
         self.paused.retain(|_, run| prune(run));
         match &mut self.pending {
             Some(Pending::Start(_, run)) => {
@@ -272,6 +277,7 @@ impl State {
             .map(|(&id, run)| (id, run))
     }
     pub(super) fn tokens(&mut self, tokens: &BTreeMap<Output, u64>) {
+        self.timings.retain(|t, s| tokens.get(t) == Some(&s.token));
         self.current.retain(|&id, r| {
             r.targets.retain(|t, _| tokens.get(t) == Some(&id));
             !r.targets.is_empty()
@@ -285,6 +291,7 @@ impl State {
     }
     fn started(&mut self, id: u64, run: Run) {
         for &t in run.targets.keys() {
+            self.timings.remove(&t);
             if run.game {
                 if let Some((_, old)) = self.running(t)
                     && !old.game
@@ -309,6 +316,7 @@ impl State {
             run.targets.retain(|t, _| {
                 if only.is_none_or(|one| one == *t) {
                     self.paused.remove(t);
+                    self.timings.remove(t);
                     false
                 } else {
                     true
@@ -1068,6 +1076,55 @@ impl App {
         let (token, run) = self.studio.running(target)?;
         (!run.game && self.scene_on_connection(target, pid)).then_some(token)
     }
+    fn timing_target(&self, s: &scenes::FrameTiming) -> Option<Output> {
+        let target = Output::Product(PRODUCTS.get(&s.pid)?.model);
+        let (token, run) = self.studio.running(target)?;
+        (!run.game
+            && s.token == token
+            && run.routes.get(&target) == Some(&(s.pid, s.arrival))
+            && self.hardware.lighting_arrival(s.pid) == Some(s.arrival)
+            && self.hardware.allows_lighting(s.pid)
+            && s.sampled >= run.start
+            && s.sampled.elapsed() < Duration::from_secs(5))
+        .then_some(target)
+    }
+    pub(super) fn remember_frame_timing(&mut self, sample: scenes::FrameTiming) {
+        if let Some(target) = self.timing_target(&sample)
+            && self
+                .studio
+                .timings
+                .get(&target)
+                .is_none_or(|s| s.sampled < sample.sampled)
+        {
+            self.studio.timings.insert(target, sample);
+        }
+    }
+    pub(super) fn live_frame_counts(&self, pid: u16) -> Option<scenes::FrameCounts> {
+        let target = Output::Product(PRODUCTS.get(&pid)?.model);
+        let sample = self.studio.timings.get(&target)?;
+        (sample.pid == pid && self.timing_target(sample) == Some(target)).then_some(sample.counts)
+    }
+    pub(super) fn frame_rate_label(&self, ui: &mut Ui, pid: u16, include_name: bool) {
+        let Some(c) = self.live_frame_counts(pid) else {
+            return;
+        };
+        let mut label = trf!(
+            "{0} fps · {1} submitted · {2} skipped",
+            format!("{:.1}", c.fps()),
+            c.submitted,
+            c.skipped
+        );
+        if include_name {
+            label = format!(
+                "{} · {label}",
+                output_name(Output::Product(PRODUCTS[&pid].model))
+            );
+        }
+        ui.label(RichText::new(label).size(13.).color(SOFT))
+            .on_hover_text(tr(
+                "Recent frames sent to this device. Unchanged frames needed no new rows.",
+            ));
+    }
     // A port preference edit may update its own quick preview, but must
     // not implicitly replace a Studio scene or game lighting session.
     pub(super) fn quick_port_playing(&self, target: Output, pid: u16) -> bool {
@@ -1175,6 +1232,11 @@ impl App {
                 }
             });
             requested_regions(ui, run.targets.values(), true);
+            for target in run.targets.keys() {
+                if let Some(&(pid, _)) = run.routes.get(target) {
+                    self.frame_rate_label(ui, pid, run.targets.len() > 1);
+                }
+            }
         }
         stop
     }
@@ -2067,6 +2129,109 @@ mod tests {
             }
             assert!(state.current.is_empty());
         }
+    }
+
+    #[test]
+    fn only_current_matrix_samples_appear_in_lighting_and_the_frozen_report() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x028d;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"private-port", 1);
+        let replacement = Unit::new(pid, b"private-port", 2);
+        app.hardware.refresh(
+            Ok(crate::worker::Inventory {
+                usb: vec![pid],
+                arrivals: [(pid, unit)].into(),
+                ..Default::default()
+            }),
+            false,
+        );
+        app.hardware.select(pid);
+        let mut preview = run("private-title", &[target, Output::Dock], false);
+        preview.routes.insert(target, (pid, unit));
+        preview.start -= Duration::from_secs(20);
+        let token = 782693;
+        app.studio.started(token, preview.clone());
+        let counts = scenes::FrameCounts {
+            submitted: 54,
+            skipped: 4,
+            rows: 387,
+            interval: Duration::from_nanos(33_333_333),
+            elapsed: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let sample = scenes::FrameTiming {
+            pid,
+            token,
+            arrival: unit,
+            sampled: Instant::now(),
+            counts,
+        };
+        for invalid in [
+            scenes::FrameTiming {
+                token: token - 1,
+                ..sample
+            },
+            scenes::FrameTiming {
+                arrival: replacement,
+                ..sample
+            },
+            scenes::FrameTiming {
+                sampled: Instant::now() - Duration::from_secs(6),
+                ..sample
+            },
+        ] {
+            app.remember_frame_timing(invalid);
+            assert!(app.live_frame_counts(pid).is_none());
+        }
+        app.remember_frame_timing(sample);
+        assert_eq!(app.live_frame_counts(pid), Some(counts));
+        let text = app.catalog_report_text(pid);
+        assert!(text.contains(&counts.diagnostic()), "{text}");
+        for private in ["private", &token.to_string(), &unit.folder()] {
+            assert!(!text.contains(private));
+        }
+        app.hardware.connected.push(pid);
+        assert!(!app.catalog_report_text(pid).contains("Matrix frames"));
+        app.hardware.connected.pop();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            app.remember_frame_timing(scenes::FrameTiming {
+                sampled: Instant::now(),
+                ..sample
+            });
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 500.))),
+                    ..Default::default()
+                },
+                |ui| app.scene_stop_controls(ui),
+            );
+            assert!(
+                frame.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text().contains("27.0")
+                    && t.galley.text().contains("54")
+                    && s.clip_rect.expand(1.).contains_rect(t.visual_bounding_rect()))),
+                "{language:?}"
+            );
+        }
+        Language::English.activate();
+        app.hardware.arrivals.insert(pid, replacement);
+        assert!(app.live_frame_counts(pid).is_none());
+        assert!(!app.catalog_report_text(pid).contains("Matrix frames"));
+        app.hardware.arrivals.insert(pid, unit);
+        app.studio.tokens(&BTreeMap::from([(Output::Dock, token)]));
+        assert!(app.studio.timings.is_empty());
+        preview.game = true;
+        app.studio.started(token, preview);
+        app.remember_frame_timing(scenes::FrameTiming {
+            sampled: Instant::now(),
+            ..sample
+        });
+        assert!(app.studio.timings.is_empty());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Physical LED maps shared by the canvas and the live renderer. A saved
 //! selection contains visual IDs only. A device address always comes from
 //! this build's table, never a saved file or an imported scene.
-use super::{Layer, Output};
+use super::{Layer, Orientation, Output};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -77,6 +77,8 @@ pub struct Layout {
     pub size: [u16; 2],
     /// Vertical extent of the keys alone, excluding edge lighting and wrist rests.
     pub key_span: Option<[u16; 2]>,
+    /// The same key area along the original X axis for sideways boards.
+    pub horizontal_key_span: Option<[u16; 2]>,
     pub outline: usize,
     pub design_size: u16,
 }
@@ -97,20 +99,23 @@ impl Layout {
     }
     /// Use the same square-root response as the Audio Meter colors. Fade a
     /// row in as the level crosses it instead of switching the entire row on.
-    pub(super) fn meter_fill(&self, cell: &Cell, level: f32) -> f32 {
+    pub(super) fn meter_fill(&self, cell: &Cell, level: f32, turn: Orientation) -> f32 {
         if !cell.visible() || level <= 0. {
             return 0.;
         }
         if level >= 1. {
             return 1.;
         }
-        let [top, bottom] = self
-            .key_span
-            .filter(|_| cell.is_key())
-            .unwrap_or([0, self.size[1]]);
+        let size = turn.size(self.size)[1];
+        let span = turn.size([self.horizontal_key_span, self.key_span])[1];
+        let mut span = span.filter(|_| cell.is_key()).unwrap_or([0, size]);
+        if matches!(turn, Orientation::Inverted | Orientation::Left) {
+            span = [size.saturating_sub(span[1]), size.saturating_sub(span[0])];
+        }
+        let [top, bottom] = span;
         let edge = f32::from(bottom) - level.sqrt() * f32::from(bottom.saturating_sub(top));
-        let height = f32::from(cell.bounds[3]);
-        ((f32::from(cell.bounds[1]) - edge) / height + 0.5).clamp(0., 1.)
+        let [_, y, _, h] = turn.cell(self.size, cell.bounds);
+        ((f32::from(y) - edge) / f32::from(h) + 0.5).clamp(0., 1.)
     }
     fn parse(mode: &str, rows: &str, cols: &str, outline: &str, values: &str) -> Self {
         let preview = mode == "preview";
@@ -167,16 +172,19 @@ impl Layout {
                 }
             })
             .collect();
-        let key_span = cells
-            .iter()
-            .filter(|c| c.visible() && c.is_key())
-            .map(|c| {
-                let [_, y, _, h] = c.bounds;
-                [y.saturating_sub(h / 2), y + h.div_ceil(2)]
-            })
-            .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)]);
+        let key_span = |axis: usize| {
+            cells
+                .iter()
+                .filter(|c| c.visible() && c.is_key())
+                .map(|c| {
+                    let (y, h) = (c.bounds[axis], c.bounds[axis + 2]);
+                    [y.saturating_sub(h / 2), y + h.div_ceil(2)]
+                })
+                .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)])
+        };
         Self {
-            key_span,
+            key_span: key_span(1),
+            horizontal_key_span: key_span(0),
             frames: mode == "frame",
             outline: outline.parse().unwrap(),
             design_size: design.parse().unwrap(),
@@ -315,12 +323,12 @@ mod tests {
             boards += 1;
             let mut reacts = false;
             for c in map.visible().filter(|c| c.is_key()) {
-                assert_eq!(map.meter_fill(c, 0.), 0.);
-                let quiet = map.meter_fill(c, 0.04);
-                let loud = map.meter_fill(c, 0.65);
+                assert_eq!(map.meter_fill(c, 0., Orientation::Upright), 0.);
+                let quiet = map.meter_fill(c, 0.04, Orientation::Upright);
+                let loud = map.meter_fill(c, 0.65, Orientation::Upright);
                 assert!(0. <= quiet && quiet <= loud && loud <= 1., "{id:?}");
                 reacts |= quiet > 0.;
-                assert_eq!(map.meter_fill(c, 1.), 1.);
+                assert_eq!(map.meter_fill(c, 1., Orientation::Upright), 1.);
             }
             assert!(reacts, "{id:?}");
         }

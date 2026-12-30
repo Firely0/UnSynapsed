@@ -54,9 +54,10 @@ fn later_map(l: &crate::studio::Layer) -> bool {
 }
 
 fn needs_preview(t: &Timeline) -> bool {
-    t.layers
-        .iter()
-        .any(|l| (l.pixels.is_some() && offline_layer(l)) || later_map(l))
+    t.has_orientation()
+        || t.layers
+            .iter()
+            .any(|l| (l.pixels.is_some() && offline_layer(l)) || later_map(l))
 }
 
 // Preserve enabled and hidden layers for every supported output exactly.
@@ -92,6 +93,10 @@ fn legacy_view(t: &Timeline) -> Timeline {
         view.layers = vec![empty];
     }
     view.extents.clear();
+    view.orientations.clear();
+    for l in &mut view.layers {
+        l.motion.canvas_center = None;
+    }
     view.ambient = None;
     view
 }
@@ -137,7 +142,7 @@ impl Preferences {
                     view.validate()?;
                     disk.timelines.insert(name.clone(), view);
                 }
-                let store = if t.layers.iter().any(later_map) {
+                let store = if t.has_orientation() || t.layers.iter().any(later_map) {
                     &mut layouts
                 } else {
                     &mut previews
@@ -308,6 +313,39 @@ mod tests {
             }
         }
         Ok(old)
+    }
+
+    #[test]
+    fn linked_rotation_survives_an_older_desktop_and_binds_approval_to_geometry() -> Result<()> {
+        let target = Output::Product(0x028d);
+        let mut t = preview(0x028d, 1);
+        t.layers[0].change(Kind::Wheel);
+        let approval = |t: &Timeline| Startup::fingerprint(target, &saved_playback(t)).unwrap();
+        let first = approval(&t);
+        t.rotate(target, crate::studio::Orientation::Right);
+        assert_ne!(first, approval(&t));
+        let rotated = approval(&t);
+        t.layers[0].motion.canvas_center = Some([760, 200]);
+        assert_ne!(rotated, approval(&t));
+        let anchored = approval(&t);
+        t.extents.insert(target, [240, 360]);
+        assert_ne!(anchored, approval(&t));
+        let mut prefs = Preferences::default();
+        prefs.timelines.insert("Spin".into(), t.clone());
+        let mut game = crate::games::Game::new_link();
+        game.scenes.insert(target, "Spin".into());
+        prefs.games.insert("game.exe".into(), game);
+        let mut old = legacy(&prefs)?;
+        assert!(!old.timelines["Spin"].has_orientation());
+        assert_eq!(old.timelines["Spin"].layers[0].pixels, t.layers[0].pixels);
+        assert!(old.extensions.contains_key(LAYOUTS));
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?))? == prefs);
+        old.timelines.get_mut("Spin").unwrap().level = 90;
+        let changed = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert_eq!(changed.timelines["Spin"].level, 90);
+        assert_eq!(changed.timelines["Spin (2)"], t);
+        assert!(!changed.scene_linked("Spin (2)"));
+        Ok(())
     }
 
     #[test]

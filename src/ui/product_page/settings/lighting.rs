@@ -502,6 +502,7 @@ impl App {
 
         if started {
             self.studio.live_regions(ui, target);
+            self.frame_rate_label(ui, p.pid, false);
         }
         let mut stop = false;
         let mut play = false;

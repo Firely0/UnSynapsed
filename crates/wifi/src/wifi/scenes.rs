@@ -68,9 +68,7 @@ impl<'a> Review<'a> {
                 .filter(|l| l.enabled() && eligible(l))
                 .cloned()
                 .collect(),
-            positions: Default::default(),
-            extents: Default::default(),
-            ambient: None,
+            ..Default::default()
         }
     }
 }

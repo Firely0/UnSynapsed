@@ -3,6 +3,8 @@
 pub mod ambient;
 mod layers;
 mod motion;
+mod orientation;
+pub use orientation::Orientation;
 mod preset;
 pub use preset::Playback;
 mod reactive;
@@ -427,6 +429,8 @@ pub struct Timeline {
     /// Older scenes keep their physical aspect ratios and original centers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extents: ambient::Extents,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub orientations: BTreeMap<Output, Orientation>,
     /// Optional controls for the next manual Start, ignored by playback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambient: Option<ambient::Preset>,
@@ -439,6 +443,7 @@ impl Default for Timeline {
             layers: vec![Layer::new(Kind::Gradient, 4000)],
             positions: BTreeMap::new(),
             extents: BTreeMap::new(),
+            orientations: BTreeMap::new(),
             ambient: None,
         }
     }
@@ -499,6 +504,7 @@ impl Timeline {
             "Enable at least one layer."
         );
         ambient::validate_arrangement(&self.positions, &self.extents)?;
+        self.check_geometry()?;
         if let Some(preset) = self.ambient {
             preset.validate()?;
         }
@@ -528,6 +534,7 @@ impl Timeline {
         self.layers.retain(|l| l.target.is_none_or(|t| t == target));
         self.positions.retain(|&t, _| t == target);
         self.extents.retain(|&t, _| t == target);
+        self.orientations.retain(|&t, _| t == target);
     }
     pub fn selected(&self, target: Output) -> std::borrow::Cow<'_, Self> {
         if self
@@ -536,6 +543,7 @@ impl Timeline {
             .all(|l| l.target.is_none_or(|t| t == target))
             && self.positions.keys().all(|&t| t == target)
             && self.extents.keys().all(|&t| t == target)
+            && self.orientations.keys().all(|&t| t == target)
         {
             return std::borrow::Cow::Borrowed(self);
         }
@@ -608,7 +616,6 @@ impl Timeline {
         keys: KeyFrame<'_>,
     ) -> Result<Rgb> {
         let now = ms % self.length.max(1);
-        let [x, y, _, _] = cell.bounds;
         let mut rgb = [0; 3];
         for (index, l) in self.layers.iter().enumerate().rev() {
             let now = if l.motion.toggle_on_keys {
@@ -638,11 +645,13 @@ impl Timeline {
             let Some(elapsed) = l.progress(now) else {
                 continue;
             };
-            let phase = self.phase(l, elapsed);
+            let phase = if l.motion.canvas_center.is_some() {
+                elapsed
+            } else {
+                self.phase(l, elapsed)
+            };
             let p = if l.reverse { 1. - phase } else { phase };
-            let [cx, cy] = l.motion.center;
-            let x = (x as f32 - layout.size[0] as f32 * cx as f32 / 1000.) / 4096.;
-            let y = (y as f32 - layout.size[1] as f32 * cy as f32 / 1000.) / 4096.;
+            let [x, y] = self.offset(l, layout, cell.bounds);
             let next = match l.kind {
                 Kind::Static if l.projection.is_some() => l
                     .projection
@@ -673,7 +682,8 @@ impl Timeline {
                         .powi(3),
                 ),
                 Kind::Audio => {
-                    let fill = layout.meter_fill(cell, l.audio_level(peak));
+                    let fill =
+                        layout.meter_fill(cell, l.audio_level(peak), self.layer_orientation(l));
                     lerp([0; 3], l.sample(phase, 0, None, peak)?, fill)
                 }
                 Kind::Fire => {

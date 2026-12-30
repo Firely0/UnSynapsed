@@ -34,6 +34,7 @@ fn layout(columns: u16) -> Layout {
             .collect(),
         size: [columns * 2, 2],
         key_span: None,
+        horizontal_key_span: None,
         outline: 0,
         design_size: 4096,
     }

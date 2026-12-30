@@ -64,7 +64,20 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
                 .on_hover_text(tr("Select a point on the device canvas"));
             if small(ui, tr("Recenter")).clicked() {
                 l.motion.center = [500; 2];
+                l.motion.canvas_center = None;
                 *center = false;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut shared = l.motion.canvas_center.is_some();
+            if ui.checkbox(&mut shared, tr("Canvas center")).changed() {
+                l.motion.canvas_center = shared.then_some([0; 2]);
+            }
+            if let Some(at) = &mut l.motion.canvas_center {
+                for (key, value) in ["X", "Y"].into_iter().zip(at) {
+                    ui.label(key);
+                    ui.add(DragValue::new(value).range(-1000..=1000));
+                }
             }
         });
     }

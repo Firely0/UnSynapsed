@@ -18,6 +18,8 @@ impl View {
     /// Clip the LED footprint to the measured layout but keep its position
     /// on the virtual canvas until the stream's pixel size is known.
     pub(super) fn tile(self, size: [u16; 2], bounds: Option<[u16; 4]>) -> Tile {
+        let bounds = bounds.map(|b| self.turn.cell(size, b));
+        let size = self.turn.size(size);
         let mut rect = [0; 4];
         for k in 0..2 {
             let limit = UNIT;

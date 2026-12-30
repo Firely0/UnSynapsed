@@ -145,6 +145,10 @@ impl App {
             .filter(|r| r.request.device == device && r.request.current(self))
     }
 
+    #[cfg(test)]
+    pub(in crate::ui) fn catalog_report_text(&self, pid: u16) -> String {
+        self.report_lines(Some(self.catalog_device(pid))).join("\n")
+    }
     fn report_lines(&self, device: Option<Device>) -> Vec<String> {
         let inventory = if self.stopped {
             "worker stopped"
@@ -227,6 +231,14 @@ impl App {
                 .filter(|_| !switching)
                 .and_then(|_| self.report_slot(device));
             lines.push(format!("Active slot = {}", number(slot)));
+            if matches!(device, Device::Catalog(_))
+                && !switching
+                && unit.is_some()
+                && unit == self.hardware.lighting_arrival(pid)
+                && let Some(sample) = self.live_frame_counts(pid)
+            {
+                lines.push(sample.diagnostic());
+            }
             // Reuse only diagnostics that accept this exact route. In
             // particular --via supports catalog mice, not paired keyboards.
             if let (Some(p), Some(unit)) = (product, unit)

@@ -1200,6 +1200,11 @@ impl App {
                 }
                 Reply::Scene(result) => self.scene_result(result),
                 Reply::SceneTokens(tokens) => self.studio.tokens(&tokens),
+                Reply::SceneTimings(samples) => {
+                    for sample in samples {
+                        self.remember_frame_timing(sample);
+                    }
+                }
                 Reply::Slots(pid, result) => self.linked_slots_read(pid, result),
                 Reply::MacroStorage(pid, result) => {
                     if completed {

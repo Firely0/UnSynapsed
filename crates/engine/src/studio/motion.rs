@@ -13,6 +13,9 @@ pub struct Motion {
     pub width: u16,
     /// Origin in thousandths of the device's width and height.
     pub center: [u16; 2],
+    /// An absolute center shared by layers on different devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canvas_center: Option<[i16; 2]>,
     pub palette: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub random_color: bool,
@@ -34,6 +37,7 @@ impl Default for Motion {
             split: false,
             width: 100,
             center: [500; 2],
+            canvas_center: None,
             palette: false,
             random_color: false,
             toggle_on_keys: false,
@@ -70,6 +74,9 @@ impl Motion {
                     .speed
                     .is_none_or(|v| k.speed().is_some_and(|r| r.contains(&v)))
                 && self.center.iter().all(|&n| n <= 1000)
+                && self
+                    .canvas_center
+                    .is_none_or(|c| k.has_center() && c.iter().all(|v| (-1000..=1000).contains(v)))
                 && (10..=400).contains(&self.width)
                 && (1..=10).contains(&self.density)
                 && valid_audio_gain(self.gain, self.extra_gain)

@@ -128,6 +128,7 @@ impl Area {
         Layout {
             frames: true,
             key_span: None,
+            horizontal_key_span: None,
             rows: 1,
             cols: self.points.len() as u8,
             size: [4096, 4096],

@@ -842,11 +842,12 @@ fn snapshot<'a>(
         items,
     })
 }
-fn chip(cell: &Cell, r: Rect, scale: f32) -> Rect {
+fn chip(cell: &Cell, view: art::View) -> Rect {
     let [x, y, w, h] = cell.bounds.map(f32::from);
+    let [w, h] = view.turn.size([w, h]);
     Rect::from_center_size(
-        r.min + vec2(x, y) * scale,
-        vec2((w * scale).max(3.), (h * scale).max(3.)),
+        view.point(pos2(x, y)),
+        vec2((w * view.scale).max(3.), (h * view.scale).max(3.)),
     )
 }
 
@@ -1012,20 +1013,19 @@ impl Canvas {
                     vec2(layout.size[0] as f32, layout.size[1] as f32),
                 );
                 let bounds = art.bounds.map_or(logical, |r| r.union(logical));
-                let size = bounds.size();
+                let turn = t.orientation(id);
+                let [w, h] = turn.size([bounds.width(), bounds.height()]);
+                let size = vec2(w, h);
                 let k = ((rect.height() - if self.no_names { 10. } else { 27. }) / size.y)
                     .min((rect.width() - 10.) / size.x)
                     .max(0.);
                 if k > 0. {
-                    let b = Rect::from_center_size(
+                    let view = art::View::centered(
                         at - vec2(0., if self.no_names { 0. } else { 9. }),
-                        size * k,
-                    )
-                    .translate(-bounds.min.to_vec2() * k);
-                    let view = art::View {
-                        origin: b.min,
-                        scale: k,
-                    };
+                        bounds,
+                        k,
+                        turn,
+                    );
                     art.outline(&painter, view);
                     let board = Board {
                         target: id,
@@ -1053,7 +1053,7 @@ impl Canvas {
                                 .or_insert_with(evaluate)
                         };
                         if !art.draw(&painter, c.id, view, color, Stroke::NONE) {
-                            painter.rect_filled(chip(c, b, k), 1, color);
+                            painter.rect_filled(chip(c, view), 1, color);
                         }
                     }
                 }
@@ -1087,7 +1087,9 @@ impl Canvas {
             vec2(b.layout.size[0] as f32, b.layout.size[1] as f32),
         );
         let bounds = art.bounds.map_or(rect, |r| r.union(rect));
-        let size = bounds.size();
+        let turn = t.orientation(b.target);
+        let [width, height] = turn.size([bounds.width(), bounds.height()]);
+        let size = vec2(width, height);
         let w = ui.available_width();
         let h = self.display_height(ui);
         self.drawn_preview_height = Some(h);
@@ -1134,17 +1136,12 @@ impl Canvas {
             });
         }
         self.pan = self.pan.clamp(-limit, limit);
-        let map = Rect::from_center_size(frame.center() + self.pan, size * k)
-            .translate(-bounds.min.to_vec2() * k);
-        let view = art::View {
-            origin: map.min,
-            scale: k,
-        };
+        let view = art::View::centered(frame.center() + self.pan, bounds, k, turn);
         art.outline(&p, view);
         let rects = b
             .layout
             .visible()
-            .map(|cell| (cell, chip(cell, map, k)))
+            .map(|cell| (cell, chip(cell, view)))
             .collect::<Vec<_>>();
         let hit_at = |pt: Pos2| {
             rects
@@ -1164,12 +1161,18 @@ impl Canvas {
             if let Some(point) = response.interact_pointer_pos()
                 && (response.clicked() || response.dragged())
             {
-                let offset = (point - map.min) / k;
-                t.layers[active].motion.center = std::array::from_fn(|i| {
-                    (offset[i] * 1000. / rect.size()[i])
-                        .round()
-                        .clamp(0., 1000.) as u16
-                });
+                let offset = view.local(point);
+                if t.layers[active].motion.canvas_center.is_some() {
+                    let pt = t.canvas_point(&t.layers[active], b.layout, [offset.x, offset.y]);
+                    t.layers[active].motion.canvas_center =
+                        Some(pt.map(|n| n.round().clamp(-1000., 1000.) as i16));
+                } else {
+                    t.layers[active].motion.center = std::array::from_fn(|i| {
+                        (offset[i] * 1000. / rect.size()[i])
+                            .round()
+                            .clamp(0., 1000.) as u16
+                    });
+                }
             }
             if response.clicked() || response.drag_stopped() {
                 self.center = false;
@@ -1392,9 +1395,8 @@ impl Canvas {
             }
         }
         if centering {
-            let [x, y] = t.layers[active].motion.center;
-            let center =
-                map.min + vec2(x as f32 * rect.width(), y as f32 * rect.height()) * (k / 1000.);
+            let [x, y] = t.local_center(&t.layers[active], b.layout);
+            let center = view.point(pos2(x, y));
             for (width, color) in [(3., Color32::BLACK), (1.5, Color32::WHITE)] {
                 let pen = Stroke::new(width, color);
                 p.circle_stroke(center, 9., pen);
