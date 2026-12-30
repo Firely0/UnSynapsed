@@ -256,11 +256,17 @@ fn connection(p: &Product) -> Value {
 }
 
 fn add_media_features(p: &Product, result: &mut Value) {
-    #[cfg(target_os = "linux")]
     let app_audio = crate::ui::product_page::settings::app_audio_routes(p, &p.tabs());
-    #[cfg(not(target_os = "linux"))]
-    let app_audio: [&str; 0] = [];
-    result["pipewire_app_audio"] = json!(app_audio);
+    result["pipewire_app_audio"] = if cfg!(target_os = "linux") {
+        json!(app_audio)
+    } else {
+        json!([])
+    };
+    result["installed_cable_app_audio"] = if cfg!(any(windows, target_os = "macos")) {
+        json!(app_audio)
+    } else {
+        json!([])
+    };
     result["chroma_game_candidate"] =
         (ROUTES.iter().any(|r| r.pid == p.pid) || catalog::scenes::game_candidate(p.pid)).into();
     result["chroma_link_stream"] =
@@ -715,6 +721,7 @@ mod tests {
                 "{pid:04X}"
             );
             assert!(c["pipewire_app_audio"].is_array(), "{pid:04X}");
+            assert!(c["installed_cable_app_audio"].is_array(), "{pid:04X}");
         }
         for pid in [
             0x005c, 0x00e8, 0x00f1, 0x0504, 0x0510, 0x0527, 0x052c, 0x052d, 0x055a, 0x055c, 0x0560,
@@ -729,6 +736,7 @@ mod tests {
             let c = routes[&pid];
             assert_eq!(c["chroma_game_candidate"], false, "{pid:04X}");
             assert_eq!(c["pipewire_app_audio"], json!([]));
+            assert_eq!(c["installed_cable_app_audio"], json!([]));
         }
         let headset = routes[&0x0555];
         assert_eq!(headset["chroma_game_candidate"], false);
@@ -739,6 +747,13 @@ mod tests {
         );
         #[cfg(not(target_os = "linux"))]
         assert_eq!(headset["pipewire_app_audio"], json!([]));
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(
+            headset["installed_cable_app_audio"],
+            json!(["playback", "microphone"])
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(headset["installed_cable_app_audio"], json!([]));
     }
 
     #[test]

@@ -171,9 +171,7 @@ pub(super) fn settings(
                 "Listen in Mic Preview or choose UnSynapsed Mic in your voice app when processing is active.",
             )
         } else {
-            tr(
-                "Listen to these effects in Mic Preview. They do not change the microphone feed in other apps.",
-            )
+            tr("Listen in Mic Preview or use a virtual cable for calls.")
         },
     );
 }
@@ -653,7 +651,6 @@ mod tests {
                 ..plan
             };
             assert_eq!(mix(p, &form).mic, Some(changed));
-            #[cfg(target_os = "linux")]
             {
                 let app = App::workspace(&Context::default());
                 assert_eq!(app.app_mix(p, &form, Mode::Mic).mic, Some(changed));

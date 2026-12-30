@@ -743,6 +743,15 @@ impl Window {
         true
     }
     fn tray_choice(&mut self, item: crate::tray::Item) {
+        // A capture stop must be available during a modal dialog or
+        // pending write. No workspace switch or profile change required.
+        if item.action == crate::tray::Action::StopAppMic {
+            self.main.stop_app_mic();
+            for app in self.peers.values() {
+                app.stop_app_mic();
+            }
+            return;
+        }
         // Open bypasses the profile switch checks, so guard even when the
         // menu points at the current editor. Show the existing dialog.
         if self.foreground(|a| a.navigation_blocked()) {
@@ -787,8 +796,11 @@ impl Window {
         if let Some(item) =
             self.foreground(|a| a.tray.as_ref().and_then(crate::tray::Tray::take_item))
         {
+            let stopping = item.action == crate::tray::Action::StopAppMic;
             self.tray_choice(item);
-            self.foreground(|a| a.show_tray_prompt());
+            if !stopping {
+                self.foreground(|a| a.show_tray_prompt());
+            }
         }
         if self.foreground(|a| {
             a.tray.is_none()
@@ -1444,7 +1456,7 @@ mod tests {
         for next in [Unit::new(pid, b"left", 2), Unit::new(pid, b"right", 3)] {
             window.main.hardware.arrivals.insert(pid, next);
             for row in &rows {
-                assert!(row.unit.is_none() && row.arrival == first);
+                assert!(row.unit.is_none() && row.arrival == Some(first));
                 window.tray_choice(row.clone());
                 assert_eq!(window.active, Some(peer));
                 assert_eq!(

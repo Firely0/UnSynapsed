@@ -16,6 +16,9 @@ use std::{
 };
 pub mod blade;
 pub mod broadcast;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod cable;
+pub mod clients;
 mod dsp;
 trait Render: Send + 'static {
     fn render(&mut self, samples: usize, n: usize, set: impl FnMut(usize, f32));
@@ -266,6 +269,8 @@ impl Route {
 struct Shared {
     #[cfg(any(windows, target_os = "linux"))]
     blade: Option<blade::Guard>,
+    #[cfg(any(windows, target_os = "macos"))]
+    cable: Option<Arc<cable::Guard>>,
     meters: Option<Arc<system::Meters>>,
     stop: Arc<AtomicBool>,
     sidetone: Option<Arc<Sidetone>>,
@@ -285,6 +290,8 @@ impl Shared {
         Self {
             #[cfg(any(windows, target_os = "linux"))]
             blade: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            cable: None,
             meters: None,
             stop: Default::default(),
             sidetone: None,
@@ -296,6 +303,10 @@ impl Shared {
         }
     }
     fn duration(&self, mode: Mode) -> Option<Duration> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.cable.is_some() && mode == Mode::Mic {
+            return None;
+        }
         if mode == Mode::Test && self.meters.as_ref().is_some_and(|m| m.solo.is_some()) {
             Some(Duration::from_secs(1))
         } else {
@@ -317,11 +328,24 @@ impl Shared {
     }
     #[cfg(any(windows, target_os = "macos"))]
     fn follow(&self, mode: Mode, mut check: impl FnMut() -> Result<()>) -> Result<()> {
+        if let Some(cable) = &self.cable {
+            cable.prime(self)?;
+            if self.preview_stopped()? {
+                return Ok(());
+            }
+        }
         let start = Instant::now();
         let mut last_check = start;
         self.opened.store(true, Ordering::Release);
         while !self.stopped() && self.duration(mode).is_none_or(|end| start.elapsed() < end) {
-            if let Some(watch) = &self.sidetone {
+            if let Some(cable) = &self.cable {
+                if last_check.elapsed() >= Duration::from_secs(1) {
+                    check()?;
+                    cable.check()?;
+                    cable.resolve()?;
+                    last_check = Instant::now();
+                }
+            } else if let Some(watch) = &self.sidetone {
                 if last_check.elapsed() >= Duration::from_secs(1) {
                     check()?;
                     voice::recheck(watch.route)?;
@@ -406,6 +430,26 @@ pub struct Session {
     shared: Shared,
 }
 impl Session {
+    #[cfg(feature = "test-support")]
+    pub fn simulated_app_mic(pid: u16) -> Self {
+        let shared = Shared::new(Mix {
+            mic: Some(voice::Plan::default()),
+            ..Default::default()
+        });
+        shared.opened.store(true, Ordering::Release);
+        Self {
+            route: Route {
+                pid,
+                source: Some([5; 32]),
+                ..Default::default()
+            },
+            profile: "Default".into(),
+            mode: Mode::Mic,
+            handle: None,
+            shared,
+        }
+    }
+
     pub fn start(route: Route, profile: String, mix: Mix, mode: Mode) -> Result<Self> {
         ensure!(
             ((mode.captures_mic()
@@ -497,6 +541,9 @@ impl Session {
     }
     pub fn peak(&self) -> u8 {
         self.shared.peak.swap(0, Ordering::Relaxed)
+    }
+    pub fn active_mix(&self) -> Option<Mix> {
+        self.shared.mix.try_lock().ok().map(|mix| *mix)
     }
     pub fn channel(&self) -> Option<u8> {
         self.shared.playing.load(Ordering::Relaxed).checked_sub(1)

@@ -222,6 +222,7 @@ mod tests {
     #[test]
     fn microphone_must_be_selected_unique_unmuted_and_still_connected() {
         let ch = Channel {
+            usb: Default::default(),
             id: "chosen".into(),
             label: "Mic".into(),
             levels: vec![0.5],
@@ -252,6 +253,11 @@ mod tests {
             )
             .is_err()
         );
+        let mut hardware = ch.clone();
+        hardware.muted = Some(true);
+        hardware.usb.mute = true;
+        assert!(hardware.system_mute().is_none());
+        assert!(choose(r, vec![hardware]).is_err());
         assert_eq!(choose(r, vec![ch.clone()]).unwrap(), ch);
     }
 }

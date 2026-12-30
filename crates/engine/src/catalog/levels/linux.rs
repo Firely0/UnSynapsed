@@ -15,6 +15,7 @@ use std::{
 const NORMAL: f32 = 65536.;
 #[path = "pipewire.rs"]
 mod pipewire;
+pub(super) use pipewire::clients;
 
 pub(super) fn local_socket(relative: &str) -> Result<String> {
     let uid = unsafe { libc::geteuid() };
@@ -171,6 +172,7 @@ fn row(
         adapter,
         index,
         Channel {
+            usb: Default::default(),
             id,
             label,
             levels,

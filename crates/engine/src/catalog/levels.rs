@@ -201,6 +201,12 @@ pub fn binding(p: &Product, flow: Flow) -> Option<Binding> {
     })
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbControls {
+    pub volume: bool,
+    pub mute: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Channel {
     // Kept in memory only. Never export device instance IDs in a profile.
@@ -210,10 +216,19 @@ pub struct Channel {
     // checks. A rounded UI percentage is insufficient.
     pub levels: Vec<f32>,
     pub muted: Option<bool>,
+    // Hardware-backed fields remain visible to microphone safety checks
+    // but are never writable through the software mixer as well.
+    pub usb: UsbControls,
 }
 impl Channel {
+    pub fn system_mute(&self) -> Option<bool> {
+        if self.usb.mute { None } else { self.muted }
+    }
     pub fn percent(&self) -> Option<u8> {
-        if self.levels.is_empty() || self.levels.iter().any(|n| !(0.0..=1.0).contains(n)) {
+        if self.usb.volume
+            || self.levels.is_empty()
+            || self.levels.iter().any(|n| !(0.0..=1.0).contains(n))
+        {
             return None;
         }
         Some((self.levels.iter().copied().fold(0.0, f32::max) * 100.).round() as u8)
@@ -221,7 +236,7 @@ impl Channel {
     fn matches(&self, change: Change) -> bool {
         match change {
             Change::Volume(n) => self.percent() == Some(n),
-            Change::Mute(m) => self.muted == Some(m),
+            Change::Mute(m) => self.system_mute() == Some(m),
         }
     }
 }
@@ -342,7 +357,7 @@ impl Edit {
         ensure!(
             match self.change {
                 Change::Volume(n) => n <= 100 && current.percent().is_some(),
-                Change::Mute(_) => current.muted.is_some(),
+                Change::Mute(_) => current.system_mute().is_some(),
             } && !current.matches(self.change),
             "Invalid or unchanged audio setting"
         );
@@ -457,12 +472,14 @@ mod tests {
     }
     fn selected_channel(pid: u16) {
         let mut game = Channel {
+            usb: Default::default(),
             id: "dev-game".into(),
             label: "Game".into(),
             levels: vec![0.50],
             muted: Some(false),
         };
         let chat = Channel {
+            usb: Default::default(),
             id: "dev-chat".into(),
             label: "Chat".into(),
             levels: vec![0.49],

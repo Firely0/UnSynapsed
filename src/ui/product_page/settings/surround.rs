@@ -167,14 +167,7 @@ fn route_options(ui: &mut Ui, list: &List, r: &mut Route) {
 }
 impl App {
     pub(in crate::ui) fn processing_apps(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            !self.app_audio.is_empty()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
+        !self.app_audio.is_empty()
     }
     pub(in crate::ui) fn routing_audio(&self) -> bool {
         self.surround.is_some() || self.processing_apps() || self.audio_route.active()

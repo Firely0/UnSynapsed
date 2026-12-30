@@ -8,10 +8,10 @@ use crate::{
 use std::collections::BTreeMap;
 mod adaptive;
 pub(in crate::ui) use adaptive::power_description;
-#[cfg(target_os = "linux")]
 mod app_audio;
-#[cfg(target_os = "linux")]
 pub(crate) use app_audio::app_audio_routes;
+#[cfg(any(windows, target_os = "macos"))]
+pub(in crate::ui) use app_audio::picker::CablePicker;
 mod audio;
 mod boss;
 mod display;
@@ -1990,7 +1990,6 @@ impl App {
                 let needs_read = live && (self.hardware.selected != Some(p.pid)
                     || self.hardware.readings.is_empty() || unread.is_some());
                 let review = section == "Mic" && !crate::catalog::levels::rates::rates(p.pid).is_empty();
-                #[cfg(target_os = "linux")]
                 if !preview && self.hardware.selected == Some(p.pid) && self.hardware.connected.contains(&p.pid) {
                     self.app_audio_card(ui, p, section, &form);
                 }

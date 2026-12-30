@@ -601,7 +601,6 @@ impl App {
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
             + usize::from(self.keyboard_block_status().is_some());
-        #[cfg(target_os = "linux")]
         let count = count + usize::from(!self.app_audio.is_empty());
         let wide = title_rect.left() - start.x > 115. * count as f32;
         if self.freyja.active() {
@@ -659,7 +658,6 @@ impl App {
             }
             start.x += if wide { 115. } else { 36. };
         }
-        #[cfg(target_os = "linux")]
         if !self.app_audio.is_empty() {
             let label = if self
                 .app_audio

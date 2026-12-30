@@ -5,6 +5,23 @@ impl App {
     pub(in crate::ui) fn tray_items(&self) -> Vec<crate::tray::Item> {
         use crate::tray::{Action, Item};
         let mut items = vec![];
+        if self
+            .app_audio
+            .contains_key(&crate::catalog::levels::Flow::Capture)
+        {
+            items.push(Item {
+                device: String::new(),
+                pid: 0,
+                connection: 0,
+                unit: None,
+                arrival: None,
+                child: None,
+                generation: 0,
+                title: tr("Stop app mic").into(),
+                checked: false,
+                action: Action::StopAppMic,
+            });
+        }
         if self.stopped || self.hardware.inventory_failed() {
             return items;
         }
@@ -65,7 +82,7 @@ impl App {
                 pid,
                 connection,
                 unit,
-                arrival,
+                arrival: Some(arrival),
                 child,
                 generation: self.hardware.tray_generation,
                 device,
@@ -154,6 +171,10 @@ impl App {
 
     pub(in crate::ui) fn choose_tray_item(&mut self, choice: crate::tray::Item) {
         use crate::tray::Action;
+        if choice.action == Action::StopAppMic {
+            self.stop_app_mic();
+            return;
+        }
         if !self.current_tray_item(&choice) {
             self.info("The device or profile changed. Reopen the tray menu.");
             return;
@@ -217,7 +238,7 @@ impl App {
                 }
             }
             Action::Local(name) => self.select_catalog_profile(&PRODUCTS[&pid], &name),
-            Action::Open => unreachable!(),
+            Action::Open | Action::StopAppMic => unreachable!(),
         }
         self.switching.tray_request = self.pending;
     }

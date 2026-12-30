@@ -173,11 +173,9 @@ pub struct App {
     surround: Option<crate::catalog::levels::surround::Session>,
     audio_route: audio_route::State,
     game_lights: game_lighting::State,
-    #[cfg(target_os = "linux")]
-    app_audio: std::collections::BTreeMap<
-        crate::catalog::levels::Flow,
-        crate::catalog::levels::surround::Session,
-    >,
+    app_audio: std::collections::BTreeMap<crate::catalog::levels::Flow, levels::AppSession>,
+    #[cfg(any(windows, target_os = "macos"))]
+    audio_cables: product_page::settings::CablePicker,
     playback: std::collections::BTreeMap<u16, crate::catalog::onboard::local::Session>,
     mouse_shifts: product_page::MouseShifts,
     playback_errors: std::collections::BTreeMap<u16, (String, String)>,
@@ -293,8 +291,9 @@ impl App {
             surround: None,
             audio_route: Default::default(),
             game_lights: Default::default(),
-            #[cfg(target_os = "linux")]
             app_audio: Default::default(),
+            #[cfg(any(windows, target_os = "macos"))]
+            audio_cables: Default::default(),
             playback: Default::default(),
             mouse_shifts: Default::default(),
             playback_errors: Default::default(),
@@ -923,7 +922,6 @@ impl App {
         if pid == crate::catalog::emote::PID {
             self.emote_stream = Default::default();
         }
-        #[cfg(target_os = "linux")]
         for session in self.app_audio.values().filter(|s| s.route.pid == pid) {
             session.stop();
         }
@@ -2407,7 +2405,6 @@ impl App {
         self.poll_surround(ctx);
         self.audio_route
             .poll(ctx, self.page == Screen::AudioSettings);
-        #[cfg(target_os = "linux")]
         self.poll_app_audio(ctx);
         self.poll_broadcast(ctx);
         self.poll_tray(ctx);

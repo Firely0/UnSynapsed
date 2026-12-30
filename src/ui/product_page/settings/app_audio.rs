@@ -1,14 +1,17 @@
-//! Session-only PipeWire devices. A profile contains DSP settings, never
+//! Session-only app processing. A profile contains DSP settings, never
 //! consent to start a microphone or a remembered destination.
 use super::*;
 use crate::catalog::{
     Control, game_audio,
     levels::{
         Flow, outputs,
-        surround::{Mix, Mode, Route, Session, spatial, voice as input},
+        surround::{Mix, Mode, Route, Session, clients, spatial, voice as input},
     },
 };
 use eframe::egui;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(in crate::ui) mod picker;
 
 fn offered(p: &Product, tab: &str) -> Option<Flow> {
     if p.bluetooth || !matches!(p.family, "Audio" | "Earbuds" | "Audio earphones") {
@@ -51,7 +54,7 @@ pub(crate) fn app_audio_routes(p: &Product, tabs: &[&str]) -> Vec<&'static str> 
         .collect()
 }
 
-fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<Route> {
+fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<(Route, String)> {
     let id = egui::Id::new(("app-output", pid));
     let mut choices = list.available.iter().filter(|o| o.pid == Some(pid));
     let Some(first) = choices.next() else {
@@ -84,11 +87,116 @@ fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<Route> {
         }
         selected
     };
-    rear.map(|key| Route {
-        pid,
-        rear: Some(key),
-        ..Default::default()
+    rear.map(|key| {
+        (
+            Route {
+                pid,
+                rear: Some(key),
+                ..Default::default()
+            },
+            list.label(key).to_owned(),
+        )
     })
+}
+
+fn active_effects(mix: Mix) -> Vec<&'static str> {
+    let gates = if let Some(p) = mix.mic {
+        [
+            (p.eq != [0; 10], "Mic Equalizer"),
+            (p.denoise > 0, "Mic Noise Cancellation"),
+            (p.gate.is_some(), "Voice Gate"),
+            (p.clarity > 0, "Vocal Clarity"),
+            (p.normalize > 0, "Volume Normalization"),
+        ]
+    } else if let Some(p) = mix.headphones {
+        [
+            (p.eq != [0; 10], "Audio Equalizer"),
+            (p.enabled, "Spatial Audio"),
+            (p.bass > 0, "Bass Boost"),
+            (p.voice > 0, "Voice Clarity"),
+            (p.normalize > 0, "Sound Normalization"),
+        ]
+    } else {
+        return Vec::new();
+    };
+    gates
+        .into_iter()
+        .filter_map(|(on, label)| on.then_some(label))
+        .collect()
+}
+
+fn active_route(ui: &mut Ui, session: &mut crate::ui::levels::AppSession, flow: Flow) {
+    let mic = flow == Flow::Capture;
+    #[cfg(target_os = "linux")]
+    let virtual_route = if mic {
+        "UnSynapsed Mic"
+    } else {
+        "UnSynapsed Audio"
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    let virtual_route = {
+        let Some(c) = &session.cable else { return };
+        caption(
+            ui,
+            if mic {
+                trf!("Select {0} as the input in your voice app.", c.input())
+            } else {
+                trf!("Select {0} as the output in your app.", c.output())
+            },
+        );
+        format!("{} → {}", c.output(), c.input())
+    };
+    if let Some(mix) = session.active_mix() {
+        let effects = active_effects(mix);
+        let dsp = if effects.is_empty() {
+            tr("Flat").to_owned()
+        } else {
+            effects.into_iter().map(tr).collect::<Vec<_>>().join(" + ")
+        };
+        let usb = &session.device;
+        ui.label(if mic {
+            format!("{usb} → {dsp} → {virtual_route}")
+        } else {
+            format!("{virtual_route} → {dsp} → {usb}")
+        });
+    }
+    let peak = f32::from(session.peak()) / 100.;
+    let id = ui.make_persistent_id(("app-audio-meter", session.route.pid, flow));
+    let meter = ui.data_mut(|d| {
+        let level = peak.max(d.get_temp::<f32>(id).unwrap_or(0.) * 0.90);
+        d.insert_temp(id, level);
+        level
+    });
+    ui.add(egui::ProgressBar::new(meter).fill(GREEN).desired_height(6.));
+    if session.clients.poll(ui) {
+        return;
+    }
+    if command(ui, tr("Check app routing")).clicked() {
+        #[cfg(any(windows, target_os = "macos"))]
+        let Some(cable) = session.cable.clone() else {
+            return;
+        };
+        session.checked = Some(std::time::Instant::now());
+        session.clients.start(move || {
+            clients::snapshot(
+                flow,
+                #[cfg(any(windows, target_os = "macos"))]
+                &cable,
+            )
+        });
+        ui.ctx().request_repaint();
+    }
+    match &session.clients.result {
+        Some(Ok(names)) if !names.is_empty() => {
+            caption(ui, trf!("Apps seen on this route · {0}", names.join(", ")));
+        }
+        Some(Ok(_)) => caption(
+            ui,
+            tr("No active app confirmed. Check the device in your app."),
+        ),
+        Some(Err(_)) => caption(ui, tr("Could not check app routing on this system.")),
+        None => {}
+    }
 }
 
 impl App {
@@ -105,11 +213,19 @@ impl App {
         }
     }
     pub(in crate::ui) fn poll_app_audio(&mut self, ctx: &Context) {
+        #[cfg(any(windows, target_os = "macos"))]
+        self.audio_cables.expire(ctx);
         if self.app_audio.is_empty() {
             return;
         }
         let mut errors = vec![];
         self.app_audio.retain(|flow, s| {
+            if s.checked
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(8))
+            {
+                s.checked = None;
+                s.clients = Default::default();
+            }
             let pid = s.route.pid;
             let profile = PRODUCTS
                 .get(&pid)
@@ -151,9 +267,12 @@ impl App {
                     tr("Audio processing for apps")
                 },
             );
+            #[cfg(target_os = "linux")]
             caption(
                 ui,
-                if mic {
+                if mic && self.app_audio.contains_key(&flow) {
+                    tr("Select UnSynapsed Mic as the input in your voice app.")
+                } else if mic {
                     tr(
                         "Start your microphone, then select UnSynapsed Mic in your voice app for mic EQ and effects. Closing the window stops this input.",
                     )
@@ -167,7 +286,7 @@ impl App {
                     )
                 },
             );
-            if let Some(session) = self.app_audio.get(&flow) {
+            if let Some(session) = self.app_audio.get_mut(&flow) {
                 ui.horizontal_wrapped(|ui| {
                     if command(
                         ui,
@@ -184,6 +303,9 @@ impl App {
                     if session.route.pid != p.pid {
                         caption(ui, tr("Processing another device."));
                     } else if session.opened() {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        caption(ui, tr("Active"));
+                        #[cfg(target_os = "linux")]
                         caption(
                             ui,
                             if mic {
@@ -196,6 +318,16 @@ impl App {
                         ui.spinner();
                     }
                 });
+                if session.route.pid == p.pid && session.opened() {
+                    active_route(ui, session, flow);
+                }
+                if mic && session.route.pid == p.pid && session.opened() && self.tray.is_some() {
+                    check_option(
+                        ui,
+                        &mut session.keep_mic,
+                        tr("Keep this mic active in the tray until I choose Stop app mic."),
+                    );
+                }
                 return;
             }
             if self.surround.is_some() || self.mixer.session.is_some() || self.audio_route.active()
@@ -203,11 +335,15 @@ impl App {
                 caption(ui, tr("Stop the preview or audio mixer before starting."));
                 return;
             }
+            #[cfg(any(windows, target_os = "macos"))]
+            let Some(cable) = self.audio_cables.choose(ui, p.pid, flow, &self.app_audio) else {
+                return;
+            };
             let route = if mic {
                 match self.hardware.mixer.preview_channel(p.pid) {
                     Some(channel) if channel.muted != Some(true) => {
                         ui.label(&channel.label);
-                        Some(input::input_route(p.pid, channel))
+                        Some((input::input_route(p.pid, channel), channel.label.clone()))
                     }
                     Some(_) => {
                         caption(ui, tr("Unmute your headset microphone first."));
@@ -245,7 +381,7 @@ impl App {
                         tr("Start app audio")
                     },
                     ready,
-                ) && let Some(route) = route
+                ) && let Some((route, device)) = route
                 {
                     let profile = self
                         .library
@@ -253,9 +389,25 @@ impl App {
                         .get(&p.model)
                         .map_or("Default", |v| v.selected.as_str())
                         .to_owned();
-                    match Session::start_processed(route, profile, self.app_mix(p, form, mode)) {
+                    let mix = self.app_mix(p, form, mode);
+                    let start = Session::start_processed(
+                        route,
+                        profile,
+                        mix,
+                        #[cfg(any(windows, target_os = "macos"))]
+                        cable.clone(),
+                    );
+                    match start {
                         Ok(s) => {
-                            self.app_audio.insert(flow, s);
+                            let mut session = crate::ui::levels::AppSession::from(s);
+                            session.device = device;
+                            #[cfg(any(windows, target_os = "macos"))]
+                            {
+                                session.cable = Some(cable);
+                                self.audio_cables = Default::default();
+                            }
+                            self.app_audio.insert(flow, session);
+                            self.switching.last_menu = None;
                         }
                         Err(e) => self.info(format!("{e:#}")),
                     }
@@ -264,6 +416,7 @@ impl App {
                     self.refresh_speakers();
                 }
             });
+            #[cfg(target_os = "linux")]
             caption(ui, tr("Requires PipeWire, pipewire-pulse and pw-cat."));
         });
         ui.add_space(12.);
@@ -273,6 +426,61 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_audio_client_names_expire_and_reconnection_needs_new_consent() {
+        let context = Context::default();
+        let mut app = App::workspace(&context);
+        let pid = 0x0555;
+        let flow = Flow::Capture;
+        let mut s = crate::ui::levels::AppSession::from(Session::simulated_app_mic(pid));
+        s.keep_mic = true;
+        s.device = "Test USB".into();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            s.cable = Some(crate::catalog::levels::surround::cable::Cable::simulated());
+        }
+        s.checked = Some(std::time::Instant::now() - std::time::Duration::from_secs(9));
+        s.clients.result = Some(Ok(vec!["Test Voice".into()]));
+        app.app_audio.insert(flow, s);
+        let frame = crate::ui::offscreen_frame(&context, Default::default(), |ui| {
+            ui.set_width(360.);
+            app.app_audio_card(ui, &PRODUCTS[&pid], "Mic", &Form::default());
+        });
+        assert!(!frame.shapes.is_empty());
+        assert!(app.app_audio[&flow].opened());
+        app.poll_app_audio(&context);
+        assert!(app.app_audio[&flow].clients.result.is_none());
+        assert!(!app.app_audio[&flow].opened());
+        app.hardware.connected = vec![pid];
+        app.poll_app_audio(&context);
+        assert!(!app.app_audio[&flow].opened());
+    }
+
+    #[test]
+    fn active_effects_identify_local_processing_even_at_the_lowest_gate_threshold() {
+        assert_eq!(
+            active_effects(Mix {
+                mic: Some(input::Plan {
+                    gate: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ["Voice Gate"]
+        );
+        assert_eq!(
+            active_effects(Mix {
+                headphones: Some(spatial::Plan {
+                    voice: 4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ["Spatial Audio", "Voice Clarity"]
+        );
+        assert!(active_effects(Mix::sidetone(30)).is_empty());
+    }
 
     #[test]
     fn app_routes_use_real_panels_and_never_duplicate_hardware_eq() {

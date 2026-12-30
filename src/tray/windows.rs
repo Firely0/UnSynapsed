@@ -264,6 +264,20 @@ impl Menu {
             // The top-level menu owns each inserted submenu. No application
             // data or Rust pointers are passed to the nested native loop.
             unsafe {
+                if group[0].action == super::Action::StopAppMic {
+                    if InsertMenuW(
+                        self.0,
+                        pos,
+                        MF_BYPOSITION | MF_STRING,
+                        DEVICE as usize + offset,
+                        wide(&group[0].title).as_ptr(),
+                    ) == 0
+                    {
+                        return;
+                    }
+                    offset += 1;
+                    continue;
+                }
                 let sub = CreatePopupMenu();
                 if sub.is_null() {
                     return;
@@ -531,7 +545,7 @@ mod tests {
         let row = Item {
             pid: 1,
             unit: None,
-            arrival: crate::catalog::units::Unit::new(1, b"mouse", 1),
+            arrival: Some(crate::catalog::units::Unit::new(1, b"mouse", 1)),
             child: None,
             generation: 0,
             connection: 1,

@@ -318,7 +318,7 @@ impl App {
                 if cfg!(target_os = "linux") {
                     tr("Listen in Mic Preview or use UnSynapsed Mic for calls.")
                 } else {
-                    tr("Listen to this equalizer in Mic Preview.")
+                    tr("Listen in Mic Preview or use a virtual cable for calls.")
                 },
             );
         } else if section == "Sound" && crate::catalog::levels::surround::spatial::supported(p.pid)

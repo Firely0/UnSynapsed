@@ -423,10 +423,10 @@ impl App {
             .surround
             .as_ref()
             .filter(|s| s.mode == Mode::Live && s.route.front.is_none());
-        #[cfg(target_os = "linux")]
         let session = self
             .app_audio
             .get(&crate::catalog::levels::Flow::Playback)
+            .map(std::ops::Deref::deref)
             .or(session);
         let Some(session) = session else {
             return;
@@ -561,7 +561,6 @@ impl App {
         });
     }
     pub(super) fn headphone_adjustments(&self, p: &Product, preferences: &Preferences) {
-        #[cfg(target_os = "linux")]
         for s in self.app_audio.values().filter(|s| s.route.pid == p.pid) {
             let form = Form {
                 saved: preferences.clone(),

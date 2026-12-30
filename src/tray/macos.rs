@@ -132,6 +132,15 @@ impl Platform {
         let menu = NSMenu::new(self.mtm);
         add(&menu, tr("Show Window"), Action::Show, false);
         for group in items.chunk_by(Item::same_device) {
+            if group[0].action == super::Action::StopAppMic {
+                add(
+                    &menu,
+                    &group[0].title,
+                    Action::Choose(group[0].clone()),
+                    false,
+                );
+                continue;
+            }
             let submenu = NSMenu::new(self.mtm);
             for item in group {
                 add(

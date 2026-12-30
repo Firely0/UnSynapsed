@@ -263,11 +263,7 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
         .enable_time()
         .build()?;
     let mic = matches!(endpoint, Endpoint::Mic(_));
-    let name = format!(
-        "unsynapsed.{}.{}",
-        if mic { "input" } else { "output" },
-        std::process::id()
-    );
+    let name = super::super::clients::node_name(mic);
     let mut node = Node::start(if mic { Device::Mic } else { Device::Stereo }, &name)?;
     let mut buffer = [0u8; 2048];
     let tap = Tap::new(RATE);

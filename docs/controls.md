@@ -155,7 +155,7 @@ For older USB headsets and microphones, see [USB audio connections](usb-audio.md
 - **Kraken V4 Pro.** Use the USB cable (`1532:0567`) to change settings while wired. To use the OLED hub (`1532:0568`), unplug the headset’s data cable, wake the headset and check the wireless link. On the cable or Bluetooth **OLED** page, select **OLED Control Hub** to open the connected hub. This leaves its current display settings intact. The hub can still respond to dial and display commands when the headset is offline. The battery reading comes from the headset.
   - Selecting a preset in **Sound** checks all ten bands and sends the curve if the old bands are still active. UnSynapsed keeps your Custom curve in the local profile. Linked Games switches presets without uploading bands. If only the name changes, select the preset in **Sound** to apply its curve.
   - Wait for **On device** before switching presets again. If an edit fails, UnSynapsed tries to read the controls back once. If the headset and the preview still differ, choose **Use device curve** to keep the headset’s settings or **Write preview to device** to apply the preview.
-  - Under **Mic**, choose **Custom** to edit the ten bands on the headset. To check **Mic Enhancements** without a voice app, select **Start mic preview**, speak and switch **Vocal Clarity** on and off. Release the slider to hear a new level. Lower sidetone if you also hear your unprocessed voice. On Linux, stop the preview and [select UnSynapsed Mic](#linux-audio-for-other-apps) to send these effects to a voice app.
+  - Under **Mic**, choose **Custom** to edit the ten bands on the headset. To check **Mic Enhancements** without a voice app, select **Start mic preview**, speak and switch **Vocal Clarity** on and off. Release the slider to hear a new level. Lower sidetone if you also hear your unprocessed voice. To send these effects to a call, stop the preview and set up [app audio](#app-audio-and-voice-calls).
   - Setting headset brightness to zero switches off its LEDs. Raising brightness switches them back on. The hub display has its own brightness setting.
   - For live colors, use the wireless link through the OLED hub, close other RGB apps and raise headset brightness above zero. In **Lighting**, select an effect such as **Static**, choose a color and click **Play effect**. Keep UnSynapsed open. **Stop live effect** restores the previous built-in effect if UnSynapsed still controls the lighting. The headset cannot report individual colors. With the USB cable, lighting controls are limited to brightness.
   - The **System Info** tile selects slides already on the hub. To show live CPU and memory usage, choose **Edit System Info**, then **Preview live readings**. Check the values, choose **Apply System Info** and review the slide replacement. Keep UnSynapsed running for updates. **Basic layout** uses CPU, memory and time without optional sensor services.
@@ -176,6 +176,19 @@ For older USB headsets and microphones, see [USB audio connections](usb-audio.md
 - **Surround** can use a second playback endpoint. Choose the front output, check channel assignment with **Test speakers** and **Test alignment**, then start playback. Stop the mixer before testing other audio routes.
 - **Demo** lets you hear a local spatial mix with an individual speaker or the full layout. Open **Calibration** to reposition a supported speaker. This local renderer uses [MIT KEMAR measurements](https://sound.media.mit.edu/resources/KEMAR.html) by Bill Gardner and Keith Martin. It does not install THX or a virtual audio driver.
 
+### App audio and voice calls
+
+On supported USB and receiver connections, choose **Mic processing for apps** to share your processed microphone with voice apps or **Audio processing for apps** to hear playback effects. Stop the preview or mixer first. Saving or importing a profile never starts a route.
+
+**Windows and macOS** can use one already installed stereo virtual cable. Select **Find installed cables** and choose the pair. Windows checks for the standard [VB-CABLE](https://vb-audio.com/Cable/) device. macOS checks for [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole). UnSynapsed does not install drivers or change system defaults for this route. Use one direction at a time and keep the cable separate from other audio, including system and communications outputs.
+
+| What you want | In UnSynapsed | In your game or voice app |
+| --- | --- | --- |
+| Mic EQ and effects | Under **Mic**, select the USB microphone. Check who can listen to the cable and choose **Start app mic**. | Select the cable’s recording endpoint as input. With VB-CABLE, this is normally **CABLE Output**. |
+| Playback effects | Under **Sound** or **Enhancement**, choose a USB playback device and select **Start app audio**. | Select the cable’s playback endpoint as output. With VB-CABLE, this is normally **CABLE Input**. |
+
+Anyone listening to the selected cable can receive the mic. Other apps sending sound to that cable can also be heard on the call. Stop processing before using the cable for anything else.
+
 ### Linux audio for other apps
 
 On supported headsets, you can send playback or microphone audio through UnSynapsed without changing your system defaults. Use PipeWire with `pipewire-pulse` and `pw-cat`. Stop any preview or mixer first.
@@ -189,7 +202,13 @@ You can run both at once. For stereo playback on headsets with spatial processin
 
 If **Start app mic** times out, check that `pipewire` and `pipewire-pulse` are running in the same desktop session and that `/usr/bin/pw-cat --help` works. UnSynapsed selects raw audio automatically on both older and newer versions of `pw-cat`. Choose the connected USB microphone again, start processing and wait for **UnSynapsed Mic** to appear in your voice app.
 
-The temporary routes stop when you stop processing, change the device profile, disconnect the device or quit UnSynapsed. Closing the window to the tray also stops the microphone. Loading a profile never starts recording.
+### Check or stop app audio on any platform
+
+The active card shows the selected endpoints, local effects and signal level. **Flat** means no local effects are active. Hardware EQ can still run on the device. While speaking or playing audio, choose **Check app routing** for a snapshot of apps the OS identifies on the virtual endpoint. The list stays in memory for eight seconds. Windows reports active, individually identifiable audio sessions. macOS needs Core Audio process information. Linux checks direct active links with `pw-dump`. Some clients can be hidden or routed indirectly. A moving meter alone cannot confirm which microphone a call uses.
+
+If a route fails to start, close any app holding the endpoint exclusively, confirm that both ends are available and select the devices again. A lost connection or changed microphone selection stops the route. Reconnecting requires another **Start**. A profile change or quitting UnSynapsed also stops processing.
+
+Closing the window to the tray stops the microphone by default. To keep a call going, explicitly enable **Keep this mic active in the tray** after starting the app mic. Choose **Stop app mic** from the tray to stop capture immediately. This permission ends with the session.
 
 ## Mixers
 

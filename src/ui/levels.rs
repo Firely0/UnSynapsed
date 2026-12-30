@@ -8,6 +8,81 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One metadata request at a time. No stream or saved setting here.
+#[derive(Default)]
+pub(super) struct Scan<T> {
+    pending: Option<std::thread::JoinHandle<anyhow::Result<T>>>,
+    pub result: Option<Result<T, String>>,
+}
+
+impl<T: Send + 'static> Scan<T> {
+    pub fn start(&mut self, read: impl FnOnce() -> anyhow::Result<T> + Send + 'static) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.result = None;
+        match std::thread::Builder::new()
+            .name("app-audio-scan".into())
+            .spawn(crate::catalog::units::scoped(read))
+        {
+            Ok(handle) => self.pending = Some(handle),
+            Err(e) => self.result = Some(Err(e.to_string())),
+        }
+    }
+    pub fn poll(&mut self, ui: &mut Ui) -> bool {
+        if self.pending.as_ref().is_some_and(|h| !h.is_finished()) {
+            ui.spinner();
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return true;
+        }
+        if let Some(handle) = self.pending.take() {
+            self.result = Some(match handle.join() {
+                Ok(r) => r.map_err(|e| format!("{e:#}")),
+                Err(_) => {
+                    Err("Audio devices changed. Refresh and choose the endpoint again.".into())
+                }
+            });
+        }
+        false
+    }
+}
+
+// Consent is scoped to one live session. It can never be restored,
+// shared with a preview or inherited after reconnecting.
+pub(super) struct AppSession {
+    inner: crate::catalog::levels::surround::Session,
+    pub keep_mic: bool,
+    pub device: String,
+    pub clients: Scan<Vec<String>>,
+    pub checked: Option<Instant>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub cable: Option<crate::catalog::levels::surround::cable::Cable>,
+}
+impl From<crate::catalog::levels::surround::Session> for AppSession {
+    fn from(inner: crate::catalog::levels::surround::Session) -> Self {
+        Self {
+            inner,
+            keep_mic: false,
+            device: String::new(),
+            clients: Default::default(),
+            checked: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            cable: None,
+        }
+    }
+}
+impl std::ops::Deref for AppSession {
+    type Target = crate::catalog::levels::surround::Session;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl std::ops::DerefMut for AppSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State(BTreeMap<(u16, Flow), Panel>);
 
@@ -235,7 +310,7 @@ impl State {
                 shown.level = true;
                 missing(ui, b.level, saved.0.map(|v| format!("{v}%")));
             }
-            if b.enable_key.is_some() && active.muted.is_none() {
+            if b.enable_key.is_some() && active.system_mute().is_none() {
                 shown.enabled = true;
                 missing(
                     ui,
@@ -247,7 +322,7 @@ impl State {
         let mut change = None;
         ui.add_enabled_ui(ready && shown.request.is_none(), |ui| {
             if b.enable_key.is_some()
-                && let Some(muted) = active.muted
+                && let Some(muted) = active.system_mute()
             {
                 shown.enabled = true;
                 let mut on = !muted;
@@ -559,6 +634,7 @@ mod tests {
     fn mic_route_survives_panel_refresh_but_never_follows_a_new_input() {
         let mut state = State::default();
         let channel = |id: &str| Channel {
+            usb: Default::default(),
             id: id.into(),
             label: "Headset".into(),
             levels: vec![0.2],
@@ -637,10 +713,14 @@ mod tests {
                 pid,
                 b.flow,
                 Ok(vec![Channel {
+                    usb: crate::catalog::levels::UsbControls {
+                        volume: true,
+                        mute: true,
+                    },
                     id: "usb".into(),
                     label: "Microphone".into(),
-                    levels: vec![],
-                    muted: None,
+                    levels: vec![0.45],
+                    muted: Some(true),
                 }]),
             );
             let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
@@ -682,6 +762,7 @@ mod tests {
         };
         let read = |percent: u8, muted| {
             Ok(vec![Channel {
+                usb: Default::default(),
                 id: "adapter".into(),
                 label: "Base Station".into(),
                 levels: vec![f32::from(percent) / 100.],
@@ -736,6 +817,7 @@ mod tests {
         assert_eq!((query.pid, query.flow), pair);
         assert!(query.edit.is_none());
         let channels = ["Game", "Chat"].map(|name| Channel {
+            usb: Default::default(),
             id: name.to_owned(),
             label: format!("Razer USB Audio Controller - {name} (Kraken Tournament Edition)"),
             levels: vec![0.5],

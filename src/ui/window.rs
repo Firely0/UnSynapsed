@@ -77,10 +77,17 @@ impl App {
         }
     }
 
-    fn end_capture(&mut self) {
-        self.stop_animation_preview();
-        #[cfg(target_os = "linux")]
+    pub(super) fn stop_app_mic(&self) {
         if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture) {
+            s.stop();
+        }
+    }
+
+    fn end_capture(&mut self, to_tray: bool) {
+        self.stop_animation_preview();
+        if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture)
+            && !(to_tray && s.keep_mic && s.opened())
+        {
             s.stop();
         }
         self.freyja.stop();
@@ -106,7 +113,8 @@ impl App {
     fn hide_to_tray(&mut self) -> bool {
         if self.tray.as_ref().is_some_and(crate::tray::Tray::hide) {
             self.updates.hiding_window();
-            self.end_capture();
+            self.end_capture(true);
+            self.switching.last_menu = None;
             return true;
         }
         false
@@ -184,6 +192,7 @@ impl App {
             return;
         }
         if exit {
+            self.stop_app_mic();
             // Tray Exit can wait for a worker reply before request_exit.
             self.product.stop_previews();
             self.exit_after_io = true;
@@ -261,7 +270,7 @@ impl App {
 
     pub(super) fn request_exit(&mut self, ctx: &Context) {
         self.shortcuts.revoke_launches();
-        self.end_capture();
+        self.end_capture(false);
         if self.assignment_pending() {
             self.defer_assignment(assignment::Leave::Exit);
             ctx.request_repaint();
@@ -319,6 +328,42 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_capture_requires_new_consent_each_time_and_stops_on_tray_exit() {
+        use crate::catalog::levels::{Flow::Capture, surround::Session};
+        use crate::tray::Action;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.tray = Some(crate::tray::Tray::mock(&ctx, true, false));
+        let new = || levels::AppSession::from(Session::simulated_app_mic(0x555));
+        assert!(
+            app.tray_items()
+                .iter()
+                .all(|i| i.action != Action::StopAppMic)
+        );
+        app.app_audio.insert(Capture, new());
+        assert!(app.hide_to_tray());
+        assert!(!app.app_audio[&Capture].opened());
+
+        app.app_audio.insert(Capture, new());
+        app.app_audio.get_mut(&Capture).unwrap().keep_mic = true;
+        assert!(app.hide_to_tray());
+        assert!(app.app_audio[&Capture].opened());
+        app.hardware.refresh(Err("Scan failed".into()), false);
+        assert!(app.hardware.inventory_failed());
+        let stop = app.tray_items().remove(0);
+        assert!(stop.arrival.is_none() && !stop.same_device(&stop));
+        assert_eq!(stop.action, Action::StopAppMic);
+        app.choose_tray_item(stop);
+        assert!(!app.app_audio[&Capture].opened());
+
+        app.app_audio.insert(Capture, new());
+        assert!(!app.app_audio[&Capture].keep_mic);
+        app.app_audio.get_mut(&Capture).unwrap().keep_mic = true;
+        app.end_capture(false);
+        assert!(!app.app_audio[&Capture].opened());
+    }
 
     #[test]
     fn acknowledgement_requires_a_completed_frame_and_runs_once() {

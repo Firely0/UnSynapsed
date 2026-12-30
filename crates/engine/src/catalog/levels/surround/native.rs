@@ -117,6 +117,11 @@ fn render_to<R: Render>(
             device.build_output_stream(
                 config,
                 move |data: &mut [$ty], _| {
+                    if data.len() >= channels
+                        && let Some(guard) = &bus.cable
+                    {
+                        guard.tick(false);
+                    }
                     sink.render(data.len(), channels, |i, v| {
                         data[i] = <$ty as cpal::FromSample<f32>>::from_sample_(v)
                     });
@@ -204,6 +209,11 @@ fn fanout(input: &Source, shared: &Shared, count: usize) -> Result<(Listener, Ve
             device.build_input_stream(
                 config,
                 move |data: &[$ty], _| {
+                    if data.len() >= channels
+                        && let Some(guard) = &session.cable
+                    {
+                        guard.tick(true);
+                    }
                     if session.stopped() || !session.opened.load(Ordering::Acquire) {
                         return;
                     }
