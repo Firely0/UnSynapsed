@@ -3547,13 +3547,18 @@ mod tests {
             },
             |ui| app.audio_preferences(ui),
         );
-        for label in ["SYSTEM AUDIO", "INPUT CHANNELS", "Refresh devices"] {
+        for label in ["SYSTEM AUDIO", "Refresh devices"] {
             assert_eq!(text_rects(&frame, label).len(), 1, "{label}");
         }
-        // Every input has a meter. Directional speakers also have a handle.
-        for label in crate::catalog::levels::surround::system::CHANNELS {
-            let expected = if label == "LFE" { 1 } else { 2 };
-            assert_eq!(text_rects(&frame, label).len(), expected, "{label}");
+        // Input-channel controls are only available on Windows.
+        #[cfg(windows)]
+        {
+            assert_eq!(text_rects(&frame, "INPUT CHANNELS").len(), 1, "INPUT CHANNELS");
+            // Every input has a meter. Directional speakers also have a handle.
+            for label in crate::catalog::levels::surround::system::CHANNELS {
+                let expected = if label == "LFE" { 1 } else { 2 };
+                assert_eq!(text_rects(&frame, label).len(), expected, "{label}");
+            }
         }
         assert!(!app.audio_route.active());
         assert!(app.pending.is_none() && app.scan.is_none());
