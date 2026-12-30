@@ -107,8 +107,8 @@ pub fn valid_silence_timeout(pid: u16, seconds: u16) -> bool {
 }
 
 pub fn short_timeouts(pid: u16) -> bool {
-    // Pro Click V2 Vertical and Pro Click V2, wired and receiver.
-    matches!(pid, 0xc7 | 0xc8 | 0xd0 | 0xd1)
+    // Pro Click V2 Vertical and Pro Click V2 on cable, receiver and Bluetooth.
+    matches!(pid, 0xc7..=0xc9 | 0xd0..=0xd2)
 }
 
 /// The product middleware's isBattery.yes.alwaysReadPowerSavingFromDevice

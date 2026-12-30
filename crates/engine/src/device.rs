@@ -355,7 +355,7 @@ impl Link {
         (((pct + 637) / 1275) * 5).clamp(5, 100) as u8
     }
     fn read_charge(&mut self) -> Result<crate::catalog::Charge> {
-        Ok(crate::catalog::Charge::mouse(&cmd::CHARGING.read(
+        Ok(crate::catalog::Charge::from_report(&cmd::CHARGING.read(
             self,
             2,
             &[0],

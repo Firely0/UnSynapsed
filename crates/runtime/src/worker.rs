@@ -2723,8 +2723,7 @@ impl Session {
         if let Job::Firmware(target) = &request.job {
             let pid = target.transport();
             return request.arrival.is_some_and(|unit| {
-                !unit.bluetooth
-                    && unit.pid == pid
+                target.accepts_unit(unit)
                     && self.arrivals.get(&pid) == Some(&unit)
                     && self.usb.contains(&pid)
                     && !self.radios.contains_key(&pid)
@@ -4974,6 +4973,38 @@ mod delivery_tests {
                 arrival: None
             }));
         }
+    }
+
+    #[test]
+    fn firmware_requires_the_exact_paired_kitty_v3_and_explicit_bluetooth_scan() {
+        use crate::catalog::{firmware::Target, units::Unit};
+        let mut state = Session::default();
+        let pid = 0x05aa;
+        let unit = Unit::paired(pid, b"first");
+        let target = Target { pid, via: None };
+        let mut request = Request {
+            id: RequestId(1),
+            job: Job::Firmware(target),
+            arrival: Some(unit),
+        };
+        assert!(target.readable());
+        assert!(!state.current_request(&request));
+        state.usb.push(pid);
+        state.arrivals.insert(pid, unit);
+        assert!(state.current_request(&request));
+        for wrong in [Unit::paired(pid, b"second"), Unit::new(pid, b"first", 1)] {
+            state.arrivals.insert(pid, wrong);
+            assert!(!state.current_request(&request));
+        }
+        request.arrival = state.arrival(pid);
+        assert!(!state.current_request(&request));
+        assert!(
+            !Target {
+                pid,
+                via: Some(DOCK)
+            }
+            .readable()
+        );
     }
 
     #[test]

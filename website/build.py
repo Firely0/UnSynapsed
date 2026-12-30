@@ -190,7 +190,9 @@ def route(c, model, notes):
     if c["hue_bridge"]:
         names += ["Light selection", "Power", "Brightness on dimmable lights"]
     if profile == "ble-selection":
-        names.append("Profile switching" if ready else "Profile inventory (read only)")
+        # A writable lighting preset says nothing about slot selection.
+        selection = ready and ob["slots"] > 1
+        names.append("Profile switching" if selection else "Profile inventory (read only)")
     if c["naga_v2_wheel"]:
         names.append("Scroll wheel settings")
     if c["automatic_polling"] and c["polling_rates"] and not c["requires_paired_id"]:

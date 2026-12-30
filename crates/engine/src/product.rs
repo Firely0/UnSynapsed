@@ -177,7 +177,14 @@ impl Product {
                             names.push(title);
                         }
                         for panel in crate::panels::for_tab(p.model, tab) {
-                            if p.controller_panel_unavailable(&panel.title) {
+                            if p.panel_unavailable(&panel.title) {
+                                continue;
+                            }
+                            if panel.title == "Effects"
+                                && let Some(mask) = p.bluetooth_presets()
+                            {
+                                names.extend(["Effects", "Quick Effect"]);
+                                names.extend(crate::catalog::presets::names(mask));
                                 continue;
                             }
                             if p.family == "Gamepad"
@@ -236,14 +243,14 @@ impl Product {
         LAYOUTS.get(&model).unwrap_or(&EMPTY)
     }
     pub fn tabs(&self) -> Vec<&'static str> {
-        // An identification-only ARGB Bluetooth endpoint shares the model's
-        // panel registry, not its USB controls. Do not expose inherited local
-        // ARGB/lighting editors as if the endpoint could configure the device.
-        if self.bluetooth
-            && crate::catalog::strips::spec(self.model).is_some()
-            && self.controls.is_empty()
-        {
-            return vec!["Overview"];
+        // The wireless controller's USB port editor is never available on
+        // Bluetooth. A port can still have its own built-in lighting preset.
+        if self.bluetooth && crate::catalog::strips::spec(self.model).is_some() {
+            return if self.controls.iter().any(|c| c.device_lighting()) {
+                vec!["Lighting", "Overview"]
+            } else {
+                vec!["Overview"]
+            };
         }
         // The Emote's original layout describes the whole kit. The volume
         // controls live on a separate USB Audio adapter (0524).
@@ -269,8 +276,9 @@ impl Product {
                 || (t == "Demo" && crate::catalog::levels::surround::demo(self.pid).is_some())
                 || self.controls.iter().any(|c| c.tab_for(self.pid) == t)
                 || crate::panels::for_tab(self.model, t).iter().any(|g| {
-                    !g.fields.is_empty()
-                        || crate::catalog::system::screen::handles(self.pid, &g.title)
+                    !self.panel_unavailable(&g.title)
+                        && (!g.fields.is_empty()
+                            || crate::catalog::system::screen::handles(self.pid, &g.title))
                 });
             if usable && !matches!(t.as_str(), "Help" | "Overview") && !tabs.contains(&t.as_str()) {
                 tabs.push(t.as_str());
@@ -589,9 +597,9 @@ mod tests {
         }
         let p = &PRODUCTS[&0x0f2d];
         assert_eq!(p.model, strips::WIRELESS);
-        assert!(p.bluetooth && p.controls.is_empty());
+        assert!(p.bluetooth && p.controls.iter().all(|c| c.device_lighting()));
         assert!(strips::spec(p.pid).is_none());
-        assert_eq!(p.tabs(), vec!["Overview"]);
+        assert_eq!(p.tabs(), vec!["Lighting", "Overview"]);
     }
 
     #[test]

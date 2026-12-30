@@ -15,6 +15,7 @@ pub(super) struct Bridge {
     tx: SyncSender<Event>,
     invalid: AtomicBool,
     family: Option<Family>,
+    startup: protocol30::StartupStatus,
 }
 
 define_class!(
@@ -94,7 +95,14 @@ define_class!(
                 {
                     return;
                 }
-                self.emit(Event::Data(key(c), value));
+                let source = key(c);
+                if self.ivars().family == Some(Family::Rz30)
+                    && source == expected(Family::Rz30.ids()[2])
+                    && self.ivars().startup.consume(&value)
+                {
+                    return;
+                }
+                self.emit(Event::Data(source, value));
             } else {
                 self.emit(Event::Failure(
                     "Could not read this Bluetooth characteristic",
@@ -114,9 +122,13 @@ impl Delegate {
             tx,
             invalid: AtomicBool::new(false),
             family,
+            startup: Default::default(),
         });
         // SAFETY: all ivars initialized, standard NSObject init.
         (unsafe { msg_send![super(obj), init] }, rx)
+    }
+    pub(super) fn subscribing(&self, pid: u16) {
+        self.ivars().startup.subscribe(pid);
     }
     pub(super) fn valid(&self) -> Result<()> {
         ensure!(

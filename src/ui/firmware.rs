@@ -110,7 +110,7 @@ impl State {
         match (result, self.unit) {
             (Ok(value), Some(unit)) => {
                 let record = Record::reading(target, unit, value);
-                if record.value != Installed::default() {
+                if !unit.bluetooth && record.value != Installed::default() {
                     let _ = record.remember();
                 }
                 self.installed = Some(record);
@@ -237,8 +237,7 @@ impl App {
             && target(&self.hardware, selected.pid) == selected
             && self.hardware.connected_models().contains(&selected.pid)
             && self.firmware.unit.is_some_and(|unit| {
-                !unit.bluetooth
-                    && unit.pid == selected.transport()
+                selected.accepts_unit(unit)
                     && self.hardware.arrivals.get(&unit.pid) == Some(&unit)
                     && self
                         .devices

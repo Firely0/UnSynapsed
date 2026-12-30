@@ -10,19 +10,6 @@ use std::collections::BTreeMap;
 pub(in crate::ui) mod colors;
 pub(super) use colors::static_color;
 
-const NAMES: &[(u16, &str)] = &[
-    (0, "None"),
-    (1, "Static"),
-    (2, "Breathing"),
-    (3, "Spectrum Cycling"),
-    (4, "Wave"),
-    (5, "Reactive"),
-    (6, "Ripple"),
-    (7, "Starlight"),
-    (9, "Fire"),
-    (12, "Wheel"),
-];
-
 // Shared effect selector, using the native card style on every lighting page.
 pub(super) fn effect_combo(
     ui: &mut Ui,
@@ -324,8 +311,8 @@ impl Editor {
         let prior = self.clone();
         let mut options = choices.iter().map(String::as_str).collect::<Vec<_>>();
         if let Some(mask) = mask {
-            for &(id, name) in NAMES {
-                if mask & (1 << id) != 0 && !options.contains(&name) {
+            for name in presets::names(mask) {
+                if !options.contains(&name) {
                     options.push(name);
                 }
             }

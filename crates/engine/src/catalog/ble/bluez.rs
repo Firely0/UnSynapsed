@@ -159,6 +159,7 @@ pub(super) struct Connection {
     pnp: Option<Path>,
     command: bool,
     rx: UnixDatagram,
+    startup: protocol30::StartupStatus,
     mtu: u16,
     pub(super) pid: u16,
 }
@@ -207,7 +208,9 @@ impl Connection {
             rx,
             mtu,
             pid,
+            startup: Default::default(),
         };
+        io.startup.subscribe(pid);
         if family == Family::Kitty {
             io.pid = kitty_id(&io)?
         }
@@ -239,7 +242,12 @@ fn pending(rx: &UnixDatagram) -> Result<bool> {
     );
     Ok(n > 0)
 }
-fn next(rx: &UnixDatagram, family: Family, waiting: bool) -> Result<Option<Vec<u8>>> {
+fn next(
+    rx: &UnixDatagram,
+    family: Family,
+    startup: &protocol30::StartupStatus,
+    waiting: bool,
+) -> Result<Option<Vec<u8>>> {
     let end = Instant::now() + Duration::from_millis(1500);
     for _ in 0..32 {
         if !waiting && !pending(rx)? {
@@ -252,7 +260,7 @@ fn next(rx: &UnixDatagram, family: Family, waiting: bool) -> Result<Option<Vec<u
         let mut data = [0; 513];
         let n = rx.recv(&mut data).context("No Bluetooth reply")?;
         ensure!((1..=512).contains(&n), "Invalid Bluetooth packet length");
-        if !is_headset_event(family, &data[..n]) {
+        if !startup.consume(&data[..n]) && !is_headset_event(family, &data[..n]) {
             return Ok(Some(data[..n].to_vec()));
         }
     }
@@ -265,7 +273,7 @@ impl Channel for Connection {
             "Bluetooth packet exceeds the link limit"
         );
         ensure!(
-            next(&self.rx, self.family, false)?.is_none(),
+            next(&self.rx, self.family, &self.startup, false)?.is_none(),
             "Unexpected pending Bluetooth notification"
         );
         let mode = if self.command { "command" } else { "request" };
@@ -274,7 +282,7 @@ impl Channel for Connection {
         Ok(())
     }
     fn receive(&self) -> Result<Vec<u8>> {
-        next(&self.rx, self.family, true)?.context("Missing Bluetooth reply")
+        next(&self.rx, self.family, &self.startup, true)?.context("Missing Bluetooth reply")
     }
 }
 impl Connection {

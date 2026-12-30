@@ -505,7 +505,7 @@ impl Browser {
                         // An inventory GET cannot confirm that an earlier
                         // temporary mode switch was restored. Keep that
                         // warning until the user rereads the controls.
-                        if matches!(control, Control::Battery(_))
+                        if control.is_battery()
                             && !value.as_ref().is_err_and(|error| {
                                 error.starts_with(crate::catalog::sound::RESTORE_FAILED)
                             })
@@ -606,7 +606,7 @@ impl Browser {
                 if let Ok(Value::Battery(n, charging)) = value {
                     self.batteries.insert(pid, (*n, *charging));
                     self.battery_received.insert(pid, std::time::Instant::now());
-                } else if matches!(control, Control::Battery(_)) {
+                } else if control.is_battery() {
                     // A receiver can stay plugged in after its headset turns off.
                     self.batteries.remove(&pid);
                     self.battery_received.remove(&pid);
@@ -1762,7 +1762,7 @@ impl App {
                         } else if !wheel_card || !wheel_editor(ui, *c, draft) {
                             value_editor(ui, pid, *c, draft, &mut options, editor_options.for_control(*c, header));
                         }
-                        if !power_card && matches!(c, Control::Threshold(_)) {
+                        if !power_card && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
                             caption(ui, threshold_status(None, stored));
                         }
                         if let Some(hz) = unavailable {
@@ -1808,7 +1808,7 @@ impl App {
                                 Control::Listening(crate::catalog::listening::Field::Source) => {
                                     tr("Connect the speakers to select USB, AUX or Bluetooth. This choice stays out of profiles.")
                                 }
-                                Control::Stages { .. } => tr("Read the device to edit its current DPI stages."),
+                                Control::Stages { .. } | Control::BluetoothStages { .. } => tr("Read the device to edit its current DPI stages."),
                                 #[cfg(not(target_os = "macos"))]
                                 Control::BoardLeds => tr("Read the mainboard to check configured LED counts."),
                                 #[cfg(not(target_os = "macos"))]
@@ -1816,7 +1816,7 @@ impl App {
                                 Control::StreamFirmware | Control::StreamBrightness => {
                                     tr("Close Loupedeck and read the controller to check the firmware and set brightness.")
                                 }
-                                Control::PodBattery | Control::BluetoothLight | Control::BluetoothSleep => {
+                                Control::PodBattery | Control::BluetoothBattery | Control::BluetoothLight | Control::BluetoothEffect { .. } | Control::BluetoothMouseSleep | Control::BluetoothThreshold | Control::BluetoothSleep => {
                                     tr("Scan paired Bluetooth devices and read the current settings.")
                                 }
                                 Control::Sound(_) | Control::MicMute | Control::MicrophoneMute | Control::MicrophoneVolume | Control::Camera(_) => {
@@ -2025,7 +2025,7 @@ impl App {
                     });
                     return;
                 }
-                if !menu && !matches!(c, Control::Threshold(_)) {
+                if !menu && !matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
                     let value = match (*c, *old) {
                         (Control::Pump, Value::Pump(temp, rpm)) => {
                             let coolant = super::cooler::temperature(temp, super::cooler::fahrenheit(ui));
@@ -2041,6 +2041,9 @@ impl App {
                     return;
                 }
                 if c.read_only() {
+                    if matches!(c, Control::BluetoothStages { .. }) {
+                        caption(ui,tr("Read only. Editing requires profile 1 to be active and all five DPI stages to be verified."));
+                    }
                     return;
                 }
                 if !polling_preview && c.polling_control() && let Value::Polling(old_hz) = *old {
@@ -2129,7 +2132,7 @@ impl App {
                     }
                     return;
                 }
-                let ready = if matches!(c, Control::Threshold(_)) && let Some(warning) = threshold_warning {
+                let ready = if matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) && let Some(warning) = threshold_warning {
                     caption(ui, notice(warning));
                     false
                 } else if *c == Control::SmartDimming && !preview && !dimming_ready {
@@ -2176,7 +2179,7 @@ impl App {
                 let unlisted_rate = matches!(*old, Value::Polling(hz)
                     if hz > rate_limit || !c.rates_for(pid).contains(&hz));
                 let rate_differs = matches!(old, Value::Polling(_)) && stored.is_some_and(|v| v != *old);
-                if !wheel_card && menu && (*old != *edit || unlisted_rate || rate_differs) && !matches!(c, Control::Threshold(_)) {
+                if !wheel_card && menu && (*old != *edit || unlisted_rate || rate_differs) && !matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
                     caption(ui, trf!("On device · {0}", reading(pid, *c, *old)));
                 }
                 let mut options = if stored == Some(*edit) || crate::catalog::local_stages(pid) && matches!(edit, Value::Dpi(..)) {
@@ -2574,7 +2577,9 @@ fn power_or_polling(c: Control) -> bool {
         || matches!(
             c,
             Control::Threshold(_)
+                | Control::BluetoothThreshold
                 | Control::Sleep(_)
+                | Control::BluetoothMouseSleep
                 | Control::Polling(_)
                 | Control::ProfilePolling(_)
                 | Control::FastPolling { .. }
@@ -2837,7 +2842,7 @@ fn profile_threshold(pid: u16, raw: u8) -> Option<u8> {
 fn savable(pid: u16, c: Control, v: Value) -> bool {
     use crate::catalog::camera::Property;
     !matches!(v, Value::Effect(8, _))
-        && !matches!((c, v), (Control::Sleep(_), Value::Sleep(seconds)) if !power::valid_timeout(pid, seconds))
+        && !matches!((c, v), (Control::Sleep(_) | Control::BluetoothMouseSleep, Value::Sleep(seconds)) if !power::valid_timeout(pid, seconds))
         && !matches!(v, Value::Threshold(raw) if profile_threshold(pid, raw).is_none())
         && !matches!((c,v),(Control::Camera(Property::Isp(f)),Value::Optics(d)) if f.coarse(d))
 }
@@ -2846,12 +2851,16 @@ fn power_description(pid: u16, c: Control) -> Option<&'static str> {
         return None;
     }
     match c {
-        Control::Sleep(_) if !power::short_timeouts(pid) => {
+        Control::Sleep(_) | Control::BluetoothMouseSleep if !power::short_timeouts(pid) => {
             Some(tr("Enter sleep mode if idle for (minutes)"))
         }
-        Control::Threshold(_) if power::threshold_grid(pid).is_some() => Some(tr(
-            "When wireless, enter Low Power Mode if the battery level is below (%)",
-        )),
+        Control::Threshold(_) | Control::BluetoothThreshold
+            if power::threshold_grid(pid).is_some() =>
+        {
+            Some(tr(
+                "When wireless, enter Low Power Mode if the battery level is below (%)",
+            ))
+        }
         _ => None,
     }
 }
@@ -2912,6 +2921,7 @@ fn compact_idle_duration(pid: u16, c: Control) -> bool {
                 _
             ) | Control::SilenceTimeout
                 | Control::Sleep(_)
+                | Control::BluetoothMouseSleep
         )
 }
 
@@ -3045,7 +3055,9 @@ fn profile_menu(
         if let Some(v) = stored {
             details.push(trf!("Saved · {0}", reading(pid, c, v)));
         }
-        if power_detail.is_some() && matches!(c, Control::Threshold(_)) {
+        if power_detail.is_some()
+            && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold)
+        {
             details.push(threshold_status(
                 live.and_then(|v| match v {
                     Value::Threshold(n) => Some(n),
@@ -3054,7 +3066,9 @@ fn profile_menu(
                 stored,
             ));
         }
-        if matches!(c, Control::Threshold(_)) && !savable(pid, c, value) {
+        if matches!(c, Control::Threshold(_) | Control::BluetoothThreshold)
+            && !savable(pid, c, value)
+        {
             details.push(tr("Choose a percentage on the slider to save it to the profile.").into());
         }
         let mut actions = Vec::new();
@@ -3175,7 +3189,9 @@ fn profile_menu(
                 ui.set_min_width(186.);
                 ui.set_max_width(312.);
                 overline(ui, tr(control_title(pid, c)));
-                if power_detail.is_some() && matches!(c, Control::Threshold(_)) {
+                if power_detail.is_some()
+                    && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold)
+                {
                     caption(
                         ui,
                         threshold_status(
@@ -3195,7 +3211,7 @@ fn profile_menu(
                 }
                 ui.separator();
                 let can_save = savable(pid, c, value);
-                if !can_save && matches!(c, Control::Threshold(_)) {
+                if !can_save && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
                     caption(
                         ui,
                         tr("Choose a percentage on the slider to save it to the profile."),
@@ -3251,6 +3267,7 @@ pub(super) fn connection_guide(ui: &mut Ui, p: &crate::catalog::Product) {
     let ids = alternatives.join(" / ");
     let text = match p.variant {
         "PS" | "Xbox" => trf!("Use PC mode to change settings. Select {0}.", ids),
+        _ if p.bluetooth && p.can_write() => trf!("For more device settings, use {0}.", ids),
         _ if p.bluetooth && matches!(p.family, "Speaker" | "Audio" | "Earbuds") => trf!(
             "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.",
             ids
@@ -3583,11 +3600,13 @@ pub(crate) fn control_group(c: Control) -> &'static str {
         Control::Cooler(s) => s.label(),
         Control::CoolingLights => "Brightness",
         Control::Ports => "ARGB Port",
-        Control::Dpi { .. } | Control::Stages { .. } => "Sensitivity",
+        Control::Dpi { .. } | Control::Stages { .. } | Control::BluetoothStages { .. } => {
+            "Sensitivity"
+        }
         Control::Polling(_) | Control::ProfilePolling(_) | Control::FastPolling { .. } => {
             "Polling Rate"
         }
-        Control::Threshold(_) => "Low Power Mode",
+        Control::Threshold(_) | Control::BluetoothThreshold => "Low Power Mode",
         Control::ReceiverQuality => Control::ReceiverLeds.label(),
         Control::FluxIndicator(_) | Control::FluxColor => "Power Indicator",
         Control::Indicator(_) => "LED Indicator",
@@ -3596,6 +3615,7 @@ pub(crate) fn control_group(c: Control) -> &'static str {
         Control::Timer(which, _) if which.dim() => "Dim Lighting",
         Control::Timer(..)
         | Control::Sleep(_)
+        | Control::BluetoothMouseSleep
         | Control::SilenceTimeout
         | Control::SilenceDetection => "Wireless Power Saving",
         Control::Brightness { .. } | Control::BladeBrightness | Control::Zone { .. } => {
@@ -3604,6 +3624,7 @@ pub(crate) fn control_group(c: Control) -> &'static str {
         Control::NxpLight
         | Control::Kraken { rgb: true }
         | Control::Effect { .. }
+        | Control::BluetoothEffect { .. }
         | Control::Chroma(_) => "Effects",
         Control::SwitchOptimization => "Keyswitch Optimization",
         Control::Acceleration | Control::FreeSpin | Control::SmartReel | Control::Scroll(_) => {
@@ -4858,6 +4879,14 @@ fn value_editor(
                 trf!("{0} min", sec / 60)
             });
         }
+        (Control::BluetoothStages { editable: true }, value @ Value::Stages { .. }) => {
+            if let Some(field) = PRODUCTS
+                .get(&pid)
+                .and_then(|p| crate::panels::sensitivity(p.model))
+            {
+                sensitivity::catalog(ui, pid, field.max as u16, value, options, header);
+            }
+        }
         (Control::Dpi { max, .. }, value @ Value::Dpi(..))
         | (Control::Stages { max, .. }, value @ Value::Stages { .. }) => {
             let prior = *value;
@@ -5026,7 +5055,9 @@ fn value_editor(
                 }
             }
         }
-        (Control::Sleep(_), Value::Sleep(seconds)) if power::short_timeouts(pid) => {
+        (Control::Sleep(_) | Control::BluetoothMouseSleep, Value::Sleep(seconds))
+            if power::short_timeouts(pid) =>
+        {
             ui.horizontal_wrapped(|ui| {
                 for time in power::SHORT_TIMEOUTS {
                     let label = if time < 60 {
@@ -5038,7 +5069,9 @@ fn value_editor(
                 }
             });
         }
-        (Control::Sleep(_), Value::Sleep(seconds)) if !power::valid_timeout(pid, *seconds) => {
+        (Control::Sleep(_) | Control::BluetoothMouseSleep, Value::Sleep(seconds))
+            if !power::valid_timeout(pid, *seconds) =>
+        {
             // Show exactly what the timer returned. Do not snap it to the
             // nearest minute on render or make that minute unselectable.
             ui.label(if seconds.is_multiple_of(60) {
@@ -5181,9 +5214,21 @@ fn value_editor(
             );
             super::preset::zone(ui, pid, crate::catalog::sound::cosplay::MASK, v);
         }
-        (Control::Effect { mask, .. }, v @ (Value::Effect(..) | Value::Preset(_))) => {
-            super::preset::zone(ui, pid, mask, v)
+        (Control::BluetoothEffect { mask, .. }, v @ Value::Effect(..))
+            if pid == crate::catalog::ble::PRO_TYPE =>
+        {
+            ui.horizontal_wrapped(|ui| {
+                for (id, label) in [(1, "Static"), (2, "Breathing")] {
+                    if mask & (1 << id) != 0 {
+                        ui.selectable_value(v, Value::Effect(id, [255; 3]), tr(label));
+                    }
+                }
+            });
         }
+        (
+            Control::Effect { mask, .. } | Control::BluetoothEffect { mask, .. },
+            v @ (Value::Effect(..) | Value::Preset(_)),
+        ) => super::preset::zone(ui, pid, mask, v),
         (Control::Kraken { rgb: true }, Value::Effect(id, rgb)) => {
             ui.horizontal_wrapped(|ui| {
                 for (i, label) in [tr("Off"), tr("Static"), tr("Breathing"), tr("Spectrum")]

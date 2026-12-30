@@ -16,14 +16,14 @@ pub(crate) use paired::known_units;
 #[cfg(unix)]
 pub use paired::scan_for;
 #[cfg(unix)]
-use paired::shared;
+use paired::{current, shared};
 use transport::Connection;
 #[cfg(windows)]
 pub(crate) use transport::known_units;
 #[cfg(windows)]
 pub use transport::scan_for;
 #[cfg(windows)]
-use transport::shared;
+use transport::{current, shared};
 pub fn connected() -> Vec<u16> {
     known_units()
         .into_iter()
@@ -46,7 +46,16 @@ fn unique<'a>(pid: u16, candidates: impl Iterator<Item = &'a Unit>) -> Result<Un
 }
 
 mod accessory;
+mod dpi;
+mod mouse;
+mod protocol30;
+use protocol30::Protocol;
+pub(super) mod lighting;
 pub mod pod;
+mod rz40;
+
+pub(super) const KITTY_V3: u16 = 0x05aa;
+pub const PRO_TYPE: u16 = lighting::WHITE;
 
 trait Channel {
     fn send(&self, data: &[u8]) -> Result<()>;
@@ -89,8 +98,8 @@ impl Family {
         match pid {
             0x309 | 0x530 | 0x534 | 0x562 | 0x57e | 0x57f => Some(Self::Kitty),
             0x566 => Some(Self::Pod),
-            0xf36 => Some(Self::Rz30),
-            _ if supports_profiles(pid) => Some(Self::Rz30),
+            0xf36 | KITTY_V3 | lighting::STRIPS => Some(Self::Rz30),
+            _ if input_battery(pid) || supports_profiles(pid) => Some(Self::Rz30),
             _ => None,
         }
     }
@@ -127,8 +136,8 @@ fn parse_pnp(b: &[u8], family: Family) -> Result<u16> {
         matches!(
             (source, u16::from_le_bytes([vl, vh]), pid),
             (2, 0x1532, _) | (1, 0x068e, _)
-                // Naga V3 Pro reports Razer's Bluetooth company ID with USB source.
-                | (2, 0x068e, 0x00e9)
+                // These two captures report the Bluetooth company ID with USB source.
+                | (2, 0x068e, 0x00e9 | 0x00ec)
         ),
         "Expected a Razer PnP ID"
     );
@@ -184,7 +193,41 @@ fn set_kitty_timer(io: &dyn Channel, minutes: u8) -> Result<()> {
     );
     Ok(())
 }
+fn input_battery(pid: u16) -> bool {
+    super::PRODUCTS.get(&pid).is_some_and(|p| {
+        p.variant == "BLE"
+            && matches!(p.family, "Mouse" | "Keyboard")
+            && p.controls.contains(&Control::BluetoothBattery)
+    })
+}
+
+fn power(io: &dyn Channel, pid: u16) -> Result<super::Battery> {
+    match pid {
+        KITTY_V3 => rz40::battery(io),
+        _ if input_battery(pid) => accessory::input_battery(io, pid),
+        _ => bail!("Unsupported Bluetooth control"),
+    }
+}
+
+pub(super) fn battery(pid: u16) -> Result<super::Battery> {
+    power(shared(pid)?.as_ref(), pid)
+}
+
+pub(super) fn kitty_v3_firmware() -> Result<[u8; 4]> {
+    rz40::firmware(shared(KITTY_V3)?.as_ref())
+}
+
 fn read(io: &dyn Channel, pid: u16, c: Control) -> Result<Value> {
+    if c == Control::BluetoothBattery {
+        let (level, charge) = power(io, pid)?;
+        return Ok(Value::Battery(level, charge));
+    }
+    if matches!(
+        c,
+        Control::BluetoothMouseSleep | Control::BluetoothThreshold
+    ) {
+        return mouse::read(Protocol { io, pid }, c);
+    }
     if Family::of(pid) != Some(Family::Kitty) {
         return accessory::read(io, pid);
     }
@@ -215,10 +258,18 @@ pub(super) struct Session {
     pub(super) pid: u16,
     connection: Rc<Connection>,
     initial: Vec<(Control, Value)>,
+    lighting: Option<lighting::Capabilities>,
+    dpi: Option<dpi::Table>,
 }
 pub fn profiles(pid: u16) -> Result<(u8, u8, Vec<u8>)> {
     let capacity = profile_capacity(pid).context("No Bluetooth profile support")?;
-    accessory::profiles(shared(pid)?.as_ref(), capacity)
+    accessory::profiles(
+        Protocol {
+            io: shared(pid)?.as_ref(),
+            pid,
+        },
+        capacity,
+    )
 }
 
 /// Keep the verified subscription alive across inspection, activation and
@@ -238,28 +289,76 @@ pub(crate) fn activate_profile(
         capacity > 1 && (1..=capacity).contains(&slot),
         "Invalid Bluetooth profile slot"
     );
-    accessory::activate_profile(shared(pid)?.as_ref(), capacity, slot, validate)
+    let io = shared(pid)?;
+    ensure!(
+        io.product(Family::Rz30)? == pid,
+        "Bluetooth product changed"
+    );
+    accessory::activate_profile(
+        Protocol {
+            io: io.as_ref(),
+            pid,
+        },
+        capacity,
+        slot,
+        validate,
+    )
+}
+
+fn read_controls(
+    p: &Product,
+    io: &dyn Channel,
+) -> (Option<lighting::Capabilities>, Option<dpi::Table>, Readings) {
+    let mut capabilities = None;
+    let mut table = None;
+    let mut readings = Vec::with_capacity(p.controls.len());
+    for &template in &p.controls {
+        let mut c = template;
+        let result = if let Control::BluetoothEffect { zone, .. } = c {
+            let light =
+                match capabilities.get_or_insert_with(|| lighting::Capabilities::read(io, p.pid)) {
+                    Ok(light) => light,
+                    Err(e) => {
+                        readings.push((c, Err(format!("{e:#}"))));
+                        continue;
+                    }
+                };
+            // An unpopulated controller port has no effect to read. A failed
+            // query on an advertised port still needs to be visible.
+            let Ok(actual) = light.control(zone) else {
+                continue;
+            };
+            c = actual;
+            light.current(io, zone)
+        } else if matches!(c, Control::BluetoothStages { .. }) {
+            dpi::Table::read(Protocol { io, pid: p.pid }).map(|t| {
+                c = t.control;
+                let value = t.value;
+                table = Some(t);
+                value
+            })
+        } else {
+            read(io, p.pid, c)
+        };
+        readings.push((c, result.map_err(|e| format!("{e:#}"))));
+    }
+    (capabilities.and_then(Result::ok), table, readings)
 }
 
 pub(super) fn open(p: &Product) -> Result<(Session, Readings)> {
     let connection = shared(p.pid)?;
-    let mut initial = vec![];
-    let readings = p
-        .controls
+    let (lighting, dpi, readings) = read_controls(p, connection.as_ref());
+    let initial = readings
         .iter()
-        .map(|&c| {
-            let result = read(connection.as_ref(), p.pid, c);
-            if let Ok(v) = result {
-                initial.push((c, v));
-            }
-            (c, result.map_err(|e| format!("{e:#}")))
-        })
+        .filter_map(|(c, result)| Some((*c, *result.as_ref().ok()?)))
         .collect();
     Ok((
         Session {
             pid: p.pid,
             connection,
             initial,
+            lighting,
+            dpi,
         },
         readings,
     ))
@@ -268,10 +367,12 @@ impl Session {
     pub(super) fn apply(self, c: Change) -> Result<()> {
         ensure!(
             self.pid == c.pid
+                && !c.control.read_only()
                 && c.next != c.previous
                 && self.initial.contains(&(c.control, c.previous)),
             "Read Bluetooth controls again"
         );
+        current(&self.connection)?;
         let io = self.connection.as_ref();
         let family = Family::of(c.pid).context("Unknown Bluetooth model")?;
         let pid = if family == Family::Kitty {
@@ -279,8 +380,27 @@ impl Session {
         } else {
             io.product(family)?
         };
+        ensure!(pid == c.pid, "Bluetooth device or value changed");
+        if matches!(
+            c.control,
+            Control::BluetoothMouseSleep | Control::BluetoothThreshold
+        ) {
+            return mouse::apply(Protocol { io, pid }, c);
+        }
+        if matches!(c.control, Control::BluetoothStages { .. }) {
+            return self
+                .dpi
+                .context("Read Bluetooth controls again")?
+                .apply(Protocol { io, pid }, c);
+        }
+        if matches!(c.control, Control::BluetoothEffect { .. }) {
+            return self
+                .lighting
+                .context("Read Bluetooth controls again")?
+                .apply(io, c);
+        }
         ensure!(
-            pid == c.pid && read(io, pid, c.control)? == c.previous,
+            read(io, pid, c.control)? == c.previous,
             "Bluetooth device or value changed"
         );
         match (family, c.control, c.next) {

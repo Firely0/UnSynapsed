@@ -5,6 +5,26 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 type Rgb = [u8; 3];
+
+const NAMES: &[(u16, &str)] = &[
+    (0, "None"),
+    (1, "Static"),
+    (2, "Breathing"),
+    (3, "Spectrum Cycling"),
+    (4, "Wave"),
+    (5, "Reactive"),
+    (6, "Ripple"),
+    (7, "Starlight"),
+    (9, "Fire"),
+    (12, "Wheel"),
+];
+
+/// Named hardware effects exposed by the selected connection.
+pub fn names(mask: u16) -> impl Iterator<Item = &'static str> {
+    NAMES
+        .iter()
+        .filter_map(move |&(id, name)| (mask & (1 << id) != 0).then_some(name))
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Palette {
     Random,

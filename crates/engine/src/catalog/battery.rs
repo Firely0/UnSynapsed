@@ -33,9 +33,10 @@ impl std::fmt::Display for Charge {
 
 impl Charge {
     // Protocol 2.5 GET 07/84. The mouse implementations in the 763, 6120,
-    // 6259 and 7846 modules and both Pro Click V2 variants use this enum.
+    // 6259 and 7846, both Pro Click V2 variants and the addressed rzDevice25
+    // keyboard reports below all use the same seven charging states.
     // FullCurrent is a charging mode, never a substitute for a 100% reading.
-    pub(crate) fn mouse(report: &[u8]) -> Self {
+    pub(crate) fn from_report(report: &[u8]) -> Self {
         match report {
             [0, status] => match status {
                 0 | 1 => Self::Known(*status == 1),
@@ -103,7 +104,7 @@ pub(super) fn conventional(link: &mut Link, tx: u8) -> Result<Value> {
             let status = link.request(tx, 7, 0x84, 2, &[]);
             let report = status.as_deref().unwrap_or_default();
             if standard_mouse {
-                Charge::mouse(report)
+                Charge::from_report(report)
             } else {
                 match report {
                     [_, b @ 0..=1] => Charge::Known(*b == 1),
@@ -156,11 +157,7 @@ pub(super) fn read(link: &mut Link, tx: u8) -> Result<Value> {
     // getChargingStatus(0) precedes getBatteryLevel(0). The protocol
     // advances the low five transaction bits between the two requests.
     let status = link.request(tx, 7, 0x84, 2, &[0]);
-    let charging = match status.as_deref() {
-        Ok([0, 0 | 6]) => Charge::Known(false),
-        Ok([0, 1 | 4 | 5]) => Charge::Known(true),
-        _ => Charge::Unavailable,
-    };
+    let charging = Charge::from_report(status.as_deref().unwrap_or_default());
     ensure!(
         receiver == link.io.paired_receiver(),
         "Receiver changed. Refresh the device."
@@ -200,7 +197,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            assert_eq!(Charge::mouse(&[0, code as u8]), charge);
+            assert_eq!(Charge::from_report(&[0, code as u8]), charge);
             let json = serde_json::to_string(&charge).unwrap();
             if let Charge::Known(b) = charge {
                 assert_eq!(json, b.to_string());
@@ -208,7 +205,7 @@ mod tests {
             assert_eq!(serde_json::from_str::<Charge>(&json).unwrap(), charge);
         }
         for bad in [&[0, 255][..], &[1, 1], &[0], &[]] {
-            assert_eq!(Charge::mouse(bad), Charge::Unavailable);
+            assert_eq!(Charge::from_report(bad), Charge::Unavailable);
         }
         assert_eq!(Charge::LevelOnly.active(), None);
         assert_eq!(Charge::Unavailable.active(), None);

@@ -1,5 +1,59 @@
 use super::*;
-use std::{cell::RefCell, collections::VecDeque};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[derive(Default)]
+pub(super) struct Script {
+    pub(super) tx: Cell<u8>,
+    pub(super) handoff: Option<Arc<AtomicBool>>,
+    pub(super) sends: RefCell<Vec<Vec<u8>>>,
+    pub(super) replies: RefCell<VecDeque<Vec<u8>>>,
+}
+
+impl Channel for Script {
+    fn send(&self, data: &[u8]) -> Result<()> {
+        if data.len() == 8 {
+            assert!(data[0] < 31);
+            self.tx.set(data[0]);
+            if let Some(flag) = &self.handoff
+                && data[1] != 0
+            {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        self.sends.borrow_mut().push(data.to_vec());
+        Ok(())
+    }
+
+    fn receive(&self) -> Result<Vec<u8>> {
+        let mut frame = self
+            .replies
+            .borrow_mut()
+            .pop_front()
+            .context("No Bluetooth reply")?;
+        if frame.len() >= 8 && frame[0] == 0xff {
+            frame[0] = self.tx.get();
+        }
+        Ok(frame)
+    }
+}
+
+impl Script {
+    pub(super) fn reply(&self, data: &[u8]) {
+        let mut replies = self.replies.borrow_mut();
+        replies.push_back(vec![0xff, data.len() as u8, 0, 0, 0, 0, 0, 2]);
+        if !data.is_empty() {
+            replies.push_back(data.to_vec());
+        }
+    }
+}
+
 #[test]
 fn paired_service_selection_requires_an_unambiguous_peer() {
     let first = Unit::paired(0x566, b"service a");
@@ -29,6 +83,16 @@ impl Channel for Fake {
 }
 pub(in crate::catalog) fn check_route(p: &Product) {
     match Family::of(p.pid).unwrap() {
+        Family::Rz30 if p.pid == KITTY_V3 || input_battery(p.pid) || p.pid == lighting::STRIPS => {
+            let presets = p.pid == lighting::STRIPS || p.family == "Keyboard" && p.pid != 0x0278;
+            assert_eq!(p.controls.iter().any(|c| c.device_lighting()), presets);
+            assert!(p.controls.iter().all(|c| c.read_only() == c.is_battery()));
+            assert_eq!(
+                p.can_write(),
+                presets || p.family == "Mouse" || profile_capacity(p.pid).is_some_and(|n| n > 1)
+            );
+            assert!(p.bluetooth && p.interface.is_none());
+        }
         Family::Rz30 => assert_eq!(p.controls, [Control::BluetoothLight]),
         Family::Pod => assert_eq!(p.controls, [Control::PodBattery]),
         Family::Kitty => {
@@ -89,10 +153,14 @@ fn select_supported_write_mode_before_dispatch() {
 }
 
 #[test]
-fn naga_v3_pro_bluetooth_vendor_source_is_model_specific() {
+fn naga_v3_pro_and_basilisk_v4_hyperspeed_vendor_source_is_model_specific() {
     let naga = [2, 0x8e, 0x06, 0xe9, 0, 1, 0];
     assert_eq!(parse_pnp(&naga, Family::Rz30).unwrap(), 0xe9);
     assert!(parse_pnp(&naga, Family::Pod).is_err());
+    let basilisk = [2, 0x8e, 0x06, 0xec, 0, 0, 1];
+    assert_eq!(parse_pnp(&basilisk, Family::Rz30).unwrap(), 0xec);
+    assert!(parse_pnp(&basilisk, Family::Kitty).is_err());
+    assert!(parse_pnp(&[2, 0x8e, 0x06, 0xac, 0, 0, 1], Family::Rz30).is_err());
     assert!(parse_pnp(&[2, 0x8e, 0x06, 0x66, 5, 1, 0], Family::Pod).is_err());
 }
 
@@ -154,7 +222,8 @@ fn bluetooth_profiles_require_an_explicit_route_and_verified_identity() {
             })
         );
     }
-    for pid in [0xa7u16, 0xa8, 0xe7, 0xe8, 0x272] {
+    assert!(input_battery(0x272) && !supports_profiles(0x272));
+    for pid in [0xa7u16, 0xa8, 0xe7, 0xe8, 0x258] {
         let [lo, hi] = pid.to_le_bytes();
         assert!(parse_pnp(&[2, 50, 21, lo, hi, 1, 0], Family::Rz30).is_err());
     }

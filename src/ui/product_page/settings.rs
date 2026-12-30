@@ -231,7 +231,7 @@ fn argb_port_editor(p: &Product) -> bool {
 }
 
 fn custom_panel(p: &Product, name: &str) -> bool {
-    if p.controller_panel_unavailable(name) {
+    if p.panel_unavailable(name) {
         return true;
     }
     // The shared port editor owns the geometry and count fields. The old
@@ -354,6 +354,9 @@ pub(crate) fn superseded(p: &Product, name: &str, label: &str, fast: bool) -> bo
         );
     }
     if p.controls.iter().any(|c| match c {
+        crate::catalog::Control::BluetoothEffect { .. } => {
+            name == "Effects" && label == "Quick Effect"
+        }
         crate::catalog::Control::NxpLight | crate::catalog::Control::Kraken { rgb: true } => {
             name == "Effects"
         }
@@ -539,7 +542,7 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
 fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
     use crate::catalog::{Control, Value, system::panel};
     // Defensive guard for stale navigation or a direct settings-card call.
-    if p.bluetooth && crate::catalog::strips::spec(p.model).is_some() && p.controls.is_empty() {
+    if p.bluetooth && crate::catalog::strips::spec(p.model).is_some() && section != "Lighting" {
         return Vec::new();
     }
     let mut groups = Vec::<Group>::new();
@@ -584,9 +587,18 @@ fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
         }
     } else {
         for (c, value, _) in readings {
-            battery_error |= matches!(c, crate::catalog::Control::Battery(_)) && value.is_err();
+            battery_error |= c.is_battery() && value.is_err();
             include(*c);
         }
+    }
+    // The GATT preset replaces the USB lighting editor. Other sections can
+    // still have offline fields and shortcuts shared with the wired layout.
+    if p.bluetooth
+        && section == "Lighting"
+        && (crate::catalog::strips::spec(p.model).is_some() || p.bluetooth_presets().is_some())
+    {
+        layout::supplement(p, section, &mut groups);
+        return groups;
     }
     // Keep the native card registered even before its first successful read.
     if section == "Lighting" && p.controls.contains(&crate::catalog::Control::SmartDimming) {
@@ -1379,7 +1391,7 @@ impl App {
             {
                 "Power Saving"
             }
-            (0x62, "Low Power Mode") => "Low Battery Effects",
+            (_, "Low Power Mode") if p.model == 0x62 => "Low Battery Effects",
             (_, "Screen Saver") if section == "OLED" => "Screen Timeout Options",
             _ => g.name,
         };
@@ -2050,8 +2062,8 @@ impl App {
             });
             return;
         }
-        if p.bluetooth && crate::catalog::strips::spec(p.model).is_some() && p.controls.is_empty() {
-            caption(ui, tr("This connection supports identification only."));
+        if p.bluetooth && crate::catalog::strips::spec(p.model).is_some() && section != "Lighting" {
+            hardware::connection_guide(ui, p);
             return;
         }
         if p.pid == crate::catalog::levels::surround::broadcast::console::PID
@@ -2983,14 +2995,14 @@ mod tests {
 
     #[test]
     fn a_header_charge_can_only_replace_the_read_only_battery_card() {
-        use crate::catalog::{Control, Value};
+        use crate::catalog::Value;
         let mut app = App::workspace(&Context::default());
         let mut checked = 0;
         for p in PRODUCTS.values() {
             let Some(&battery) = p
                 .controls
                 .iter()
-                .find(|c| matches!(c, Control::Battery(_)) && c.tab_for(p.pid) == "Power")
+                .find(|c| c.is_battery() && c.tab_for(p.pid) == "Power")
             else {
                 continue;
             };
@@ -3377,7 +3389,7 @@ mod tests {
     }
 
     #[test]
-    fn argb_groups_are_shared_and_never_inherited_by_identification_only_transport() {
+    fn only_usb_can_configure_argb_ports_and_bluetooth_has_a_separate_preset_card() {
         use crate::catalog::{Control, strips};
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -3407,7 +3419,157 @@ mod tests {
         let bluetooth = &PRODUCTS[&0x0f2d];
         assert!(!argb_port_editor(bluetooth));
         assert!(groups(&app, bluetooth, "Customize").is_empty());
-        assert!(groups(&app, bluetooth, "Lighting").is_empty());
+        let lights = groups(&app, bluetooth, "Lighting");
+        assert_eq!(lights.len(), 1);
+        assert_eq!(lights[0].hardware, Some("Effects"));
+        assert!(lights[0].fields.is_empty() && lights[0].model_fields.is_empty());
+    }
+
+    #[test]
+    fn bluetooth_mouse_cards_use_the_registered_transport_and_show_once() {
+        use crate::catalog::{Charge, Control, Value};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let mut tested = 0;
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.controls.contains(&Control::BluetoothMouseSleep))
+        {
+            let pid = p.pid;
+            let critical = p.controls.contains(&Control::BluetoothThreshold);
+            app.product.select(p);
+            app.hardware.connected = vec![pid];
+            app.hardware.selected = Some(pid);
+            app.hardware
+                .arrivals
+                .insert(pid, crate::catalog::units::Unit::paired(pid, b"test"));
+            let mut readings = vec![
+                (
+                    Control::BluetoothBattery,
+                    Ok(Value::Battery(75, Charge::LevelOnly)),
+                ),
+                (Control::BluetoothMouseSleep, Ok(Value::Sleep(300))),
+            ];
+            if critical {
+                readings.push((Control::BluetoothThreshold, Ok(Value::Threshold(13))));
+            }
+            readings.push((
+                Control::BluetoothStages {
+                    editable: pid != 0xba,
+                },
+                Ok(Value::Stages {
+                    active: 2,
+                    count: 5,
+                    dpi: [[400; 2], [800; 2], [1600; 2], [3200; 2], [6400; 2]],
+                }),
+            ));
+            app.hardware.received(pid, Ok(readings));
+            for tab in ["Power", "Performance"] {
+                let cards = groups(&app, p, tab);
+                let count = |title| cards.iter().filter(|g| g.hardware == Some(title)).count();
+                assert_eq!(
+                    count("Wireless Power Saving"),
+                    usize::from(tab == Control::BluetoothMouseSleep.tab_for(pid)),
+                    "{pid:04X} {tab}"
+                );
+                assert_eq!(
+                    count("Low Power Mode"),
+                    usize::from(tab == "Power" && critical),
+                    "{pid:04X} {tab}"
+                );
+                assert_eq!(count("Polling Rate"), 0);
+                if tab == "Performance" {
+                    assert_eq!(count("Sensitivity"), 1);
+                    let sensitivity = cards.iter().find(|g| g.name == "Sensitivity").unwrap();
+                    assert!(
+                        sensitivity.fields.is_empty() && sensitivity.model_fields.is_empty(),
+                        "{pid:04X}"
+                    );
+                }
+                let out = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    app.setting_cards(ui, p, tab, false)
+                });
+                if tab == "Performance" {
+                    let text = out
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Text(t) => Some(t.galley.text().to_lowercase()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    assert!(text.contains("bluetooth dpi"), "{pid:04X} {text}");
+                    assert_eq!(text.contains("read only."), pid == 0xba, "{pid:04X} {text}");
+                }
+                assert!(app.pending.is_none());
+            }
+            tested += 1;
+        }
+        assert_eq!(tested, 26);
+    }
+
+    #[test]
+    fn bluetooth_keyboard_lighting_follows_the_active_mask_and_preserves_header_charge() {
+        use crate::catalog::{Charge, Control, Value};
+        for pid in [0x0248, 0x025b, 0x02f6] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let p = &PRODUCTS[&pid];
+            app.product.select(p);
+            app.hardware.connected.push(pid);
+            app.hardware.selected = Some(pid);
+            app.hardware
+                .arrivals
+                .insert(pid, crate::catalog::units::Unit::paired(pid, b"keys"));
+            app.hardware.received(
+                pid,
+                Ok(vec![
+                    (
+                        Control::BluetoothBattery,
+                        Ok(Value::Battery(75, Charge::Known(false))),
+                    ),
+                    (
+                        Control::BluetoothEffect { zone: 0, mask: 6 },
+                        Ok(Value::Effect(1, [255; 3])),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                app.hardware.catalog_charge(pid),
+                Some((75, Charge::Known(false)))
+            );
+            assert!(
+                !groups(&app, p, "Power")
+                    .iter()
+                    .any(|g| g.hardware == Some("Battery"))
+            );
+            let effects = groups(&app, p, "Lighting");
+            assert_eq!(effects.len(), 1);
+            assert_eq!(effects[0].hardware, Some("Effects"));
+            assert!(effects[0].fields.is_empty() && effects[0].model_fields.is_empty());
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                app.setting_cards(ui, p, "Lighting", false)
+            });
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                labels.iter().any(|s| s.to_lowercase().contains("static")),
+                "{pid:04X} {labels:?}"
+            );
+            assert!(
+                !labels
+                    .iter()
+                    .any(|s| matches!(*s, "Advanced Effects" | "Open Studio" | "Brightness"))
+            );
+            assert!(app.pending.is_none());
+        }
     }
 
     #[test]

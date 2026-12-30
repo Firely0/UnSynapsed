@@ -122,15 +122,39 @@ fn alias_for_dedicated_mouse_calibration_and_registered_controller_cards() {
 }
 
 #[test]
+fn bluetooth_search_only_lists_presets_for_the_current_connection() {
+    for p in PRODUCTS.values().filter(|p| p.bluetooth) {
+        if matches!(p.family, "Mouse" | "Keyboard") {
+            assert!(
+                Hit::find(p, "Wired Polling Rate").is_none(),
+                "{:04X}",
+                p.pid
+            );
+        }
+        if p.bluetooth_presets().is_some() {
+            assert_eq!(Hit::find(p, "Breathing").unwrap().card, Some("Effects"));
+            let meter = Hit::find(p, "Audio Meter");
+            assert_eq!(
+                meter.map(|hit| hit.section),
+                (p.model == 0x02b3).then_some("OLED"),
+                "{:04X}",
+                p.pid
+            );
+            assert!(Hit::find(p, "Apply a Single Effect on All Ports").is_none());
+        }
+    }
+    assert!(Hit::find(&PRODUCTS[&0x00e7], "Wired Polling Rate").is_some());
+}
+
+#[test]
 fn missing_controls_and_stale_sections_never_create_an_editor_for_another_connection() {
     let p = PRODUCTS
         .values()
-        .find(|p| {
-            p.bluetooth && crate::catalog::strips::spec(p.model).is_some() && p.controls.is_empty()
-        })
+        .find(|p| p.bluetooth && crate::catalog::strips::spec(p.model).is_some())
         .unwrap();
     let mut app = App::workspace(&Context::default());
-    assert_eq!(p.tabs(), ["Overview"]);
+    assert_eq!(p.tabs(), ["Lighting", "Overview"]);
+    assert_eq!(Hit::find(p, "Effects").unwrap().section, "Lighting");
     assert!(Hit::find(p, "ARGB Port").is_none());
     assert!(!matches_extra(p, "argb port"));
     app.open_catalog_target(

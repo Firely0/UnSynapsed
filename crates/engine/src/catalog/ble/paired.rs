@@ -22,6 +22,18 @@ pub(crate) fn known_units() -> Vec<Unit> {
     })
 }
 
+pub(super) fn current(io: &Rc<Connection>) -> Result<()> {
+    DEVICES.with_borrow(|all| {
+        let unit = unique(io.pid, all.keys())?;
+        let entry = &all[&unit];
+        ensure!(
+            entry.target.active() && entry.live.ptr_eq(&Rc::downgrade(io)),
+            "Bluetooth connection changed. Stop playback and scan again."
+        );
+        Ok(())
+    })
+}
+
 pub(super) fn shared(pid: u16) -> Result<Rc<Connection>> {
     DEVICES.with_borrow_mut(|all| {
         let unit = unique(pid, all.keys())?;

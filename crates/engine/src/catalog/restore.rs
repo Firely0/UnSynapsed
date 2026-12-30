@@ -866,7 +866,8 @@ impl Request {
             };
             // A legacy timer can report a value outside the writable grid.
             // Only an explicit edit may replace a timer we cannot put back.
-            if matches!(control, Control::Sleep(_)) && !compatible(pid, previous, previous, control)
+            if matches!(control, Control::Sleep(_) | Control::BluetoothMouseSleep)
+                && !compatible(pid, previous, previous, control)
             {
                 continue;
             }
@@ -958,9 +959,11 @@ fn difference(pid: u16, control: Control, live: Value, target: Value) -> Result<
         (Control::Dynamic, Value::Dynamic(a), Value::Dynamic(b)) if a.matches(b) => {
             return Ok(None);
         }
-        (Control::Threshold(_), Value::Threshold(a), Value::Threshold(b))
-            if same_threshold(pid, b, a) =>
-        {
+        (
+            Control::Threshold(_) | Control::BluetoothThreshold,
+            Value::Threshold(a),
+            Value::Threshold(b),
+        ) if same_threshold(pid, b, a) => {
             return Ok(None);
         }
         (

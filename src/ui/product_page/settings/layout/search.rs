@@ -136,6 +136,12 @@ fn visit(p: &Product, mut emit: impl FnMut(Hit, u8, &str)) {
                 };
                 emit(hit, 2, hardware::control_title(p.pid, c));
                 emit(hit, 2, c.label());
+                if let crate::catalog::Control::BluetoothEffect { mask, .. } = c {
+                    emit(hit, 2, "Quick Effect");
+                    for name in crate::catalog::presets::names(mask) {
+                        emit(hit, 2, name);
+                    }
+                }
                 if matches!(
                     c,
                     crate::catalog::Control::Surface

@@ -66,6 +66,7 @@ pub(super) enum Component {
 // Direct USB devices with their own interrupt, serial or camera transport.
 // Each reads only the component already available.
 enum Direct {
+    KittyBluetooth,
     Cooler,
     Headset,
     Capture,
@@ -78,6 +79,7 @@ impl Direct {
     fn for_pid(pid: u16) -> Option<Self> {
         match pid {
             hanbo::PID => Some(Self::Cooler),
+            super::ble::KITTY_V3 => Some(Self::KittyBluetooth),
             sound::MXIC_FIRMWARE_PID => Some(Self::Headset),
             sound::RIPSAW_HD => Some(Self::Capture),
             _ if sound::wired::registered(pid) => Some(Self::Kraken(pid)),
@@ -90,6 +92,7 @@ impl Direct {
     fn read(self) -> Result<Component> {
         match self {
             Self::Cooler => hanbo::firmware().map(Component::Device),
+            Self::KittyBluetooth => super::ble::kitty_v3_firmware().map(Component::Device),
             Self::Headset => sound::firmware(),
             Self::Capture => sound::ripsaw_firmware().map(Component::Device),
             Self::Kraken(pid) => sound::wired::firmware(pid).map(Component::Device),
@@ -289,6 +292,15 @@ pub(crate) fn diagnostic_versions(link: &mut Link) -> Installed {
 }
 
 impl Target {
+    pub fn accepts_unit(self, unit: super::units::Unit) -> bool {
+        unit.pid == self.transport()
+            && if self.pid == super::ble::KITTY_V3 {
+                self.via.is_none() && unit.bluetooth
+            } else {
+                !unit.bluetooth
+            }
+    }
+
     /// A receiver child has no USB arrival of its own. This also covers
     /// dedicated mouse routes that aren't part of the catalog radio map.
     pub fn transport(self) -> u16 {
@@ -671,7 +683,7 @@ mod tests {
         };
         assert_eq!(
             (models.len(), physical.len(), rows, receiver_rows),
-            (284 + cameras, 277 + cameras, 341 + cameras, 60)
+            (284 + cameras, 277 + cameras, 342 + cameras, 60)
         );
         for pid in [0x0a61, 0x0a62, 0x0a64, 0x0a68, 0x0a6c] {
             assert_eq!(Target { pid, via: None }.device_label(), "USB receiver");
@@ -690,7 +702,10 @@ mod tests {
                 via: None,
             };
             if product.bluetooth || product.variant == "Shared" {
-                assert!(!target.readable());
+                assert_eq!(
+                    target.readable(),
+                    product.pid == super::super::ble::KITTY_V3
+                );
             }
             assert!(target.read(&[], &Default::default()).is_err());
         }

@@ -112,6 +112,21 @@ class SnapTapTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build.assignment_features(c | dict(assignment_support=counts | bad), [], "id")
 
+    def test_bluetooth_lighting_alone_never_promises_slot_switching_or_uploads(self):
+        c = dict(pid="02F6", connection="Bluetooth 02F6", transport="BLE", writable=True,
+                 wifi=False, hue_bridge=False, profile_route="ble-selection", requires_paired_id=None,
+                 controls=["Backlight effect"], read_only=[], separate_actions=[], dedicated=False,
+                 pairing_receiver=False, naga_v2_wheel=False, automatic_polling=False,
+                 keymap_selection=False, local_playback={}, resizable_dpi_stages=False,
+                 polling_rates=[], dpi_limit=None, windows_filter_inputs=[], acknowledgment_only=[])
+        c["import"] = False
+        for slots in (1, 5):
+            route = build.route(c, {"onboard": {"slots": slots}}, {})
+            self.assertIn("Backlight effect", route["features"])
+            self.assertEqual("Profile switching" in route["features"], slots > 1)
+            self.assertEqual("Profile inventory (read only)" in route["features"], slots == 1)
+            self.assertNotIn("storage", route)
+
     def test_shared_bluetooth_address_is_never_a_usb_control(self):
         desc = "Identification only"
         record = dict(transport="Shared", connection="Bluetooth 0A65", reports=desc,

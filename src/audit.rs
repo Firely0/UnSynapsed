@@ -48,7 +48,7 @@ fn connection(p: &Product) -> Value {
             unreachable.push(tab);
         }
         for panel in list {
-            if p.controller_panel_unavailable(&panel.title) {
+            if p.panel_unavailable(&panel.title) {
                 unavailable.extend(
                     panel
                         .fields
@@ -65,6 +65,13 @@ fn connection(p: &Product) -> Value {
             }
             for field in &panel.fields {
                 let label = format!("{tab} / {} / {}", panel.title, field.label);
+                if panel.title == "Effects"
+                    && p.bluetooth_presets().is_some()
+                    && field.label != "Quick Effect"
+                {
+                    unavailable.push(label);
+                    continue;
+                }
                 let hw = p.controls.iter().any(|&c| {
                     let g = control_group(c);
                     c.tab_for(p.pid) == tab
@@ -953,6 +960,52 @@ mod tests {
         assert_eq!((filtered.len(), models.len()), (145, 31));
         assert!(!models.contains("00E7") && !models.contains("00F1"));
     }
+    #[test]
+    fn bluetooth_inputs_never_inherit_wired_polling_or_the_usb_studio_controls() {
+        let mut inputs = 0;
+        let mut batteries = 0;
+        let mut presets = 0;
+        for p in PRODUCTS.values().filter(|p| p.bluetooth) {
+            let row = connection(p);
+            if matches!(p.family, "Mouse" | "Keyboard") {
+                inputs += 1;
+                batteries += usize::from(p.battery_control().is_some());
+                assert_eq!(row["polling_rates"], json!([]), "{:04X}", p.pid);
+                for key in ["registered_fields", "profile_fields"] {
+                    assert!(
+                        !row[key].to_string().contains("Polling Rate"),
+                        "{:04X}",
+                        p.pid
+                    );
+                }
+                assert!(!p.matches_setting("polling rate"), "{:04X}", p.pid);
+            }
+            if p.bluetooth_presets().is_some() {
+                presets += 1;
+                let live = row["registered_fields"].to_string();
+                assert!(live.contains("Effects / Quick Effect"), "{:04X}", p.pid);
+                assert!(
+                    !row["profile_fields"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|f| f.as_str().unwrap().starts_with("Lighting / ")),
+                    "{:04X}",
+                    p.pid
+                );
+                assert!(p.matches_setting("breathing"));
+                // The BlackWidow V4 Pro 75% has an unrelated OLED preference.
+                assert_eq!(
+                    p.matches_setting("audio meter"),
+                    p.model == 0x02b3,
+                    "{:04X}",
+                    p.pid
+                );
+            }
+        }
+        assert_eq!((inputs, batteries, presets), (44, 40, 14));
+    }
+
     #[test]
     fn controller_modes_account_for_unavailable_fields_without_publishing_pc_settings() {
         for p in PRODUCTS.values().filter(|p| p.controller_mode_only()) {
