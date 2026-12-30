@@ -7,6 +7,7 @@ mod feedback;
 use feedback::Review;
 pub const POLLING_STOPPED: &str = "Automatic polling stopped. Check the original profile's rate.";
 mod blade;
+mod discovery;
 mod game_lights;
 use crate::catalog::system::indicators;
 use crate::catalog::vent::{PAD, shortcut as pad};
@@ -1295,7 +1296,7 @@ impl Worker {
                         .frame_deadlines(frame_floor, &state.panels, colors_floor);
                 let deadline = if pairing.is_some() {
                     poll
-                } else if state.live.animated() {
+                } else if !state.retrying_mouse() && state.live.animated() {
                     frame.min(tick)
                 } else {
                     tick
@@ -2185,6 +2186,7 @@ impl Worker {
                             // Physical selection may have succeeded while
                             // the complete snapshot failed. Read the active
                             // slot sooner; never resend the profile write.
+                            state.failed_mouse_read = None;
                             tick = Instant::now();
                         }
                         if publish_hybrid_pending(&state.extra, &automatic_pending) {
@@ -2306,7 +2308,7 @@ impl Worker {
                             }
                             colors_floor = next_frame(start, Instant::now(), interval, quiet);
                         }
-                        if now >= frame || !state.live.animated() {
+                        if !state.retrying_mouse() && (now >= frame || !state.live.animated()) {
                             let start = Instant::now();
                             let interval = state.live.frame_interval();
                             let mut quiet = FRAME;
@@ -2348,7 +2350,6 @@ impl Worker {
                         if Instant::now() < tick {
                             continue;
                         }
-                        tick = Instant::now() + TICK;
                         input_modes.tick();
                         #[cfg(windows)]
                         let deferred_work = deferred.is_some();
@@ -2361,6 +2362,7 @@ impl Worker {
                         }
                         input_modes.forget_replaced_hybrid(|pid| state.arrival(pid));
                         if queued.is_some() {
+                            tick = Instant::now() + TICK;
                             continue;
                         }
                         state.tick_power(&send);
@@ -2413,6 +2415,9 @@ impl Worker {
                         });
                         #[cfg(target_os = "linux")]
                         crate::activity::release_unused();
+                        // Device I/O may have taken longer than a tick.
+                        // Never launch another timer batch to catch up.
+                        tick = Instant::now() + TICK;
                     }
                 }
             }
@@ -2567,6 +2572,8 @@ struct Session {
     global: crate::brightness::Memory,
     last_scan: Option<Instant>,
     last_presence: Option<Instant>,
+    mouse_wake: discovery::MouseWake,
+    failed_mouse_read: Option<(discovery::MouseConnection, Instant)>,
     bluetooth_power: crate::catalog::ble::BatteryPoll,
     units: Vec<crate::catalog::units::Unit>,
     arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
@@ -2905,6 +2912,7 @@ impl Session {
     }
     fn forget_slot(&mut self) {
         // Do not restore the previous scene or rate into a different profile.
+        self.failed_mouse_read = None;
         self.observed_slot = None;
         self.observed_key = None;
         self.local_profile = None;
@@ -2921,6 +2929,7 @@ impl Session {
     }
 
     fn remember_snapshot(&mut self, r: Route, s: &Snapshot) {
+        self.failed_mouse_read = None;
         self.observed_slot = (s.slot != 0).then_some(s.slot);
         self.observed_key = s.active_key();
         self.rate = Polling::from_snapshot(r, s);
@@ -2945,29 +2954,70 @@ impl Session {
         {
             crate::catalog::ble::scan_for(Some(unit.pid))?;
         }
+        let scan = crate::catalog::units::discover().map(|found| self.scan_usb(found));
+        if scan.is_err() {
+            self.last_scan = None;
+        }
         self.last_presence = Some(Instant::now());
-        let found = crate::catalog::units::discover()?;
-        Ok(self.scan_usb(found))
+        scan
     }
 
     // Check USB presence without reading settings or invalidating an in-flight
     // edit. Keep heavier plate and receiver discovery on its own schedule.
     fn background_scan(&mut self, waiting: impl FnMut() -> bool) -> Option<Result<Inventory>> {
+        self.check_presence(crate::catalog::units::discover, waiting)
+    }
+
+    fn check_presence(
+        &mut self,
+        discover: impl FnOnce() -> Result<crate::catalog::units::Discovery>,
+        mut waiting: impl FnMut() -> bool,
+    ) -> Option<Result<Inventory>> {
         if self.last_presence?.elapsed() < PRESENCE_INTERVAL {
             return None;
         }
-        self.last_presence = Some(Instant::now());
-        let found = match crate::catalog::units::discover() {
+        let found = match discover() {
             Ok(usb) => usb,
             Err(e) => {
                 self.last_scan = None;
+                self.last_presence = Some(Instant::now());
                 return Some(Err(e));
             }
         };
-        (self.units != found.units
+        // Process an actual removal or replacement before any queued edits.
+        // Postpone optional retries when another worker request has arrived.
+        let required = self.units != found.units
             || self.arrivals != found.arrivals
-            || self.needs_scan(&found.usb))
-        .then(|| Ok(self.scan_usb_while_idle(found, waiting)))
+            || self.needs_scan(&found.usb);
+        let wake = !required
+            && self.link.is_none()
+            && !waiting()
+            && self.mouse_wake.changed(
+                &self.receiver_slots,
+                |pid| {
+                    crate::pairing::radio::discover_slots_at(&[pid], &self.arrivals)
+                        .1
+                        .remove(&pid)
+                },
+                |r| {
+                    let Some(&unit) = self
+                        .arrivals
+                        .get(&r.pid)
+                        .filter(|u| !u.bluetooth && u.pid == r.pid)
+                    else {
+                        return false;
+                    };
+                    on_unit(Some(unit), || {
+                        let mut link = crate::pairing::radio::dedicated(r.id, &self.radios)?;
+                        link.verify()?;
+                        link.power()
+                    })
+                    .is_ok()
+                },
+            );
+        let result = (required || wake).then(|| Ok(self.scan_usb_while_idle(found, waiting)));
+        self.last_presence = Some(Instant::now());
+        result
     }
 
     fn needs_scan(&self, usb: &[u16]) -> bool {
@@ -2976,9 +3026,9 @@ impl Session {
             return true;
         }
         self.usb != usb
-            || self.last_scan.is_none_or(|t| t.elapsed() >= INVENTORY_INTERVAL)
-            // An asleep mouse may wake behind a receiver without a USB event.
-            || (self.link.is_none() && ROUTES.iter().any(|r| usb.contains(&r.pid)))
+            || self
+                .last_scan
+                .is_none_or(|t| t.elapsed() >= INVENTORY_INTERVAL)
     }
 
     // The Linux Raptor editor multiplexes identical stands. Only the
@@ -3006,7 +3056,6 @@ impl Session {
         self.units = found.units;
         let previous = std::mem::replace(&mut self.arrivals, found.arrivals);
         self.live.invalidate();
-        self.last_scan = Some(Instant::now());
         self.usb.clone_from(&usb);
         let (radios, receiver_slots) =
             crate::pairing::radio::discover_slots_at(&usb, &self.arrivals);
@@ -3135,6 +3184,9 @@ impl Session {
         let mut bluetooth = Vec::new();
         let mut receiver_quality = BTreeMap::new();
         for &pid in &devices {
+            if receiver_slots.get(&pid).is_some_and(|s| s.asleep(pid)) {
+                continue;
+            }
             if !radios.contains_key(&pid)
                 && let Some(q) = self.extra.receiver_quality(pid)
             {
@@ -3159,6 +3211,12 @@ impl Session {
         }
         let mut paired_routes = std::collections::BTreeSet::new();
         for r in ROUTES.iter().filter(|r| devices.contains(&r.pid)) {
+            if receiver_slots
+                .get(&r.pid)
+                .is_some_and(|s| s.asleep(r.paired().unwrap_or(r.pid)))
+            {
+                continue;
+            }
             let unit = self.arrival(r.pid);
             let mut temporary;
             let link = match &mut self.link {
@@ -3183,10 +3241,16 @@ impl Session {
                 && let Ok(power) = link.power()
             {
                 battery.insert(r.id, power);
+                if self.link.as_ref().is_some_and(|active| active.pid == r.id) {
+                    self.failed_mouse_read = None;
+                }
             }
         }
         let mut plates = std::collections::BTreeMap::new();
         for &pid in &devices {
+            if receiver_slots.get(&pid).is_some_and(|s| s.asleep(pid)) {
+                continue;
+            }
             let unit = self.arrival(pid);
             let current = match pid {
                 0x67 | 0x8f | 0x90 | 0xa7 | 0xa8 => on_unit(unit, || {
@@ -3234,6 +3298,9 @@ impl Session {
             paired_routes,
         };
         self.retire_missing_dock_mouse(&inventory);
+        let now = Instant::now();
+        self.mouse_wake.observe(&inventory, now);
+        self.last_scan = Some(now);
         inventory
     }
     fn retire_missing_dock_mouse(&mut self, scan: &Inventory) {
@@ -3552,6 +3619,8 @@ impl Session {
                 ));
             }
             Job::Discover => {
+                #[cfg(windows)]
+                crate::catalog::units::refresh_usb();
                 let result = self.inventory().map_err(|e| e.to_string());
                 return Ok(Reply::Products(result, true));
             }
@@ -4585,6 +4654,7 @@ impl Session {
             anyhow::bail!("Onboard profile changed during the request. Refreshing the mouse.");
         }
         let mut s = snapshot.context("Request completed, refresh failed")?;
+        self.failed_mouse_read = None;
         if let KeyRead::Assigned { key, .. } = &keys {
             s.bindings.insert(
                 *key,
@@ -4690,6 +4760,8 @@ impl Session {
     }
 
     fn mouse_unavailable(&mut self) -> Reply {
+        self.failed_mouse_read =
+            discovery::MouseConnection::current(self).map(|c| (c, Instant::now()));
         self.live.interrupt_ambient(None, None);
         self.live.invalidate();
         self.power = (None, crate::catalog::Charge::Unavailable);
@@ -4701,11 +4773,22 @@ impl Session {
         )
     }
 
+    fn retrying_mouse(&self) -> bool {
+        self.failed_mouse_read.is_some_and(|(connection, at)| {
+            at.elapsed() < discovery::RETRY
+                && discovery::MouseConnection::current(self) == Some(connection)
+        })
+    }
+
     fn tick(&mut self) -> Option<Reply> {
+        if self.retrying_mouse() {
+            return None;
+        }
         let l = self.link.as_mut()?;
         let Ok(slot) = l.verify().and_then(|_| l.slot()) else {
             return Some(self.mouse_unavailable());
         };
+        self.failed_mouse_read = None;
         if self.observed_slot != Some(slot) {
             return self.refresh_slot(slot);
         }

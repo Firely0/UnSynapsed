@@ -254,6 +254,10 @@ impl Browser {
         ROUTES.iter().find(|r| {
             self.connected.contains(&r.pid)
                 && (r.paired().is_none() || self.paired_routes.contains(&r.id))
+                && !self
+                    .receiver_slots
+                    .get(&r.pid)
+                    .is_some_and(|s| s.asleep(r.paired().unwrap_or(r.pid)))
         })
     }
     #[cfg(windows)]
@@ -6957,6 +6961,46 @@ mod tests {
         assert_eq!(browser.lost_connections(&scan), [0x290]);
         browser.refresh(Ok(scan.clone()), false);
         assert!(browser.lost_connections(&scan).is_empty());
+    }
+
+    #[test]
+    fn sleeping_naga_receiver_stays_visible_without_reopening_the_editor() {
+        use crate::{catalog::units::Unit, worker::Inventory};
+        for second in [false, true] {
+            let mut browser = Browser::default();
+            let scan = |awake: bool| {
+                let mut receiver = unsynapsed_engine::simulation::receiver(
+                    DONGLE,
+                    [2, awake.into(), 0, 0xe8, 0, 255, 255],
+                );
+                let slots = crate::pairing::Inventory::read(&mut receiver).unwrap();
+                let mut scan = Inventory {
+                    usb: vec![DONGLE],
+                    arrivals: [(DONGLE, Unit::new(DONGLE, b"receiver", 1))].into(),
+                    receiver_slots: [(DONGLE, slots)].into(),
+                    ..Default::default()
+                };
+                if second {
+                    scan.usb.push(0xb7);
+                    scan.arrivals.insert(0xb7, Unit::new(0xb7, b"other", 1));
+                }
+                if awake {
+                    scan.battery
+                        .insert(DONGLE, (78, crate::catalog::Charge::Known(false)));
+                }
+                scan
+            };
+            for _ in 0..3 {
+                browser.refresh(Ok(scan(false)), false);
+                assert!(browser.connected.contains(&DONGLE));
+                assert!(browser.editor_route().is_none() && browser.arriving.is_none());
+                browser.refresh(Ok(scan(true)), false);
+                assert_eq!(browser.arriving.take(), Some(DONGLE));
+                browser.refresh(Ok(scan(true)), false);
+                assert!(browser.arriving.is_none());
+                assert_eq!(browser.connected.contains(&0xb7), second);
+            }
+        }
     }
 
     #[test]

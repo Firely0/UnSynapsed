@@ -125,9 +125,10 @@ pub fn open_interface(
     interface: i32,
     fallback: Option<(u16, u16)>,
 ) -> Result<Box<dyn Transport>> {
-    let api = hidapi::HidApi::new()?;
+    let api = crate::catalog::units::usb_hid_api()?;
     let found = api
         .device_list()
+        .filter(|d| !cfg!(windows) || !matches!(d.bus_type(), hidapi::BusType::Bluetooth))
         .filter(|d| crate::catalog::units::hid(d))
         .filter(|d| {
             d.vendor_id() == 0x1532
@@ -176,9 +177,10 @@ pub fn open_interface(
         found.all(|other| d.path() == other.path()),
         "Multiple matching interfaces. Connect only one receiver of this type"
     );
-    Ok(Box::new(crate::catalog::units::open_hid(d, &api).context(
-        "Unable to open HID device. Check device permissions",
-    )?))
+    Ok(Box::new(
+        crate::catalog::units::open_usb_hid(d, &api)
+            .context("Unable to open HID device. Check device permissions")?,
+    ))
 }
 #[cfg(target_os = "macos")]
 pub use crate::mac::open_interface;
@@ -831,10 +833,14 @@ fn paired(a: &[u8], expected: u16) -> bool {
 }
 pub fn connected() -> Result<Vec<u16>> {
     #[cfg(not(target_os = "macos"))]
-    let api = hidapi::HidApi::new()?;
+    let api = crate::catalog::units::hid_inventory()?;
     #[cfg(not(target_os = "macos"))]
     let mut pids = api
-        .device_list()
+        .iter()
+        .flat_map(|api| api.device_list())
+        // The Windows snapshot tracks USB only. Paired services have their
+        // own explicit scan and lifetime, independent of the HID cache.
+        .filter(|d| !cfg!(windows) || !matches!(d.bus_type(), hidapi::BusType::Bluetooth))
         .filter(|d| crate::catalog::units::hid(d))
         .filter(|d| d.vendor_id() == 0x1532)
         // Some controllers reuse the USB PID on Bluetooth (Serval).
@@ -850,7 +856,10 @@ pub fn connected() -> Result<Vec<u16>> {
     // Only their own discovery paths can identify a connected model.
     pids.retain(|&pid| pid != 0x30a && crate::catalog::display::port(pid).is_none());
     #[cfg(not(target_os = "macos"))]
-    if crate::catalog::asrock::present(&api) {
+    if api
+        .as_ref()
+        .is_some_and(|api| crate::catalog::asrock::present(api))
+    {
         pids.push(0x30a);
     }
     pids.extend(crate::catalog::ble::connected());

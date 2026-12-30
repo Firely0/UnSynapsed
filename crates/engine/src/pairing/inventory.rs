@@ -145,6 +145,15 @@ impl Inventory {
     pub fn devices(&self) -> impl Iterator<Item = Device> + '_ {
         self.slots.iter().flatten().copied()
     }
+
+    /// The original receiver and its primary device share a PID. A verified
+    /// sleeping primary is still attached, but cannot answer sensor queries.
+    pub fn asleep(&self, pid: u16) -> bool {
+        self.known()
+            && self
+                .devices()
+                .any(|device| device.pid == pid && !device.awake)
+    }
     /// The OS can merge both radio children into one mouse collection.
     /// A short dock scan identifies the Naga but cannot exclude a second slot.
     pub fn sole_mouse(&self, pid: u16) -> bool {

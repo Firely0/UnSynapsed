@@ -23,7 +23,7 @@ pub(in crate::catalog) fn open(pid: u16, route: Layout) -> Result<Box<dyn Transp
     let device = crate::mac::Audio::open(pid, route.interface)?;
     #[cfg(not(target_os = "macos"))]
     let device = {
-        let api = hidapi::HidApi::new()?;
+        let api = crate::catalog::units::usb_hid_api()?;
         let mut found = api
             .device_list()
             .filter(|d| crate::catalog::units::hid(d))
@@ -38,7 +38,8 @@ pub(in crate::catalog) fn open(pid: u16, route: Layout) -> Result<Box<dyn Transp
             found.all(|other| cfg!(target_os = "linux") && d.path() == other.path()),
             "Ambiguous USB controller interface"
         );
-        crate::catalog::units::open_hid(d, &api).context("Cannot open USB controller interface")?
+        crate::catalog::units::open_usb_hid(d, &api)
+            .context("Cannot open USB controller interface")?
     };
     Ok(Box::new(Feature {
         route,

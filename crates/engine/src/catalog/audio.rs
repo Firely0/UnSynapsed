@@ -492,7 +492,7 @@ fn mxic_endpoint<'a, T, D>(
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
-    let api = hidapi::HidApi::new()?;
+    let api = super::units::usb_hid_api()?;
     let same_device = |d: &hidapi::DeviceInfo| {
         d.vendor_id() == 0x1532
             && d.product_id() == pid
@@ -519,7 +519,7 @@ pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
     if let Some(report) = inspect_report {
         ensure!(interface == 3, "Wrong USB headset interface");
         return mxic_endpoint(report, choices.map(|d| (d.path().to_bytes(), d)), |d| {
-            let device = crate::catalog::units::open_hid(d, &api)
+            let device = crate::catalog::units::open_usb_hid(d, &api)
                 .context("Cannot open USB control interface")?;
             let opened = device.get_device_info()?;
             ensure!(
@@ -541,8 +541,8 @@ pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
         ),
         "Ambiguous USB control interface"
     );
-    let device =
-        crate::catalog::units::open_hid(d, &api).context("Cannot open USB control interface")?;
+    let device = crate::catalog::units::open_usb_hid(d, &api)
+        .context("Cannot open USB control interface")?;
     let verify = super::sound::wired::registered(pid)
         || v2::supported(pid)
         || matches!(pid, 0x555 | 0x583 | 0x584)

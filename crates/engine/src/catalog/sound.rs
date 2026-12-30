@@ -276,7 +276,7 @@ fn open_reports(pid: u16, interface: Option<i32>) -> Result<Box<dyn Reports>> {
             index
         } else {
             ensure!(pid == RIPSAW_HD, "Missing USB interface");
-            let api = hidapi::HidApi::new()?;
+            let api = super::units::usb_hid_api()?;
             let mut hid = api
                 .device_list()
                 .filter(|d| crate::catalog::units::hid(d))

@@ -83,7 +83,7 @@ impl OutputPort {
         );
         #[cfg(not(target_os = "macos"))]
         let device = {
-            let hid = hidapi::HidApi::new()?;
+            let hid = crate::catalog::units::usb_hid_api()?;
             let mut frames = hid
                 .device_list()
                 .filter(|d| crate::catalog::units::hid(d))
@@ -98,7 +98,7 @@ impl OutputPort {
                 frames.all(|d| d.path() == one.path()),
                 "Multiple ARGB controllers. Connect one at a time."
             );
-            crate::catalog::units::open_hid(one, &hid)?
+            crate::catalog::units::open_usb_hid(one, &hid)?
         };
         #[cfg(target_os = "macos")]
         let device = Device::open(pid)?;

@@ -1,0 +1,192 @@
+//! HIDAPI on Windows opens every HID collection during enumeration, including
+//! unrelated Bluetooth devices. Check USB topology through Configuration
+//! Manager before paying that cost. Cache descriptors only, never open handles,
+//! ownership, a selected unit or the result of an authorization check.
+use super::{
+    super::{devnode::Node, usb_windows},
+    Unit,
+};
+use anyhow::{Result, ensure};
+use hidapi::{BusType, DeviceInfo, HidApi};
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    ffi::CStr,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use windows_sys::core::GUID;
+
+const HID: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
+const MAX_AGE: Duration = Duration::from_secs(120);
+// A HID interface can appear before the driver can return its descriptor.
+const INCOMPLETE: Duration = Duration::from_secs(10);
+
+#[derive(Default, PartialEq, Eq)]
+struct Topology {
+    nodes: BTreeSet<Unit>,
+    paths: BTreeSet<Unit>,
+    missing_arrival: bool,
+}
+
+fn relevant(id: &str) -> bool {
+    let id = id.to_ascii_uppercase();
+    usb_windows::product(&id, |_| true).is_some()
+        || id
+            .strip_prefix(r"USB\VID_26CE&PID_01A2")
+            .is_some_and(|tail| tail.starts_with('\\') || tail.starts_with("&MI_"))
+}
+
+fn path_key(path: &[u8]) -> Unit {
+    Unit::new(0, &path.to_ascii_lowercase(), 0)
+}
+
+impl Topology {
+    fn add(&mut self, id: &str, arrival: u64) {
+        self.missing_arrival |= arrival == 0;
+        self.nodes
+            .insert(Unit::new(0, id.to_ascii_uppercase().as_bytes(), arrival));
+    }
+
+    fn read() -> Result<Self> {
+        let mut found = Self::default();
+        // Include composite interfaces as well as their USB parents. A
+        // collection can be replaced while the parent remains attached.
+        for id in usb_windows::nodes("USB")?
+            .into_iter()
+            .filter(|id| relevant(id))
+        {
+            let node = Node::locate(&id)?;
+            found.add(&id, node.arrival().unwrap_or(0));
+            for child in node.children()? {
+                if !child.to_ascii_uppercase().starts_with(r"HID\") {
+                    continue;
+                }
+                let hid = Node::locate(&child)?;
+                found.add(&child, hid.arrival().unwrap_or(0));
+                for path in usb_windows::paths_for(&HID, &child)? {
+                    found.paths.insert(path_key(path.as_bytes()));
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+struct Snapshot<T> {
+    topology: Topology,
+    sampled: Instant,
+    lifetime: Duration,
+    data: Rc<T>,
+}
+
+thread_local! {
+    static SNAPSHOT: RefCell<Option<Snapshot<HidApi>>> = const { RefCell::new(None) };
+}
+
+/// A user-requested USB rescan should also retry a previously missing path.
+pub fn refresh_usb() {
+    SNAPSHOT.set(None);
+}
+
+fn lookup<T>(
+    slot: &RefCell<Option<Snapshot<T>>>,
+    mut observe: impl FnMut() -> Result<Topology>,
+    enumerate: impl FnOnce() -> Result<(T, BTreeSet<Unit>)>,
+    now: impl Fn() -> Instant,
+) -> Result<Option<Rc<T>>> {
+    let previous = slot.take();
+    let topology = observe()?;
+    if topology.nodes.is_empty() {
+        return Ok(None);
+    }
+    if let Some(snapshot) = previous
+        && snapshot.topology == topology
+        && now().saturating_duration_since(snapshot.sampled) < snapshot.lifetime
+    {
+        let data = Rc::clone(&snapshot.data);
+        slot.replace(Some(snapshot));
+        return Ok(Some(data));
+    }
+    // No cache borrow or app lock spans HIDAPI. A change during discovery
+    // invalidates both generations, including same-path unplug/replug.
+    let (data, paths) = enumerate()?;
+    ensure!(
+        topology == observe()?,
+        "USB devices changed during discovery"
+    );
+    let data = Rc::new(data);
+    if !topology.missing_arrival {
+        let lifetime = if paths == topology.paths {
+            MAX_AGE
+        } else {
+            INCOMPLETE
+        };
+        slot.replace(Some(Snapshot {
+            topology,
+            sampled: now(),
+            lifetime,
+            data: Rc::clone(&data),
+        }));
+    }
+    Ok(Some(data))
+}
+
+pub(crate) fn inventory() -> Result<Option<Rc<HidApi>>> {
+    SNAPSHOT.with(|slot| {
+        lookup(
+            slot,
+            Topology::read,
+            || {
+                let api = HidApi::new()?;
+                let paths = api
+                    .device_list()
+                    .filter(|d| {
+                        d.vendor_id() == 0x1532
+                            || (d.vendor_id(), d.product_id()) == (0x26ce, 0x01a2)
+                    })
+                    .filter(|d| !matches!(d.bus_type(), BusType::Bluetooth))
+                    .map(|d| path_key(d.path().to_bytes()))
+                    .collect();
+                Ok((api, paths))
+            },
+            Instant::now,
+        )
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Collection<'a> {
+    path: &'a CStr,
+    product: (u16, u16),
+    bus: u32,
+    interface: i32,
+    usage: (u16, u16),
+}
+
+impl<'a> From<&'a DeviceInfo> for Collection<'a> {
+    fn from(info: &'a DeviceInfo) -> Self {
+        Self {
+            path: info.path(),
+            product: (info.vendor_id(), info.product_id()),
+            bus: info.bus_type() as u32,
+            interface: info.interface_number(),
+            usage: (info.usage_page(), info.usage()),
+        }
+    }
+}
+
+pub(super) fn verify(expected: &DeviceInfo, opened: &DeviceInfo) -> Result<()> {
+    check(Collection::from(expected), Collection::from(opened))
+}
+
+fn check(expected: Collection<'_>, opened: Collection<'_>) -> Result<()> {
+    ensure!(
+        opened.bus != BusType::Bluetooth as u32 && expected == opened,
+        "The USB control interface changed. Refresh the device list."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

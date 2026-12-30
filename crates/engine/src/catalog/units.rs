@@ -381,6 +381,23 @@ pub fn usb_parent(pid: u16, parent: &std::path::Path) -> bool {
 
 #[cfg(windows)]
 mod integrated;
+#[cfg(windows)]
+mod windows_hid;
+#[cfg(windows)]
+pub(crate) use windows_hid::inventory as hid_inventory;
+#[cfg(windows)]
+pub use windows_hid::refresh_usb;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn hid_inventory() -> Result<Option<std::rc::Rc<hidapi::HidApi>>> {
+    Ok(Some(std::rc::Rc::new(hidapi::HidApi::new()?)))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn usb_hid_api() -> Result<std::rc::Rc<hidapi::HidApi>> {
+    hid_inventory()?
+        .ok_or_else(|| anyhow::anyhow!("USB device disconnected. Refresh the device list."))
+}
 
 #[cfg(windows)]
 fn physical() -> Result<Vec<Unit>> {
@@ -447,6 +464,17 @@ pub fn node(pid: u16, id: &str) -> bool {
 pub mod access;
 #[cfg(target_os = "linux")]
 pub(crate) mod feature;
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn open_usb_hid(
+    d: &hidapi::DeviceInfo,
+    api: &hidapi::HidApi,
+) -> Result<hidapi::HidDevice> {
+    let device = open_hid(d, api)?;
+    #[cfg(windows)]
+    windows_hid::verify(d, &device.get_device_info()?)?;
+    Ok(device)
+}
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn open_hid(d: &hidapi::DeviceInfo, api: &hidapi::HidApi) -> Result<hidapi::HidDevice> {
