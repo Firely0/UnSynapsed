@@ -2,7 +2,7 @@
 //! effect for the attached mouse (232) separately from dock brightness.
 //! While the opted-in sleep rule owns a zone, use the same reversible
 //! live effect as the editor. Firmware can still take over after USB sleep.
-use super::{BTreeMap, Link, Result, SleepCheck, Zone, cmd, ensure};
+use super::{BTreeMap, Link, Owner, Result, SleepCheck, Zone, cmd, ensure};
 use crate::{device::effect_data, model::*};
 
 struct Channel {
@@ -11,12 +11,11 @@ struct Channel {
 }
 
 pub(super) struct Effects {
-    key: Slot,
     channels: BTreeMap<u8, Channel>,
 }
 
 impl Effects {
-    pub(super) fn prepare(l: &mut Link, p: &Profile, slot: u8) -> Option<Self> {
+    pub(super) fn prepare(l: &Link, p: &Profile) -> Option<Self> {
         if l.pid != DOCK || p.target != Target::Mouse || !p.options.sleep_off {
             return None;
         }
@@ -40,8 +39,7 @@ impl Effects {
         if channels.is_empty() {
             return None;
         }
-        let key = l.mouse_key(slot).ok().filter(Slot::identifies_bank)?;
-        Some(Self { key, channels })
+        Some(Self { channels })
     }
 
     pub(super) fn active(&self) -> bool {
@@ -51,22 +49,14 @@ impl Effects {
         self.channels.get(&id).is_some_and(|c| c.masked)
     }
 
-    pub(super) fn same_bank(&self, l: &mut Link) -> Result<bool> {
-        Ok(l.pid == DOCK && l.mouse_key(self.key.id)? == self.key)
-    }
-
     pub(super) fn blank(
         &mut self,
         l: &mut Link,
+        owner: &Owner,
         zones: &BTreeMap<u8, Zone>,
         check: &mut SleepCheck,
     ) {
-        // The contact bit can lag the charging state while the sensor is
-        // asleep. Repeat the same presence check as the brightness pass.
-        if self.active()
-            || l.pid != DOCK
-            || !(l.on_dock() == Some(true) || matches!(l.charging(), Ok(true)))
-        {
+        if self.active() || l.pid != DOCK {
             return;
         }
         for (&id, c) in &mut self.channels {
@@ -82,7 +72,10 @@ impl Effects {
             if !current.matches_effect(&c.original) {
                 continue;
             }
-            if check_bank(l, &self.key).is_err() {
+            // The contact bit can lag current. Check both again for each
+            // mask, including when charging ends between two zones.
+            check.charging = l.on_dock() == Some(true) || matches!(l.charging(), Ok(true));
+            if !check.charging || !unchanged(l, id, current, 0) || owner.verify(l).is_err() {
                 return;
             }
             c.original = current;
@@ -108,33 +101,37 @@ impl Effects {
         }
     }
 
-    pub(super) fn restore(&mut self, l: &mut Link, id: u8, level: u8) -> Result<()> {
+    pub(super) fn restore(&mut self, l: &mut Link, owner: &Owner, id: u8, level: u8) -> Result<()> {
         let Some(c) = self.channels.get_mut(&id).filter(|c| c.masked) else {
             return Ok(());
         };
         let (current, raw) = l.read_light_raw(id, 0)?;
-        check_bank(l, &self.key)?;
         // Retire before any SET. An uncertain reply never authorizes a
         // second restore, even if stop() follows immediately.
         c.masked = false;
         ensure!(raw == level, "Zone {id} was changed by another controller");
-        if current.matches_effect(&c.original) {
-            return Ok(());
+        if !current.matches_effect(&c.original) {
+            ensure!(
+                current.effect == 0 && unchanged(l, id, current, level),
+                "Zone {id} was changed by another controller"
+            );
+            owner.verify(l)?;
+            put(l, id, c.original, level)?;
         }
+        // A charge transition can replace even an acknowledged effect.
+        // Yield the whole zone before raising the brightness in that case.
+        let (after, raw) = l.read_light_raw(id, 0)?;
         ensure!(
-            current.effect == 0,
+            raw == level && after.matches_effect(&c.original),
             "Zone {id} was changed by another controller"
         );
-        put(l, id, c.original, level)
+        Ok(())
     }
 }
 
-fn check_bank(l: &mut Link, key: &Slot) -> Result<()> {
-    ensure!(
-        l.pid == DOCK && l.mouse_key(key.id)? == *key && l.slot()? == key.id,
-        "Lighting slot changed"
-    );
-    Ok(())
+fn unchanged(l: &mut Link, id: u8, expected: Light, level: u8) -> bool {
+    matches!(l.read_light_raw(id, 0), Ok((actual, raw))
+        if raw == level && actual.matches_effect(&expected))
 }
 
 fn put(l: &mut Link, id: u8, effect: Light, level: u8) -> Result<()> {

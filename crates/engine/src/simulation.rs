@@ -1,4 +1,7 @@
 //! In-memory HID endpoint. These tests never enumerate a real USB bus.
+
+#[cfg(test)]
+mod lighting_power;
 #[cfg(test)]
 use crate::{bindings::*, device::Area};
 use crate::{
@@ -1317,7 +1320,7 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
                 assert_eq!(check.zero_levels, 2, "{case}");
                 assert_eq!(
                     check.charging,
-                    !matches!(case, "no contact" | "charge unknown"),
+                    !matches!(case, "no contact" | "charge unknown" | "charge lost"),
                     "{case}"
                 );
                 let sent = !matches!(

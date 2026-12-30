@@ -119,6 +119,7 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     }
     let unit = connect(&mut app, DOCK, 4);
     app.pid = DOCK;
+    app.snap.named_slot.as_mut().unwrap().identity = Some([0xac; 16]);
     app.hardware.paired_routes.insert(DOCK);
     app.page = Screen::Performance;
     let directory = |slots| {
@@ -141,6 +142,8 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     assert!(mouse.ends_with("--check-device 00F1"));
     let reading = unsynapsed_engine::lighting::SleepCheck {
         slot: 2,
+        identity: Some([0xac; 16]),
+        pairing: app.hardware.receiver_slots.get(&DOCK).copied(),
         charging: true,
         zero_levels: 3,
         checked: 2,
@@ -152,14 +155,44 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     assert!(check.contains("Mouse before suspend = docked or charging, 3 zones at zero brightness, effects checked 2, attempted 1, confirmed off 1"));
     assert!(!check.contains("Sensitive"));
     assert!(!report(&app, DOCK).contains("Mouse before suspend"));
+    for identity in [None, Some([0xbd; 16])] {
+        let mut stale = reading;
+        stale.identity = identity;
+        app.remember_dock_sleep(Some((unit, stale)));
+        assert!(!report(&app, WIRED).contains("Mouse before suspend"));
+    }
+    app.remember_dock_sleep(Some((unit, reading)));
+    app.remember_dock_sleep(None);
+    assert!(!report(&app, WIRED).contains("Mouse before suspend"));
     app.remember_dock_sleep(Some((unit.persistent(), reading)));
     assert!(!report(&app, WIRED).contains("Mouse before suspend"));
     app.remember_dock_sleep(Some((unit, reading)));
+    // The sensor may sleep as soon as the mouse touches the charger.
+    // Its radio slot has not moved. Retain the receipt while dormant,
+    // but only show it when the original mouse editor is available.
+    app.hardware.paired_routes.clear();
+    app.hardware
+        .receiver_slots
+        .insert(DOCK, directory([2, 0, 0, DONGLE as u8, 0, 255, 255]));
+    app.online = false;
+    app.recheck_device_context();
+    assert!(app.report.before_sleep.is_some());
+    assert!(app.dock_sleep_report().is_none());
+    app.remember_dock_sleep(Some((unit, reading)));
+    app.hardware.paired_routes.insert(DOCK);
+    app.hardware
+        .receiver_slots
+        .insert(DOCK, reading.pairing.unwrap());
+    app.online = true;
+    app.recheck_device_context();
+    assert!(report(&app, WIRED).contains("Mouse before suspend"));
     app.hardware
         .receiver_slots
         .insert(DOCK, directory([2, 0, 255, 255, 1, 0, DONGLE as u8]));
     app.recheck_device_context();
     assert!(!report(&app, WIRED).contains("Operation = read assignments"));
+    assert!(app.report.before_sleep.is_none());
+    app.remember_dock_sleep(Some((unit, reading)));
     assert!(app.report.before_sleep.is_none());
     app.hardware.receiver_slots.clear();
     app.page = Screen::DockLighting;

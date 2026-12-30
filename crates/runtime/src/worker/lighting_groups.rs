@@ -194,10 +194,13 @@ impl Session {
     /// over a new controller. Preserve every unrelated device.
     pub(super) fn retain_lighting(&mut self, ids: &[u16]) {
         self.map_lights.retain(|pid, _| ids.contains(pid));
-        let dedicated = self.live.has_ambient()
+        // A paused native brightness rule and a non-ambient live effect can
+        // both own restoration writes even without a game or Studio overlay.
+        let dedicated = self.lighting.has_sessions()
+            || self.live.has_sessions()
             || [Target::Mouse, Target::Dock]
                 .into_iter()
-                .any(|t| self.live.game_owner(t).is_some() || self.games.owns_target(t));
+                .any(|t| self.games.owns_target(t));
         if dedicated
             && !self.link.as_ref().is_some_and(|l| {
                 ids.contains(&route(l.pid).pid)
@@ -210,6 +213,9 @@ impl Session {
             self.live = Default::default();
             self.games.forget_dedicated();
             self.lighting = Default::default();
+            if let Some(local) = &mut self.local_profile {
+                local.lighting = None;
+            }
         }
         if !ids.contains(&crate::catalog::emote::PID) {
             self.emote = Default::default();
@@ -1080,6 +1086,7 @@ mod tests {
     mod buttons;
     mod games;
     mod headsets;
+    mod power;
     #[test]
     fn device_lighting_reconciliation_preserves_other_arrivals() {
         let a = Unit::new(0x025d, b"keyboard", 1);

@@ -2585,7 +2585,16 @@ fn dedicated_lighting(
     event: Option<(PowerEvent, Option<crate::catalog::units::Unit>)>,
     send: &impl Fn(Reply),
 ) {
-    let Some(link) = link else { return };
+    let clears_receipt = matches!(
+        event,
+        Some((PowerEvent::Sleep | PowerEvent::Unavailable, _))
+    );
+    let Some(link) = link else {
+        if clears_receipt {
+            send(Reply::DockSleep(None));
+        }
+        return;
+    };
     let before_dim = |l: &mut Link, target| {
         live.interrupt_ambient(None, Some(target));
         match live.stop_game(l, target) {
@@ -2600,8 +2609,11 @@ fn dedicated_lighting(
     let result = match event {
         Some((event, dock)) => {
             let result = lighting.power_event(link, event, before_dim);
-            if event == PowerEvent::Sleep && link.pid == DOCK {
-                send(Reply::DockSleep(dock.zip(lighting.before_sleep())));
+            if clears_receipt {
+                let sample = dock
+                    .filter(|_| link.pid == DOCK)
+                    .zip(lighting.before_sleep());
+                send(Reply::DockSleep(sample));
             }
             result
         }

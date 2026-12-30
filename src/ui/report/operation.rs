@@ -114,19 +114,43 @@ impl Outcome {
 }
 
 impl App {
+    // A charging mouse can leave the awake editor list while its receiver
+    // still reports the exact same physical slots. Keep only this historical
+    // reading through that transition. Reports for active operations retain
+    // the stricter awake-device checks below.
+    fn dock_sleep_scope(&self, check: &unsynapsed_engine::lighting::SleepCheck) -> Option<Scope> {
+        let key = self.snap.active_key()?;
+        if self.pid != DOCK || !check.matches(&key, self.hardware.receiver_slots.get(&DOCK)?) {
+            return None;
+        }
+        Some(Scope {
+            unit: self.report_unit(Device::Catalog(DOCK))?,
+            source: games::Source::capture(self, DOCK, DOCK),
+            shared: self.hardware.shared_dock,
+            slot: Some(key.id),
+            identity: Some(key),
+            profile: self.library.selected.get(&Target::Mouse).cloned(),
+            plate: self.hardware.plates.get(&DOCK).copied(),
+        })
+    }
+
     pub(in crate::ui) fn remember_dock_sleep(
         &mut self,
         sample: Option<(Unit, unsynapsed_engine::lighting::SleepCheck)>,
     ) {
         self.report.before_sleep = sample.and_then(|(unit, check)| {
-            let scope = self.report_scope(Device::Mouse(DOCK))?;
-            (scope.unit == unit && scope.slot == Some(check.slot)).then_some((scope, check))
+            let scope = self.dock_sleep_scope(&check)?;
+            (scope.unit == unit).then_some((scope, check))
         });
     }
 
     pub(super) fn dock_sleep_report(&self) -> Option<unsynapsed_engine::lighting::SleepCheck> {
         let (scope, check) = self.report.before_sleep.as_ref()?;
-        (self.report_scope(Device::Mouse(DOCK))? == *scope).then_some(*check)
+        let device = Device::Mouse(DOCK);
+        (self.report_unit(device)? == scope.unit
+            && self.report_slot(device)? == check.slot
+            && self.dock_sleep_scope(check)? == *scope)
+            .then_some(*check)
     }
 
     pub(in crate::ui) fn failed_report_control(&self, pid: u16) -> Option<Control> {
@@ -266,7 +290,12 @@ impl App {
     // A result cannot become current again just because a slot number or
     // a cached arrival reappears. An already-open preview remains frozen.
     pub(in crate::ui) fn recheck_device_context(&mut self) {
-        if self.dock_sleep_report().is_none() {
+        if self
+            .report
+            .before_sleep
+            .as_ref()
+            .is_some_and(|(scope, check)| self.dock_sleep_scope(check).as_ref() != Some(scope))
+        {
             self.report.before_sleep = None;
         }
         self.recheck_saves();
