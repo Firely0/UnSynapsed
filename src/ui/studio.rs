@@ -373,11 +373,52 @@ impl State {
     pub(super) fn retry(&mut self) {
         self.panels.retain(|_, (_, p)| p.is_ok());
     }
-    // A manual preview can replace an unreadable startup effect. Clear
-    // only its failed probe. A fresh read still has to verify every zone.
-    pub(super) fn preview_succeeded(&mut self, pid: u16) {
-        if matches!(self.panels.get(&pid), Some((_, Err(_)))) {
+    // A manual preview or a keyboard's onboard shortcut can replace an
+    // unreadable startup effect. Clear only this device's failed probe.
+    // A fresh Studio read still has to verify every zone.
+    pub(super) fn retry_failed_panel(&mut self, pid: u16) {
+        if let Some((unit, Err(_))) = self.panels.get(&pid) {
+            // The startup loop may still be waiting for a free worker.
+            // Clearing a failed probe must not revive that attempt.
+            if let Some(p) = PRODUCTS.get(&pid) {
+                let output = Output::Product(p.model);
+                if self
+                    .startup
+                    .get(&output)
+                    .is_some_and(|route| route.is_none_or(|owner| owner == (pid, *unit)))
+                {
+                    self.startup.remove(&output);
+                }
+            }
             self.panels.remove(&pid);
+        }
+    }
+    pub(super) fn check_panel_effects(&mut self, pid: u16, rows: &crate::catalog::Readings) {
+        use crate::catalog::{Control, presets, quick_lighting::Zone};
+        if !matches!(self.panels.get(&pid), Some((_, Err(_)))) {
+            return;
+        }
+        let Some(actual) = rows
+            .iter()
+            .filter(|(c, _)| {
+                matches!(
+                    c,
+                    Control::Chroma(_) | Control::Zone { .. } | Control::Effect { .. }
+                )
+            })
+            .map(|(c, r)| r.as_ref().ok().map(|&v| (*c, v)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        // Require a complete set of native effects, including the same
+        // advertised addresses and masks as the quick editor. A Custom
+        // Frame owned by another app cannot pass this check.
+        if let Ok(zones) = Zone::read(pid, &actual)
+            && zones.len() * 2 == actual.len()
+            && zones.iter().all(|zone| matches!(zone.effect, Some((Control::Effect {mask, ..}, v)) if presets::supported(mask, v)))
+        {
+            self.retry_failed_panel(pid);
         }
     }
     // Inside the game editor, offer a retry but never open a second modal.
@@ -1839,9 +1880,9 @@ mod tests {
         assert!(frame.shapes.iter().any(
             |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("Check lighting again"))
         ));
-        app.studio.preview_succeeded(0xa7);
+        app.studio.retry_failed_panel(0xa7);
         assert_eq!(app.studio.panels.len(), 3);
-        app.studio.preview_succeeded(keyboard);
+        app.studio.retry_failed_panel(keyboard);
         assert!(!app.studio.panels.contains_key(&keyboard));
         assert!(resolve(&app, "a.exe") == active);
         let unit = app.hardware.arrivals[&keyboard];

@@ -25,6 +25,14 @@ fn effects(label: &str) -> String {
     key("Lighting", "Effects", label)
 }
 
+fn wired_tkl_hint() -> String {
+    trf!(
+        "Close other RGB apps. On USB, press Fn + Ctrl + 2 for {0}, then choose {1}. Fn + F12 raises brightness.",
+        tr("Static"),
+        tr("Read controls")
+    )
+}
+
 pub(super) fn combined(pid: u16, g: &Group, has_zones: bool) -> bool {
     match g.name {
         "Effects" => has_zones || g.fields.iter().any(|f| f.label == "Quick Effect"),
@@ -398,7 +406,7 @@ impl App {
                     .hardware
                     .readings
                     .iter()
-                    .any(|(c, _, _)| matches!(c, Control::Effect { .. })));
+                    .any(|(c, _, _)| matches!(c, Control::Effect { mask, .. } if *mask != 0)));
         self.hardware
             .readings
             .iter()
@@ -407,6 +415,52 @@ impl App {
             .filter(|(c, _, _)| !incomplete || (standalone && *c == Control::BladeBrightness))
             .filter_map(|(c, v, _)| v.as_ref().ok().map(|v| (*c, *v)))
             .collect()
+    }
+
+    fn effect_read_problem(&self, ui: &mut Ui, p: &Product, partial: bool, software: bool) {
+        if !software {
+            caption(
+                ui,
+                if partial {
+                    tr(
+                        "Some effects could not be read. Shared colors stay local. Use Individual zone controls for the available zones.",
+                    )
+                } else {
+                    tr("Color changes stay in this profile until the device confirms its effects.")
+                },
+            );
+        }
+        // Show the failed phase in Quick Effects, even if a different
+        // unavailable control owns this page's Read controls action.
+        let Some((control, Err(reason), _)) = self
+            .hardware
+            .readings
+            .iter()
+            .find(|(c, r, _)| matches!(c, Control::Effect { .. }) && r.is_err())
+        else {
+            return;
+        };
+        let label = p
+            .diagnostic_label(*control)
+            .unwrap_or_else(|| control.label());
+        caption(ui, format!("{} · {}", tr(label), notice(reason)));
+        // Both USB TKL manuals document the built-in Static shortcut.
+        // This does not authorize a write, infer an effect list, or use
+        // cable settings for the receiver or Bluetooth variants.
+        if matches!(p.pid, 0x02d7 | 0x02d4)
+            && matches!(
+                control,
+                Control::Effect {
+                    tx: 0x1f,
+                    zone: 5,
+                    ..
+                }
+            )
+            && !software
+            && !partial
+        {
+            caption(ui, wired_tkl_hint());
+        }
     }
     pub(super) fn edit_fixed_leds(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
         let key = effects("Quick Effect");
@@ -689,18 +743,7 @@ impl App {
                 let any = actual
                     .iter()
                     .any(|(c, _)| matches!(c, Control::Effect { .. }));
-                caption(
-                    ui,
-                    if any {
-                        tr(
-                            "Some effects could not be read. Shared colors stay local. Use Individual zone controls for the available zones.",
-                        )
-                    } else {
-                        tr(
-                            "Only brightness is available. Colors stay local. Close other RGB apps and read the controls again.",
-                        )
-                    },
-                );
+                self.effect_read_problem(ui, p, any, software_frame);
             } else if mask.is_some_and(|m| m & 2 == 0) {
                 caption(
                     ui,

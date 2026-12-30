@@ -1589,6 +1589,8 @@ impl Control {
             | Self::ReceiverQuality
             | Self::BluetoothStages { editable: false }
             | Self::KeyboardMode
+            // A failed Chroma effect list has no writable capabilities.
+            | Self::Effect { mask: 0, .. }
             | Self::StreamFirmware
             | Self::Fan(_)
             | Self::Vent(_)
@@ -2687,6 +2689,17 @@ impl ReadFailure {
         format!("{:#}", self.capture(control, error))
     }
 
+    fn chroma(&mut self, control: Control, phase: &str, error: &anyhow::Error) -> String {
+        let message = self.message(control, error);
+        if message.contains("0F/") {
+            message
+        } else {
+            // Preserve the stage on parser failures in --read-controls.
+            // Transport failures already include the rejected command.
+            format!("{phase}: {message}")
+        }
+    }
+
     /// Overlays may have removed the unavailable control. Only attach its
     /// status when it still corresponds to the first failure shown.
     pub fn status(self, rows: &Readings) -> Option<crate::link::DeviceStatus> {
@@ -3124,12 +3137,20 @@ fn read_controls_observed(
                     for zone in zones {
                         readings
                             .push((zone, zone.read(link).map_err(|e| failure.message(zone, &e))));
-                        // Only enable effects when this zone advertises the
-                        // command and its active effect can be represented.
-                        if let Control::Zone { tx, zone } = zone
-                            && let Ok(c) = effect_control(link, tx, zone)
-                        {
-                            readings.push((c, c.read(link).map_err(|e| failure.message(c, &e))));
+                        if let Control::Zone { tx, zone } = zone {
+                            // Keep a failed list visible to diagnostics and
+                            // retry. A zero mask is never returned by
+                            // effect_control and never enters the allowlist.
+                            match effect_control(link, tx, zone) {
+                                Ok(c) => readings.push((
+                                    c,
+                                    c.read(link).map_err(|e| failure.chroma(c, "0F/82", &e)),
+                                )),
+                                Err(e) => {
+                                    let c = Control::Effect { tx, zone, mask: 0 };
+                                    readings.push((c, Err(failure.chroma(c, "0F/81", &e))));
+                                }
+                            }
                         }
                     }
                 }
@@ -5701,6 +5722,181 @@ mod tests {
             assert!(onboard::driver_mode(&mut link, tx).is_err());
             assert!(writes.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn chroma_list_rejections_keep_their_typed_status_and_skip_the_active_read() {
+        struct Denied(Simulated);
+        impl crate::link::Transport for Denied {
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                assert_eq!(b[6], 15);
+                assert!(matches!(b[7], 0x80 | 0x81 | 0x84));
+                self.0.send(b)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                let mut b = self.0.recv()?;
+                if b[7] == 0x81 {
+                    b[0] = 5;
+                }
+                Ok(b)
+            }
+        }
+        let mut connections = 0;
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.family == "Keyboard" && legacy_matrix::find(p.pid).is_none())
+        {
+            let Some(tx) = p.controls.iter().find_map(|c| match c {
+                Control::Chroma(tx) => Some(*tx),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let [h, w] = keyboard_backlight(p.pid).map_or([6, 22], |(_, size)| size);
+            let mut sim = Simulated::default();
+            sim.values.insert((15, 0, 0, 0), vec![5, 1, 3, h, w]);
+            let mut link = Link {
+                pid: p.pid,
+                io: Box::new(Denied(sim)),
+            };
+            let mut first = ReadFailure::default();
+            // Restrict this probe to the Chroma endpoint.
+            let keyboard = Product {
+                pid: p.pid,
+                model: p.model,
+                variant: p.variant,
+                family: p.family,
+                name: p.name,
+                bluetooth: p.bluetooth,
+                interface: p.interface,
+                controls: vec![Control::Chroma(tx)],
+            };
+            let rows = read_controls_observed(&keyboard, &mut link, &mut first, Control::read);
+            let effect = Control::Effect {
+                tx,
+                zone: 5,
+                mask: 0,
+            };
+            assert!(
+                rows.contains(&(effect, Err("0F/81 unsupported".to_owned()))),
+                "{:04X}",
+                p.pid
+            );
+            assert_eq!(first.status(&rows).and_then(|s| s.code_for(p.pid)), Some(5));
+            assert_eq!(p.diagnostic_label(effect), Some("Backlight effect"));
+            connections += 1;
+        }
+        assert!(connections > 40);
+    }
+
+    #[test]
+    fn tkl_effect_discovery_retains_the_failed_stage_without_authorizing_a_color() -> Result<()> {
+        // Simulated negative cases, not reports from this keyboard. Keep
+        // the cable and its own receiver separate even on the same model.
+        for (pid, tx) in [
+            (0x02d7, 0x1f),
+            (0x02d5, 0x9f),
+            (0x02d4, 0x1f),
+            (0x02d2, 0x9f),
+        ] {
+            let p = &PRODUCTS[&pid];
+            assert!(p.controls.contains(&Control::Chroma(tx)));
+            let level = Control::Zone { tx, zone: 5 };
+            for (list, effect, phase) in [
+                (vec![5], None, "0F/81"),
+                (vec![5, 8], None, "0F/81"),
+                (vec![4, 1], None, "0F/81"),
+                (vec![5, 1], Some(vec![0, 5, 3, 0, 0, 0]), "0F/82"),
+                (vec![5, 1], Some(vec![1, 5, 1, 0, 0, 1, 7, 1, 9]), "0F/82"),
+                (vec![5, 1], Some(vec![0, 5, 1, 0, 0, 1]), "0F/82"),
+                (
+                    vec![5, 1, 3],
+                    Some(vec![0, 5, 3, 0, 0, 1, 7, 1, 9]),
+                    "0F/82",
+                ),
+            ] {
+                let mut sim = Simulated::default();
+                let writes = sim.writes.clone();
+                sim.values.insert((15, 0, 0, 0), vec![5, 1, 3, 6, 22]);
+                sim.values.insert((15, 4, 0, 5), vec![0, 5, 102]);
+                sim.values.insert((15, 1, 0, 0), list);
+                if let Some(bytes) = effect {
+                    sim.values.insert((15, 2, 0, 5), bytes);
+                }
+                let mut link = Link {
+                    pid,
+                    io: Box::new(sim),
+                };
+                let (slot, rows, _) = verified_controls(p, &mut link)?;
+                assert!(rows.contains(&(level, Ok(Value::Brightness(102)))));
+                let (unread, error) = rows
+                    .iter()
+                    .find(|(c, _)| matches!(*c, Control::Effect { tx: t, zone: 5, .. } if t == tx))
+                    .unwrap();
+                assert_eq!(unread.read_only(), phase == "0F/81");
+                let reason = error.as_ref().unwrap_err();
+                assert!(reason.contains(phase), "{pid:04X} {reason}");
+                let allowed: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(c, v)| v.as_ref().ok().map(|&v| (*c, v)))
+                    .collect();
+                let next = Value::Effect(1, [9, 4, 3]);
+                assert!(quick_lighting::Plan::build(pid, &allowed, None, Some(next)).is_err());
+                assert!(quick_lighting::Plan::build(pid, &allowed, Some(50), None).is_ok());
+                let mut session = Session::from_controls(link, allowed, slot);
+                assert!(
+                    session
+                        .apply(Change {
+                            pid,
+                            control: *unread,
+                            previous: Value::Effect(3, [0; 3]),
+                            next,
+                        })
+                        .is_err()
+                );
+                assert!(writes.borrow().is_empty());
+            }
+        }
+        for pid in [0x02d6, 0x02d3] {
+            assert!(PRODUCTS[&pid].bluetooth && !scenes::candidate(pid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tkl_static_reread_permits_only_the_verified_live_effect() -> Result<()> {
+        for (pid, tx) in [
+            (0x02d7, 0x1f),
+            (0x02d5, 0x9f),
+            (0x02d4, 0x1f),
+            (0x02d2, 0x9f),
+        ] {
+            let mut sim = Simulated::default();
+            let writes = sim.writes.clone();
+            sim.values.insert((15, 0, 0, 0), vec![5, 1, 3, 6, 22]);
+            sim.values.insert((15, 4, 0, 5), vec![0, 5, 102]);
+            sim.values
+                .insert((15, 2, 0, 5), vec![0, 5, 1, 0, 0, 1, 16, 8, 2]);
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let (slot, rows, _) = verified_controls(&PRODUCTS[&pid], &mut link)?;
+            let allowed: Vec<_> = rows
+                .into_iter()
+                .filter_map(|(c, v)| v.ok().map(|v| (c, v)))
+                .collect();
+            let color = Value::Effect(1, [9, 4, 3]);
+            let plan = quick_lighting::Plan::build(pid, &allowed, None, Some(color))?;
+            assert!(writes.borrow().is_empty());
+            let mut session = Session::from_controls(link, allowed, slot);
+            session.apply_quick_lighting(plan)?;
+            assert_eq!(
+                *writes.borrow(),
+                [vec![tx, 15, 2, 0, 5, 1, 0, 0, 1, 9, 4, 3]]
+            );
+        }
+        Ok(())
     }
 
     #[test]

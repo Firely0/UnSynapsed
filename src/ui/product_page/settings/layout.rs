@@ -384,8 +384,20 @@ impl App {
                 ui.add_space(6.);
                 caption(ui, problem);
                 ui.horizontal_wrapped(|ui| {
+                    let lighting = section == "Lighting"
+                        && p.controls
+                            .iter()
+                            .any(|c| matches!(c, crate::catalog::Control::Chroma(_)));
+                    let ready = !lighting
+                        || self.scene_ready()
+                            && self.inventory_available()
+                            && self.hardware.selected == Some(p.pid)
+                            && self.hardware.arrival(p.pid).is_some()
+                            && self.hardware.allows_lighting(p.pid)
+                            && !self.hardware.pending_read(p.pid)
+                            && !self.catalog_preview(p.pid);
                     if self.hardware.connected.contains(&p.pid)
-                        && primary(ui, tr("Read controls"), self.pending.is_none())
+                        && primary(ui, tr("Read controls"), ready && self.pending.is_none())
                     {
                         self.send(Job::Inspect(p.pid));
                     }

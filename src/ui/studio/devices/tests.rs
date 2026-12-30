@@ -56,6 +56,87 @@ fn click(app: &mut App, ctx: &Context, label: &str) {
 }
 
 #[test]
+fn tkl_native_effect_reread_retries_only_the_failed_probe_and_never_rearms_startup() {
+    use crate::catalog::{Control, Value};
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    let pid = 0x02d7;
+    let target = Output::Product(PRODUCTS[&pid].model);
+    let unit = Unit::new(pid, b"tkl", 1);
+    let level = (
+        Control::Zone { tx: 0x1f, zone: 5 },
+        Ok(Value::Brightness(128)),
+    );
+    let effect = Control::Effect {
+        tx: 0x1f,
+        zone: 5,
+        mask: 0x10b,
+    };
+    let native = (effect, Ok(Value::Effect(1, [4, 5, 6])));
+    let valid = vec![level.clone(), native.clone()];
+    app.studio
+        .panels
+        .insert(pid, (unit, Err("0F/81 unsupported".into())));
+    app.studio.startup.insert(target, Some((pid, unit)));
+    app.studio.check_panel_effects(PID, &valid);
+    for blocked in [
+        vec![level.clone()],
+        vec![native.clone()],
+        vec![
+            level.clone(),
+            (
+                Control::Effect {
+                    tx: 0x9f,
+                    zone: 5,
+                    mask: 0x10b,
+                },
+                native.1.clone(),
+            ),
+        ],
+        vec![
+            level.clone(),
+            (
+                Control::Effect {
+                    tx: 0x1f,
+                    zone: 5,
+                    mask: 8,
+                },
+                native.1.clone(),
+            ),
+        ],
+        vec![
+            level.clone(),
+            native.clone(),
+            (
+                Control::Zone { tx: 0x1f, zone: 4 },
+                Ok(Value::Brightness(65)),
+            ),
+        ],
+        vec![level.clone(), (effect, Err("0F/82 unsupported".into()))],
+        vec![level, (effect, Ok(Value::Effect(8, [0; 3])))],
+        vec![
+            native,
+            (
+                Control::Zone { tx: 0x1f, zone: 4 },
+                Err("Unavailable".into()),
+            ),
+        ],
+    ] {
+        app.studio.check_panel_effects(pid, &blocked);
+        assert!(app.studio.panels[&pid].1.is_err());
+    }
+    app.studio.check_panel_effects(pid, &valid);
+    assert!(!app.studio.panels.contains_key(&pid));
+    assert!(app.studio.startup.is_empty());
+    assert!(app.pending.is_none() && app.confirmation.is_none());
+    assert!(app.devices.device_lighting_request.is_none());
+    app.studio
+        .test_panel(pid, unit, Panel::static_sample(pid, 5));
+    app.studio.check_panel_effects(pid, &valid);
+    assert!(app.studio.panels[&pid].1.is_ok());
+}
+
+#[test]
 fn interrupted_frame_shows_a_localized_manual_recovery_only_on_the_current_managed_device() {
     let old = Language::current();
     let ctx = Context::default();

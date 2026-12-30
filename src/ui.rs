@@ -1705,6 +1705,11 @@ impl App {
                     self.verify_keyboard_blocks(pid, result.as_ref().ok());
                     if crate::catalog::strips::spec(pid).is_some() {
                         self.studio.refresh_panel(pid);
+                    } else if let Ok(rows) = &result
+                        && self.hardware.selected == Some(pid)
+                        && self.hardware.allows_lighting(pid)
+                    {
+                        self.studio.check_panel_effects(pid, rows);
                     }
                     self.profile_controls_received(pid, result, true);
                 }
@@ -1786,7 +1791,7 @@ impl App {
                 Reply::UnverifiedLighting(pid, slot, result) => {
                     let ok = result.is_ok();
                     if ok && slot.is_none() {
-                        self.studio.preview_succeeded(pid);
+                        self.studio.retry_failed_panel(pid);
                     }
                     self.profile_controls_received(pid, result, false);
                     if ok && self.hardware.selected == Some(pid) {
@@ -1801,7 +1806,7 @@ impl App {
                     use save_feedback::Disposition::*;
                     let ok = result.is_ok();
                     if ok && matches!(save, Matched | Stored | Ordinary) {
-                        self.studio.preview_succeeded(pid);
+                        self.studio.retry_failed_panel(pid);
                     }
                     self.profile_controls_received(pid, result, true);
                     if ok && self.hardware.selected == Some(pid) {
