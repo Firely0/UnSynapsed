@@ -172,7 +172,7 @@ impl App {
     pub(in crate::ui) fn choose_tray_item(&mut self, choice: crate::tray::Item) {
         use crate::tray::Action;
         if choice.action == Action::StopAppMic {
-            self.stop_app_mic();
+            self.close_app_mic(false);
             return;
         }
         if !self.current_tray_item(&choice) {

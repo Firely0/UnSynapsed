@@ -261,7 +261,7 @@ mod tests {
         );
         let mic = Source::Microphone(voice::Input {
             name: "mic".into(),
-            index: None,
+            identity: voice::Identity::PulseIndex(9),
         });
         for source in [mic, Source::SelectedInput("line".into())] {
             let inputs = Layout::select(&source, &headset(), &map).unwrap();

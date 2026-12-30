@@ -53,7 +53,7 @@ struct Actions {
     available: bool,
     hidden: bool,
     exit: bool,
-    chosen: Option<Item>,
+    chosen: super::Selection,
 }
 impl Actions {
     fn can_hide(&self) -> bool {
@@ -96,7 +96,7 @@ impl Signals {
     }
     pub fn choose(&self, item: Item) {
         let open = item.action == super::Action::Open;
-        self.state().chosen = Some(item);
+        self.state().chosen.choose(item);
         if open {
             self.show();
         } else {
@@ -171,7 +171,15 @@ impl Tray {
         self.actions.exit();
     }
     pub(crate) fn take_item(&self) -> Option<Item> {
-        self.actions.state().chosen.take()
+        self.actions.state().chosen.item.take()
+    }
+    pub(crate) fn requires_mic_stop(&self) -> bool {
+        let mut state = self.actions.state();
+        std::mem::take(&mut state.chosen.stop_mic) || state.exit
+    }
+    #[cfg(test)]
+    pub(crate) fn mock_choose(&self, item: Item) {
+        self.actions.choose(item);
     }
     pub(crate) fn show(&self) {
         self.actions.show();

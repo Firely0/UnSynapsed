@@ -28,6 +28,13 @@ impl<T> Drop for Pending<T> {
 }
 
 impl<T: Send + 'static> Pending<T> {
+    #[cfg(test)]
+    pub(super) fn completed(result: Result<T>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).unwrap();
+        Self(rx, Arc::default())
+    }
+
     pub(super) fn spawn(run: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Self> {
         Self::spawn_cancellable(move |_| run())
     }

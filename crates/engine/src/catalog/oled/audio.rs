@@ -114,6 +114,14 @@ impl Program {
             })
             .transpose()
     }
+    /// While the default endpoint changes a running display may briefly
+    /// have no fresh samples. Clear its bars without cancelling the session.
+    pub(super) fn streaming_levels(&self) -> Result<Option<[u8; 33]>> {
+        self.output
+            .as_ref()
+            .map(|m| Ok(self.config.packet(m.levels()?.unwrap_or_default())))
+            .transpose()
+    }
     pub fn preview(&self) -> Result<(Option<[u8; 33]>, Option<String>)> {
         Ok((self.levels()?, self.title()?.map(|v| v.text)))
     }

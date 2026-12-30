@@ -116,11 +116,18 @@ pub(super) fn ready(r: Route, list: &outputs::List) -> bool {
             .map(|o| o.pid)
             .eq([Some(r.pid)])
 }
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Identity {
+    PulseIndex(u32),
+    PipeWireSerial(u64),
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Input {
     pub name: String,
     #[cfg(target_os = "linux")]
-    pub index: Option<u32>,
+    pub identity: Identity,
 }
 fn choose(r: Route, inputs: Vec<Channel>) -> Result<Channel> {
     let mut selected = inputs
@@ -129,6 +136,13 @@ fn choose(r: Route, inputs: Vec<Channel>) -> Result<Channel> {
     let ch = selected.next().context("The microphone disconnected.")?;
     ensure!(selected.next().is_none(), "Choose one microphone.");
     ensure!(ch.muted != Some(true), "Unmute the microphone first.");
+    #[cfg(windows)]
+    if let (Some(input), Some(output)) = (r.source, r.rear) {
+        ensure!(
+            crate::catalog::levels::monitor::permits_local(r.pid, input, output, ch.usb.sidetone),
+            "Headset monitoring is active or could not be isolated. Check sidetone first."
+        );
+    }
     Ok(ch)
 }
 pub(super) fn resolve(r: Route) -> Result<Input> {
@@ -141,7 +155,7 @@ pub(super) fn input(channel: &str) -> Result<Input> {
     #[cfg(target_os = "macos")]
     let name = channel.split_once(':').map(|(_, uid)| uid);
     #[cfg(target_os = "linux")]
-    let (index, name) = {
+    let (identity, name) = {
         let (prefix, order) = channel.rsplit_once(':').context("Invalid channel list")?;
         ensure!(!order.is_empty(), "Missing microphone channels");
         let (prefix, id) = prefix.rsplit_once(':').context("Invalid source")?;
@@ -149,20 +163,15 @@ pub(super) fn input(channel: &str) -> Result<Input> {
             id.starts_with("alsa_input.") && !id.ends_with(".monitor"),
             "Choose a hardware microphone."
         );
-        // The native PipeWire backend's final number is an object serial,
-        // not a Pulse source index. Resolve that exact source by name.
-        let index = if prefix.starts_with("pipewire:") {
-            None
+        // The native PipeWire backend's final number is an object serial.
+        // Keep it to check the Pulse bridge's reply after a name lookup.
+        let key = prefix.rsplit_once(':').context("Invalid source index")?.1;
+        let identity = if prefix.starts_with("pipewire:") {
+            Identity::PipeWireSerial(key.parse()?)
         } else {
-            Some(
-                prefix
-                    .rsplit_once(':')
-                    .context("Invalid source index")?
-                    .1
-                    .parse::<u32>()?,
-            )
+            Identity::PulseIndex(key.parse()?)
         };
-        (index, Some(id))
+        (identity, Some(id))
     };
     let name = name
         .filter(|s| !s.is_empty())
@@ -171,7 +180,7 @@ pub(super) fn input(channel: &str) -> Result<Input> {
     Ok(Input {
         name,
         #[cfg(target_os = "linux")]
-        index,
+        identity,
     })
 }
 #[cfg(test)]
@@ -186,8 +195,9 @@ mod tests {
             r#"pipewire:/sys/devices/usb:2:48:7254893010:alsa_input.usb-Razer.mono:["MONO"]"#,
         )?;
         assert_eq!(pulse.name, native.name);
-        assert_eq!(pulse.index, Some(15));
-        assert_eq!(native.index, None);
+        assert_eq!(pulse.identity, Identity::PulseIndex(15));
+        assert_eq!(native.identity, Identity::PipeWireSerial(7254893010));
+        assert!(input("pipewire:usb:2:3:bad:alsa_input.usb-Razer.mono:mono").is_err());
         assert!(input("pipewire:usb:2:3:4:alsa_output.usb-Razer.monitor:mono").is_err());
         assert!(input("pipewire:usb:2:3:4:alsa_input.usb-Razer.monitor:mono").is_err());
         assert!(input("usb:2:3:virtual.input:mono").is_err());
@@ -261,6 +271,42 @@ mod tests {
             assert!(!ready(selected, &list));
             list.available.clear();
             assert!(!ready(selected, &list));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn headset_monitor_status_guards_the_exact_mic_and_output_not_the_app_cable() {
+        use crate::catalog::levels::monitor::{Reading, Status};
+        for pid in [0x560, 0x56d, 0x59f, 0x5b6] {
+            let mut ch = Channel {
+                usb: Default::default(),
+                id: "usb|capture".into(),
+                label: "Mic".into(),
+                levels: vec![0.5],
+                muted: Some(false),
+            };
+            let output = [4; 32];
+            let r = route(pid, &ch, output);
+            let reported = |muted| {
+                Some(Status::Verified(Reading::simulated(
+                    pid,
+                    r.source.unwrap(),
+                    output,
+                    muted,
+                    -24.,
+                )))
+            };
+            for bad in [reported(false), Some(Status::Ambiguous), None] {
+                ch.usb.sidetone = bad;
+                assert!(choose(r, vec![ch.clone()]).is_err());
+                assert!(choose(input_route(pid, &ch), vec![ch.clone()]).is_ok());
+            }
+            ch.usb.sidetone = reported(true);
+            assert!(choose(r, vec![ch.clone()]).is_ok());
+            assert!(choose(route(pid, &ch, [5; 32]), vec![ch.clone()]).is_err());
+            ch.usb.sidetone = Some(Status::Unavailable);
+            assert!(choose(r, vec![ch]).is_ok());
         }
     }
 

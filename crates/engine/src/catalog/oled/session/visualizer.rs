@@ -145,7 +145,7 @@ impl Stream {
             )?;
             self.last_write = Instant::now();
         }
-        let levels = self.plan.levels()?;
+        let levels = self.plan.streaming_levels()?;
         if let Some(frame) = levels
             && (levels != self.previous || opened)
         {

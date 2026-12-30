@@ -829,16 +829,25 @@ impl Window {
         self.foreground(|app| app.game_keys.select_workspace());
         true
     }
-    fn tray_choice(&mut self, item: crate::tray::Item) {
-        // A capture stop must be available during a modal dialog or
-        // pending write. No workspace switch or profile change required.
-        if item.action == crate::tray::Action::StopAppMic {
-            self.main.stop_app_mic();
-            for app in self.peers.values() {
-                app.stop_app_mic();
+    fn poll_mic_stop(&mut self, ctx: &Context) {
+        use crate::tray::Tray;
+        let close = ctx.input(|i| i.viewport().close_requested());
+        let closing = self.foreground(|app| {
+            let tray = app.tray.as_ref();
+            if tray.is_some_and(Tray::requires_mic_stop) {
+                Some(false)
+            } else {
+                close.then(|| tray.is_some_and(Tray::can_hide))
             }
-            return;
+        });
+        if let Some(to_tray) = closing {
+            self.main.close_app_mic(to_tray);
+            for app in self.peers.values() {
+                app.close_app_mic(to_tray);
+            }
         }
+    }
+    fn tray_choice(&mut self, item: crate::tray::Item) {
         // Open bypasses the profile switch checks, so guard even when the
         // menu points at the current editor. Show the existing dialog.
         if self.foreground(|a| a.navigation_blocked()) {
@@ -885,11 +894,8 @@ impl Window {
         if let Some(item) =
             self.foreground(|a| a.tray.as_ref().and_then(crate::tray::Tray::take_item))
         {
-            let stopping = item.action == crate::tray::Action::StopAppMic;
             self.tray_choice(item);
-            if !stopping {
-                self.foreground(|a| a.show_tray_prompt());
-            }
+            self.foreground(|a| a.show_tray_prompt());
         }
         if self.foreground(|a| {
             a.tray.is_none()
@@ -973,7 +979,13 @@ impl Window {
         }
     }
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
+        // Explicit Stop and Quit must work even if workspace actions are
+        // blocked by a modal, pending writes, or a stalled device handoff.
+        self.poll_mic_stop(ctx);
         if self.poll_lighting_transition(ctx) {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
             return false;
         }
         if self.foreground(|app| app.closing) {

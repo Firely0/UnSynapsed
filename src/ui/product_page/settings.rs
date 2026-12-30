@@ -1373,6 +1373,10 @@ impl App {
                         }
                         Change::Volume(n) => (volume, Preference::Number(n.into())),
                         Change::Mute(m) => (enabled, Preference::Toggle(!m)),
+                        // Monitor commands have their own explicit review
+                        // and must never become endpoint profile settings.
+                        #[cfg(windows)]
+                        Change::Sidetone(_) => return filtered,
                     };
                     form.set(k.clone(), v);
                     changed.push(k);

@@ -5,6 +5,9 @@ fn signal(rate: u32) -> Signal {
     signal.bus.opened.store(true, Ordering::Release);
     signal
 }
+fn usb(pid: u16) -> Unit {
+    Unit::new(pid, b"test mic", 1)
+}
 fn mic() -> rates::Format {
     rates::Format {
         id: "capture".into(),
@@ -24,15 +27,15 @@ fn render(player: &mut Player, frames: usize, n: usize) -> Vec<f32> {
 fn only_v3_mics_use_the_opt_in_capture_and_test_builds_never_open_audio() {
     for pid in crate::catalog::PRODUCTS.keys().copied() {
         assert_eq!(supported(pid), matches!(pid, 0x56a | 0x56f | 0x58e | 0x5a6));
-        assert!(Session::record(pid, &mic(), 48_000).is_err());
+        assert!(Session::record(usb(pid), &mic(), 48_000).is_err());
     }
-    assert!(Session::record(0x58e, &mic(), 44_100).is_err());
-    let mut test = Session::simulated(0x58e, mic());
-    assert!(test.matches(0x58e, &mic()));
+    assert!(Session::record(usb(0x58e), &mic(), 44_100).is_err());
+    let mut test = Session::simulated(usb(0x58e), mic());
+    assert!(test.matches(usb(0x58e), &mic()));
     let mut other = mic();
     other.id = "new".into();
-    assert!(!test.matches(0x58e, &other));
-    assert!(!test.matches(0x5a6, &mic()));
+    assert!(!test.matches(usb(0x58e), &other));
+    assert!(!test.matches(usb(0x5a6), &mic()));
     assert!(test.play([1; 32]).is_err());
     test.expires = Instant::now();
     assert!(test.expired() && test.poll().is_err());
@@ -95,7 +98,7 @@ fn discarding_wipes_the_buffer_and_late_callbacks_cannot_refill_it() {
     let s = signal(48_000);
     s.capture(4800, 1, |_| 0.01);
     let mut player = s.player(48_000);
-    let mut test = Session::simulated(0x58e, mic());
+    let mut test = Session::simulated(usb(0x58e), mic());
     test.samples = s.samples.clone();
     test.job = Some(Job {
         worker: thread::spawn(|| Ok(())),
@@ -126,4 +129,57 @@ fn playback_never_opens_a_default_or_surviving_output_on_disconnect() {
     );
     assert!(endpoint(key, listed(&["default"])).is_err());
     assert!(endpoint(key, listed(&["chosen", "chosen"])).is_err());
+}
+
+#[test]
+fn microphone_worker_rechecks_the_original_usb_arrival_and_preserves_output_scope() {
+    use units::Scope;
+    let unit = usb(0x58e);
+    let replacement = Unit::new(0x58e, b"test mic", 2);
+    let peer = Unit::new(0x58e, b"other mic", 1);
+    let paired = Unit::paired(0x58e, b"test mic");
+    let read = |physical| {
+        inspect_input(unit, |pid| {
+            assert_eq!(units::selected(), Some(unit));
+            ensure!(
+                units::accepts(pid, || Some(physical)),
+                "The microphone changed."
+            );
+            Ok(mic())
+        })
+    };
+    let session = Session::simulated(unit, mic());
+    for scope in [Scope::Unfiltered, Scope::primary(), Scope::Device(unit)] {
+        scope.run(|| {
+            let prior = units::selected();
+            assert_eq!(read(unit).unwrap(), mic());
+            for other in [peer, replacement, paired] {
+                assert!(read(other).is_err());
+                assert!(!session.matches(other, &mic()));
+                assert_eq!(units::selected(), prior);
+            }
+        });
+    }
+    Scope::Device(peer).run(|| {
+        assert!(inspect_input(unit, |_| panic!()).is_err());
+        assert_eq!(units::selected(), Some(peer));
+    });
+    for other in [paired, usb(0x530)] {
+        assert!(inspect_input(other, |_| panic!()).is_err());
+    }
+    // A primary editor may lose ownership while inspecting its endpoint.
+    let scope = Scope::primary();
+    let Scope::Primary(split) = &scope else {
+        panic!()
+    };
+    scope.run(|| {
+        assert!(
+            inspect_input(unit, |pid| {
+                split.write().unwrap().insert(pid);
+                Ok(mic())
+            })
+            .is_err()
+        );
+        assert!(inspect_input(unit, |_| panic!()).is_err());
+    });
 }

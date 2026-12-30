@@ -760,6 +760,8 @@ mod tests {
                     usb: crate::catalog::levels::UsbControls {
                         volume: true,
                         mute: true,
+                        #[cfg(windows)]
+                        sidetone: None,
                     },
                     id: "usb".into(),
                     label: "Microphone".into(),

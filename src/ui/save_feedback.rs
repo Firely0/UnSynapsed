@@ -697,6 +697,14 @@ impl App {
         {
             outcome = Outcome::Unavailable;
         }
+        if let Operation::Controls(edits) = &operation
+            && let [edit] = edits.as_slice()
+            && matches!(edit.control, Control::BluetoothEq(_))
+            && matches!(outcome, Outcome::Confirmed(_))
+            && let Controls(_, Ok(rows)) = &event.reply
+        {
+            self.remember_bluetooth_eq(*edit, rows);
+        }
         let on_disk = saved
             || match &operation {
                 Operation::Controls(edits) => self

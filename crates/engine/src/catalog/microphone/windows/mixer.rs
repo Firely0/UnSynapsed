@@ -1,6 +1,7 @@
 //! Endpoints on a selected USB adapter or verified Blade output. This
 //! path also permits OS-provided gain, never advertises it as device memory.
 mod blade;
+mod sidetone;
 use super::*;
 use crate::catalog::{
     levels::{Change, Channel, Edit, Flow, MicAction, outputs, surround::blade as internal},
@@ -124,6 +125,7 @@ fn exclude_usb(channel: &mut Channel, mask: u32) {
 }
 
 fn system_channel(
+    devices: &Com<Enumerator>,
     pid: u16,
     device: &Com<Device>,
     volume: &Com<Volume>,
@@ -141,6 +143,9 @@ fn system_channel(
             )?;
         }
         exclude_usb(&mut row, mask);
+    }
+    if flow == Flow::Capture {
+        row.usb.sidetone = sidetone::status(devices, pid, device, path, &row.id);
     }
     Ok(row)
 }
@@ -234,9 +239,9 @@ fn adapters(
 }
 pub(in crate::catalog) fn list(pid: u16, flow: Flow) -> Result<Vec<Channel>> {
     let mut found = Vec::new();
-    adapters(pid, flow, |_, dev, path| {
+    adapters(pid, flow, |devices, dev, path| {
         if let Ok(v) = volume(dev)
-            && let Ok(row) = system_channel(pid, dev, &v, path, flow)
+            && let Ok(row) = system_channel(devices, pid, dev, &v, path, flow)
         {
             found.push(row)
         }
@@ -259,8 +264,13 @@ pub(in crate::catalog) fn write(pid: u16, flow: Flow, edit: &Edit) -> Result<()>
         );
         let v = volume(dev)?;
         single(pid)?;
-        edit.verify(&system_channel(pid, dev, &v, path, flow)?)?;
-        apply(&v, edit.change)?;
+        if matches!(edit.change, Change::Sidetone(_)) {
+            ensure!(flow == Flow::Capture, "Invalid or unchanged audio setting");
+            sidetone::write(devices, pid, dev, path, &v, edit)?;
+        } else {
+            edit.verify(&system_channel(devices, pid, dev, &v, path, flow)?)?;
+            apply(&v, edit.change)?;
+        }
         changed = true;
         Ok(())
     })?;
@@ -273,6 +283,7 @@ fn apply(v: &Com<Volume>, change: Change) -> Result<()> {
     // Set exactly one scalar or mute. The event context is optional.
     unsafe {
         match change {
+            Change::Sidetone(_) => bail!("Invalid or unchanged audio setting"),
             Change::Mute(m) => check(
                 (v.vtable().methods.set_mute)(v.raw(), i32::from(m), ptr::null()),
                 "Change endpoint mute",
@@ -344,6 +355,7 @@ pub(in crate::catalog) fn microphone(action: MicAction) -> Result<Change> {
     let after = sample(&dev, &v, "default", Flow::Capture)?;
     ensure!(after.id == before.id, "Default microphone changed");
     match change {
+        Change::Sidetone(_) => bail!("Invalid or unchanged audio setting"),
         Change::Mute(m) => ensure!(
             after.muted == Some(m),
             "The microphone did not change mute state"

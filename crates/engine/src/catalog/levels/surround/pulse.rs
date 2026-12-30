@@ -74,6 +74,39 @@ fn surround_map() -> p::ChannelMap {
     ])
 }
 
+// The Pulse bridge can reuse the same ALSA node name on a fresh USB
+// arrival. The native PipeWire object serial must still identify this
+// exact input when the asynchronous lookup finishes.
+fn check_microphone(mic: &voice::Input, source: &p::SourceInfo, bus: &Shared) -> Result<()> {
+    ensure!(!bus.stopped(), "Canceled");
+    let same = match mic.identity {
+        voice::Identity::PulseIndex(index) => source.index == index,
+        voice::Identity::PipeWireSerial(serial) => {
+            routed::prop(&source.props, c"object.serial").and_then(|s| s.parse::<u64>().ok())
+                == Some(serial)
+        }
+    };
+    ensure!(
+        same && source.name.as_bytes() == mic.name.as_bytes()
+            && source.monitor_of_sink_index.is_none(),
+        "The microphone changed."
+    );
+    Ok(())
+}
+
+async fn microphone(client: &Client, mic: &voice::Input, bus: &Shared) -> Result<p::SourceInfo> {
+    let source = match mic.identity {
+        voice::Identity::PulseIndex(index) => client.source_info(index).await?,
+        voice::Identity::PipeWireSerial(_) => {
+            client
+                .source_info_by_name(CString::new(mic.name.as_str())?)
+                .await?
+        }
+    };
+    check_microphone(mic, &source, bus)?;
+    Ok(source)
+}
+
 async fn capture(
     client: &Client,
     input: &Source,
@@ -91,23 +124,7 @@ async fn capture(
             );
             s
         }
-        Source::Microphone(mic) => {
-            // Native PipeWire object serials and Pulse source indexes have
-            // separate namespaces. Only use an index from Pulse itself.
-            let s = match mic.index {
-                Some(index) => client.source_info(index).await?,
-                None => {
-                    client
-                        .source_info_by_name(CString::new(mic.name.as_str())?)
-                        .await?
-                }
-            };
-            ensure!(
-                s.name.as_bytes() == mic.name.as_bytes() && s.monitor_of_sink_index.is_none(),
-                "The microphone changed."
-            );
-            s
-        }
+        Source::Microphone(mic) => microphone(client, mic, bus).await?,
         Source::Monitor(id) => {
             let output = client.sink_info_by_name(CString::new(id.as_str())?).await?;
             let index = output
@@ -564,6 +581,32 @@ async fn run(client: &Client, streams: Streams, bus: Shared, mode: Mode) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphone_lookup_preserves_pipewire_identity_and_obeys_a_pending_stop() -> Result<()> {
+        let bus = Shared::new(Mix::default());
+        let input = voice::input("pipewire:usb:2:3:7254893010:alsa_input.device:mono")?;
+        let pulse = voice::input("usb:2:15:alsa_input.device:mono")?;
+        let mut live = p::SourceInfo {
+            index: 15,
+            name: c"alsa_input.device".into(),
+            ..Default::default()
+        };
+        check_microphone(&pulse, &live, &bus)?;
+        assert!(check_microphone(&input, &live, &bus).is_err());
+        live.props.set_bytes(c"object.serial", b"7254893011\0");
+        assert!(check_microphone(&input, &live, &bus).is_err());
+        live.props.set_bytes(c"object.serial", b"7254893010\0");
+        check_microphone(&input, &live, &bus)?;
+        live.index += 1;
+        assert!(check_microphone(&pulse, &live, &bus).is_err());
+        live.monitor_of_sink_index = Some(9);
+        assert!(check_microphone(&input, &live, &bus).is_err());
+        live.monitor_of_sink_index = None;
+        bus.stop();
+        assert!(check_microphone(&input, &live, &bus).is_err());
+        Ok(())
+    }
 
     #[test]
     fn sidetone_keeps_short_requests_without_changing_other_buffers() {

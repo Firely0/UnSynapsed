@@ -120,6 +120,7 @@ pub(super) fn devices() -> Result<outputs::Endpoints> {
 #[derive(Default)]
 struct DefaultOutput {
     key: Option<Key>,
+    changed_at: Option<Instant>,
     monitor: Option<Arc<Monitor>>,
     failure: Option<String>,
 }
@@ -141,6 +142,7 @@ impl DefaultOutput {
         if self.key != Some(key) {
             self.monitor = Some(acquire(key)?);
             self.key = Some(key);
+            self.changed_at = Some(Instant::now());
         }
         Ok(())
     }
@@ -151,7 +153,9 @@ impl DefaultOutput {
         }
         match &self.monitor {
             None => Ok(None),
-            Some(monitor) => monitor.sample(),
+            Some(monitor) => Ok(monitor
+                .sample()?
+                .filter(|(at, _)| self.changed_at.is_none_or(|changed| *at >= changed))),
         }
     }
 }
@@ -160,7 +164,7 @@ static DEFAULT: Mutex<Weak<Mutex<DefaultOutput>>> = Mutex::new(Weak::new());
 
 #[derive(Clone)]
 enum Output {
-    Default(Arc<Mutex<DefaultOutput>>),
+    Default(Arc<Mutex<DefaultOutput>>, Instant),
     Fixed(Arc<Selection>),
     Bounded(Arc<Monitor>),
 }
@@ -235,7 +239,7 @@ impl Meter {
         if let Some(active) = current.upgrade()
             && active.lock().is_ok_and(|watch| watch.active())
         {
-            return Ok(Self(Output::Default(active)));
+            return Ok(Self(Output::Default(active, Instant::now())));
         }
         let output = Arc::new(Mutex::new(DefaultOutput::default()));
         let watch = Arc::downgrade(&output);
@@ -257,7 +261,7 @@ impl Meter {
                 }
             })?;
         *current = Arc::downgrade(&output);
-        Ok(Self(Output::Default(output)))
+        Ok(Self(Output::Default(output, Instant::now())))
     }
 
     pub fn levels(&self) -> Result<Option<Levels>> {
@@ -266,8 +270,13 @@ impl Meter {
 
     pub(crate) fn sample(&self) -> Result<Option<(Instant, Levels)>> {
         match &self.0 {
-            Output::Default(value) => value.lock().map_err(|_| anyhow::anyhow!(STOPPED))?.sample(),
-            Output::Fixed(selection) => selection.monitor.sample(),
+            Output::Default(value, granted) => Ok(value
+                .lock()
+                .map_err(|_| anyhow::anyhow!(STOPPED))?
+                .sample()?
+                .filter(|(at, _)| *at >= *granted && at.elapsed() < FRESH)),
+            // A lighting grant allows only reading() and its queue flush.
+            Output::Fixed(_) => bail!(STOPPED),
             Output::Bounded(monitor) => monitor.sample(),
         }
     }
@@ -361,6 +370,30 @@ mod tests {
         let state = monitor.state.lock().unwrap();
         assert_eq!(state.viewers, 0);
         assert!(state.reading.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn default_followers_wait_for_fresh_audio_after_permission_or_output_changes() -> Result<()> {
+        let pool = Pool::default();
+        let monitor = Monitor::from_pool(&pool, [2; 32], |_| Ok(()))?;
+        let mut route = DefaultOutput::default();
+        let frame = Levels([12; 32]);
+        let now = Instant::now();
+        *monitor.state.lock().unwrap() = State {
+            levels: Some((now - Duration::from_millis(1), frame)),
+            ..Default::default()
+        };
+        route.update([2; 32], |_| Ok(monitor.clone()))?;
+        assert_eq!(route.sample()?, None);
+        let route = Arc::new(Mutex::new(route));
+        let approved = Instant::now();
+        monitor.state.lock().unwrap().levels = Some((approved, frame));
+        let existing = Meter(Output::Default(route.clone(), approved));
+        let later = Meter(Output::Default(route, approved + PERIOD));
+        assert_eq!(existing.levels()?, Some(frame));
+        assert_eq!(later.levels()?, None);
+        assert!(monitor.clone().select()?.levels().is_err());
         Ok(())
     }
 

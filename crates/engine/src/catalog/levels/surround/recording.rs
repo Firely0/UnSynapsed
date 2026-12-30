@@ -2,7 +2,10 @@
 //! diagnostics. Capture and playback cannot run together. Dropping the
 //! editor stops the worker and erases the buffer even during playback.
 use super::{Key, Mix, Render, Shared, backend, outputs, voice};
-use crate::catalog::levels::{Flow, rates};
+use crate::catalog::{
+    levels::{Flow, rates},
+    units::{self, Unit},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::{
@@ -230,8 +233,40 @@ impl Job {
     }
 }
 
+// A system endpoint ID can survive a USB replug. Even the unsplit primary
+// editor must pin the physical capture path. Each backend checks the USB
+// parent against Scope::Device. Keep that scope off the separate output.
+fn inspect_input(
+    unit: Unit,
+    read: impl FnOnce(u16) -> Result<rates::Format>,
+) -> Result<rates::Format> {
+    let accepted =
+        || !unit.bluetooth && supported(unit.pid) && units::accepts(unit.pid, || Some(unit));
+    ensure!(accepted(), "The microphone changed.");
+    let format = units::Scope::Device(unit).run(|| read(unit.pid))?;
+    ensure!(accepted(), "The microphone changed.");
+    Ok(format)
+}
+
+fn microphone(unit: Unit) -> Result<rates::Format> {
+    inspect_input(unit, |pid| backend::sampling(pid, None))
+}
+
+fn still_current(unit: Unit, original: &rates::Format) -> Result<()> {
+    let now = microphone(unit)?;
+    // Linux may resample the selected stream. The Windows and Core Audio
+    // hardware format, including channel layout, must remain unchanged.
+    ensure!(
+        now.id == original.id
+            && (cfg!(target_os = "linux")
+                || now.hz == original.hz && now.signature == original.signature),
+        "The microphone changed."
+    );
+    Ok(())
+}
+
 pub struct Session {
-    pid: u16,
+    unit: Unit,
     format: rates::Format,
     rate: u32,
     samples: Samples,
@@ -241,9 +276,9 @@ pub struct Session {
 }
 impl Session {
     #[cfg(any(test, feature = "test-support"))]
-    pub fn simulated(pid: u16, format: rates::Format) -> Self {
+    pub fn simulated(unit: Unit, format: rates::Format) -> Self {
         Self {
-            pid,
+            unit,
             rate: format.hz,
             format,
             samples: Default::default(),
@@ -252,10 +287,14 @@ impl Session {
             expires: Instant::now() + LIFETIME,
         }
     }
-    pub fn record(pid: u16, format: &rates::Format, rate: u32) -> Result<Self> {
+    pub fn record(unit: Unit, format: &rates::Format, rate: u32) -> Result<Self> {
         ensure!(
-            supported(pid)
-                && rates::rates(pid).contains(&rate)
+            !unit.bluetooth && !format.id.is_empty(),
+            "The microphone changed."
+        );
+        ensure!(
+            supported(unit.pid)
+                && rates::rates(unit.pid).contains(&rate)
                 && (cfg!(target_os = "linux") || rate == format.hz),
             "Choose a supported rate."
         );
@@ -264,24 +303,17 @@ impl Session {
             rate as usize * SECONDS,
         ))));
         let job = Job::run(Signal::new(rate, samples.clone()), move |signal| {
-            let live = backend::sampling(pid, None)?;
+            let live = microphone(unit)?;
             ensure!(
                 live == original,
                 "Microphone format changed. Refresh before applying."
             );
             let input = voice::input(&live.id)?;
             ensure!(!signal.bus.stopped(), STOPPED);
-            platform::record(signal, input, move || {
-                let now = backend::sampling(pid, None)?;
-                ensure!(
-                    now.id == live.id && (cfg!(target_os = "linux") || now.hz == rate),
-                    "The microphone changed."
-                );
-                Ok(())
-            })
+            platform::record(signal, input, || still_current(unit, &live))
         })?;
         Ok(Self {
-            pid,
+            unit,
             format: format.clone(),
             rate,
             samples,
@@ -295,19 +327,17 @@ impl Session {
             self.report.is_some() && self.job.is_none() && !self.expired(),
             STOPPED
         );
-        let pid = self.pid;
-        let capture = self.format.id.clone();
+        let unit = self.unit;
+        let capture = self.format.clone();
         self.job = Some(Job::run(
             Signal::new(self.rate, self.samples.clone()),
             move |signal| {
                 let resolve = || endpoint(key, backend::endpoints(Flow::Playback)?);
-                ensure!(
-                    backend::sampling(pid, None)?.id == capture,
-                    "The microphone changed."
-                );
+                still_current(unit, &capture)?;
                 let output = resolve()?;
                 ensure!(!signal.bus.stopped(), STOPPED);
                 platform::play(signal, &output, || {
+                    still_current(unit, &capture)?;
                     ensure!(resolve()? == output, "Audio devices changed.");
                     Ok(())
                 })
@@ -315,8 +345,8 @@ impl Session {
         )?);
         Ok(())
     }
-    pub fn matches(&self, pid: u16, format: &rates::Format) -> bool {
-        self.pid == pid && self.format == *format
+    pub fn matches(&self, unit: Unit, format: &rates::Format) -> bool {
+        self.unit == unit && self.format == *format
     }
     pub fn expired(&self) -> bool {
         Instant::now() >= self.expires

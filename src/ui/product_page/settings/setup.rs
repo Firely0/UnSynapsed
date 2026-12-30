@@ -6,6 +6,7 @@ use crate::catalog::levels::{
     rates::{self, Format},
     surround::recording::{self, Level},
 };
+use crate::catalog::units::Unit;
 use eframe::egui::ProgressBar;
 use std::time::Duration;
 
@@ -52,18 +53,21 @@ impl App {
             || self.audio_route.active()
     }
 
-    fn test_source(&self, p: &Product) -> Option<&Format> {
+    fn test_source(&self, p: &Product) -> Option<(Unit, &Format)> {
+        let unit = self.hardware.arrival(p.pid)?;
         if !recording::supported(p.pid)
+            || unit.pid != p.pid
+            || unit.bluetooth
+            || self.hardware.radios.contains_key(&p.pid)
             || self.page != Screen::Product
             || self.product.pid != Some(p.pid)
             || p.tabs().get(self.product.section) != Some(&"Mic")
             || self.product.preview
             || !self.system_levels_visible(p)
-            || self.hardware.arrival(p.pid).is_none()
         {
             return None;
         }
-        self.hardware.rates.1.as_ref()?.as_ref().ok()
+        Some((unit, self.hardware.rates.1.as_ref()?.as_ref().ok()?))
     }
 
     pub(super) fn poll_mic_check(&mut self, ctx: &Context) {
@@ -76,7 +80,7 @@ impl App {
             .and_then(|pid| PRODUCTS.get(&pid))
             .is_some_and(|p| {
                 self.test_source(p)
-                    .is_some_and(|input| test.session.matches(p.pid, input))
+                    .is_some_and(|(unit, input)| test.session.matches(unit, input))
                     && self.card_scope(p) == test.scope
             });
         if !valid || self.mic_test_busy() || !focused(ctx) || test.session.expired() {
@@ -112,10 +116,20 @@ impl App {
             self.open_section(index);
             return;
         }
-        let Some(input) = self.test_source(p).cloned() else {
+        let Some((unit, input)) = self.test_source(p) else {
             return;
         };
+        let input = input.clone();
         let scope = self.card_scope(p);
+        if self
+            .product
+            .mic_check
+            .as_ref()
+            .is_some_and(|test| test.scope != scope || !test.session.matches(unit, &input))
+        {
+            self.product.mic_check = None;
+            return;
+        }
         let ready = focused(ui.ctx())
             && ui.is_enabled()
             && self.pending.is_none()
@@ -145,9 +159,12 @@ impl App {
             if !known {
                 caption(ui, tr("Choose a supported rate."));
             }
-            if primary(ui, tr("Record 5 seconds"), ready && known) {
+            let record = ui.push_id((scope, "record", &input.id, &input.signature, hz), |ui| {
+                primary(ui, tr("Record 5 seconds"), ready && known)
+            });
+            if record.inner {
                 ui.ctx().request_repaint();
-                match recording::Session::record(p.pid, &input, hz) {
+                match recording::Session::record(unit, &input, hz) {
                     Ok(session) => {
                         self.product.mic_check = Some(Box::new(Check {
                             scope,
@@ -222,7 +239,10 @@ impl App {
             });
         let test = self.product.mic_check.as_mut().unwrap();
         test.output = selected;
-        if primary(ui, tr("Play sample"), ready && selected.is_some())
+        let play = ui.push_id((test.scope, "play", selected), |ui| {
+            primary(ui, tr("Play sample"), ready && selected.is_some())
+        });
+        if play.inner
             && let Some(output) = selected
             && let Err(e) = test.session.play(output)
         {
@@ -234,7 +254,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::units::Unit;
     use eframe::egui::{Pos2, RawInput, Rect, vec2};
 
     fn open(ctx: &Context, pid: u16) -> (App, Format) {
@@ -256,13 +275,19 @@ mod tests {
             signature: vec![1],
         };
         app.hardware.rates.1 = Some(Ok(input.clone()));
-        assert_eq!(app.test_source(p), Some(&input));
+        assert_eq!(
+            app.test_source(p),
+            Some((app.hardware.arrival(pid).unwrap(), &input))
+        );
         (app, input)
     }
     fn simulated(app: &mut App, pid: u16, input: &Format) {
         app.product.mic_check = Some(Box::new(Check {
             scope: app.card_scope(&PRODUCTS[&pid]),
-            session: recording::Session::simulated(pid, input.clone()),
+            session: recording::Session::simulated(
+                app.hardware.arrival(pid).unwrap(),
+                input.clone(),
+            ),
             output: None,
         }));
     }
@@ -299,7 +324,7 @@ mod tests {
     #[test]
     fn mic_check_never_crosses_profile_focus_endpoint_or_usb_arrival() {
         let pid = 0x58e;
-        for fault in 0..9 {
+        for fault in 0..12 {
             let ctx = Context::default();
             let (mut app, input) = open(&ctx, pid);
             simulated(&mut app, pid, &input);
@@ -320,6 +345,26 @@ mod tests {
                 }
                 6 => app.hardware.rates.1.as_mut().unwrap().as_mut().unwrap().id = "changed".into(),
                 7 => app.product.preview = true,
+                9 => {
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::paired(pid, b"left"));
+                }
+                10 => {
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::new(0x5a6, b"left", 1));
+                }
+                11 => {
+                    app.hardware
+                        .rates
+                        .1
+                        .as_mut()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .signature = vec![2];
+                }
                 _ => {}
             }
             crate::ui::offscreen_frame(

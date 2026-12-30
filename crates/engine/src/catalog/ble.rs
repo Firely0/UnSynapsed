@@ -47,6 +47,7 @@ fn unique<'a>(pid: u16, candidates: impl Iterator<Item = &'a Unit>) -> Result<Un
 
 mod accessory;
 mod dpi;
+pub mod equalizer;
 mod mouse;
 mod protocol30;
 use protocol30::Protocol;
@@ -158,11 +159,22 @@ fn is_headset_event(family: Family, data: &[u8]) -> bool {
 const KITTY_SET_BRIGHTNESS: u8 = 193;
 
 fn kitty(io: &dyn Channel, cmd: u8, arg: Option<u8>, len: usize) -> Result<Vec<u8>> {
+    kitty_packet(io, cmd, arg.as_slice(), len)
+}
+
+fn kitty_packet(io: &dyn Channel, cmd: u8, payload: &[u8], len: usize) -> Result<Vec<u8>> {
     if cmd == KITTY_SET_BRIGHTNESS {
         crate::catalog::scenes::require_management()?;
     }
-    let data = [cmd, 0, u8::from(arg.is_some()), arg.unwrap_or_default()];
-    io.send(&data[..3 + usize::from(arg.is_some())])?;
+    ensure!(
+        payload.len() <= 10 && len <= 10,
+        "Invalid Bluetooth response length"
+    );
+    let mut data = [0; 13];
+    data[0] = cmd;
+    data[2] = payload.len() as u8;
+    data[3..3 + payload.len()].copy_from_slice(payload);
+    io.send(&data[..3 + payload.len()])?;
     let reply = io.receive()?;
     ensure!(
         reply.len() == 3 + len && reply.starts_with(&[cmd, 1, len as u8]),
@@ -311,6 +323,7 @@ fn read_controls(
 ) -> (Option<lighting::Capabilities>, Option<dpi::Table>, Readings) {
     let mut capabilities = None;
     let mut table = None;
+    let mut eq = None;
     let mut readings = Vec::with_capacity(p.controls.len());
     for &template in &p.controls {
         let mut c = template;
@@ -330,6 +343,14 @@ fn read_controls(
             };
             c = actual;
             light.current(io, zone)
+        } else if let Control::BluetoothEq(side) = c {
+            match eq.get_or_insert_with(|| equalizer::read(io, p.pid)) {
+                Ok(curve) => Ok(Value::BluetoothEq(curve.for_side(side))),
+                Err(e) => {
+                    readings.push((c, Err(format!("{e:#}"))));
+                    continue;
+                }
+            }
         } else if matches!(c, Control::BluetoothStages { .. }) {
             dpi::Table::read(Protocol { io, pid: p.pid }).map(|t| {
                 c = t.control;
@@ -364,7 +385,14 @@ pub(super) fn open(p: &Product) -> Result<(Session, Readings)> {
     ))
 }
 impl Session {
-    pub(super) fn apply(self, c: Change) -> Result<()> {
+    pub(super) fn apply(
+        self,
+        c: Change,
+        evidence: &mut Option<super::WriteEvidence>,
+    ) -> Result<()> {
+        if matches!(c.control, Control::BluetoothEq(_)) {
+            *evidence = Some(super::WriteEvidence::NotSent);
+        }
         ensure!(
             self.pid == c.pid
                 && !c.control.read_only()
@@ -372,8 +400,11 @@ impl Session {
                 && self.initial.contains(&(c.control, c.previous)),
             "Read Bluetooth controls again"
         );
-        current(&self.connection)?;
         let io = self.connection.as_ref();
+        if matches!(c.control, Control::BluetoothEq(_)) {
+            return equalizer::apply(io, c, evidence, || current(&self.connection));
+        }
+        current(&self.connection)?;
         let family = Family::of(c.pid).context("Unknown Bluetooth model")?;
         let pid = if family == Family::Kitty {
             kitty_id(io)?

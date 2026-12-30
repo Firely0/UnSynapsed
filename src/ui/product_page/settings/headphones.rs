@@ -1,5 +1,6 @@
 //! Local headphone audition, spatial calibration and playback effects.
 use super::*;
+mod soundbar;
 use crate::catalog::game_audio::{self, Mode as AudioProfile};
 use crate::catalog::{
     Control,
@@ -538,6 +539,7 @@ impl App {
                 let name = |key| list.label_or(key, tr("Unavailable"));
                 caption(ui, format!("{} → {}", name(src), name(out)));
             }
+            soundbar::compare(ui, self, p, form, session);
             if command(ui, tr("Stop local monitoring")).clicked()
                 && let Some(s) = &self.surround
             {

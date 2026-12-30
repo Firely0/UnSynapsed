@@ -245,6 +245,7 @@ pub fn eligible(pid: u16, c: Control) -> bool {
         | DischargeCurve
         | BluetoothBattery
         | BluetoothStages { .. }
+        | BluetoothEq(_)
         | Battery(_) => false,
     }
 }

@@ -5,6 +5,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub mod pages;
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) mod reservation;
 pub mod routing;
 pub type Key = [u8; 32];
 pub const ROUTE: &str = "Sound\u{1f}Toggle PC Audio Devices\u{1f}Pair";
@@ -105,8 +107,24 @@ impl List {
         let count = outputs.len();
         // In the desktop picker, Cycle up moves toward the preceding row.
         Ok(match action {
-            Action::CycleUp => (current + count - 1) % count,
-            Action::CycleDown => (current + 1) % count,
+            Action::CycleUp | Action::CycleDown => {
+                let step = if action == Action::CycleUp {
+                    count - 1
+                } else {
+                    1
+                };
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    (1..count)
+                        .map(|i| (current + step * i) % count)
+                        .find(|&i| !reservation::app_mic(outputs[i].key))
+                        .context(reservation::BUSY)?
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    (current + step) % count
+                }
+            }
             Action::Speaker(pair) => {
                 ensure!(
                     pair.active(self),
@@ -205,10 +223,18 @@ pub fn run(action: Option<Action>) -> Result<List> {
     let mut list = execute(
         action,
         || backend::endpoints(Flow::Playback),
-        |from, to| backend::switch_endpoint(Flow::Playback, from, to),
+        |from, to| switch(Flow::Playback, from, to),
     )?;
     super::surround::blade::annotate(&mut list);
     Ok(list)
+}
+
+// Playback shortcuts and stand events run on different threads. Check the
+// actual target even if a mic session began after the picker was drawn.
+fn switch(flow: Flow, from: &str, to: &str) -> Result<()> {
+    #[cfg(any(windows, target_os = "macos"))]
+    let _target = reservation::switch(flow, key(to))?;
+    backend::switch_endpoint(flow, from, to)
 }
 
 fn execute(

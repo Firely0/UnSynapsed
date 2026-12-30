@@ -65,31 +65,36 @@ impl Bands {
         let at = Instant::now();
         let mut block = [[0.; 2]; MAX];
         let data = &mut block[..self.count];
-        if !tap.latest(data) {
+        let count = tap.latest_count(data);
+        if count == 0 {
             return (Levels::default(), Reading::silent(at));
         }
         let oled = legacy.measure(data[data.len() - N..].try_into().unwrap());
-        (oled, self.measure(data, at))
+        (oled, self.measure(data, count, at))
     }
 
-    fn measure(&self, data: &mut [Complex], at: Instant) -> Reading {
-        let n = data.len() as f32;
-        let mean: Complex = std::array::from_fn(|i| data.iter().map(|s| s[i]).sum::<f32>() / n);
-        for pair in &mut *data {
+    fn measure(&self, data: &mut [Complex], count: usize, at: Instant) -> Reading {
+        // Account for DC and energy only over the actual samples. The
+        // left padding stays zero when a callback returns a partial block.
+        let start = data.len() - count;
+        let valid = &mut data[start..];
+        let n = count as f32;
+        let mean: Complex = std::array::from_fn(|i| valid.iter().map(|s| s[i]).sum::<f32>() / n);
+        for pair in &mut *valid {
             for i in 0..2 {
                 pair[i] = (pair[i] - mean[i]).clamp(-1., 1.);
             }
         }
         let mut peak = 0_f32;
         let mut squares = 0_f32;
-        for &v in data.iter().flatten() {
+        for &v in valid.iter().flatten() {
             peak = peak.max(v.abs());
             squares += v * v;
         }
         if peak < NOISE_FLOOR {
             return Reading::silent(at);
         }
-        let rms = (squares / (data.len() * 2) as f32).sqrt().min(1.);
+        let rms = (squares / (n * 2.)).sqrt().min(1.);
         let begin = data.len() - self.fft.window.len();
         let frame = &mut data[begin..];
         self.fft.run(frame);
@@ -162,6 +167,21 @@ mod tests {
                 assert_eq!(blank, Reading::silent(blank.at));
             }
         }
+    }
+
+    #[test]
+    fn partial_blocks_do_not_manufacture_a_beat_or_dilute_rms() {
+        let legacy = Transform::new();
+        let visual = Bands::new(48_000);
+        let tap = Tap::new(48_000);
+        for count in [1, 144, 960, 1_919] {
+            tap.feed(2 * count, 2, |i| if i % 2 == 0 { 0.35 } else { -0.25 });
+            let reading = visual.sample(&tap, &legacy).1;
+            assert_eq!(reading, Reading::silent(reading.at));
+        }
+        tap.feed(960, 1, |i| if i % 2 == 0 { 0.5 } else { -0.5 });
+        let reading = visual.sample(&tap, &legacy).1;
+        assert_eq!((reading.peak, reading.rms), (0.5, 0.5));
     }
 
     #[test]

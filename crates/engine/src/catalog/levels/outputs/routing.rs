@@ -23,7 +23,7 @@ pub fn route(flow: Flow, action: Command) -> Result<Reply> {
     choose(
         action,
         || backend::endpoints(flow),
-        |from, to| backend::switch_endpoint(flow, from, to),
+        |from, to| super::switch(flow, from, to),
     )
 }
 fn choose(

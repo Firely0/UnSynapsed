@@ -34,6 +34,24 @@ impl Item {
     }
 }
 
+// Navigation can keep only the latest choice. A request to stop the
+// microphone must survive any subsequent choices until the next logic tick.
+#[derive(Default)]
+struct Selection {
+    item: Option<Item>,
+    stop_mic: bool,
+}
+
+impl Selection {
+    fn choose(&mut self, item: Item) {
+        if item.action == Action::StopAppMic {
+            self.stop_mic = true;
+        } else {
+            self.item = Some(item);
+        }
+    }
+}
+
 #[cfg(windows)]
 mod presentation;
 #[cfg(windows)]

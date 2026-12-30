@@ -148,6 +148,7 @@ pub(in crate::ui) fn control_value(value: Value) -> String {
         | Value::HeadphoneEq(_)
         | Value::BandEq(_)
         | Value::MicEq(_)
+        | Value::BluetoothEq(_)
         | Value::Processor(Setting::Reverb { .. } | Setting::Suppression { .. }) => value
             .display()
             .split(" · ")

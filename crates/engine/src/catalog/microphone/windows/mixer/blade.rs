@@ -21,7 +21,7 @@ use windows_sys::Win32::{
     System::Variant::VT_UI4,
 };
 
-fn form_factor(device: &Com<Device>) -> Option<i32> {
+pub(super) fn form_factor(device: &Com<Device>) -> Option<i32> {
     // SAFETY: query the documented VT_UI4 property and clear its storage
     // before returning, including malformed values.
     unsafe {

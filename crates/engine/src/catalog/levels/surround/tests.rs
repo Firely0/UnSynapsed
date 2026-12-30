@@ -369,9 +369,9 @@ fn sidetone_sink(level: u8, rate: u32) -> (Session, Tap, Sink) {
         mode: Mode::Sidetone,
         profile: "Local".into(),
         shared: Shared {
+            #[cfg(any(windows, target_os = "macos"))]
+            watched_mic: Some(route),
             sidetone: Some(Arc::new(Sidetone {
-                #[cfg(any(windows, target_os = "macos"))]
-                route,
                 loud: AtomicBool::new(false),
             })),
             ..Shared::new(Mix::sidetone(level))

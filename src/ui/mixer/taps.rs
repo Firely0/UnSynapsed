@@ -20,71 +20,8 @@ const GESTURES: [(TapGesture, &str); 4] = [
     (TapGesture::Hold, "Long press"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Change {
-    Down,
-    Up,
-    Mute,
-}
-impl Change {
-    fn apply(self, level: &mut Level) {
-        match self {
-            Self::Mute => level.enabled = false,
-            Self::Down => level.value = level.value.saturating_sub(10),
-            Self::Up if level.value != 0 => level.value = level.value.saturating_add(10).min(100),
-            Self::Up => {}
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fader {
-    Master(usize),
-    Mic,
-}
-impl Fader {
-    fn available(self, preset: &Preset) -> bool {
-        match self {
-            Self::Master(i) => preset.outputs[i].is_some(),
-            Self::Mic => {
-                let channel = preset.channels[MIC];
-                channel.visible && matches!(channel.source, Some(Feed::Input(_)))
-            }
-        }
-    }
-    fn apply(self, preset: &mut Preset, change: Change) {
-        if !self.available(preset) {
-            return;
-        }
-        match self {
-            Self::Master(i) => change.apply(&mut preset.master[i]),
-            // Mic edits both mixes. Keep linked values identical and
-            // preserve separate mute flags when adjusting levels.
-            Self::Mic => {
-                for level in &mut preset.channels[MIC].mix {
-                    change.apply(level);
-                }
-            }
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            Self::Master(i) => OUTPUTS[i],
-            Self::Mic => CHANNELS[MIC],
-        }
-    }
-}
-type Binding = Option<(Fader, Change)>;
-fn label(binding: Binding) -> String {
-    let Some((fader, action)) = binding else {
-        return tr("Unassigned").to_owned();
-    };
-    let value = match action {
-        Change::Mute => tr("Mute"),
-        Change::Up => "+10",
-        Change::Down => "−10",
-    };
-    format!("{} · {value}", tr(fader.label()))
-}
+mod faders;
+use faders::{Assignment, Binding};
 
 type Event = (Instant, TapGesture);
 pub(super) struct Watch {
@@ -94,7 +31,8 @@ pub(super) struct Watch {
     ready: bool,
     failed: bool,
     observed: [u32; 4],
-    actions: [Binding; 4],
+    mixer: Option<Id>,
+    actions: [Assignment; 4],
     after: Instant,
 }
 impl Watch {
@@ -138,14 +76,17 @@ impl Watch {
             ready: false,
             failed: task.is_err(),
             observed: [0; 4],
-            actions: [None; 4],
+            mixer: None,
+            actions: Default::default(),
             after: Instant::now(),
         }
     }
 
-    fn read(&mut self, live: bool) -> Binding {
-        if !live {
-            self.actions = [None; 4];
+    fn read(&mut self, mixer: Option<Id>) -> Binding {
+        if self.mixer != mixer {
+            self.after = Instant::now();
+            self.actions = Default::default();
+            self.mixer = mixer;
         }
         let mut action = None;
         loop {
@@ -155,8 +96,8 @@ impl Watch {
                     if self.ready && t.elapsed() < Duration::from_millis(350) =>
                 {
                     let i = GESTURES.iter().position(|&(g, _)| g == gesture).unwrap();
-                    action = if self.observed[i] != 0 && t > self.after {
-                        self.actions[i]
+                    action = if mixer.is_some() && self.observed[i] != 0 && t > self.after {
+                        self.actions[i].binding()
                     } else {
                         None
                     };
@@ -166,14 +107,15 @@ impl Watch {
                 Err(TryRecvError::Empty) => return action,
                 Err(TryRecvError::Disconnected) => {
                     self.failed = true;
-                    self.actions = [None; 4];
+                    self.actions = Default::default();
                     return None;
                 }
             }
         }
     }
 
-    fn assignments(&mut self, ui: &mut Ui, preset: &Preset, live: bool) {
+    fn assignments(&mut self, ui: &mut Ui, preset: &Preset) -> bool {
+        let mut editing = false;
         for (i, (_, name)) in GESTURES.iter().enumerate() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr(name));
@@ -183,29 +125,15 @@ impl Watch {
                     return;
                 }
                 caption(ui, format!("{} × {count}", tr("Detected")));
-                if !live {
-                    return;
-                }
-                let selected = &mut self.actions[i];
-                let before = *selected;
-                ComboBox::from_id_salt(self.scope.with(i))
-                    .selected_text(label(*selected))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(selected, None, tr("Unassigned"));
-                        for fader in [Fader::Master(0), Fader::Master(1), Fader::Mic] {
-                            if fader.available(preset) {
-                                for action in [Change::Down, Change::Up, Change::Mute] {
-                                    let item = Some((fader, action));
-                                    ui.selectable_value(selected, item, label(item));
-                                }
-                            }
-                        }
-                    });
-                if before != *selected {
-                    self.after = Instant::now();
+                if let Some(mixer) = self.mixer {
+                    editing |= self.actions[i].select(ui, self.scope.with((mixer, i)), preset);
                 }
             });
         }
+        if editing {
+            self.after = Instant::now();
+        }
+        editing
     }
 }
 
@@ -221,6 +149,7 @@ fn target(app: &App, ctx: &Context, pid: u16, preset: u32) -> Option<(Unit, Id)>
             .eq_ignore_ascii_case("Stream Mixer")
         || app.product.preview
         || app.catalog_preview(pid)
+        || app.hardware.radios.contains_key(&pid)
         || !app.hardware.connected.contains(&pid)
         || !ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
     {
@@ -269,10 +198,11 @@ impl State {
             && ui.is_enabled()
             && app.confirmation.is_none()
             && app.pending.is_none();
-        let live = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.pid == pid && s.started());
+        let live = || {
+            self.session
+                .as_ref()
+                .is_some_and(|s| s.pid == pid && s.started())
+        };
         let changing = editing || bank != app.mixer_presets();
         let preset = bank.presets.get_mut(&bank.current).unwrap();
         card(ui, |ui| {
@@ -282,12 +212,13 @@ impl State {
                 tr("Check the button without recording. The microphone’s own actions still run."),
             );
             let Some(watch) = &mut self.taps else {
-                if primary(ui, tr("Check taps"), idle) {
+                let start = ui.push_id((scope, "check"), |ui| primary(ui, tr("Check taps"), idle));
+                if start.inner {
                     self.taps = Some(Watch::start(ui.ctx().clone(), scope, unit));
                 }
                 return;
             };
-            let action = watch.read(live && idle);
+            let action = watch.read((live() && idle).then(|| faders::route(preset)));
             if command(ui, tr("Stop")).clicked() {
                 self.taps = None;
                 return;
@@ -304,19 +235,19 @@ impl State {
                     ui,
                     tr("Try each gesture. Assign detected gestures while the mixer is live."),
                 );
-                if live {
+                if live() {
                     caption(
                         ui,
                         tr(
-                            "Shortcuts end when this tab loses focus. Level changes stay in the preset. Mic changes affect both mixes.",
+                            "Shortcuts end when this tab loses focus. Level changes stay in the preset. Unlink a channel to adjust each mix separately.",
                         ),
                     );
                 }
-                let before = watch.actions;
-                watch.assignments(ui, preset, live && idle);
+                let assigning = watch.assignments(ui, preset);
                 if let Some((fader, change)) = action
                     && !changing
-                    && watch.actions == before
+                    && !assigning
+                    && live()
                 {
                     fader.apply(preset, change);
                 }

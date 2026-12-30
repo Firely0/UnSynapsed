@@ -145,6 +145,7 @@ pub enum Control {
         mask: u16,
     },
     BluetoothSleep,
+    BluetoothEq(ble::equalizer::Side),
     MicrophoneMute,
     MicrophoneVolume,
     Haptics,
@@ -254,6 +255,8 @@ pub enum Value {
     HeadphoneEq(valkyrie::Bank),
     BandEq(bands::Bank),
     MicEq(bands::mic::Bank),
+    #[serde(skip)]
+    BluetoothEq(ble::equalizer::Curve),
     StoredEq(bands::order::Board),
     StoreEq(bands::order::Edit),
     Oled(oled::Setting, u8),
@@ -452,6 +455,7 @@ impl Value {
             Self::HeadphoneEq(c) => c.describe(),
             Self::BandEq(c) => c.display(),
             Self::MicEq(c) => c.display(),
+            Self::BluetoothEq(c) => c.display(),
             Self::StoredEq(b) => {
                 let status = match b.processing {
                     Some(true) => " · Onboard EQ on",
@@ -1110,6 +1114,10 @@ fn table() -> Result<BTreeMap<u16, Product>> {
                         && matches!(pid, 0x309 | 0x530 | 0x534 | 0x562 | 0x57e | 0x57f) =>
                 {
                     controls.extend([Control::BluetoothLight, Control::BluetoothSleep]);
+                    if pid == model && ble::equalizer::supported(pid) {
+                        controls
+                            .extend(ble::equalizer::Side::ALL.map(ble::equalizer::Side::control));
+                    }
                 }
                 "mixer" if pid == 0x53e && family == "Mixer" && interface == Some(6) => {
                     controls.extend(mixer::controls())
@@ -1551,6 +1559,7 @@ impl Control {
                 self,
                 Self::PerformanceMode
                     | Self::BluetoothStages { .. }
+                    | Self::BluetoothEq(_)
                     | Self::Listening(
                         listening::Field::Source
                             | listening::Field::NommoSource
@@ -1626,6 +1635,7 @@ impl Control {
             Self::PodBattery | Self::EarbudLevels => "Power",
             Self::BluetoothLight | Self::BluetoothEffect { .. } => "Lighting",
             Self::BluetoothSleep => "Power",
+            Self::BluetoothEq(side) => side.tab(),
             Self::Mixer(_) | Self::Pad(_) => "Lighting",
             Self::MixerEffect(mixer::Effect::Gate | mixer::Effect::Compressor) => "Mic",
             Self::MixerEffect(_) => "Effects",
@@ -1835,6 +1845,7 @@ impl Control {
             Self::PodBattery | Self::EarbudLevels => "Battery level",
             Self::BluetoothLight => "Brightness",
             Self::BluetoothSleep => "Turn off after inactivity",
+            Self::BluetoothEq(side) => side.label(),
             Self::Mixer(zone) => mixer::label(zone),
             Self::Pad(f) => f.label(),
             Self::Seiren(s) => s.label(),
@@ -2013,6 +2024,7 @@ impl Control {
             | Self::BluetoothMouseSleep
             | Self::BluetoothStages { .. }
             | Self::BluetoothThreshold
+            | Self::BluetoothEq(_)
             | Self::BluetoothSleep => {
                 bail!("Read via Bluetooth")
             }
@@ -3409,7 +3421,7 @@ impl Session {
                 #[cfg(not(target_os = "macos"))]
                 SpecialSession::Asrock(s) => s.apply(c),
                 SpecialSession::Stream(s) => s.apply(c),
-                SpecialSession::Bluetooth(s) => s.apply(c),
+                SpecialSession::Bluetooth(s) => s.apply(c, evidence),
                 SpecialSession::Microphone(s) => s.apply(c),
                 SpecialSession::Sound(s) => s.apply(c),
                 SpecialSession::Nxp(s) => s.apply(c),
@@ -7821,6 +7833,7 @@ mod tests {
                     Value::HeadphoneEq(_)
                     | Value::BandEq(_)
                     | Value::MicEq(_)
+                    | Value::BluetoothEq(_)
                     | Value::StoredEq(_)
                     | Value::StoreEq(_)
                     | Value::Cancellation { .. }

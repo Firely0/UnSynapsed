@@ -57,7 +57,7 @@ struct State {
     keys: RefCell<crate::recorder::windows::Input>,
     exit: Cell<Exit>,
     items: RefCell<Vec<Item>>,
-    chosen: RefCell<Option<Item>>,
+    chosen: RefCell<super::Selection>,
 }
 
 pub(crate) struct Tray(Rc<State>);
@@ -138,7 +138,16 @@ impl Tray {
         self.0.items.replace(items);
     }
     pub(crate) fn take_item(&self) -> Option<Item> {
-        self.0.chosen.take()
+        self.0.chosen.borrow_mut().item.take()
+    }
+    pub(crate) fn requires_mic_stop(&self) -> bool {
+        // A lighting release or keyboard handoff can veto this frame's
+        // WM_CLOSE. Remember its arrival so Quit still runs after the veto.
+        if self.0.exit.get() == Exit::Posted && self.0.ctx.input(|i| i.viewport().close_requested())
+        {
+            self.0.exit.set(Exit::Repaint);
+        }
+        std::mem::take(&mut self.0.chosen.borrow_mut().stop_mic) || self.0.exit.get() != Exit::Idle
     }
     pub(crate) fn show(&self) {
         self.0.show();
@@ -220,7 +229,7 @@ impl State {
             SHOW => self.show(),
             id if id >= DEVICE => {
                 if let Some(item) = items.get((id - DEVICE) as usize) {
-                    self.chosen.replace(Some(item.clone()));
+                    self.chosen.borrow_mut().choose(item.clone());
                     if item.action == super::Action::Open {
                         self.show();
                     }
@@ -504,6 +513,9 @@ unsafe extern "system" fn callback(
 
 #[cfg(test)]
 impl Tray {
+    pub(crate) fn mock_choose(&self, item: Item) {
+        self.0.chosen.borrow_mut().choose(item);
+    }
     pub(crate) fn mock_posted_exit(&self) {
         self.0.exit.set(Exit::Posted);
     }

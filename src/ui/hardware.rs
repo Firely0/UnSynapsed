@@ -33,6 +33,8 @@ pub(super) struct Browser {
     // Bluetooth identities and receiver slots can return unchanged after
     // an observed absence. Invalidate menu snapshots across that gap.
     pub(super) tray_generation: u64,
+    // Verified EQ history is scoped to this editor, never a saved profile.
+    pub(super) bluetooth_eq: Option<(Id, crate::catalog::ble::equalizer::History)>,
     // Only for comparing the next successful scan with the worker's retained
     // sessions. Never expose these as connected devices during an outage.
     before_failure: Option<(Vec<u16>, crate::pairing::radio::Routes)>,
@@ -558,6 +560,7 @@ impl Browser {
         }
     }
     pub fn discovered(&mut self, result: Result<Vec<u16>, String>) {
+        self.bluetooth_eq = None;
         #[cfg(windows)]
         self.input_checks
             .retain(|pid, _| result.as_ref().is_ok_and(|ids| ids.contains(pid)));
@@ -766,6 +769,7 @@ impl Browser {
     pub fn select(&mut self, pid: u16) {
         self.discovered_selection = None;
         if self.selected != Some(pid) {
+            self.bluetooth_eq = None;
             self.queued = None;
             self.message.clear();
             self.screen = None;
@@ -1844,7 +1848,7 @@ impl App {
                                 Control::StreamFirmware | Control::StreamBrightness => {
                                     tr("Close Loupedeck and read the controller to check the firmware and set brightness.")
                                 }
-                                Control::PodBattery | Control::BluetoothBattery | Control::BluetoothLight | Control::BluetoothEffect { .. } | Control::BluetoothMouseSleep | Control::BluetoothThreshold | Control::BluetoothSleep => {
+                                Control::PodBattery | Control::BluetoothBattery | Control::BluetoothLight | Control::BluetoothEffect { .. } | Control::BluetoothMouseSleep | Control::BluetoothThreshold | Control::BluetoothSleep | Control::BluetoothEq(_) => {
                                     tr("Scan paired Bluetooth devices and read the current settings.")
                                 }
                                 Control::Sound(_) | Control::MicMute | Control::MicrophoneMute | Control::MicrophoneVolume | Control::Camera(_) => {
@@ -1992,7 +1996,7 @@ impl App {
                 let menu = filter.is_some()
                     && !c.live_only_for(pid)
                     && !c.read_only()
-                    && !matches!(*c, Control::MicEq | Control::PlaybackEq)
+                    && !matches!(*c, Control::MicEq | Control::PlaybackEq | Control::BluetoothEq(_))
                     && result.is_ok()
                     && next.is_some()
                     && !matches!(next, Some(Value::StreamLevel(_)));
@@ -2064,7 +2068,7 @@ impl App {
                     };
                     caption(ui, trf!("On device · {0}", value));
                 }
-                if matches!(*c, Control::MicEq | Control::PlaybackEq) {
+                if matches!(*c, Control::MicEq | Control::PlaybackEq | Control::BluetoothEq(_)) {
                     caption(ui, trf!("Edit the equalizer from {0}.", tr(c.tab_for(pid))));
                     return;
                 }

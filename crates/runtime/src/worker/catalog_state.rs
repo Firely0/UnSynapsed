@@ -96,6 +96,7 @@ pub(super) fn change_reply(
             control,
             Control::PlaybackEq
                 | Control::MicEq
+                | Control::BluetoothEq(_)
                 | Control::Haptics
                 | Control::HapticProfile
                 | Control::HapticGain

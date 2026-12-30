@@ -1,5 +1,7 @@
 //! Only these visible controls start listening. No user input or output
 //! from a different product may be substituted on a reconnect.
+#[cfg(windows)]
+mod headset;
 use super::*;
 use crate::catalog::{
     Control,
@@ -294,6 +296,12 @@ impl App {
     }
 
     pub(super) fn local_sidetone(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
+        // A verified adapter monitor has its own separate, reviewed
+        // controls. Never hide Stop while a local session is ending.
+        #[cfg(windows)]
+        if headset::show(ui, self, p) && self.surround.is_none() {
+            return;
+        }
         // Persist a level only. An imported or remembered Enabled bit
         // never represents consent to reopen a microphone.
         ui.label(tr("Local sidetone"));
@@ -430,6 +438,11 @@ impl App {
             );
             return;
         };
+        #[cfg(windows)]
+        if let Some(reason) = headset::blocked(&input) {
+            caption(ui, tr(reason));
+            return;
+        }
         if input.muted == Some(true) {
             caption(ui, tr("Unmute the microphone to listen."));
             return;

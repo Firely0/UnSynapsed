@@ -99,7 +99,7 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_curves_and_levels_offer_no_usb_channel_or_writes() {
+    fn bluetooth_levels_stay_in_system_settings_and_curves_require_a_device_read() {
         for pid in [0x309, 0x530, 0x534, 0x562, 0x57e, 0x57f, 0x572] {
             let p = &PRODUCTS[&pid];
             assert!(p.bluetooth, "{pid:04X}");
@@ -117,7 +117,7 @@ mod tests {
                     if !(level || pid != 0x572 && g.name.contains("Equalizer")) {
                         continue;
                     }
-                    assert!(g.hardware.is_none());
+                    assert_eq!(g.hardware, (!level).then_some(g.name));
                     let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
                         ui.set_width(410.);
                         app.render_group(ui, p, tab, &g, &mut form, false);
@@ -132,8 +132,9 @@ mod tests {
                         levels += 1;
                     } else {
                         assert!(contains(tr(
-                            "Local profile only. This curve does not change your audio output."
+                            "Editing the local equalizer. Read the device to change its sound."
                         )));
+                        assert!(!contains(tr("Write preview to device")));
                         curves += 1;
                     }
                 }

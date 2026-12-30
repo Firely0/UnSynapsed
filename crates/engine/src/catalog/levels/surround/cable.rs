@@ -103,6 +103,17 @@ fn pairs(ports: &[Port]) -> Vec<Cable> {
         .collect()
 }
 
+// Check the complete adapter before considering its format. A mono,
+// multichannel or temporarily unreadable sibling can still carry system
+// playback to the same call input.
+#[cfg(windows)]
+fn stereo_pairs(ports: &[Port], channels: impl Fn(&str) -> Option<u16>) -> Vec<Cable> {
+    pairs(ports)
+        .into_iter()
+        .filter(|c| channels(&c.render.id) == Some(2))
+        .collect()
+}
+
 /// Read device properties only. Opening audio is a separate user action.
 pub fn scan() -> Result<Vec<Cable>> {
     if crate::TEST_SUPPORT {
@@ -110,11 +121,10 @@ pub fn scan() -> Result<Vec<Cable>> {
     }
     let ports = backend::cable_ports()?;
     #[cfg(windows)]
-    let ports = ports
-        .into_iter()
-        .filter(|p| p.flow == Flow::Capture || native::channels(&p.id) == Some(2))
-        .collect::<Vec<_>>();
-    Ok(pairs(&ports))
+    let cables = stereo_pairs(&ports, native::channels);
+    #[cfg(target_os = "macos")]
+    let cables = pairs(&ports);
+    Ok(cables)
 }
 
 pub(super) struct Guard {
@@ -231,6 +241,11 @@ impl Session {
             Mode::Live
         };
         Self::spawn(route, profile, mix, mode, move |mut bus| {
+            // Keep the call cable out of shortcuts and stand playback
+            // switches from the final default check through stream teardown.
+            let _mic = (guard.flow == Flow::Capture)
+                .then(|| outputs::reservation::capture(outputs::key(&guard.cable.render.id)))
+                .transpose()?;
             let endpoints = guard.resolve()?;
             if bus.stopped() {
                 return Ok(());
@@ -252,6 +267,36 @@ mod tests {
             adapter: "virtual-1".into(),
             default_output: false,
         })
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_non_stereo_or_unreadable_sibling_cannot_hide_a_default_output() {
+        let mut ports = ports().to_vec();
+        let cable = stereo_pairs(&ports, |_| Some(2)).pop().unwrap();
+        assert!(cable.available(Flow::Capture));
+        assert!(stereo_pairs(&ports, |_| None).is_empty());
+        assert!(stereo_pairs(&ports, |_| Some(8)).is_empty());
+
+        ports.push(Port {
+            id: "Other playback".into(),
+            default_output: true,
+            ..ports[0].clone()
+        });
+        for channels in [None, Some(1), Some(8)] {
+            let check = |id: &str| {
+                if id == "Other playback" {
+                    channels
+                } else {
+                    Some(2)
+                }
+            };
+            let now = stereo_pairs(&ports, check);
+            assert!(now.is_empty());
+            assert!(cable.verify(Flow::Capture, &now).is_err());
+        }
+        ports[2].adapter = "Other adapter".into();
+        assert_eq!(stereo_pairs(&ports, |_| Some(2)), [cable]);
     }
 
     #[test]

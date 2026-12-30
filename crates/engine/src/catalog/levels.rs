@@ -2,6 +2,8 @@
 //! from the hardware-only USB microphone path. An edit names one endpoint
 //! and one field. Only an explicit default-microphone shortcut resolves
 //! the default input. Playback routing requires its own deliberate action.
+#[cfg(windows)]
+pub mod monitor;
 pub mod outputs;
 pub mod rates;
 pub mod surround;
@@ -205,6 +207,8 @@ pub fn binding(p: &Product, flow: Flow) -> Option<Binding> {
 pub struct UsbControls {
     pub volume: bool,
     pub mute: bool,
+    #[cfg(windows)]
+    pub sidetone: Option<monitor::Status>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,6 +241,8 @@ impl Channel {
         match change {
             Change::Volume(n) => self.percent() == Some(n),
             Change::Mute(m) => self.system_mute() == Some(m),
+            #[cfg(windows)]
+            Change::Sidetone(target) => target.matches(self.usb.sidetone),
         }
     }
 }
@@ -275,6 +281,8 @@ impl MicAction {
             Change::Mute(true) => "Microphone muted".into(),
             Change::Mute(false) => "Microphone unmuted".into(),
             Change::Volume(n) => format!("Microphone · {n}%"),
+            #[cfg(windows)]
+            Change::Sidetone(_) => anyhow::bail!("Invalid or unchanged audio setting"),
         })
     }
     pub(super) fn desired(self, level: Option<u8>, mute: Option<bool>) -> Result<Change> {
@@ -342,6 +350,8 @@ fn paired_mute_never_opens_a_mic_on_disagreement_or_output_failure() {
 pub enum Change {
     Volume(u8),
     Mute(bool),
+    #[cfg(windows)]
+    Sidetone(monitor::Target),
 }
 #[derive(Clone, Debug)]
 pub struct Edit {
@@ -358,6 +368,8 @@ impl Edit {
             match self.change {
                 Change::Volume(n) => n <= 100 && current.percent().is_some(),
                 Change::Mute(_) => current.system_mute().is_some(),
+                #[cfg(windows)]
+                Change::Sidetone(target) => target.project(current).is_some(),
             } && !current.matches(self.change),
             "Invalid or unchanged audio setting"
         );
@@ -374,6 +386,18 @@ pub struct Request {
 pub type Channels = Result<Vec<Channel>, String>;
 impl Request {
     pub fn run(&self) -> Result<Vec<Channel>> {
+        #[cfg(windows)]
+        if matches!(
+            self.edit.as_ref().map(|e| e.change),
+            Some(Change::Sidetone(_))
+        ) {
+            ensure!(
+                !crate::TEST_SUPPORT
+                    && self.flow == Flow::Capture
+                    && monitor::controls(self.pid).is_some(),
+                "Invalid or unchanged audio setting"
+            );
+        }
         let p = PRODUCTS.get(&self.pid).context("Unknown audio device")?;
         // Headsets with independent USB gain controls still need a capture
         // endpoint picker. This exception is strictly read-only.
@@ -422,6 +446,16 @@ impl Request {
         let Some(edit) = &self.edit else {
             return Ok(current);
         };
+        #[cfg(windows)]
+        if let Change::Sidetone(target) = edit.change {
+            ensure!(
+                self.flow == Flow::Capture
+                    && target
+                        .project(&edit.before)
+                        .is_some_and(|r| r.arrival.pid == self.pid),
+                "Invalid or unchanged audio setting"
+            );
+        }
         let find = |c: &&Channel| c.id == edit.before.id;
         edit.verify(
             current
@@ -433,10 +467,13 @@ impl Request {
         let after = list().context("Audio setting may have changed. Refresh to check.")?;
         ensure!(
             after.iter().filter(find).count() == 1
-                && after
-                    .iter()
-                    .find(find)
-                    .is_some_and(|c| c.matches(edit.change)),
+                && after.iter().find(find).is_some_and(|c| {
+                    #[cfg(windows)]
+                    if let Change::Sidetone(target) = edit.change {
+                        return target.confirmed(&edit.before, c);
+                    }
+                    c.matches(edit.change)
+                }),
             "The audio device reported a different value. Refresh to check."
         );
         Ok(after)

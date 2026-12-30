@@ -1,3 +1,4 @@
+mod kitty;
 mod stored;
 use super::*;
 use crate::catalog::{
@@ -155,6 +156,14 @@ impl App {
         let Some(mut eq) = Editor::open(section, panel, |k| form.get(k)) else {
             return;
         };
+        if let Some(&control) = p.controls.iter().find(|c| {
+            matches!(c, Control::BluetoothEq(_))
+                && c.label() == panel.title
+                && c.tab_for(p.pid) == section
+        }) {
+            self.bluetooth_eq_card(ui, p, form, eq, control);
+            return;
+        }
         let control = if panel.title == Control::MicEq.label() {
             Control::MicEq
         } else {

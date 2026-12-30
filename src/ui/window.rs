@@ -77,8 +77,10 @@ impl App {
         }
     }
 
-    pub(super) fn stop_app_mic(&self) {
-        if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture) {
+    pub(super) fn close_app_mic(&self, to_tray: bool) {
+        if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture)
+            && !(to_tray && s.keep_mic && s.opened())
+        {
             s.stop();
         }
     }
@@ -86,11 +88,7 @@ impl App {
     fn end_capture(&mut self, to_tray: bool) {
         self.stop_animation_preview();
         self.stop_meter();
-        if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture)
-            && !(to_tray && s.keep_mic && s.opened())
-        {
-            s.stop();
-        }
+        self.close_app_mic(to_tray);
         self.freyja.stop();
         self.mixer.close_desk();
         self.mixer.stop_taps();
@@ -162,6 +160,7 @@ impl App {
         // Queued edits are committed by the visible editor. Wait for it to
         // drain the queue before giving up the native surface.
         if self.edits_pending() {
+            self.close_app_mic(self.tray.as_ref().is_some_and(crate::tray::Tray::can_hide));
             self.close_after_edits = true;
             ctx.request_repaint();
             return;
@@ -217,6 +216,13 @@ impl App {
     }
 
     fn advance_exit(&mut self, ctx: &Context, exit: bool) {
+        // Stop live sessions on Quit even if a failed backup vetoes the
+        // close or a pending worker defers request_exit.
+        if exit {
+            self.close_app_mic(false);
+            self.mixer.stop_taps();
+            self.product.stop_previews();
+        }
         if let Some(error) = self.poll_backup_write(ctx)
             && (exit || self.exit_after_io || self.close_after_edits)
         {
@@ -229,10 +235,6 @@ impl App {
             return;
         }
         if exit {
-            self.stop_app_mic();
-            self.mixer.stop_taps();
-            // Tray Exit can wait for a worker reply before request_exit.
-            self.product.stop_previews();
             self.exit_after_io = true;
             // A receiver scan can otherwise wait for a choice until timeout.
             // Let confirmed requests finish their hardware verification.
@@ -564,6 +566,28 @@ mod tests {
         assert!(app.exit_after_io && !app.closing);
         assert!(app.pending.is_some() && app.tray.is_some());
         finish_tray_exit(app, &ctx, RawInput::default());
+    }
+
+    #[test]
+    fn pending_edits_cannot_extend_mic_consent_past_a_close_without_a_tray() {
+        use crate::catalog::levels::{Flow::Capture, surround::Session};
+        for (available, keep) in [(false, true), (true, false), (true, true)] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.tray = Some(crate::tray::Tray::mock(&ctx, available, false));
+            app.online = true;
+            app.snap.slot = 1;
+            app.show_device_settings();
+            let before = app.p.clone();
+            app.p.options.dim = !before.options.dim;
+            app.queue_edit(Section::Lights, before);
+            app.app_audio
+                .insert(Capture, Session::simulated_app_mic(0x555).into());
+            app.app_audio.get_mut(&Capture).unwrap().keep_mic = keep;
+            let _ = ctx.run_logic(&RawInput::default(), |ctx| app.close_window(ctx));
+            assert!(app.close_after_edits && app.writes.in_progress());
+            assert_eq!(app.app_audio[&Capture].opened(), keep && available);
+        }
     }
 
     #[test]

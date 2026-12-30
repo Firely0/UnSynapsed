@@ -9,6 +9,7 @@ pub use visual::Reading;
 
 const N: usize = 512;
 const PERIOD: Duration = Duration::from_millis(40);
+const FRESH: Duration = Duration::from_millis(160);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Levels([u8; 32]);
 impl Levels {
@@ -51,7 +52,7 @@ impl Worker {
         if !self.live() {
             return Ok(());
         }
-        let mut existing = visualizer::attach(self.key)?;
+        let mut existing = visualizer::attach(self.key, &self.bus)?;
         if existing.is_none() {
             let bus = self.bus.clone();
             #[cfg(any(windows, target_os = "macos"))]
@@ -64,7 +65,7 @@ impl Worker {
             // monitor before borrowing that mix, and never silently reopen
             // a monitor when the shared route subsequently disappears.
             if !self.bus.stopped() {
-                existing = visualizer::attach(self.key)?;
+                existing = visualizer::attach(self.key, &self.bus)?;
             }
         }
         if let Some(subscription) = existing {
@@ -86,7 +87,11 @@ impl Worker {
         existing: Option<&visualizer::Subscription>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        // Setup, and later device checks, can take longer than a beat.
+        // Date a block from the last drain, never from the end of an OS call.
+        tap.latest(&mut []);
         let mut last_check = Instant::now();
+        let mut since = last_check;
         let mut spectrum = None;
         self.bus.opened.store(true, Ordering::Release);
         while self.live() {
@@ -97,12 +102,25 @@ impl Worker {
             if last_check.elapsed() >= Duration::from_secs(1) {
                 output::resolve(output::devices()?, self.key, self.allowed.is_some())?;
                 check()?;
+                if !self.live() {
+                    break;
+                }
                 if existing.is_none() && visualizer::available(self.key) {
                     break;
                 }
                 last_check = Instant::now();
             }
             ensure!(existing.is_none_or(|mix| mix.active()), visualizer::STOPPED);
+            let now = Instant::now();
+            let start = std::mem::replace(&mut since, now);
+            if now.saturating_duration_since(start) >= FRESH {
+                tap.latest(&mut []);
+                if let Ok(mut state) = self.state.lock() {
+                    state.levels = None;
+                    state.reading = None;
+                }
+                continue;
+            }
             // The capture queue may contain frames that predate a new
             // lighting grant. Let only the original subscribers see them.
             let selected = self
@@ -117,8 +135,10 @@ impl Worker {
                 spectrum = None;
                 (self.fft.sample(tap), None)
             };
-            if let Ok(mut state) = self.state.lock() {
-                state.levels = Some((Instant::now(), levels));
+            if self.live()
+                && let Ok(mut state) = self.state.lock()
+            {
+                state.levels = Some((start, levels));
                 if state.viewers != 0 && !state.flush {
                     state.reading = reading;
                 }

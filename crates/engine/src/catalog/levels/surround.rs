@@ -288,6 +288,8 @@ struct Shared {
     meters: Option<Arc<system::Meters>>,
     stop: Arc<AtomicBool>,
     sidetone: Option<Arc<Sidetone>>,
+    #[cfg(any(windows, target_os = "macos"))]
+    watched_mic: Option<Route>,
     failed: Arc<AtomicBool>,
     mix: Arc<Mutex<Mix>>,
     opened: Arc<AtomicBool>,
@@ -295,8 +297,6 @@ struct Shared {
     playing: Arc<std::sync::atomic::AtomicU8>,
 }
 struct Sidetone {
-    #[cfg(any(windows, target_os = "macos"))]
-    route: Route,
     loud: AtomicBool,
 }
 impl Shared {
@@ -309,6 +309,8 @@ impl Shared {
             meters: None,
             stop: Default::default(),
             sidetone: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            watched_mic: None,
             failed: Default::default(),
             mix: Arc::new(Mutex::new(mix)),
             opened: Default::default(),
@@ -365,10 +367,10 @@ impl Shared {
                     cable.resolve()?;
                     last_check = Instant::now();
                 }
-            } else if let Some(watch) = &self.sidetone {
+            } else if let Some(route) = self.watched_mic {
                 if last_check.elapsed() >= Duration::from_secs(1) {
                     check()?;
-                    voice::recheck(watch.route)?;
+                    voice::recheck(route)?;
                     last_check = Instant::now();
                 }
             } else if mode == Mode::Live && last_check.elapsed() >= Duration::from_secs(2) {
@@ -450,6 +452,24 @@ pub struct Session {
     shared: Shared,
 }
 impl Session {
+    #[cfg(feature = "test-support")]
+    pub fn simulated_monitor(pid: u16, mix: Mix) -> Self {
+        let shared = Shared::new(mix);
+        shared.opened.store(true, Ordering::Release);
+        Self {
+            route: Route {
+                pid,
+                source: Some([1; 32]),
+                rear: Some([2; 32]),
+                ..Default::default()
+            },
+            profile: "Default".into(),
+            mode: Mode::Live,
+            handle: None,
+            shared,
+        }
+    }
+
     #[cfg(feature = "test-support")]
     pub fn simulated_app_mic(pid: u16) -> Self {
         let shared = Shared::new(Mix {
@@ -541,10 +561,21 @@ impl Session {
             || (mode == Mode::Mic && route.rear.is_some() && voice::seiren_v2(route.pid))
         {
             shared.sidetone = Some(Arc::new(Sidetone {
-                #[cfg(any(windows, target_os = "macos"))]
-                route,
                 loud: AtomicBool::new(false),
             }));
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                shared.watched_mic = Some(route);
+            }
+        }
+        // An ordinary Mic Preview can also overlap a newly enabled
+        // hardware monitor. Keep its original processing and time limit.
+        #[cfg(windows)]
+        if mode == Mode::Mic
+            && route.rear.is_some()
+            && super::monitor::controls(route.pid).is_some()
+        {
+            shared.watched_mic = Some(route);
         }
         let bus = shared.clone();
         let handle = thread::Builder::new()

@@ -10,7 +10,14 @@ struct Offer {
     bus: Shared,
     rate: u32,
     receiving: AtomicBool,
-    side: RwLock<Option<Tap>>,
+    // One shared display/lighting worker and an independently revocable
+    // controller preview. Both consume their own frames.
+    side: RwLock<[Option<Observer>; 2]>,
+}
+
+struct Observer {
+    tap: Tap,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Offer {
@@ -31,8 +38,8 @@ impl Fork {
         }
         let side = offer.side.try_read().ok()?;
         Some(move |front| {
-            if let Some(tap) = &*side {
-                tap.data.force_push(Frame {
+            for observer in side.iter().flatten() {
+                observer.tap.data.force_push(Frame {
                     front,
                     ..Default::default()
                 });
@@ -76,11 +83,20 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Some(offer) = self.owner.upgrade() {
-            offer.receiving.store(false, Ordering::Release);
-            if let Ok(mut side) = offer.side.write() {
-                *side = None;
+        if let Some(offer) = self.owner.upgrade()
+            && let Ok(mut side) = offer.side.write()
+        {
+            for slot in side.iter_mut() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|other| Arc::ptr_eq(&self.tap.data, &other.tap.data))
+                {
+                    *slot = None;
+                }
             }
+            offer
+                .receiving
+                .store(side.iter().any(Option::is_some), Ordering::Release);
         }
     }
 }
@@ -95,7 +111,7 @@ pub fn available(key: Key) -> bool {
 
 /// Use an existing source or open a dedicated monitor. A worker that
 /// stops or loses its playback route cannot reassign this subscription.
-pub fn attach(key: Key) -> Result<Option<Subscription>> {
+pub fn attach(key: Key, listener: &Shared) -> Result<Option<Subscription>> {
     let pool = OFFERS.lock().map_err(|_| anyhow::anyhow!(STOPPED))?;
     let Some(offer) = pool
         .iter()
@@ -104,10 +120,23 @@ pub fn attach(key: Key) -> Result<Option<Subscription>> {
     else {
         return Ok(None);
     };
-    let mut side = offer.side.write().map_err(|_| anyhow::anyhow!(STOPPED))?;
-    ensure!(side.is_none() && offer.active(), STOPPED);
+    drop(pool);
     let tap = Tap::new(offer.rate);
-    *side = Some(tap.clone());
+    let mut side = offer.side.write().map_err(|_| anyhow::anyhow!(STOPPED))?;
+    ensure!(offer.active() && !listener.stopped(), STOPPED);
+    // A retired worker may still be unwinding a slow operating system
+    // call. Replacing it must not give its Drop ownership of the new tap.
+    let slot = side
+        .iter_mut()
+        .find(|slot| {
+            slot.as_ref()
+                .is_none_or(|o| o.stopped.load(Ordering::Acquire))
+        })
+        .context(STOPPED)?;
+    *slot = Some(Observer {
+        tap: tap.clone(),
+        stopped: listener.stop.clone(),
+    });
     offer.receiving.store(true, Ordering::Release);
     Ok(Some(Subscription {
         tap,
@@ -134,7 +163,7 @@ mod tests {
         let key = outputs::key(name);
         tap.clone().offer(&Source::Monitor(name.into()), &bus);
         tap.feed(4, 2, |_| 0.25);
-        let selected = attach(key)?.unwrap();
+        let selected = attach(key, &Shared::new(Mix::default()))?.unwrap();
         let mut data = [[0.; 2]; 2];
         assert!(!selected.tap.latest(&mut data));
         tap.feed(4, 2, |i| if i % 2 == 0 { 0.5 } else { -0.5 });
@@ -144,16 +173,47 @@ mod tests {
         assert!(tap.latest(&mut speaker));
         assert_eq!(speaker[..2], [[0.25; 2]; 2]);
         assert_eq!(speaker[2..], data);
-        assert!(attach(key).is_err());
         drop(selected);
         tap.feed(4, 2, |_| 0.75);
-        let fresh = attach(key)?.unwrap();
+        let fresh = attach(key, &Shared::new(Mix::default()))?.unwrap();
         assert!(!fresh.tap.latest(&mut data));
         bus.stop();
         assert!(!fresh.active());
         tap.feed(4, 2, |_| 1.0);
         assert!(!fresh.tap.latest(&mut data));
-        assert!(attach(key)?.is_none());
+        assert!(attach(key, &Shared::new(Mix::default()))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_independent_preview_can_stop_and_restart_without_interrupting_lighting() -> Result<()> {
+        let (bus, tap) = fixture();
+        let name = "output-with-preview";
+        let key = outputs::key(name);
+        tap.offer(&Source::Monitor(name.into()), &bus);
+        let lighting = attach(key, &Shared::new(Mix::default()))?.unwrap();
+        let preview_bus = Shared::new(Mix::default());
+        let preview = attach(key, &preview_bus)?.unwrap();
+        assert!(attach(key, &Shared::new(Mix::default())).is_err());
+        tap.feed(2, 2, |_| 0.2);
+        let mut sample = [[0.; 2]; 1];
+        assert!(lighting.tap.latest(&mut sample));
+        assert!(preview.tap.latest(&mut sample));
+        assert_eq!(sample, [[0.2; 2]]);
+        preview_bus.stop();
+        let new = attach(key, &Shared::new(Mix::default()))?.unwrap();
+        tap.feed(2, 2, |_| 0.3);
+        assert!(!preview.tap.latest(&mut sample));
+        drop(preview);
+        assert!(new.tap.latest(&mut sample));
+        assert_eq!(sample, [[0.3; 2]]);
+        tap.feed(2, 2, |_| 0.5);
+        assert!(new.tap.latest(&mut sample));
+        assert_eq!(sample, [[0.5; 2]]);
+        drop(new);
+        tap.feed(2, 2, |_| 0.4);
+        assert!(lighting.tap.latest(&mut sample));
+        assert_eq!(sample, [[0.4; 2]]);
         Ok(())
     }
 
@@ -164,18 +224,24 @@ mod tests {
         let key = outputs::key(name);
         tap.offer(&Source::SelectedInput(name.into()), &bus);
         tap.offer(&Source::Monitor("BlackHole16ch_UID".into()), &bus);
-        assert!(attach(key)?.is_none());
-        assert!(attach(outputs::key("BlackHole16ch_UID"))?.is_none());
+        assert!(attach(key, &Shared::new(Mix::default()))?.is_none());
+        assert!(
+            attach(
+                outputs::key("BlackHole16ch_UID"),
+                &Shared::new(Mix::default())
+            )?
+            .is_none()
+        );
         bus.opened.store(false, Ordering::Release);
         tap.offer(&Source::Monitor(name.into()), &bus);
-        assert!(attach(key)?.is_none());
+        assert!(attach(key, &Shared::new(Mix::default()))?.is_none());
         bus.opened.store(true, Ordering::Release);
-        let old = attach(key)?.unwrap();
+        let old = attach(key, &Shared::new(Mix::default()))?.unwrap();
         drop(tap);
         let (other, replacement) = fixture();
         replacement.offer(&Source::Monitor(name.into()), &other);
         assert!(!old.active());
-        assert!(attach(key)?.unwrap().active());
+        assert!(attach(key, &Shared::new(Mix::default()))?.unwrap().active());
         Ok(())
     }
 
@@ -184,7 +250,7 @@ mod tests {
         let (bus, tap) = fixture();
         let name = "busy-observer";
         tap.offer(&Source::Monitor(name.into()), &bus);
-        let selected = attach(outputs::key(name))?.unwrap();
+        let selected = attach(outputs::key(name), &Shared::new(Mix::default()))?.unwrap();
         let guard = tap.visualizer.0.get().unwrap().side.write().unwrap();
         tap.feed(2, 2, |_| 0.75);
         drop(guard);

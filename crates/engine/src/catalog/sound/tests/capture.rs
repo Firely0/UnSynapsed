@@ -4,14 +4,17 @@ use crate::catalog::{PRODUCTS, restore, saved};
 const LEVELS: [u8; 5] = [10, 20, 30, 40, 59];
 const MUTED: [u8; 5] = [1, 0, 1, 0, 1];
 
+fn block(io: &mut Script, cmd: u8, values: [u8; 5]) {
+    let mut data = [0; 17];
+    data[..2].copy_from_slice(&[90, cmd]);
+    data[6..=10].copy_from_slice(&values);
+    io.expect(&[90, cmd], 17);
+    io.respond(&data, 17);
+}
+
 fn report(io: &mut Script, levels: [u8; 5], muted: [u8; 5]) {
-    for (cmd, values) in [(11, levels), (38, muted)] {
-        let mut data = [0; 17];
-        data[..2].copy_from_slice(&[90, cmd]);
-        data[6..=10].copy_from_slice(&values);
-        io.expect(&[90, cmd], 17);
-        io.respond(&data, 17);
-    }
+    block(io, 11, levels);
+    block(io, 38, muted);
 }
 
 fn change(mut io: Script, setting: Setting, next: Value) -> Result<()> {
@@ -66,6 +69,75 @@ fn ripsaw_writes_only_the_selected_channel_and_keeps_mutes() {
         level[index] = 75;
         report(&mut io, level, MUTED);
         change(io, s, Value::Monitor(75)).unwrap();
+    }
+}
+
+#[test]
+fn ripsaw_a_missing_mute_block_keeps_all_four_levels_and_no_mute_permissions() -> Result<()> {
+    let mut io = Script::default();
+    block(&mut io, 11, LEVELS);
+    io.expect(&[90, 38], 17);
+    io.fail_after_write = Some(vec![90, 38]);
+    let state = ripsaw::read(&mut io)?;
+    let mut baseline = vec![];
+    state.record(&mut baseline)?;
+    assert_eq!(baseline.len(), 4);
+    for &s in ripsaw::FIELDS {
+        if matches!(s, Setting::Mute(_)) {
+            assert!(state.field(s).is_err());
+        } else {
+            assert!(baseline.contains(&(s, state.field(s)?)));
+        }
+    }
+    for (s, cmd, index) in [
+        (Setting::Master, 12, 1),
+        (Setting::Mic, 13, 0),
+        (Setting::Hdmi, 14, 2),
+        (Setting::Pc, 15, 3),
+    ] {
+        let mut io = Script::default();
+        block(&mut io, 11, LEVELS);
+        io.expect(&[90, 38], 17);
+        io.respond(&[90, 38], 16);
+        block(&mut io, 11, LEVELS);
+        io.expect(&[90, cmd, 0, 0, 0, 0, 0, 75], 17);
+        io.respond(&[90, cmd], 17);
+        let mut updated = LEVELS;
+        updated[index] = 75;
+        block(&mut io, 11, updated);
+        change(io, s, Value::Monitor(75))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ripsaw_level_checks_cannot_downgrade_a_full_review_or_ignore_other_levels() {
+    let edit = |io| change(io, Setting::Master, Value::Monitor(75));
+    let invalid = [1, 0, 1, 0, 2];
+    let mut io = Script::default();
+    report(&mut io, LEVELS, MUTED);
+    report(&mut io, LEVELS, invalid);
+    assert!(edit(io).is_err());
+    for index in 0..4 {
+        let mut io = Script::default();
+        report(&mut io, LEVELS, invalid);
+        let mut changed = LEVELS;
+        changed[index] += 1;
+        block(&mut io, 11, changed);
+        assert!(edit(io).is_err());
+    }
+    for ack in [false, true] {
+        let mut io = Script::default();
+        report(&mut io, LEVELS, invalid);
+        block(&mut io, 11, LEVELS);
+        io.expect(&[90, 12, 0, 0, 0, 0, 0, 75], 17);
+        if ack {
+            io.respond(&[90, 12], 17);
+            block(&mut io, 11, [10, 75, 31, 40, 59]);
+        } else {
+            io.fail_after_write = Some(vec![90, 12]);
+        }
+        assert!(edit(io).is_err());
     }
 }
 

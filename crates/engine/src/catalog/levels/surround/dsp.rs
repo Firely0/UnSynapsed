@@ -89,6 +89,12 @@ impl Tap {
         }
     }
     pub(super) fn latest(&self, buffer: &mut [Pair]) -> bool {
+        self.latest_count(buffer) > 0
+    }
+
+    /// A short snapshot occupies the suffix. Return its valid length so
+    /// the visualizer can distinguish padding from captured silence.
+    pub(super) fn latest_count(&self, buffer: &mut [Pair]) -> usize {
         // Read at most one snapshot, even if more samples keep arriving.
         let available = self.data.len();
         let count = buffer.len().min(available);
@@ -98,11 +104,11 @@ impl Tap {
         let start = buffer.len() - count;
         for out in &mut buffer[start..] {
             let Some(sample) = self.data.pop() else {
-                return false;
+                return 0;
             };
             *out = sample.front;
         }
-        count > 0
+        count
     }
     pub fn feed(&self, n: usize, channels: usize, read: impl Fn(usize) -> f32) {
         if channels == 0 {

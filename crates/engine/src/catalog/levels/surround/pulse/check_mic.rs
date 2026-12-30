@@ -8,18 +8,7 @@ async fn capture_test(
     signal: &Signal,
     input: voice::Input,
 ) -> Result<RecordStream> {
-    let source = match input.index {
-        Some(index) => client.source_info(index).await?,
-        None => {
-            client
-                .source_info_by_name(CString::new(input.name.as_str())?)
-                .await?
-        }
-    };
-    ensure!(
-        source.name.as_bytes() == input.name.as_bytes() && source.monitor_of_sink_index.is_none(),
-        "The microphone changed."
-    );
+    let source = microphone(client, &input, &signal.bus).await?;
     let channels = source.channel_map.num_channels();
     ensure!(
         (1..=2).contains(&channels) && source.sample_spec.channels == channels,

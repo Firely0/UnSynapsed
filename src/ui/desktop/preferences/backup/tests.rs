@@ -708,6 +708,23 @@ fn closing_off_the_settings_page_waits_for_the_accepted_backup() -> Result<()> {
 }
 
 #[test]
+fn a_backup_failure_on_the_quit_tick_cannot_keep_the_app_mic_open() {
+    use crate::catalog::levels::{Flow::Capture, surround::Session};
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
+    app.app_audio
+        .insert(Capture, Session::simulated_app_mic(0x555).into());
+    app.app_audio.get_mut(&Capture).unwrap().keep_mic = true;
+    app.desk.prefs.backup.phase =
+        Phase::Writing(Pending::completed(Err(anyhow::anyhow!("private path"))));
+    let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+    assert!(!app.app_audio[&Capture].opened());
+    assert!(!app.exit_after_io && !app.closing);
+    assert_eq!(app.desk.message.as_deref(), Some(WRITE_ERROR));
+}
+
+#[test]
 fn a_failed_backup_stops_a_pending_tray_exit_without_exposing_the_path() -> Result<()> {
     let ctx = Context::default();
     let mut app = App::workspace(&ctx);

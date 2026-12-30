@@ -56,7 +56,7 @@ impl<'a> OutputWatch<'a> {
     }
 }
 
-fn prop<'a>(props: &'a p::Props, key: &CStr) -> Option<&'a str> {
+pub(super) fn prop<'a>(props: &'a p::Props, key: &CStr) -> Option<&'a str> {
     CStr::from_bytes_with_nul(props.get_bytes(key)?)
         .ok()?
         .to_str()
