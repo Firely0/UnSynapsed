@@ -130,9 +130,19 @@ pub fn refresh_lock_indicators(message: u32) {
 
 pub(super) struct Lights {
     focused: Arc<Focused>,
+    background: Option<Background>,
+}
+
+struct Background {
     last: Arc<Mutex<Option<(Instant, Indicators)>>>,
     request: SyncSender<Instant>,
     sent: Option<Instant>,
+}
+
+// An interactive remote session can have a foreground window without
+// owning the keyboard attached to the local console.
+fn attached() -> bool {
+    crate::foreground::on_console() && crate::foreground::interactive()
 }
 
 impl Lights {
@@ -162,13 +172,13 @@ impl Lights {
         let (request, wake) = sync_channel::<Instant>(1);
         // Discovery, device I/O and even cancellation always stay off
         // the USB lighting worker. No free-running polling or input log.
-        thread::Builder::new()
+        let background = thread::Builder::new()
             .name("studio-indicators".into())
             .spawn(move || {
                 let active = || {
                     output.strong_count() != 0
                         && session.upgrade().is_some_and(|r| r.authorized())
-                        && crate::foreground::interactive()
+                        && attached()
                 };
                 if !active() {
                     return;
@@ -197,12 +207,15 @@ impl Lights {
                     }
                 }
             })
-            .ok()?;
+            .ok()
+            .map(|_| Background {
+                last,
+                request,
+                sent: None,
+            });
         Some(Self {
             focused,
-            last,
-            request,
-            sent: None,
+            background,
         })
     }
 
@@ -211,10 +224,23 @@ impl Lights {
         // SAFETY: this is an identity check only. A previous window's
         // message queue is not authoritative after a focus change.
         let window = unsafe { GetForegroundWindow() } as usize;
-        let leds = self.sample_at(now);
+        let leds = self.sample_at(now, attached());
         self.focused.current(now, window).unwrap_or(leds)
     }
 
+    fn sample_at(&mut self, now: Instant, attached: bool) -> Indicators {
+        // Drop the queued sender and cache together. A delayed reply
+        // belongs to the old grant, even after a quick re-enable.
+        if !attached || !self.focused.authorized() {
+            self.background = None;
+        }
+        self.background
+            .as_mut()
+            .map_or_else(Indicators::default, |r| r.sample_at(now))
+    }
+}
+
+impl Background {
     fn sample_at(&mut self, now: Instant) -> Indicators {
         if self
             .sent
@@ -456,11 +482,49 @@ mod tests {
     }
 
     #[test]
+    fn revoked_permissions_discard_even_a_fresh_background_indicator() {
+        for revoke in ["global", "device", "console"] {
+            let (request, wake) = sync_channel(1);
+            let now = Instant::now();
+            let mut lights = Lights {
+                focused: focused(),
+                background: Some(Background {
+                    last: Arc::new(Mutex::new(Some((now, Indicators { known: 2, on: 2 })))),
+                    request,
+                    sent: None,
+                }),
+            };
+            if revoke == "global" {
+                lights
+                    .focused
+                    .permission
+                    .as_ref()
+                    .unwrap()
+                    .store(true, Ordering::Release);
+            } else if revoke == "device" {
+                lights
+                    .focused
+                    .policy
+                    .update(&[lights.focused.unit.folder()].into());
+            }
+            assert_eq!(
+                lights.sample_at(now, revoke != "console"),
+                Indicators::default()
+            );
+            assert!(lights.background.is_none());
+            assert!(matches!(
+                wake.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+            assert_eq!(lights.sample_at(now, true), Indicators::default());
+        }
+    }
+
+    #[test]
     fn busy_indicator_reads_never_block_frames_or_publish_expired_state() {
         let (request, wake) = sync_channel(1);
         let last = Arc::new(Mutex::new(None));
-        let mut lights = Lights {
-            focused: focused(),
+        let mut lights = Background {
             last: last.clone(),
             request,
             sent: None,
