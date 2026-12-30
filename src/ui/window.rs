@@ -85,6 +85,7 @@ impl App {
 
     fn end_capture(&mut self, to_tray: bool) {
         self.stop_animation_preview();
+        self.stop_meter();
         if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture)
             && !(to_tray && s.keep_mic && s.opened())
         {

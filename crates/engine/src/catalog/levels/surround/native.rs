@@ -286,6 +286,7 @@ pub(super) fn play(devices: Endpoints, bus: Shared, mode: Mode) -> Result<()> {
     }
     let (source, front, rear) = if let Some(id) = &devices.source {
         let (s, a, b) = monitor(id, &bus, devices.front.is_some())?;
+        b.offer(id, &bus);
         (Some(s), a, Some(b))
     } else {
         (None, None, None)
@@ -325,6 +326,9 @@ pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Resu
             return Ok(());
         }
         let (stream, taps) = fanout(id, &live.bus, count)?;
+        if let Some(first) = taps.first() {
+            first.offer(id, &live.bus);
+        }
         inputs.push(stream);
         for (bus, tap) in wires
             .outputs

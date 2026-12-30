@@ -136,7 +136,7 @@ impl Cooler {
         let peak = self
             .meter
             .as_mut()
-            .map(meter::Meter::peak)
+            .map(meter::Meter::frame)
             .transpose()?
             .unwrap_or_default();
         let frame = render(&self.program, self.start.elapsed(), peak)?;
@@ -158,7 +158,11 @@ impl Cooler {
         self.lights.relinquish();
     }
 }
-fn render(program: &Program, now: Duration, peak: f32) -> Result<[u8; 162]> {
+fn render(
+    program: &Program,
+    now: Duration,
+    peak: impl Into<crate::meter::Signal> + Copy,
+) -> Result<[u8; 162]> {
     let map = layout::find(PID, 0).context("Missing cooler light map")?;
     let mut frame = [0; 162];
     for c in &map.cells {

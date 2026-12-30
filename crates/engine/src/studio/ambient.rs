@@ -7,6 +7,7 @@ mod preview;
 mod tone;
 use super::{Output, Rgb, layout::Layout};
 use anyhow::{Result, ensure};
+pub(crate) use arrangement::SPAN;
 pub(super) use arrangement::validate_arrangement;
 pub use arrangement::{Extents, Placement, default_extent};
 pub use preview::{Preview, preview, preview_lights};

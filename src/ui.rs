@@ -2461,6 +2461,7 @@ impl App {
         self.poll_app_audio(ctx);
         self.poll_broadcast(ctx);
         self.poll_tray(ctx);
+        self.poll_meter(ctx);
         if self.closing || self.exit_after_io {
             // Keep draining accepted work above, without starting another
             // refresh, profile activation or shortcut as we leave.

@@ -421,6 +421,7 @@ impl Editor {
                 ui.vertical(|ui| self.color(ui, "Second Color", [0, 0, 255], fill));
             });
         } else if name == "Audio Meter" {
+            caption(ui, tr("Choose a playback output in Settings > Lighting."));
             self.color(ui, "Color", [0, 255, 0], fill);
         }
         // Initialize a newly chosen direction even if the settings card is closed.

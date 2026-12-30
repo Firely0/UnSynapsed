@@ -13,13 +13,11 @@ fn normalized(peak: f32) -> Result<f32> {
 // Visual peak hold for lighting only. Attack immediately and let the
 // perceived brightness fall linearly to black over 180 ms. Time the decay
 // from the last peak, so the selected frame rate never changes its length.
-#[cfg(any(windows, test))]
 #[derive(Default)]
-struct Envelope(Option<(std::time::Instant, f32)>);
+pub struct Envelope(Option<(std::time::Instant, f32)>);
 
-#[cfg(any(windows, test))]
 impl Envelope {
-    fn sample(&mut self, now: std::time::Instant, peak: f32) -> f32 {
+    pub fn sample(&mut self, now: std::time::Instant, peak: f32) -> f32 {
         if let Some((start, level)) = self.0 {
             let age = now.saturating_duration_since(start).as_secs_f32();
             let tail = level * (1. - age / 0.18).max(0.).powi(2);

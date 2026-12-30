@@ -120,18 +120,42 @@ impl Track {
 pub struct Show {
     timeline: Timeline,
     track: Option<Track>,
+    meter: Option<crate::meter::Selection>,
 }
 
 impl Show {
+    fn new(timeline: Timeline, track: Option<Track>) -> Self {
+        let meter = timeline
+            .layers
+            .iter()
+            .any(|l| l.enabled() && l.kind == Kind::Audio)
+            .then(crate::meter::Selection::current);
+        Self {
+            timeline,
+            track,
+            meter,
+        }
+    }
+
+    pub(super) fn check_meter(&self) -> Result<()> {
+        self.meter
+            .as_ref()
+            .map_or(Ok(()), crate::meter::Selection::check_network)
+    }
+
+    pub(super) fn meter(&self) -> Result<Option<crate::meter::Meter>> {
+        self.meter
+            .as_ref()
+            .map(crate::meter::Selection::open_network)
+            .transpose()
+    }
+
     pub fn temporary(t: &Timeline) -> Result<Self> {
         let review = Review::new(t).filter(|r| !r.mixed());
         let Some(review) = review else {
             anyhow::bail!("Choose a Studio scene without device or key selections.");
         };
-        Ok(Self {
-            timeline: review.project(),
-            track: None,
-        })
+        Ok(Self::new(review.project(), None))
     }
 
     pub(crate) fn live(pid: u16, effect: Effect, timeline: &Timeline) -> Result<Self> {
@@ -264,13 +288,13 @@ impl Scenes {
                 );
                 revision
             });
-        Show {
-            timeline: review.project(),
-            track: Some(Track {
+        Show::new(
+            review.project(),
+            Some(Track {
                 revision,
                 level: review.original.level,
             }),
-        }
+        )
     }
 }
 

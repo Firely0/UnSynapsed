@@ -1032,7 +1032,7 @@ fn preset_rgb(l: Light, now: Duration) -> Result<[u8; 3]> {
 fn pixel(
     program: &Program,
     now: Duration,
-    peak: f32,
+    peak: impl Into<meter::Signal>,
     map: &crate::studio::layout::Layout,
     cell: &crate::studio::layout::Cell,
 ) -> Result<[u8; 3]> {
@@ -1472,9 +1472,9 @@ impl Player {
         let peak = self
             .meter
             .as_mut()
-            .map(meter::Meter::peak)
+            .map(meter::Meter::frame)
             .transpose()?
-            .unwrap_or(0.);
+            .unwrap_or_default();
         if self.scale == 0 {
             self.ambient.interrupt();
         }
@@ -1568,6 +1568,7 @@ impl Player {
             return Ok(());
         }
         let elapsed = elapsed.as_millis();
+        let count = self.zones.len();
         for (i, (&id, zone)) in self.zones.iter_mut().enumerate() {
             let mut frame = match &self.program {
                 Program::Catalog(profile) => profile.frame(id, zone.saved)?,
@@ -1578,8 +1579,13 @@ impl Player {
                         .context("Reactive needs a compatible keyboard layout")?,
                 ),
                 Program::Layers(t) => {
-                    let mut rgb =
-                        t.sample((elapsed % u128::from(t.length)) as u32, id, i, None, peak)?;
+                    let mut rgb = t.sample(
+                        (elapsed % u128::from(t.length)) as u32,
+                        id,
+                        i,
+                        None,
+                        peak.zone(i, count),
+                    )?;
                     ambient::adjust(t, &mut rgb);
                     Frame::from_light(Light {
                         effect: 1,

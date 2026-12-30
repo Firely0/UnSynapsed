@@ -57,7 +57,7 @@ pub(super) fn show(
     link: &mut Link,
     program: &Program,
     elapsed: Duration,
-    peak: f32,
+    peak: impl Into<crate::meter::Signal> + Copy,
 ) -> Result<()> {
     let Program::Layers(t) = program else {
         bail!("Use a supported pixel effect");

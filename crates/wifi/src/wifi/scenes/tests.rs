@@ -67,6 +67,26 @@ fn a_mixed_scene_needs_a_review_and_only_sends_the_visible_base() {
 }
 
 #[test]
+fn only_active_global_audio_needs_a_lan_color_grant() -> Result<()> {
+    let mut t = Timeline::default();
+    t.layers.push(Layer::new(Kind::Audio, 4000));
+    let mut scenes = Scenes::default();
+    for show in [scenes.play("Meter", &t)?, Show::temporary(&t)?] {
+        assert!(show.check_meter().is_err() && show.meter().is_err());
+    }
+    t.layers[1].target = Some(Output::Mouse);
+    let show = scenes.reviewed("Meter", Review::new(&t).unwrap());
+    show.check_meter()?;
+    assert!(show.meter()?.is_none());
+    t.layers[1].target = None;
+    t.layers[1].visible = false;
+    let unlit = scenes.play("Meter", &t)?;
+    unlit.check_meter()?;
+    assert!(unlit.meter()?.is_none());
+    Ok(())
+}
+
+#[test]
 fn one_live_revision_shares_time_across_two_lamps_and_an_area() {
     let base = mixed();
     let now = Instant::now();

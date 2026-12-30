@@ -674,11 +674,24 @@ impl App {
         let mut start = o + vec2(135., 60.);
         let count = usize::from(self.surround.is_some())
             + usize::from(self.audio_route.active())
+            + usize::from(self.meter_active())
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
             + usize::from(self.keyboard_block_status().is_some());
         let count = count + usize::from(!self.app_audio.is_empty());
         let wide = title_rect.left() - start.x > 115. * count as f32;
+        if self.meter_active() {
+            if stop_session(
+                ui,
+                start,
+                wide && text_width(ui, tr("Audio Meter"), 13.) <= 87.,
+                tr("Audio Meter"),
+                tr("Stop Audio Meter"),
+            ) {
+                self.stop_meter();
+            }
+            start.x += if wide { 115. } else { 36. };
+        }
         if self.freyja.active() {
             if stop_session(
                 ui,

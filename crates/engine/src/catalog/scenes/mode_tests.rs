@@ -1114,7 +1114,6 @@ fn studio_preset_timing_uses_only_verified_leds_and_keeps_native_spectrum() -> R
     Ok(())
 }
 
-#[cfg(windows)]
 #[test]
 fn blackwidow_audio_meter_lights_physical_key_rows_without_addressing_a_ninth_row() -> Result<()> {
     let (mut link, state) = device(0x28d, &[3]);
@@ -1153,6 +1152,115 @@ fn blackwidow_audio_meter_lights_physical_key_rows_without_addressing_a_ninth_ro
     assert!(lit(&image(800, 0.125)?) > lit(&image(200, 0.125)?));
     assert_eq!(image(800, 0.125)?, image(100, 1.)?);
     assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn output_grant_is_required_and_revocation_restores_the_checked_backlight() -> Result<()> {
+    use crate::meter::{Mode, Session, Signal, Status};
+    let pid = 0x28d;
+    let target = Output::Product(pid);
+    let program = Program::Preset(Light {
+        effect: 10,
+        level: 34,
+        rgb: [38, 25, 150],
+        alt: [0, 122, 255],
+        ..Default::default()
+    });
+    let live = |left| Status::Live {
+        signal: Signal::synthetic(
+            Mode::Spectrum,
+            1.,
+            std::array::from_fn(|i| if (i < 16) == left { 60 } else { 0 }),
+        ),
+        sounding: true,
+    };
+    let routes = radio::Routes::new();
+    for reason in [
+        None,
+        Some(meter::STOPPED),
+        Some(meter::QUIET),
+        Some(meter::MISSING),
+    ] {
+        let (mut link, state) = device(pid, &[3]);
+        state.borrow_mut().regions = vec![5, 1, 3, 9, 24];
+        let (panel, _, saved) = Panel::capture(&mut link, &routes)?;
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 91,
+            targets: [(target, program.clone())].into(),
+            panels: [(pid, panel.clone())].into(),
+            replacing: Default::default(),
+            start: Instant::now(),
+        };
+        let prepare = || Player::prepare(link, &routes, &panel, &group, program.clone(), None);
+        let Some(reason) = reason else {
+            assert!(prepare().is_err());
+            assert!(state.borrow().writes.is_empty());
+            continue;
+        };
+        let session = Session::simulated(live(true));
+        let player = session.during(prepare)?;
+        assert!(state.borrow().writes.is_empty());
+        let mut bank = Bank::default();
+        bank.0.insert(target, player);
+        let rows = || {
+            state
+                .borrow()
+                .writes
+                .iter()
+                .filter(|w| w[1] == 3)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for left in [true, false] {
+            session.advance(live(left));
+            bank.tick()?;
+            let mut pixels = [[false; 24]; 8];
+            for row in rows() {
+                assert!(row[4] < 8 && row[5] <= row[6] && row[6] < 24);
+                for (col, rgb) in row[7..].chunks_exact(3).enumerate() {
+                    pixels[usize::from(row[4])][usize::from(row[5]) + col] = rgb == [0, 122, 255];
+                }
+            }
+            // Edge strips and wrist-rest LEDs can be wired in reverse.
+            // Check key addresses against physical locations on this edition.
+            let map = crate::studio::layout::find(pid, panel.lighting_map().unwrap().0).unwrap();
+            let mut sides = [0, 0];
+            for c in map.visible().filter(|c| c.key.is_some()) {
+                let x = c.bounds[0];
+                if x > map.size[0] / 4 && x < 3 * map.size[0] / 4 {
+                    continue;
+                }
+                let low = x <= map.size[0] / 4;
+                for &address in &c.leds {
+                    let [r, col] = [address / 32, address % 32].map(usize::from);
+                    assert_eq!(pixels[r][col], left == low, "{r} {col}");
+                    sides[usize::from(low)] += 1;
+                }
+            }
+            assert!(sides.into_iter().all(|n| n > 8));
+        }
+        let frames = rows();
+        assert!(frames.len() > 8);
+        if reason == meter::STOPPED {
+            session.update(false);
+        } else {
+            session.advance(Status::Ended(reason));
+        }
+        let error = bank.tick().unwrap_err();
+        assert_eq!(error.root_cause().to_string(), reason);
+        assert!(bank.0.is_empty());
+        assert_eq!(rows(), frames);
+        let last = state.borrow();
+        let restored = last.writes.iter().rev().find(|row| row[1] == 2).unwrap();
+        assert_eq!(restored[2..4], [0, 5]);
+        let color = super::super::presets::decode(&restored[2..], panel.zones[&5].mask, 0, 5)?;
+        assert_eq!(color, saved[&5].color);
+        let level = last.writes.iter().rev().find(|row| row[1] == 4).unwrap();
+        assert_eq!(Value::Brightness(level[4]), saved[&5].level);
+    }
     Ok(())
 }
 

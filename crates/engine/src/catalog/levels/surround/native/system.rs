@@ -3,11 +3,11 @@
 use super::super::system::RestoreError;
 #[cfg(windows)]
 use super::super::system::apps::require_system_route;
+#[cfg(target_os = "macos")]
+use super::monitor;
 #[cfg(windows)]
 use super::output;
-use super::{Mode, Shared, backend, outputs};
-#[cfg(target_os = "macos")]
-use super::{Source, monitor};
+use super::{Mode, Shared, Source, backend, outputs};
 use crate::catalog::levels::{Flow, outputs::Key};
 use anyhow::{Context, Result, ensure};
 #[cfg(windows)]
@@ -159,6 +159,7 @@ pub(in crate::catalog::levels::surround) fn system(
     let (mut listener, tap) = super::windows::listen(&source, &bus)?;
     #[cfg(target_os = "macos")]
     let (listener, _, tap) = monitor(&Source::Monitor(source.clone()), &bus, false)?;
+    tap.offer(&Source::Monitor(source.clone()), &bus);
     #[cfg(windows)]
     let speaker = output(&target, &bus, Mode::Live, true, Some(tap))?;
     #[cfg(target_os = "macos")]

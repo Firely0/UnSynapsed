@@ -632,7 +632,7 @@ fn blank_random_reactive_colors_and_named_presets_follow_the_studio_migration() 
     );
     assert_eq!(
         e.notes
-            .contains("Audio Meter requires Windows audio output metering"),
+            .contains("Audio Meter needs a compatible system audio meter."),
         !crate::meter::AVAILABLE
     );
     assert_eq!(t.layers[1].period(), 6000);

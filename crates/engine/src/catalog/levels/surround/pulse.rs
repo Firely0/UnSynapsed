@@ -315,6 +315,9 @@ impl Streams {
         )
         .await?;
         let input = if let Some(id) = devices.source {
+            if let Some(tap) = rear.as_ref() {
+                tap.offer(&id, bus);
+            }
             Some(
                 capture(
                     client,
@@ -350,6 +353,9 @@ impl Streams {
                     taps.push(tap.clone());
                     queue.push((*index, tap));
                 }
+            }
+            if let Some(first) = taps.first() {
+                first.offer(id, &live.bus);
             }
             inputs.push(capture(client, id, &live.bus, taps).await?);
         }

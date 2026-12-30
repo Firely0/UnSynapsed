@@ -199,7 +199,7 @@ impl Stream {
         l: &mut Link,
         program: &Program,
         now: Duration,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal> + Copy,
         scale: u8,
         full: bool,
     ) -> Result<()> {
@@ -270,7 +270,12 @@ impl Stream {
     }
 }
 
-fn render(program: &Program, now: Duration, peak: f32, scale: u8) -> Result<[u8; 27]> {
+fn render(
+    program: &Program,
+    now: Duration,
+    peak: impl Into<crate::meter::Signal> + Copy,
+    scale: u8,
+) -> Result<[u8; 27]> {
     let mut row = [0; 27];
     for (index, pixel) in row[..24].chunks_exact_mut(3).enumerate() {
         let (color, level) = match program {
@@ -281,7 +286,7 @@ fn render(program: &Program, now: Duration, peak: f32, scale: u8) -> Result<[u8;
                     0,
                     index,
                     None,
-                    peak,
+                    peak.into().zone(index, 8),
                 )?,
                 t.level,
             ),

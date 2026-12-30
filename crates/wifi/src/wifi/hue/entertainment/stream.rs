@@ -1,5 +1,5 @@
 use super::{Area, Bridge};
-use crate::studio::{Kind, Timeline, layout::Layout};
+use crate::studio::{Timeline, layout::Layout};
 use crate::wifi::{
     GameLink,
     scenes::{Show, Track},
@@ -53,6 +53,7 @@ impl Session {
             "Pair this bridge again to enable Entertainment"
         );
         area.available(&area)?;
+        show.check_meter()?;
         let state = Arc::new(State {
             stop: false.into(),
             active: false.into(),
@@ -95,6 +96,7 @@ impl Session {
             "Choose a compatible Hue scene"
         );
         ensure!(!self.stopping(), "Hue stream stopped");
+        show.check_meter()?;
         *self
             .state
             .effect
@@ -127,6 +129,7 @@ impl State {
     }
 }
 fn run(b: &Bridge, area: &Area, show: Show, state: Arc<State>) -> Result<()> {
+    let meter = show.meter()?;
     let app = b.application()?;
     let key = b
         .client
@@ -141,6 +144,7 @@ fn run(b: &Bridge, area: &Area, show: Show, state: Arc<State>) -> Result<()> {
     if state.stopped() {
         return Ok(());
     }
+    show.check_meter()?;
     b.action(area, true)?;
     let outcome = runtime.block_on(async {
         if state.stopped() {
@@ -156,7 +160,7 @@ fn run(b: &Bridge, area: &Area, show: Show, state: Arc<State>) -> Result<()> {
         .map_err(|_| {
             anyhow::anyhow!("Hue could not start an authenticated stream. Reconnect or pair again.")
         })?;
-        let sent = play(&connection, b, area, &app, &state, show).await;
+        let sent = play(&connection, b, area, &app, &state, show, meter).await;
         let _ = timeout(Duration::from_secs(1), connection.close()).await;
         sent
     });
@@ -174,6 +178,7 @@ async fn play(
     app: &str,
     state: &State,
     mut show: Show,
+    mut meter: Option<crate::meter::Meter>,
 ) -> Result<()> {
     if state.stopped() {
         return Ok(());
@@ -185,7 +190,6 @@ async fn play(
     );
     let mut watch = None;
     let mut checked = Instant::now();
-    let mut meter = None;
     let layout = area.layout();
     let mut packet = Vec::with_capacity(52 + 7 * area.points.len());
     let mut seq = 0u8;
@@ -204,24 +208,15 @@ async fn play(
             .map_err(|_| anyhow::anyhow!("Hue stream stopped"))?
             .take()
         {
+            meter = next.meter()?;
             show = next;
             start = Instant::now();
             changed = true;
         }
         let t = show.timeline();
-        if t.layers
-            .iter()
-            .any(|l| l.enabled() && l.kind == Kind::Audio)
-        {
-            if meter.is_none() {
-                meter = Some(crate::meter::open()?);
-            }
-        } else {
-            meter = None;
-        }
         let peak = meter
             .as_mut()
-            .map(crate::meter::Meter::peak)
+            .map(crate::meter::Meter::frame)
             .transpose()?
             .unwrap_or_default();
         let ms = show.time(start, Instant::now());
@@ -279,7 +274,7 @@ fn frame(
     layout: &Layout,
     t: &Timeline,
     game: Option<&Frame>,
-    (ms, seq, level, peak): (u32, u8, u8, f32),
+    (ms, seq, level, peak): (u32, u8, u8, impl Into<crate::meter::Signal> + Copy),
 ) -> Result<()> {
     packet.clear();
     packet.extend_from_slice(b"HueStream");
@@ -304,7 +299,7 @@ fn frame(
 mod tests {
     use super::super::{Resource, area};
     use super::*;
-    use crate::studio::Layer;
+    use crate::studio::{Kind, Layer};
     const AREA_ID: &str = "1d6bfe4d-2100-4aaa-b3fe-fab000000003";
     const APP_ID: &str = "c23000d3-120b-4fd1-8dbc-2aa000000010";
 
@@ -341,6 +336,28 @@ mod tests {
         let mut e = room();
         e.channels[0].position.z = 1.2;
         assert!(area(e, [1; 32]).is_err());
+    }
+
+    #[test]
+    fn spectrum_follows_entertainment_positions_and_keeps_channel_ids() -> Result<()> {
+        use crate::meter::{Mode, Signal};
+        let a = area(room(), [1; 32])?;
+        let t = Timeline {
+            level: 100,
+            layers: vec![Layer::new(Kind::Audio, 4000)],
+            ..Default::default()
+        };
+        let mut packet = vec![];
+        for low in [true, false] {
+            let bars = std::array::from_fn(|i| if (i < 8) == low { 60 } else { 0 });
+            let signal = Signal::synthetic(Mode::Spectrum, 1., bars);
+            frame(&mut packet, &a, &a.layout(), &t, None, (0, 0, 100, signal))?;
+            assert_eq!(packet.len(), 66);
+            assert_eq!((packet[52], packet[59]), (3, 11));
+            assert_eq!(packet[53..59] != [0; 6], low);
+            assert_eq!(packet[60..66] == [0; 6], low);
+        }
+        Ok(())
     }
 
     #[test]

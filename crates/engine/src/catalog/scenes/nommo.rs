@@ -212,7 +212,7 @@ pub(super) fn render(
     pid: u16,
     program: &Program,
     now: Duration,
-    peak: f32,
+    peak: impl Into<crate::meter::Signal> + Copy,
     scale: u8,
 ) -> Result<[u8; 36]> {
     let map = lights(pid)?;

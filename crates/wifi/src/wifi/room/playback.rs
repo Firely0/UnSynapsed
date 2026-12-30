@@ -151,6 +151,7 @@ impl Player {
                 "Ambient"
             }
             Action::Play(show) => {
+                show.check_meter()?;
                 let state = out.channel.status()?;
                 ensure!(
                     state.power && state.kind != 0,
@@ -192,24 +193,12 @@ impl Player {
     }
     fn start(&mut self, out: &Output, show: Show, length: Option<u8>) -> Result<&'static str> {
         let pid = out.light.pid;
-        self.length = length;
         let t = show.timeline();
         ensure!(compatible(t), "Select a Studio effect for all devices.");
-        self.canvas = Some(Canvas::for_show(
-            pid,
-            self.length,
-            out.options.bends,
-            &show,
-        )?);
-        self.meter = if t
-            .layers
-            .iter()
-            .any(|l| l.enabled() && l.kind == crate::studio::Kind::Audio)
-        {
-            Some(crate::meter::open()?)
-        } else {
-            None
-        };
+        let meter = show.meter()?;
+        self.canvas = Some(Canvas::for_show(pid, length, out.options.bends, &show)?);
+        self.length = length;
+        self.meter = meter;
         let live = show.track().and_then(|t| t.effect()).is_some();
         self.levels = Default::default();
         self.source = Some((show, Instant::now()));
@@ -230,7 +219,7 @@ impl Player {
             let level = self
                 .meter
                 .as_mut()
-                .map(crate::meter::Meter::peak)
+                .map(crate::meter::Meter::frame)
                 .transpose()?
                 .unwrap_or_default();
             let game = out.link.frame();

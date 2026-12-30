@@ -9,14 +9,12 @@ mod ui;
 mod update;
 use eframe::egui;
 use storage::APP_NAME;
-use unsynapsed_base::{
-    controls, daytime, foreground, launcher, meter, pointer, programs, storage, wake,
-};
+use unsynapsed_base::{controls, daytime, foreground, launcher, pointer, programs, storage, wake};
 #[cfg(target_os = "macos")]
 use unsynapsed_engine::mac;
 use unsynapsed_engine::{
     bindings, brightness, catalog, chroma, device, equalizer, game_keys, games, hotkeys, link,
-    matching, model, pairing, panels, product, routes, studio, wheel,
+    matching, meter, model, pairing, panels, product, routes, studio, wheel,
 };
 use unsynapsed_import::{profile_file, synapse};
 use unsynapsed_runtime::{game_input, worker};

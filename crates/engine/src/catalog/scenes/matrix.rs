@@ -571,7 +571,12 @@ impl Stream {
             fast: None,
         })
     }
-    pub(super) fn render(&mut self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
+    pub(super) fn render(
+        &mut self,
+        t: &Timeline,
+        ms: u32,
+        peak: impl Into<crate::meter::Signal> + Copy,
+    ) -> Result<Vec<u8>> {
         if let Some(input) = &mut self.reactive {
             input.sample()?;
         }

@@ -1,7 +1,11 @@
-//! A short-lived, output-only spectrum for the OLED visualizer.
-//! The display and its preview only see 32 relative levels, never audio.
+//! Output-only playback spectrum. A fixed lighting subscription and the
+//! default-output display and seat can share one monitor. No audio leaves it.
+mod output;
+mod visual;
 use super::*;
-use dsp::Tap;
+use dsp::{Tap, visualizer};
+pub use output::Meter;
+pub use visual::Reading;
 
 const N: usize = 512;
 const PERIOD: Duration = Duration::from_millis(40);
@@ -16,135 +20,108 @@ impl Levels {
 #[derive(Default)]
 struct State {
     levels: Option<(Instant, Levels)>,
+    viewers: usize,
+    flush: bool,
+    reading: Option<Reading>,
     failure: Option<String>,
 }
-struct Channel {
-    bus: Shared,
-    state: Arc<Mutex<State>>,
-}
-impl Drop for Channel {
-    fn drop(&mut self) {
-        self.bus.stop();
-    }
-}
-#[derive(Clone)]
-pub struct Meter(Arc<Channel>);
-impl Meter {
-    /// Explicit start only. Changes to the default output reopen a verified
-    /// playback monitor. There is no fallback to a recording endpoint.
-    pub fn start() -> Result<Self> {
-        Self::open(None)
-    }
-    /// A focused haptic preview must not reopen on a different output or
-    /// outlive its permission if the device worker is busy.
-    pub(crate) fn bounded(allowed: impl Fn() -> bool + Send + 'static) -> Result<Self> {
-        ensure!(!crate::TEST_SUPPORT && allowed(), "Audio meter stopped");
-        Self::open(Some(Box::new(allowed)))
-    }
-    fn open(allowed: Option<Box<dyn Fn() -> bool + Send>>) -> Result<Self> {
-        let ch = Arc::new(Channel {
-            bus: Shared::new(Mix::default()),
-            state: Arc::default(),
-        });
-        let mut worker = Worker {
-            bus: ch.bus.clone(),
-            state: ch.state.clone(),
-            source: String::new(),
-            fft: Transform::new(),
-            allowed,
-        };
-        thread::Builder::new()
-            .name("output-spectrum".to_owned())
-            .spawn(move || {
-                if let Err(e) = worker.listen()
-                    && let Ok(mut state) = worker.state.lock()
-                {
-                    state.levels = None;
-                    state.failure = Some(format!("{e:#}"));
-                }
-            })?;
-        Ok(Self(ch))
-    }
-    pub fn levels(&self) -> Result<Option<Levels>> {
-        Ok(self.sample()?.map(|(_, levels)| levels))
-    }
-    pub(crate) fn sample(&self) -> Result<Option<(Instant, Levels)>> {
-        let state = self
-            .0
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Audio meter stopped"))?;
-        if let Some(e) = &state.failure {
-            bail!("{e}")
-        }
-        Ok(state.levels)
-    }
-}
-
 pub(super) struct Worker {
     bus: Shared,
     state: Arc<Mutex<State>>,
-    source: String,
+    key: Key,
     fft: Transform,
     allowed: Option<Box<dyn Fn() -> bool + Send>>,
 }
 impl Worker {
     fn live(&self) -> bool {
-        !self.bus.stopped() && self.allowed.as_ref().is_none_or(|check| check())
-    }
-    fn default_output() -> Result<String> {
-        let endpoints = backend::endpoints(super::super::Flow::Playback)?;
-        outputs::describe(&endpoints)?;
-        Ok(endpoints.0)
+        if self.allowed.as_ref().is_some_and(|check| !check()) {
+            self.bus.stop();
+        }
+        !self.bus.stopped()
     }
     fn listen(&mut self) -> Result<()> {
-        while self.live() {
-            self.source = Self::default_output()?;
-            if !self.live() {
-                break;
-            }
-            self.bus.opened.store(false, Ordering::Release);
+        if !self.live() {
+            return Ok(());
+        }
+        let devices = output::devices()?;
+        if self.allowed.is_some() {
+            self.key = outputs::describe(&devices)?.active;
+        }
+        let id = output::resolve(devices, self.key, self.allowed.is_some())?;
+        if !self.live() {
+            return Ok(());
+        }
+        let mut existing = visualizer::attach(self.key)?;
+        if existing.is_none() {
             let bus = self.bus.clone();
-            let id = self.source.clone();
             #[cfg(any(windows, target_os = "macos"))]
             native::spectrum(id, &bus, self)?;
             #[cfg(target_os = "linux")]
             pulse::spectrum(id, &bus, self)?;
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             bail!("Audio meters are unavailable on this platform.");
-            ensure!(
-                !self.bus.failed.load(Ordering::Acquire),
-                "The playback device stopped sending audio."
-            );
-            ensure!(
-                self.allowed.is_none() || !self.live(),
-                "The default audio device changed. Refresh the device list."
-            );
+            // A mix can start after a visualizer. Release our dedicated
+            // monitor before borrowing that mix, and never silently reopen
+            // a monitor when the shared route subsequently disappears.
+            if !self.bus.stopped() {
+                existing = visualizer::attach(self.key)?;
+            }
         }
+        if let Some(subscription) = existing {
+            self.track(&subscription.tap, Some(&subscription), || Ok(()))?;
+        }
+        ensure!(
+            self.bus.stopped() && !self.bus.failed.load(Ordering::Acquire),
+            visualizer::STOPPED
+        );
         Ok(())
     }
-    pub(super) fn follow(
+    pub(super) fn follow(&mut self, tap: &Tap, check: impl FnMut() -> Result<()>) -> Result<()> {
+        self.track(tap, None, check)
+    }
+
+    fn track(
         &mut self,
         tap: &Tap,
+        existing: Option<&visualizer::Subscription>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut last_check = Instant::now();
+        let mut spectrum = None;
         self.bus.opened.store(true, Ordering::Release);
         while self.live() {
             thread::park_timeout(PERIOD);
             if !self.live() {
                 break;
             }
-            if last_check.elapsed() >= Duration::from_secs(2) {
-                if Self::default_output()? != self.source {
+            if last_check.elapsed() >= Duration::from_secs(1) {
+                output::resolve(output::devices()?, self.key, self.allowed.is_some())?;
+                check()?;
+                if existing.is_none() && visualizer::available(self.key) {
                     break;
                 }
-                check()?;
                 last_check = Instant::now();
             }
-            let levels = self.fft.sample(tap);
+            ensure!(existing.is_none_or(|mix| mix.active()), visualizer::STOPPED);
+            // The capture queue may contain frames that predate a new
+            // lighting grant. Let only the original subscribers see them.
+            let selected = self
+                .state
+                .lock()
+                .is_ok_and(|mut s| s.viewers != 0 && !std::mem::take(&mut s.flush));
+            let (levels, reading) = if selected {
+                let source = spectrum.get_or_insert_with(|| visual::Bands::new(tap.rate()));
+                let (legacy, frame) = source.sample(tap, &self.fft);
+                (legacy, Some(frame))
+            } else {
+                spectrum = None;
+                (self.fft.sample(tap), None)
+            };
             if let Ok(mut state) = self.state.lock() {
                 state.levels = Some((Instant::now(), levels));
+                if state.viewers != 0 && !state.flush {
+                    state.reading = reading;
+                }
             }
         }
         Ok(())
@@ -155,18 +132,24 @@ impl Worker {
 // transforming so that a stereo feed with reversed polarity stays visible.
 type Complex = [f32; 2];
 struct Transform {
-    window: [f32; N],
-    roots: [Complex; N / 2],
+    window: Box<[f32]>,
+    roots: Box<[Complex]>,
 }
 impl Transform {
     fn new() -> Self {
-        let rad = std::f32::consts::TAU / N as f32;
+        Self::with_size(N)
+    }
+    fn with_size(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two());
+        let rad = std::f32::consts::TAU / n as f32;
         Self {
-            window: std::array::from_fn(|i| 0.5 - 0.5 * (rad * i as f32).cos()),
-            roots: std::array::from_fn(|i| {
-                let (s, c) = (-rad * i as f32).sin_cos();
-                [c, s]
-            }),
+            window: (0..n).map(|i| 0.5 - 0.5 * (rad * i as f32).cos()).collect(),
+            roots: (0..n / 2)
+                .map(|i| {
+                    let (s, c) = (-rad * i as f32).sin_cos();
+                    [c, s]
+                })
+                .collect(),
         }
     }
     fn sample(&self, tap: &Tap) -> Levels {
@@ -176,20 +159,22 @@ impl Transform {
         }
         self.measure(data)
     }
-    fn measure(&self, mut data: [Complex; N]) -> Levels {
-        for (x, w) in data.iter_mut().zip(&self.window) {
+    fn run(&self, data: &mut [Complex]) {
+        let n = data.len();
+        debug_assert_eq!(n, self.window.len());
+        for (x, w) in data.iter_mut().zip(self.window.iter()) {
             x[0] *= w;
             x[1] *= w;
         }
-        for i in 0..N {
-            let j = i.reverse_bits() >> (usize::BITS - N.ilog2());
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - n.ilog2());
             if i < j {
                 data.swap(i, j);
             }
         }
         let mut half = 1;
-        while half < N {
-            let stride = N / (2 * half);
+        while half < n {
+            let stride = n / (2 * half);
             for block in data.chunks_exact_mut(2 * half) {
                 let (l, r) = block.split_at_mut(half);
                 for (j, (a, b)) in l.iter_mut().zip(r).enumerate() {
@@ -203,18 +188,36 @@ impl Transform {
             }
             half *= 2;
         }
+    }
+
+    // Normalize to a stereo full-scale sinusoid through a Hann window.
+    fn band(data: &[Complex], range: std::ops::Range<usize>) -> u8 {
+        let n = data.len();
         let power = |[x, y]: Complex| x * x + y * y;
-        // Peak energy in each group of eight positive-frequency bins,
-        // normalized to a stereo full-scale sinusoid through a Hann window.
+        let energy = range
+            .map(|i| power(data[i]) + power(data[n - i]))
+            .fold(0., f32::max)
+            * (4.0 / (n * n) as f32);
+        (60.0 + (10.0 * energy.log10()).round().clamp(-60., 0.)) as u8
+    }
+
+    fn measure(&self, mut data: [Complex; N]) -> Levels {
+        self.run(&mut data);
+        // Keep OLED and seat metering on their original eight-bin groups.
         Levels(std::array::from_fn(|bar| {
             let begin = bar * 8;
-            let energy = (begin.max(1)..begin + 8)
-                .map(|i| power(data[i]) + power(data[N - i]))
-                .fold(0., f32::max)
-                * (4.0 / (N * N) as f32);
-            (60.0 + (10.0 * energy.log10()).round().clamp(-60., 0.)) as u8
+            Self::band(&data, begin.max(1)..begin + 8)
         }))
     }
+}
+#[cfg(test)]
+pub(crate) fn generated_levels(rate: u32, sample: impl Fn(usize) -> f32) -> Reading {
+    let tap = Tap::new(rate);
+    tap.feed(2 * rate as usize / 25, 2, |i| {
+        let value = sample(i / 2);
+        if i % 2 == 0 { value } else { -value }
+    });
+    visual::Bands::new(rate).sample(&tap, &Transform::new()).1
 }
 #[cfg(test)]
 mod tests {

@@ -503,6 +503,7 @@ pub(super) fn start(output: String, bus: Shared, take_default: Option<outputs::K
         let _ = meters.temporary_source.set(outputs::key(&name));
     }
     let mut guard = DefaultGuard::new(&server, &sink);
+    tap.offer(&Source::Monitor(name), &bus);
     let result = guard.take(previous, &output, &bus).and_then(|()| {
         streams::while_playing(&server, &sink, &bus, || {
             let mut pcm = Pcm::<8>::new();

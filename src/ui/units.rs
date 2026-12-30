@@ -171,6 +171,7 @@ impl App {
         self.hardware.lighting_disabled = disabled;
         self.worker.manage_lighting(enabled);
         if !enabled {
+            self.stop_meter();
             self.writes.cancel_lighting();
             self.shortcuts.clear_room_shortcuts();
             self.studio = Default::default();
@@ -803,6 +804,7 @@ impl Window {
         }
         let released = self.foreground(|app| {
             app.clear_button_playback();
+            app.stop_meter();
             let result = app.set_desktop_access(DesktopAccess::Hidden);
             app.shortcuts.suspend();
             let failed = app.halt_on_failure();

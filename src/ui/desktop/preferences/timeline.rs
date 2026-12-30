@@ -925,9 +925,7 @@ impl Editor {
             .any(|l| l.enabled() && l.kind == Kind::Audio)
         {
             caption(ui, tr("Audio Meter previews use simulated levels."));
-            if !crate::meter::AVAILABLE {
-                caption(ui, tr("Audio Meter requires Windows audio output metering"));
-            }
+            caption(ui, tr("Choose a playback output in Settings > Lighting."));
         }
         let width = ui.available_width();
         let side = if self.hide_properties {

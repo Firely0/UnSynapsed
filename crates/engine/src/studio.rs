@@ -1,6 +1,7 @@
 //! Layered lighting. The editor, game links and live effects all sample the
 //! same timeline. Live button input is isolated in `trigger::session`.
 pub mod ambient;
+mod audio;
 mod layers;
 mod motion;
 mod orientation;
@@ -188,6 +189,10 @@ pub struct Layer {
     binding: Option<trigger::Binding>,
     #[serde(skip)]
     random_phase: Option<u32>,
+    /// Default center and drawing count for the routed desk, never a
+    /// playback source, identifier or stored metering preference.
+    #[serde(skip)]
+    audio_origin: Option<(i16, u16)>,
     /// Live consent is scoped to a physical display, never a saved selector.
     #[serde(skip)]
     pub(crate) display: crate::catalog::scenes::AmbientDisplay,
@@ -257,6 +262,7 @@ impl Layer {
             pulse: None,
             binding: None,
             random_phase: None,
+            audio_origin: None,
             display: Default::default(),
             visible: true,
             cleared_visibility: None,
@@ -620,7 +626,7 @@ impl Timeline {
         zone: u8,
         layout: &layout::Layout,
         cell: &layout::Cell,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal>,
     ) -> Result<Rgb> {
         self.pixel_with_press(ms, zone, layout, cell, peak, None)
     }
@@ -630,7 +636,7 @@ impl Timeline {
         zone: u8,
         layout: &layout::Layout,
         cell: &layout::Cell,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal>,
         press: Option<Press>,
     ) -> Result<Rgb> {
         self.pixel_with_keys(
@@ -651,9 +657,11 @@ impl Timeline {
         zone: u8,
         layout: &layout::Layout,
         cell: &layout::Cell,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal>,
         keys: KeyFrame<'_>,
     ) -> Result<Rgb> {
+        let signal = peak.into();
+        let peak = signal.peak();
         let now = ms % self.length.max(1);
         let mut rgb = [0; 3];
         for (index, l) in self.layers.iter().enumerate().rev() {
@@ -724,9 +732,18 @@ impl Timeline {
                         .powi(3),
                 ),
                 Kind::Audio => {
-                    let fill =
-                        layout.meter_fill(cell, l.audio_level(peak), self.layer_orientation(l));
-                    lerp([0; 3], l.sample(phase, 0, None, peak)?, fill)
+                    let turn = self.layer_orientation(l);
+                    let [x, _, w, _] = turn.cell(layout.size, cell.bounds);
+                    let size = turn.size(layout.size);
+                    let peak = self.band(l, signal.cell(x, w, size[0]), size);
+                    let level = l.audio_level(peak);
+                    let fill = layout.meter_fill(cell, level, turn);
+                    let color = if let Some(energy) = signal.energy() {
+                        energy.color(level)
+                    } else {
+                        l.sample(phase, 0, None, peak)?
+                    };
+                    lerp([0; 3], color, fill)
                 }
                 Kind::Fire => {
                     let (s, c) = (l.angle as f32).to_radians().sin_cos();
@@ -752,8 +769,9 @@ impl Timeline {
         id: u8,
         index: usize,
         battery: Option<u8>,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal>,
     ) -> Result<Rgb> {
+        let signal = peak.into();
         let now = ms % self.length.max(1);
         let mut rgb = [0; 3];
         for l in self.layers.iter().rev() {
@@ -777,9 +795,24 @@ impl Timeline {
                 continue;
             };
             let phase = self.phase(l, elapsed);
-            rgb = l
-                .blend
-                .composite(rgb, l.sample(phase, index, battery, peak)?, l.opacity);
+            let level = if l.kind == Kind::Audio {
+                self.band(l, signal, [1, 1])
+            } else {
+                signal.peak()
+            };
+            let next = if l.kind == Kind::Audio
+                && let Some(energy) = signal.energy()
+            {
+                energy.color(l.audio_level(level))
+            } else if l.kind == Kind::Audio
+                && level == 0.0
+                && signal.mode() != crate::meter::Mode::Peak
+            {
+                [0; 3]
+            } else {
+                l.sample(phase, index, battery, level)?
+            };
+            rgb = l.blend.composite(rgb, next, l.opacity);
         }
         Ok(rgb)
     }
@@ -978,11 +1011,16 @@ impl Group {
     pub fn route(&mut self) -> Result<()> {
         use std::hash::{BuildHasher, RandomState};
         let phases = RandomState::new();
+        let desk = self.audio_origins();
         for (&target, p) in &mut self.targets {
             if let Program::Layers(t) = p {
+                let drawings = t.positions.len().max(desk.len()).clamp(1, 512) as u16;
                 t.select_output(target);
                 t.validate()?;
                 for l in &mut t.layers {
+                    if l.kind == Kind::Audio {
+                        l.audio_origin = desk.get(&target).map(|&[x, _]| (x, drawings));
+                    }
                     if l.motion.trigger == Some(Trigger::Random) {
                         l.random_phase = Some(phases.hash_one(&l.name) as u32);
                     }
@@ -1082,7 +1120,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
     fn audio_meter_sensitivity_also_drives_whole_zone_preset_colors() -> Result<()> {
         let mut light = Light {

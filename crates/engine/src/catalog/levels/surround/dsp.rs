@@ -14,6 +14,7 @@ mod quality;
 mod resample;
 #[cfg(test)]
 mod startup;
+pub(super) mod visualizer;
 mod voice;
 type Pair = [f32; 2];
 #[derive(Default, Clone, Copy)]
@@ -73,12 +74,18 @@ pub(super) struct Tap {
     // overlapped, even with plenty of samples already queued.
     data: Arc<ArrayQueue<Frame>>,
     rate: u32,
+    visualizer: visualizer::Fork,
 }
 impl Tap {
+    pub(super) fn rate(&self) -> u32 {
+        self.rate
+    }
+
     pub fn new(rate: u32) -> Self {
         Self {
             rate,
             data: Arc::new(ArrayQueue::new((rate as usize / 4).max(2))),
+            visualizer: Default::default(),
         }
     }
     pub(super) fn latest(&self, buffer: &mut [Pair]) -> bool {
@@ -101,9 +108,13 @@ impl Tap {
         if channels == 0 {
             return;
         }
+        let observer = self.visualizer.writer();
         for offset in (0..n / channels).map(|j| j * channels) {
-            self.data
-                .force_push(Frame::from(channels, |c| read(offset + c)));
+            let frame = Frame::from(channels, |c| read(offset + c));
+            self.data.force_push(frame);
+            if let Some(send) = &observer {
+                send(frame.front);
+            }
         }
     }
 }

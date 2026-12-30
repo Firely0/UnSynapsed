@@ -116,7 +116,7 @@ impl Canvas {
         &self,
         t: &Timeline,
         time: u32,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal> + Copy,
         game: Option<&Frame>,
         send: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
@@ -187,6 +187,35 @@ pub(super) fn identify(n: u8, segment: std::ops::Range<u8>, lit: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectrum_follows_strip_geometry_and_never_lights_an_unassigned_tail() -> Result<()> {
+        use crate::meter::{Mode, Signal};
+        use crate::studio::{Kind, Layer};
+        let t = Timeline {
+            level: 100,
+            layers: vec![Layer::new(Kind::Audio, 4000)],
+            ..Default::default()
+        };
+        let board = Canvas::for_light(room_lights::STRIP, Some(96), strip::Layout::split(48, 0))?;
+        for low in [true, false] {
+            let bars = std::array::from_fn(|i| if (i < 16) == low { 60 } else { 0 });
+            let signal = Signal::synthetic(Mode::Spectrum, 1., bars);
+            let mut seen = 0;
+            board.render(&t, 0, signal, None, |bytes| {
+                seen += 1;
+                assert_eq!(bytes.len(), 16 + 96 * 3);
+                let colors = bytes[14..bytes.len() - 2].chunks_exact(3);
+                for (i, rgb) in colors.enumerate() {
+                    assert_eq!(rgb != [0; 3], i < 48 && (i < 24) == low, "LED {i}");
+                }
+                Ok(())
+            })?;
+            assert_eq!(seen, 1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn hardware_only_key_light_cannot_inherit_a_single_cell_aether_player() {
         let key = crate::wifi::KEY_LIGHT;

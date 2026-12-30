@@ -102,6 +102,7 @@ impl Draft {
                     ui,
                     tr("Audio Meter uses local playback levels and fixed decay."),
                 );
+                caption(ui, tr("Choose a playback output in Settings > Lighting."));
                 crate::ui::preset::dock_color(ui, "Color", color);
                 ui.label(tr("Color boost"));
                 amount(

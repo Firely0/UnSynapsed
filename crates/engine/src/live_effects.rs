@@ -244,11 +244,13 @@ impl Scene {
         let peak = self
             .meter
             .as_mut()
-            .map(meter::Meter::peak)
+            .map(meter::Meter::frame)
             .transpose()?
-            .unwrap_or(0.);
+            .unwrap_or_default();
         let mut changed = 0;
-        for (&id, z) in &mut self.zones {
+        let count = self.zones.len();
+        for (index, (&id, z)) in self.zones.iter_mut().enumerate() {
+            let peak = peak.zone(index, count);
             let frame = match &self.program {
                 Some(Program::Preset(light)) if !light.live() => *light,
                 Some(Program::Layers(t)) if t.local_reactive() => t
@@ -286,7 +288,13 @@ impl Scene {
                 _ => Light {
                     effect: 1,
                     random: false,
-                    rgb: color(z.effect, time, battery, peak)?,
+                    rgb: if z.effect.effect == 10
+                        && let Some(energy) = peak.energy()
+                    {
+                        energy.color(peak.level())
+                    } else {
+                        color(z.effect, time, battery, peak.level())?
+                    },
                     ..z.effect
                 },
             };

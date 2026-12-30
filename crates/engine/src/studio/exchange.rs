@@ -151,7 +151,7 @@ impl Entry {
                     }
                     if layer.enabled() && layer.kind == Kind::Audio && !crate::meter::AVAILABLE {
                         self.notes
-                            .insert("Audio Meter requires Windows audio output metering".into());
+                            .insert("Audio Meter needs a compatible system audio meter.".into());
                     }
                 }
                 self.data = Some(t);

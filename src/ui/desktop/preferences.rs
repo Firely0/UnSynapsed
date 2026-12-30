@@ -2088,6 +2088,7 @@ impl App {
     }
 
     fn lighting_integration_settings(&mut self, ui: &mut Ui) {
+        self.meter_card(ui);
         self.chroma_lighting_settings(ui);
         self.startup_lighting_page(ui);
         #[cfg(windows)]
@@ -2853,6 +2854,7 @@ fn room_effect_controls(ui: &mut Ui, l: &mut Light, caps: RoomEffects) {
 fn studio_playback_controls(ui: &mut Ui, light: &mut Light) {
     let playback = &mut light.playback;
     if light.effect == 10 {
+        caption(ui, tr("Choose a playback output in Settings > Lighting."));
         let mut gain = playback.audio_gain();
         if ui
             .add(

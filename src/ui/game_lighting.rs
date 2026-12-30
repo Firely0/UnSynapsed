@@ -6,6 +6,7 @@ use crate::chroma::{self, Feed, Kind, Policy, Rules};
 use std::collections::{BTreeMap, BTreeSet};
 mod clips;
 mod commands;
+mod output;
 mod reactive;
 pub(in crate::ui) use clips::native_limit;
 
@@ -14,6 +15,7 @@ pub(super) struct State {
     pub rules: Rules,
     pub request: Option<Rules>,
     clips: clips::Manager,
+    meter: output::Meter,
     reactive: reactive::Choice,
     pub(super) confirm_exit: bool,
 }
