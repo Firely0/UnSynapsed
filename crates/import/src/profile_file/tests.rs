@@ -63,6 +63,62 @@ fn naga_sharing_selects_one_editor_and_never_includes_the_other_ones_macros() ->
 }
 
 #[test]
+fn a_numbered_alias_must_leave_room_for_an_equivalent_original() -> Result<()> {
+    let ble = 0x00e9;
+    let model = route(WIRED).model;
+    let mut source = Library::default();
+    let mut saved = Library::default();
+    let mut catalog = Profiles {
+        selected: "Desk".into(),
+        entries: Default::default(),
+        ..Default::default()
+    };
+    for name in ["Desk", "Desk (2)"] {
+        source.profiles.push(Profile {
+            name: name.into(),
+            ..Default::default()
+        });
+        catalog.entries.insert(name.into(), Default::default());
+    }
+    source.products.insert(WIRED, catalog.clone());
+    catalog.entries.remove("Desk (2)");
+    catalog.settings.insert(
+        "Desk".into(),
+        [(
+            ble,
+            [("ble-sleep".into(), crate::catalog::Value::Sleep(300))].into(),
+        )]
+        .into(),
+    );
+    saved.products.insert(WIRED, catalog);
+    saved.profiles.push(Profile {
+        name: "Desk".into(),
+        maps: [(4, Binding::default())].into(),
+        ..Default::default()
+    });
+    for editor in [WIRED, ble] {
+        let dir = tempfile::tempdir()?;
+        let path = File::library(&source, editor)?.export(dir.path())?;
+        let apply = |before| File::open(&path, Some(editor))?.merge(before, model);
+        let (result, _) = apply(&saved)?;
+        let names: BTreeSet<_> = if editor == WIRED {
+            assert_eq!(result.products, saved.products);
+            assert_eq!(result.profiles[0], saved.profiles[0]);
+            result.profiles.iter().map(|p| p.name.as_str()).collect()
+        } else {
+            assert_eq!(result.profiles, saved.profiles);
+            let set = &result.products[&WIRED];
+            assert_eq!(set.selected, "Desk");
+            assert_eq!(set.settings, saved.products[&WIRED].settings);
+            set.entries.keys().map(String::as_str).collect()
+        };
+        assert_eq!(names, ["Desk", "Desk (2)", "Desk (3)"].into());
+        assert_eq!(apply(&result)?.0, result);
+    }
+    Ok(())
+}
+
+#[test]
 fn plain_profile_copies_stay_separate_from_pending_switches_in_the_same_editor() -> Result<()> {
     use crate::model::switches::{Button, Hint, Local, Reference};
     const BLE: u16 = 0x00e9;

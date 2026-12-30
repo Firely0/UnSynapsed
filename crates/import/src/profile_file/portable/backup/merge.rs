@@ -122,9 +122,22 @@ enum Candidate {
 }
 
 #[derive(Default)]
-struct Placements(BTreeMap<(Kind, String), Status>);
+struct Placements {
+    rows: BTreeMap<(Kind, String), Status>,
+    reserved: BTreeSet<(Kind, String)>,
+}
 
 impl Placements {
+    // A generated alias may be the original name of another incoming item.
+    // Even byte-identical profiles can be distinct game or switch targets.
+    fn reserve(&mut self, kind: Kind, name: &str) {
+        self.reserved.insert((kind, name.to_ascii_lowercase()));
+    }
+
+    fn available(&self, kind: Kind, original: &str, name: &str) -> bool {
+        name == original || !self.reserved.contains(&(kind, name.to_ascii_lowercase()))
+    }
+
     fn record(&mut self, kind: Kind, original: &str, name: &str, reused: bool) {
         let status = if reused {
             Status::Reuse(name.into())
@@ -133,7 +146,8 @@ impl Placements {
         } else {
             Status::Included
         };
-        self.0.insert((kind, original.into()), status);
+        self.reserve(kind, name);
+        self.rows.insert((kind, original.into()), status);
     }
 
     /// Stop at the first free alias. Reuse a numbered copy only when it
@@ -147,7 +161,12 @@ impl Placements {
     ) -> Result<Option<String>> {
         let mut name = base.to_owned();
         for n in 2..=MAX_ENTRIES * 2 + 2 {
-            match inspect(&name) {
+            let result = if self.available(kind, original, &name) {
+                inspect(&name)
+            } else {
+                Candidate::Occupied
+            };
+            match result {
                 Candidate::Same => {
                     self.record(kind, original, &name, true);
                     return Ok(None);
@@ -191,12 +210,12 @@ impl Placements {
         for row in &mut report.rows {
             if matches!(row.status, Status::Included | Status::NameTaken) {
                 row.status = self
-                    .0
+                    .rows
                     .remove(&(row.kind, row.name.clone()))
                     .context(Problem::Malformed)?;
             }
         }
-        ensure!(self.0.is_empty(), Problem::Malformed);
+        ensure!(self.rows.is_empty(), Problem::Malformed);
         Ok(())
     }
 }
@@ -209,6 +228,11 @@ impl Restore {
     ) -> Result<Merged> {
         checkpoint(&cancelled)?;
         let mut decisions = Placements::default();
+        for row in &self.report.rows {
+            if matches!(row.status, Status::Included | Status::NameTaken) {
+                decisions.reserve(row.kind, &row.name);
+            }
+        }
         let prior = destination.library;
         let pending = pending::Index::new(&self.library.pending_switches, &prior.pending_switches)?;
         let links = Links::collect(prior, &mut destination.macro_links);
@@ -283,7 +307,9 @@ impl Restore {
             }
             group.resolve_banks_with(
                 prior,
-                |from, to| pending.same(pid, from, to),
+                |from, to| {
+                    decisions.available(Kind::catalog(id), from, to) && pending.same(pid, from, to)
+                },
                 |from, to| banks.push((id, from.into(), to.into())),
             )?;
             let set = library.products.entry(id).or_insert_with(|| Profiles {

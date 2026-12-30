@@ -91,12 +91,12 @@ impl Controls {
         c.clear_approvals();
         c
     }
-    fn insert(mut self, set: &mut Profiles, pending: &BTreeSet<&str>) -> Result<String> {
+    fn insert(mut self, set: &mut Profiles, reserved: &BTreeSet<String>) -> Result<String> {
         self.clear_approvals();
         let original = self.name.clone();
         let mut n = 2;
-        while pending.contains(self.name.as_str()) || set.entries.contains_key(&self.name) {
-            if !pending.contains(self.name.as_str()) && self.matches(set) {
+        while reserved.contains(&self.name) || set.entries.contains_key(&self.name) {
+            if !reserved.contains(&self.name) && self.matches(set) {
                 return Ok(self.name);
             }
             self.name = keymaps::numbered(&original, n);
@@ -386,14 +386,14 @@ impl Item {
         }
         Ok(())
     }
-    fn merge(self, lib: &mut Library, model: u16, pending: &BTreeSet<&str>) -> Result<String> {
+    fn merge(self, lib: &mut Library, model: u16, reserved: &BTreeSet<String>) -> Result<String> {
         match self {
             Self::Device(mut p) => {
                 p.disambiguate_import();
                 let base = p.name.clone();
                 let mut n = 2;
                 loop {
-                    if !pending.contains(p.name.as_str()) {
+                    if !reserved.contains(&p.name) {
                         let Some(old) = lib
                             .profiles
                             .iter()
@@ -412,7 +412,7 @@ impl Item {
                 lib.profiles.push(*p);
                 Ok(name)
             }
-            Self::Controls(c) => c.insert(lib.products.entry(model).or_default(), pending),
+            Self::Controls(c) => c.insert(lib.products.entry(model).or_default(), reserved),
         }
     }
 }
@@ -656,15 +656,23 @@ impl Portable {
             .pending_switches
             .iter()
             .filter(|h| h.source.model == editor)
-            .map(|h| h.source.name.as_str())
+            .map(|h| h.source.name.clone())
             .collect::<BTreeSet<_>>();
+        // Reserve the other originals even if two profiles currently have
+        // identical settings. Each one can be edited independently later.
+        let mut reserved = pending.clone();
+        reserved.extend(original.iter().cloned());
         self.resolve_banks_with(
             lib,
-            |_, name| !pending.contains(name),
+            |from, name| !pending.contains(name) && (name == from || !reserved.contains(name)),
             |base, bank| messages.push(format!("Keymaps · {base} → {bank}")),
         )?;
         for (item, before) in self.profiles.into_iter().zip(original) {
-            let name = item.merge(&mut out, self.model, &pending)?;
+            if !pending.contains(&before) {
+                reserved.remove(&before);
+            }
+            let name = item.merge(&mut out, self.model, &reserved)?;
+            reserved.insert(name.clone());
             if name != before {
                 messages.push(format!("Profile · {before} → {name}"));
             }

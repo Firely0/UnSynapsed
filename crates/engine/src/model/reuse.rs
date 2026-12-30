@@ -39,6 +39,7 @@ pub(super) struct Resolver<'a> {
 #[derive(Default)]
 struct Names {
     indexed: Option<usize>,
+    claimed: Option<BTreeSet<usize>>,
     // None is an ambiguous saved name. It occupies a slot but cannot match.
     exact: HashMap<String, Option<usize>>,
     numbered: HashMap<String, Vec<Option<usize>>>,
@@ -51,6 +52,22 @@ impl Names {
         saved: &[Sequence],
         staged: &[Staged],
     ) -> Option<usize> {
+        let resolved = self.choose(seq, saved, staged);
+        if let Some(claimed) = &mut self.claimed {
+            // A miss appends one draft. Remember its index even when an
+            // explicit reuse choice later changes its preview label.
+            claimed.insert(resolved.unwrap_or(saved.len() + staged.len()));
+        }
+        resolved
+    }
+
+    fn choose(
+        &mut self,
+        seq: &mut Sequence,
+        saved: &[Sequence],
+        staged: &[Staged],
+    ) -> Option<usize> {
+        let available = |i: usize| self.claimed.as_ref().is_none_or(|c| !c.contains(&i));
         let get = |i: usize| {
             saved
                 .get(i)
@@ -63,7 +80,7 @@ impl Names {
         if start.is_none() {
             let mut matches = (0..count).filter(|&i| get(i).name == seq.name);
             let i = matches.next()?;
-            if matches.next().is_none() && get(i).same_import(seq) {
+            if matches.next().is_none() && available(i) && get(i).same_import(seq) {
                 return Some(i);
             }
         }
@@ -75,6 +92,7 @@ impl Names {
         }
         self.indexed = Some(count);
         if let Some(i) = *self.exact.get(&seq.name)?
+            && available(i)
             && get(i).same_import(seq)
         {
             return Some(i);
@@ -94,6 +112,7 @@ impl Names {
                 occupied.push(entry);
             }
             if let Some(i) = occupied[n]
+                && available(i)
                 && get(i).same_actions(seq)
             {
                 seq.name.clone_from(&get(i).name);
@@ -105,6 +124,19 @@ impl Names {
 }
 
 impl Resolver<'_> {
+    pub(super) fn for_group(drafts: &[Sequence]) -> Self {
+        let mut resolver = Self::default();
+        // Unique source names are independent call targets. Preserve the
+        // established preview order and do not fold a later literal into
+        // a numbered alias. Repeated source names keep their existing rules.
+        let mut seen = BTreeSet::new();
+        if drafts.len() > 1 && drafts.iter().all(|d| seen.insert(&d.name)) {
+            resolver.preview.claimed = Some(BTreeSet::new());
+            resolver.actual.claimed = Some(BTreeSet::new());
+        }
+        resolver
+    }
+
     pub(super) fn insert(&mut self, library: &mut Library, mut seq: Sequence) -> usize {
         if let Some(i) = self.actual.resolve(&mut seq, &library.macros, &[]) {
             return i;
@@ -126,7 +158,7 @@ impl Library {
         for saved in &self.macros {
             reserved.remove(&saved.name);
         }
-        let mut resolver = Resolver::default();
+        let mut resolver = Resolver::for_group(drafts);
         resolver.actual.indexed = Some(0);
         resolver
             .actual
@@ -372,6 +404,73 @@ mod tests {
         let missing = [seq("Broken", vec![Macro("Child (3)".into())])];
         assert!(lib.merge_avoiding(&missing, reserved()).is_err());
         assert_eq!(lib, prior);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_macro_names_retain_both_call_targets_on_repeated_transfers() -> Result<()> {
+        let source = [
+            seq("Parent", vec![Macro("Tap".into()), Macro("Tap (2)".into())]),
+            seq("Tap", vec![Delay(2)]),
+            seq("Tap (2)", vec![Delay(2)]),
+        ];
+        let original = Library {
+            macros: vec![seq("Tap", vec![Delay(1)])],
+            ..Default::default()
+        };
+        for restore in [false, true] {
+            let apply = |lib: &mut Library| {
+                if restore {
+                    lib.merge_avoiding(&source, BTreeSet::new())
+                } else {
+                    lib.merge_group(&source, &Choices::default())
+                }
+            };
+            let mut lib = original.clone();
+            let names = apply(&mut lib)?;
+            assert_eq!(names["Tap"], "Tap (2)");
+            assert_eq!(names["Tap (2)"], "Tap (2) (2)");
+            assert_eq!(lib.macros[0], original.macros[0]);
+            assert!(lib.macros.contains(&seq(
+                "Parent",
+                vec![Macro("Tap (2)".into()), Macro("Tap (2) (2)".into())]
+            )));
+            let first = lib.clone();
+            assert_eq!(apply(&mut lib)?, names);
+            assert_eq!(lib, first);
+        }
+        // An explicit choice can still reuse a saved action.
+        let mut lib = original;
+        lib.macros.push(seq("Saved", vec![Delay(2)]));
+        let choice = Choices([("Tap (2)".into(), "Saved".into())].into());
+        let names = lib.merge_group(&source, &choice)?;
+        assert_eq!(names["Tap"], "Saved");
+        assert_eq!(names["Tap (2)"], "Tap (2) (2)");
+        assert!(lib.macros.contains(&seq(
+            "Parent",
+            vec![Macro("Saved".into()), Macro("Tap (2) (2)".into())]
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn identical_actions_with_distinct_long_names_keep_independent_numbered_copies() -> Result<()> {
+        let prefix = "x".repeat(80);
+        let labels = [format!("{prefix} one"), format!("{prefix} two")];
+        let mut lib = Library {
+            macros: labels.iter().map(|s| seq(s, vec![Delay(1)])).collect(),
+            ..Default::default()
+        };
+        let source = labels
+            .iter()
+            .map(|s| seq(s, vec![Delay(2)]))
+            .collect::<Vec<_>>();
+        let names = lib.merge_group(&source, &Choices::default())?;
+        assert_ne!(names[labels[0].as_str()], names[labels[1].as_str()]);
+        assert_eq!(lib.macros.len(), 4);
+        let first = lib.clone();
+        assert_eq!(lib.merge_group(&source, &Choices::default())?, names);
+        assert_eq!(lib, first);
         Ok(())
     }
 

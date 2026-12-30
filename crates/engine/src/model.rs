@@ -739,7 +739,7 @@ impl Library {
         session: &mut reuse::Session,
     ) -> Result<BTreeMap<&'a str, String>> {
         let mut names = BTreeMap::new();
-        let mut resolver = reuse::Resolver::default();
+        let mut resolver = reuse::Resolver::for_group(drafts);
         let start = self.macros.len();
         let checkpoint = session.checkpoint();
         for source in crate::bindings::Sequence::dependency_order(drafts, drafts)? {

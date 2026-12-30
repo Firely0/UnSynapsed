@@ -113,6 +113,87 @@ fn backup_omits_private_switches_and_respects_bluetooth_drafts_on_merge() -> Res
 }
 
 #[test]
+fn a_generated_alias_never_joins_two_source_profiles_or_their_switches() -> Result<()> {
+    use crate::model::switches::{Button, Hint, Local, Reference};
+    let mut source = Library::default();
+    for name in ["Desk", "Desk (2)"] {
+        source.profiles.push(Profile {
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    source
+        .products
+        .entry(KEYBOARD)
+        .or_default()
+        .entries
+        .insert("Default (3)".into(), Default::default());
+    let archive = prepare(
+        source,
+        [
+            ("Night".into(), Light::default()),
+            ("Night (2)".into(), Light::default()),
+        ]
+        .into(),
+        BTreeMap::new(),
+    )?;
+    let apply = |saved: &Library, scenes: &BTreeMap<_, _>| -> Result<Merged> {
+        let mut incoming = archive::decode(&archive.bytes)?.stage(&Names::default())?;
+        // Local migration, unlike a portable archive, also has pending switches.
+        incoming.library.pending_switches.push(Hint {
+            source: Local {
+                model: KEYBOARD,
+                name: "Default".into(),
+            },
+            source_id: Some("base".into()),
+            button: Button::Catalog {
+                input: "KEY_A".into(),
+                shift: false,
+            },
+            target: Reference {
+                model: WIRED,
+                id: "mouse".into(),
+                lighting: None,
+            },
+            suggestion: Some(Local {
+                model: WIRED,
+                name: "Desk".into(),
+            }),
+        });
+        incoming.merge(destination(saved, scenes, &BTreeMap::new()), || false)
+    };
+
+    // The old profiles have different settings. "Default (2)" and "Night"
+    // are also reserved by local links.
+    let saved = sample()?;
+    let result = apply(&saved, &BTreeMap::new())?;
+    let next = &result.library;
+    assert_eq!(&next.profiles[..saved.profiles.len()], &saved.profiles);
+    let mouse = next
+        .profiles
+        .iter()
+        .filter(|p| p.target == Target::Mouse)
+        .map(|p| p.name.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(mouse, ["Desk", "Desk (2)", "Desk (3)"].into());
+    let keys = &next.products[&KEYBOARD];
+    assert_eq!(keys.selected, saved.products[&KEYBOARD].selected);
+    assert!(keys.entries.contains_key("Default (3)"));
+    assert!(keys.entries.contains_key("Default (4)"));
+    assert_eq!(next.pending_switches.len(), 1);
+    let hint = &next.pending_switches[0];
+    assert_eq!(hint.source.name, "Default (4)");
+    assert_eq!(hint.suggestion.as_ref().unwrap().name, "Desk (3)");
+    assert!(hint.vacant(next));
+    assert!(result.new_scenes.contains_key("Night (2)"));
+    assert!(result.new_scenes.contains_key("Night (3)"));
+    let repeated = apply(next, &result.new_scenes)?;
+    assert_eq!(&repeated.library, next);
+    assert!(repeated.new_scenes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn local_migration_keeps_switches_separate_and_resolves_both_renames() -> Result<()> {
     use crate::model::switches::{Button, Hint, Local, Reference};
     let archive = example()?;

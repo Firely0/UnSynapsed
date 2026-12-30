@@ -42,7 +42,7 @@ impl Placements {
     fn relink(&self, local: &mut Local) -> Result<bool> {
         // Local references already identify their owning editor.
         let kind = Kind::Profile(local.model);
-        match self.0.get(&(kind, local.name.clone())) {
+        match self.rows.get(&(kind, local.name.clone())) {
             Some(Status::Reuse(name)) => {
                 local.name.clone_from(name);
                 Ok(false)
