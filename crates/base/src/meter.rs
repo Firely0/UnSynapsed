@@ -10,6 +10,28 @@ fn normalized(peak: f32) -> Result<f32> {
     Ok(peak)
 }
 
+// Visual peak hold for lighting only. Attack immediately and let the
+// perceived brightness fall linearly to black over 180 ms. Time the decay
+// from the last peak, so the selected frame rate never changes its length.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Envelope(Option<(std::time::Instant, f32)>);
+
+#[cfg(any(windows, test))]
+impl Envelope {
+    fn sample(&mut self, now: std::time::Instant, peak: f32) -> f32 {
+        if let Some((start, level)) = self.0 {
+            let age = now.saturating_duration_since(start).as_secs_f32();
+            let tail = level * (1. - age / 0.18).max(0.).powi(2);
+            if peak < tail {
+                return tail;
+            }
+        }
+        self.0 = Some((now, peak));
+        peak
+    }
+}
+
 #[cfg(windows)]
 pub use windows::{Meter, open};
 
@@ -114,6 +136,7 @@ pub mod windows {
 
     pub struct Meter {
         meter: Com<AudioMeter>,
+        envelope: super::Envelope,
         // Struct fields drop in declaration order. Release the meter before COM.
         _apartment: Apartment,
     }
@@ -161,6 +184,7 @@ pub mod windows {
             })?;
             Ok(Meter {
                 meter,
+                envelope: Default::default(),
                 _apartment: apartment,
             })
         }
@@ -173,7 +197,9 @@ pub mod windows {
             let status =
                 unsafe { (self.meter.vtable().methods.get_peak)(self.meter.raw(), &mut peak) };
             check(status, "Reading audio output level")?;
-            normalized(peak)
+            Ok(self
+                .envelope
+                .sample(std::time::Instant::now(), normalized(peak)?))
         }
     }
 }
@@ -195,6 +221,25 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lighting_attack_is_immediate_and_release_uses_elapsed_time() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for step in [15, 30, 45, 90] {
+            let mut e = super::Envelope::default();
+            assert_eq!(e.sample(start, 0.), 0.);
+            assert_eq!(e.sample(start, 0.8), 0.8);
+            for dt in (step..90).step_by(step as usize) {
+                assert!(e.sample(at(dt), 0.) > 0.2);
+            }
+            assert!((e.sample(at(90), 0.) - 0.2).abs() < 0.001);
+            assert_eq!(e.sample(at(100), 0.6), 0.6);
+            assert_eq!(e.sample(at(280), 0.), 0.);
+        }
+    }
+
     #[test]
     fn output_levels_keep_the_full_range_and_reject_invalid_samples() {
         for n in [0.0, 0.001, 0.25, 0.5, 1.0] {

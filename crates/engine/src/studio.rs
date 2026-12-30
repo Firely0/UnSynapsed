@@ -603,13 +603,8 @@ impl Timeline {
                         .powi(3),
                 ),
                 Kind::Audio => {
-                    if l.audio_level(peak)
-                        < 1. - cell.bounds[1] as f32 / layout.size[1].max(1) as f32
-                    {
-                        [0; 3]
-                    } else {
-                        l.sample(phase, 0, None, peak)?
-                    }
+                    let fill = layout.meter_fill(cell, l.audio_level(peak));
+                    lerp([0; 3], l.sample(phase, 0, None, peak)?, fill)
                 }
                 Kind::Fire => {
                     let (s, c) = (l.angle as f32).to_radians().sin_cos();
@@ -893,6 +888,30 @@ pub struct Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_meter_rises_through_the_keys_independently_of_the_wrist_rest() {
+        let t = Timeline {
+            layers: vec![Layer::new(Kind::Audio, 4000)],
+            ..Default::default()
+        };
+        let mut layouts = 0;
+        for (id, map) in layout::variants(0x028d) {
+            let lit = |peak: f32, keys: bool| {
+                map.visible()
+                    .filter(|c| c.key.is_some() == keys)
+                    .filter(|c| t.pixel(0, c.region, map, c, peak).unwrap() != [0; 3])
+                    .count()
+            };
+            assert_eq!(lit(0., true) + lit(0., false), 0);
+            let quiet = lit(0.04, true);
+            assert!(quiet > 0 && lit(0.04, false) > 0, "layout {id}");
+            assert!(quiet < lit(0.25, true) && lit(0.25, true) < lit(1., true));
+            assert_eq!(lit(1., true) + lit(1., false), map.visible().count());
+            layouts += 1;
+        }
+        assert!(layouts > 0);
+    }
+
     #[test]
     fn startup_checks_the_routed_timeline_without_enabling_samplers() {
         let safe = |t: &Timeline| Program::Layers(t.clone()).startup_safe(Output::Mouse);

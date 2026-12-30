@@ -27,6 +27,10 @@ pub struct Cell {
 }
 
 impl Cell {
+    fn is_key(&self) -> bool {
+        // The first eight groups include macro and media keys without a scan code.
+        self.key.is_some() || self.groups & 0xff != 0
+    }
     pub fn visible(&self) -> bool {
         self.bounds[2] != 0 && self.bounds[3] != 0
     }
@@ -71,6 +75,8 @@ pub struct Layout {
     pub cols: u8,
     pub cells: Vec<Cell>,
     pub size: [u16; 2],
+    /// Vertical extent of the keys alone, excluding edge lighting and wrist rests.
+    pub key_span: Option<[u16; 2]>,
     pub outline: usize,
     pub design_size: u16,
 }
@@ -89,6 +95,23 @@ impl Layout {
     pub fn all(&self) -> BTreeSet<u16> {
         self.visible().map(|c| c.id).collect()
     }
+    /// Use the same square-root response as the Audio Meter colors. Fade a
+    /// row in as the level crosses it instead of switching the entire row on.
+    pub(super) fn meter_fill(&self, cell: &Cell, level: f32) -> f32 {
+        if !cell.visible() || level <= 0. {
+            return 0.;
+        }
+        if level >= 1. {
+            return 1.;
+        }
+        let [top, bottom] = self
+            .key_span
+            .filter(|_| cell.is_key())
+            .unwrap_or([0, self.size[1]]);
+        let edge = f32::from(bottom) - level.sqrt() * f32::from(bottom.saturating_sub(top));
+        let height = f32::from(cell.bounds[3]);
+        ((f32::from(cell.bounds[1]) - edge) / height + 0.5).clamp(0., 1.)
+    }
     fn parse(mode: &str, rows: &str, cols: &str, outline: &str, values: &str) -> Self {
         let preview = mode == "preview";
         assert!(matches!(mode, "frame" | "zones" | "preview"));
@@ -96,7 +119,7 @@ impl Layout {
         let (outline, design) = outline.split_once(':').unwrap();
         let hex = |s: &str| u16::from_str_radix(s, 16).unwrap();
         let mut size = [0; 2];
-        let cells = values
+        let cells: Vec<Cell> = values
             .split_whitespace()
             .map(|s| {
                 let mut input = s.split(':');
@@ -144,7 +167,16 @@ impl Layout {
                 }
             })
             .collect();
+        let key_span = cells
+            .iter()
+            .filter(|c| c.visible() && c.is_key())
+            .map(|c| {
+                let [_, y, _, h] = c.bounds;
+                [y.saturating_sub(h / 2), y + h.div_ceil(2)]
+            })
+            .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)]);
         Self {
+            key_span,
             frames: mode == "frame",
             outline: outline.parse().unwrap(),
             design_size: design.parse().unwrap(),
@@ -272,6 +304,28 @@ pub fn validate(layers: &[Layer]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_mapped_keybed_reacts_below_full_volume() {
+        let mut boards = 0;
+        for (&id, map) in TABLE.iter() {
+            if !map.frames || map.key_span.is_none() {
+                continue;
+            }
+            boards += 1;
+            let mut reacts = false;
+            for c in map.visible().filter(|c| c.is_key()) {
+                assert_eq!(map.meter_fill(c, 0.), 0.);
+                let quiet = map.meter_fill(c, 0.04);
+                let loud = map.meter_fill(c, 0.65);
+                assert!(0. <= quiet && quiet <= loud && loud <= 1., "{id:?}");
+                reacts |= quiet > 0.;
+                assert_eq!(map.meter_fill(c, 1.), 1.);
+            }
+            assert!(reacts, "{id:?}");
+        }
+        assert!(boards > 0);
+    }
 
     #[test]
     fn every_map_belongs_to_a_model_and_each_frame_led_has_one_owner() {
