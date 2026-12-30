@@ -2,7 +2,7 @@
 //! A saved port name and bend positions never imply a physical length write.
 use super::*;
 use crate::catalog::{
-    hanbo, presets,
+    board_ports, hanbo, presets,
     strips::{self, Port, Wiring},
 };
 
@@ -43,6 +43,10 @@ fn zone(pid: u16, id: u64) -> Option<u8> {
 impl Settings {
     pub(super) fn lighting_ports(&mut self, d: &Value) {
         let pid = self.model;
+        if pid == board_ports::PID {
+            self.mainboard_layout(d);
+            return;
+        }
         let spec = strips::spec(pid);
         if spec.is_none() && pid != hanbo::PID {
             return;
@@ -114,11 +118,110 @@ impl Settings {
             }
         }
     }
+
+    // These are 32-bit region IDs. The 129 drawing also includes a
+    // third addressable header, which is outside the board we support.
+    // Ignore all claimed detection data, colors, enables and modes.
+    fn mainboard_layout(&mut self, d: &Value) {
+        let Some(ports) = d["ports"].as_array() else {
+            return;
+        };
+        let mut saved = board_ports::Layout::default();
+        let mut seen = [false; 2];
+        for port in ports {
+            let id = port["id"].as_u64();
+            let Some(i) = board_ports::REGIONS.iter().position(|&n| Some(n) == id) else {
+                if !port["argb"].is_null() {
+                    self.skipped += 1;
+                }
+                continue;
+            };
+            if std::mem::replace(&mut seen[i], true) {
+                saved.0[i] = Port::default();
+                self.skipped += 1;
+                continue;
+            }
+            if let Some(p) = component(port, board_ports::LIMIT) {
+                let list = &port["argb"]["numberOfLeds"][if p.fan { "fan" } else { "strip" }];
+                // The profile editor renumbers components in wire order
+                // after each deletion. Reject conflicting IDs.
+                if p.count() != 0
+                    && list.as_array().is_some_and(|list| {
+                        list.iter().enumerate().all(|(j, v)| {
+                            v.get("id").is_none_or(|id| id.as_u64() == Some(j as u64))
+                        })
+                    })
+                {
+                    saved.0[i] = p;
+                    if saved.valid(board_ports::PID) {
+                        continue;
+                    }
+                    saved.0[i] = Port::default();
+                }
+            }
+            self.skipped += 1;
+        }
+        if saved != board_ports::Layout::default() {
+            self.local.insert(
+                board_ports::KEY.into(),
+                Preference::BoardLayout(Box::new(saved)),
+            );
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn board_headers_import_only_ordered_local_geometry_from_known_regions() {
+        let [one, two] = board_ports::REGIONS;
+        let front = json!({"id":one,"name":"Front","argb":{"isStripMode":true,
+            "numberOfLeds":{"detectedLedCount":55,"strip":[{"id":0,"value":8},{"id":1,"value":24}]}}});
+        let rear = json!({"id":two,"argb":{"isStripMode":false,
+            "numberOfLeds":{"fan":[{"id":0,"value":12},{"id":1,"value":16}]}},
+            "quickEffects":{"selectedEffectId":1,"selectedEffectSetting":{"color1":"#cc0011"}}});
+        let product = &PRODUCTS[&board_ports::PID];
+        let read = |ports| Settings::read(product, &json!({"ports":ports}));
+        let get = |s: Settings| {
+            assert!(!s.local.contains_key(strips::KEY));
+            assert!(!s.local.contains_key(&presets::port_key(Some(2), "Color")));
+            assert!(
+                s.connections
+                    .values()
+                    .all(|m| m.values().all(|v| !matches!(v, Setting::Ports(_))))
+            );
+            let Preference::BoardLayout(layout) = &s.local[board_ports::KEY] else {
+                panic!()
+            };
+            (**layout).clone()
+        };
+        let both = get(read(json!([rear, {"id":2147483649u64}, front])));
+        assert_eq!(both.matching(0, 32).unwrap().lengths, [8, 24]);
+        assert_eq!(both.matching(0, 32).unwrap().name, "Front");
+        assert!(both.matching(0, 55).is_none());
+        assert!(both.matching(1, 28).unwrap().fan);
+        for bad in [
+            json!({"id":one,"argb":{}}),
+            json!({"id":one,"argb":{"isStripMode":true,"numberOfLeds":{"strip":[{"id":1,"value":8}]}}}),
+            json!({"id":one,"argb":{"isStripMode":true,"numberOfLeds":{"strip":[{"value":30}]}}}),
+            json!({"id":one,"argb":{"isStripMode":true,"numberOfLeds":{"strip":[{"value":81}]}}}),
+            json!({"id":2147483656u64,"argb":front["argb"]}),
+        ] {
+            let s = read(json!([rear, bad]));
+            assert!(s.skipped > 0);
+            let layout = get(s);
+            assert_eq!(layout.0[0], Port::default());
+            assert_eq!(layout.0[1], both.0[1]);
+        }
+        let duplicates = read(json!([front, rear, front]));
+        assert_eq!(get(duplicates).0[0], Port::default());
+        assert!(
+            !read(json!([front, front]))
+                .local
+                .contains_key(board_ports::KEY)
+        );
+    }
     #[test]
     fn imports_port_ids_with_layout_and_their_own_colors() {
         let d = json!({"quickEffects":{"isGlobalQuickEffect":false,"selectedEffectId":3},"ports":[

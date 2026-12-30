@@ -163,6 +163,33 @@ def light_positions(layout, size, wire, name, findings):
         findings.add(f"{name} check visual-to-device addresses against active LEDs")
 
 
+def board_headers(layout):
+    # Only the two known ARGB rows may inform the 030A local editor.
+    # Reject a missing or extra cell, a change of order or a visual alias
+    # involving any other row. The third header in edition 129 is separate.
+    zones = {0x80000003: 2, 0x80000004: 3}
+    positions = {(row, i) for row in zones.values() for i in range(80)}
+    seen = set()
+    for cell in layout.get("LedMatrix", []):
+        point, wire = tuple(cell["MatrixPos"]), tuple(cell["DevicePos"])
+        if point[0] in zones.values() or wire[0] in zones.values():
+            if point != wire or point in seen:
+                return False
+            seen.add(point)
+    regions = set()
+    for region in layout.get("LedRegion", []):
+        zone = region["RegionId"]
+        require(type(zone) is int and 0 <= zone < 2**32, "invalid LED region")
+        coords = [tuple(map(number, cell["MatrixPos"])) for cell in region["RegionMatrix"]]
+        if zone in zones:
+            if zone in regions or coords != [(zones[zone], i) for i in range(80)]:
+                return False
+            regions.add(zone)
+        elif any(c in positions for c in coords):
+            return False
+    return seen == positions and regions == zones.keys()
+
+
 def preview_cells(layout):
     # A group of LEDs can have a single visual position, for example a
     # laptop with one logical backlight. Ambiguous key bindings stay unset.
@@ -232,6 +259,8 @@ def lighting(root, model, pid, edition, frames, previews, findings):
         if wire and wire[0] != size:
             findings.add(f"{label} {key} check frame dimensions against active LEDs")
         light_positions(layout, size, wire, f"{label} {key}", findings)
+        if model == 0x030A and not board_headers(layout):
+            findings.add(f"{label} {key} check mainboard ARGB header order")
         preview = previews.get((model, int(layout_key)))
         if preview is not None and preview_cells(layout) != preview:
             findings.add(f"{label} {key} check preview cells, regions and key assignments")

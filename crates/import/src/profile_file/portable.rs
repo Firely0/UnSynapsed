@@ -296,6 +296,13 @@ impl Item {
                     if let crate::product::Preference::Wiring(layout) = value {
                         layout.validate(p.model)?;
                     }
+                    let board = match value {
+                        crate::product::Preference::BoardLayout(layout) => {
+                            key == crate::catalog::board_ports::KEY && layout.valid(p.model)
+                        }
+                        _ => key != crate::catalog::board_ports::KEY,
+                    };
+                    ensure!(board, "Check the ARGB layout");
                     if let crate::product::Preference::Fans(plan) = value {
                         plan.validate(p.model)?;
                     }
@@ -612,6 +619,30 @@ impl Portable {
         temp.persist_noclobber(&out)?;
         Ok(out)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn board_transfer_requires_the_correct_model_and_only_unambiguous_lengths() {
+    use crate::{
+        catalog::board_ports::{KEY, Layout, PID},
+        product::Preference,
+    };
+    let check = |model, key: &str, value| {
+        let mut exported = Controls::from(&Profiles::default(), "Default");
+        exported.preferences.insert(key.into(), value);
+        Item::Controls(Box::new(exported)).check(model)
+    };
+    let board = |n| {
+        let mut layout = Layout::default();
+        layout.0[0].lengths = vec![n];
+        Preference::BoardLayout(Box::new(layout))
+    };
+    assert!(check(PID, KEY, board(80)).is_ok());
+    assert!(check(PID, KEY, board(30)).is_err());
+    assert!(check(PID, KEY, Preference::Toggle(true)).is_err());
+    assert!(check(PID, "other", board(24)).is_err());
+    assert!(check(crate::catalog::strips::USB, KEY, board(24)).is_err());
 }
 
 #[cfg(test)]

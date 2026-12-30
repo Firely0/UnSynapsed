@@ -325,6 +325,7 @@ pub enum Preference {
     Fans(Box<crate::catalog::vent::Plans>),
     Surfaces(Box<crate::catalog::calibration::surfaces::Bank>),
     Wiring(Box<crate::catalog::strips::Wiring>),
+    BoardLayout(Box<crate::catalog::board_ports::Layout>),
     Emote(crate::catalog::emote::Animation),
     Switchblade(Box<crate::catalog::switchblade::Screens>),
     CameraViews(Box<crate::catalog::camera::Views>),

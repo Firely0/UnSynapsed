@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_manifests import changes, scan
+from check_manifests import board_headers, changes, scan
 
 
 class ManifestCheck(unittest.TestCase):
@@ -120,6 +120,25 @@ class ManifestCheck(unittest.TestCase):
         self.guide["resourceManifest"] = {"resources": [{"sha256": "a" * 64, "url": "ignored", "size": 8}]}
         self.dump("products/16/mw/manifest.json", self.guide)
         self.assertEqual(list(changes(old, self.check()[0])), ["~ 0010 firmware, resources"])
+
+    def test_board_layout_checks_header_identity_wire_and_component_order(self):
+        rows = (2, 3, 7)
+        cells = [{"MatrixPos": [r, c], "DevicePos": [r, c]} for r in rows for c in range(80)]
+        regions = [{"RegionId": 0x80000001 + r,
+                    "RegionMatrix": [{"MatrixPos": [r, c]} for c in range(80)]}
+                   for r in rows]
+        doc = {"LedMatrix": cells, "LedRegion": regions}
+        self.assertTrue(board_headers(doc))
+        self.assertFalse(board_headers(dict(doc, LedMatrix=cells[1:])))
+        self.assertFalse(board_headers(dict(doc, LedRegion=regions + regions[:1])))
+        regions[0]["RegionMatrix"].reverse()
+        self.assertFalse(board_headers(doc))
+        regions[0]["RegionMatrix"].reverse()
+        regions[-1]["RegionMatrix"].append({"MatrixPos": [3, 79]})
+        self.assertFalse(board_headers(doc))
+        regions[-1]["RegionMatrix"].pop()
+        cells[-1]["DevicePos"] = [2, 0]
+        self.assertFalse(board_headers(doc))
 
     def test_offline_drawing_checks_keys_and_regions_independently_of_wire_order(self):
         path = self.root / "leds.tsv"

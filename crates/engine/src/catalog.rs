@@ -15,6 +15,7 @@ pub mod bands;
 pub(crate) mod battery;
 pub use battery::{Battery, Charge};
 pub mod ble;
+pub mod board_ports;
 pub mod buttons;
 pub mod calibration;
 pub mod camera;
@@ -383,7 +384,7 @@ impl Value {
                 }
             }
             Self::MicrophoneVolume(n) | Self::Monitor(n) => format!("{n}%"),
-            Self::BoardLeds([a, b]) => format!("ARGB 1 · {a} LEDs   ARGB 2 · {b} LEDs"),
+            Self::BoardLeds(counts) => board_ports::description(counts),
             Self::BoardColor([r, g, b]) => format!("#{r:02X}{g:02X}{b:02X}"),
             Self::StreamLevel(None) => "Brightness unavailable for readback".into(),
             Self::StreamLevel(Some(n)) => format!("{n}/10"),

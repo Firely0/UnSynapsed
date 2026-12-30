@@ -122,6 +122,7 @@ fn preference(model: u16, key: &str, value: &Preference) -> bool {
         Preference::Fans(_) => key == catalog::vent::key(model),
         Preference::Surfaces(_) => key == catalog::calibration::surfaces::KEY,
         Preference::Wiring(_) => key == catalog::strips::KEY,
+        Preference::BoardLayout(layout) => key == catalog::board_ports::KEY && layout.valid(model),
         Preference::CameraViews(_) => key == preference_key("Camera", "Pan & Tilt", "View presets"),
         Preference::Parametric(_) => key == "Seiren parametric EQ banks",
         Preference::Combined(action) => {

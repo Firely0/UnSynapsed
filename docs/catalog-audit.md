@@ -251,7 +251,7 @@ These groups cover the 81 devices that needed additional protocols in the Window
 | 7 cameras | Windows and Linux driver controls and selected vendor features. Availability depends on reported ranges, manual or automatic mode and the selected camera. |
 | 3 accessories, 2 chairs, 1 eGPU | Haptics, inactivity settings or lighting by model. The Head Cushion and Wireless Control Pod use Bluetooth. The Pod offers a battery read, explicit mode changes and six local gestures. |
 | 2 Stream Controllers | USB serial firmware queries and screen brightness commands on Windows, Linux and macOS. An acknowledgment confirms receipt only. Profile changes through the Loupedeck app are outside this protocol. |
-| 1 mainboard | B550 Taichi Razer Edition via its ASRock USB controller on Windows and Linux. Check LED counts and change a single independent ARGB header already in static mode. No firmware commit. |
+| 1 mainboard | B550 Taichi Razer Edition via its ASRock USB controller on Windows and Linux. Verify presence and configured counts on ARGB 1 and 2. The local editor and profile importer follow rows 2 and 3 in editions 0, 128 and 129. Ignore the third header in edition 129. Only independent static headers permit a temporary color change. No firmware commit. |
 | 1 Hue integration | Pair a local v2 bridge, switch or dim individual lights, or stream an effect to an existing [Entertainment area](guide.md#philips-hue). |
 | 1 unknown product | 02A8 has a dashboard ID only. No hardware command can be selected from this entry. |
 

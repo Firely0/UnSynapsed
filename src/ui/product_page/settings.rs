@@ -232,6 +232,10 @@ fn custom_panel(p: &Product, name: &str) -> bool {
     if name == "ARGB Port" && crate::catalog::strips::spec(p.model).is_some() {
         return true;
     }
+    #[cfg(not(target_os = "macos"))]
+    if name == "ARGB Port" && p.controls.contains(&crate::catalog::Control::BoardLeds) {
+        return true;
+    }
     // Native Smart Dimming owns both fields; never add local duplicates.
     if name == "Smart Dimming" && p.controls.contains(&crate::catalog::Control::SmartDimming) {
         return true;
@@ -572,6 +576,10 @@ fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
     // verified port editor with an inherited model-only choice.
     if section == "Customize" && argb_port_editor(p) {
         include(crate::catalog::Control::Ports);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if section == "Customize" && p.controls.contains(&crate::catalog::Control::BoardLeds) {
+        include(crate::catalog::Control::BoardLeds);
     }
     let fast = p.switching();
     // A partial refresh may omit polling while other controls succeed.
@@ -1556,6 +1564,14 @@ impl App {
         }
         if g.name == "ARGB Port" && argb_port_editor(p) {
             self.port_card(ui, p, form);
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        if section == "Customize"
+            && g.name == "ARGB Port"
+            && p.pid == crate::catalog::board_ports::PID
+        {
+            self.board_port_card(ui, p, form);
             return;
         }
         if crate::game_input::typing::supported(p.pid) && g.name == crate::game_input::typing::TITLE
