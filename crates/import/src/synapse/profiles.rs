@@ -337,6 +337,7 @@ fn input_for<'a>(p: &'a Product, row: &Value, panel: Option<&str>) -> Option<(us
 // One staged library and one GUID cache per import, even across models.
 struct Batch<'a> {
     out: Library,
+    intake: records::Intake,
     links: links::Index,
     session: reuse::Session,
     names: BTreeMap<String, String>,
@@ -353,13 +354,23 @@ impl Batch<'_> {
         std::mem::take(&mut self.links).finish(&mut self.out, &mut self.warnings)
     }
 
-    fn records(&mut self, editor: u16, docs: &[Value], macros: &[Value]) -> Vec<records::Record> {
-        let mut records = records::read(docs, records::source(docs, editor), &mut self.warnings);
+    fn records(
+        &mut self,
+        editor: u16,
+        docs: &[Value],
+        macros: &[Value],
+    ) -> Result<Vec<records::Record>> {
+        let mut records = records::read(
+            docs,
+            records::source(docs, editor),
+            &mut self.warnings,
+            &mut self.intake,
+        )?;
         self.links.register(editor, &records);
         if let Some(installed) = &mut self.installed {
             installed.filter(editor, &mut records, macros);
         }
-        records
+        Ok(records)
     }
 
     // Profiles can import their own macro dependencies before the user imports
@@ -400,6 +411,7 @@ impl Batch<'_> {
     fn new(lib: &Library, choices: &reuse::Choices) -> Self {
         Self {
             out: lib.clone(),
+            intake: records::Intake::default(),
             links: links::Index::new(lib),
             session: reuse::Session::new(choices, lib.macros.len()),
             names: BTreeMap::new(),
@@ -484,7 +496,7 @@ fn merge_buttons(
     batch: &mut Batch,
 ) -> Result<CatalogSummary> {
     let editor = crate::profile_file::backup::catalog_pid(p.model);
-    let records = batch.records(editor, docs, macros);
+    let records = batch.records(editor, docs, macros)?;
     merge_catalog(p, &records, macros, batch)
 }
 
@@ -893,29 +905,16 @@ fn prepare_record<'a>(
     Ok(ready)
 }
 
-fn body(node: &Value) -> Result<Value> {
-    let envelope: Value = serde_json::from_str(
-        node["common"]["body"]
-            .as_str()
-            .context("Missing profile body")?,
-    )?;
-    Ok(serde_json::from_str(
-        envelope["payload"]
-            .as_str()
-            .context("Missing profile payload")?,
-    )?)
-}
-
-fn merge_dedicated(docs: &[Value], macros: &[Value], batch: &mut Batch) -> (usize, usize) {
+fn merge_dedicated(docs: &[Value], macros: &[Value], batch: &mut Batch) -> Result<(usize, usize)> {
     let mut devices = 0;
     let mut bindings = 0;
     for (pid, target) in [(WIRED, Target::Mouse), (DOCK, Target::Dock)] {
-        let records = batch.records(pid, docs, macros);
+        let records = batch.records(pid, docs, macros)?;
         let before = batch.accepted;
         bindings += merge_target(pid, target, &records, macros, batch);
         devices += usize::from(batch.accepted > before);
     }
-    (devices, bindings)
+    Ok((devices, bindings))
 }
 fn merge_target(
     pid: u16,
@@ -1767,6 +1766,38 @@ mod tests {
         let tuning = Tuning::get(&profile.preferences["Keys"]).unwrap();
         assert_eq!(tuning.keys["KEY_A"].point, Some(12));
         assert_eq!(tuning.keys["KEY_A"].rapid.unwrap().down, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_share_records_agree_in_both_pickers_and_allow_the_receiver_alias() -> Result<()> {
+        use crate::{bindings::Step, model::DONGLE, profile_file::File};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("selection.synapse4");
+        let mut doc = json!({
+            "productId": DONGLE,
+            "profiles": [envelope("First", example())?],
+            "macros": [envelope("Jump", json!({
+                "guid":"g", "macroEvents":vec![json!({"Type":1,"KeyEvent":{"Makecode":65}});2048]
+            }))?]
+        });
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let profile = File::open(&path, Some(WIRED))?;
+        let (lib, _) = profile.merge(&Library::default(), route(WIRED).model)?;
+        let macros = crate::synapse::read_group(std::slice::from_ref(&path))?;
+        assert_eq!(lib.macros, macros.drafts);
+        assert_eq!(lib.macros[0].steps.len(), 4096);
+        assert!(
+            lib.macros[0]
+                .steps
+                .chunks_exact(2)
+                .all(|pair| pair == [Step::Down(4), Step::Up(4)])
+        );
+        doc.as_object_mut().unwrap().remove("macros");
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let profile = File::open(&path, Some(WIRED))?;
+        assert_eq!(profile.options.rows.len(), 1);
+        assert!(!profile.options.warnings.is_empty());
         Ok(())
     }
 

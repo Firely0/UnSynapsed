@@ -10,6 +10,7 @@ pub mod sources;
 mod store;
 use crate::model::folders::Folders;
 mod editor_rows;
+pub(crate) mod json;
 mod multimedia;
 mod prepared;
 mod value;
@@ -215,7 +216,16 @@ fn read_one(
         xml.extend(xml::parse_file(path, &bytes)?);
         return Ok(vec![]);
     }
-    let doc: Value = serde_json::from_slice(&bytes)?;
+    // A batch can retain loose records until every reference is resolved.
+    // Keep the selectors shallow enough for the enclosing library format.
+    if let Err(error) = batch.json.check(&bytes) {
+        ensure!(
+            !error.is::<json::TooLarge>(),
+            "Macro file or selection is too large"
+        );
+        return Err(error);
+    }
+    let mut doc: Value = serde_json::from_slice(&bytes)?;
     if doc.get("appEngine").is_some() || doc["macroEvents"].is_array() {
         engine.push(doc);
         return Ok(vec![]);
@@ -227,7 +237,22 @@ fn read_one(
     if records.first().is_some_and(|x| x.get("steps").is_some()) {
         // Local drafts may be unfinished, including temporarily unpaired keys.
         // Validate hardware constraints only when checking or writing to a mouse.
-        let mut drafts: Vec<Sequence> = serde_json::from_value(Value::Array(records.clone()))?;
+        ensure!(
+            records.len() <= sources::MAX_FILES,
+            "Too many macros in one import"
+        );
+        ensure!(
+            records
+                .iter()
+                .all(|m| m["steps"].as_array().is_none_or(|v| v.len() <= 100_000)),
+            "Too many rows in this draft"
+        );
+        let rows = if doc.is_array() {
+            doc.take()
+        } else {
+            doc["macros"].take()
+        };
+        let mut drafts: Vec<Sequence> = serde_json::from_value(rows)?;
         ensure!(
             drafts
                 .iter()
@@ -243,8 +268,8 @@ fn read_one(
         if crate::bindings::switch::clear_local_approvals(&mut drafts) {
             warnings.push(crate::bindings::switch::REVIEW_LOCAL.into());
         }
-        if let Some(folder_data) = doc.get("folders") {
-            let source: Folders = serde_json::from_value(folder_data.clone())?;
+        if let Some(folder_data) = doc.get_mut("folders") {
+            let source: Folders = serde_json::from_value(folder_data.take())?;
             source.validate(&drafts)?;
             folders.import(&source, &drafts, None);
         }
@@ -820,6 +845,48 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn selector_depth_is_checked_before_an_import_can_replace_the_current_library() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let model = crate::model::default_route().model;
+            let path = Library::path(model)?;
+            assert_eq!(path.parent(), Some(dir.path()));
+            let mut saved = Library::default();
+            saved.macros.push(Sequence {
+                name: "Existing".into(),
+                steps: vec![Step::Delay(20)],
+            });
+            saved.save(model, &Library::default())?;
+            let original = fs::read(&path)?;
+            let input = dir.path().join("macros.json");
+            let import = |depth| -> Result<Library> {
+                let data = (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]));
+                let selector = review_switch(false, json!({"selection":data}))?;
+                let single = Sequence {
+                    name: "Imported".into(),
+                    steps: vec![selector],
+                };
+                fs::write(&input, serde_json::to_vec(&[single])?)?;
+                let group = read_group(std::slice::from_ref(&input))?;
+                let (next, _) = merge_preview(&saved, group)?;
+                next.save(model, &saved)?;
+                Ok(next)
+            };
+            assert!(
+                import(64)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Could not import")
+            );
+            assert_eq!(fs::read(path)?, original);
+            let next = import(3)?;
+            assert_eq!(next.macros.len(), 2);
+            assert_eq!(Library::load(model)?, next);
+            Ok(())
+        })
+    }
 
     #[test]
     fn playback_axis_takes_precedence_over_legacy_editor_ids() -> Result<()> {

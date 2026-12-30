@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Default)]
 pub(super) struct Batch {
+    pub(super) json: super::json::Budget,
     groups: Vec<(Vec<Sequence>, Folders)>,
     macros: usize,
     events: usize,

@@ -36,7 +36,7 @@ fn both(data: Value, counts: (usize, usize)) -> Result<(Batch<'static>, Batch<'s
     let totals = merge_buttons(p, &records(p.pid, &data), &[], &mut generic)?;
     assert_eq!((totals.imported, totals.skipped), counts);
     let mut dedicated = Batch::new(&Library::default(), &Default::default());
-    merge_dedicated(&records(WIRED, &data), &[], &mut dedicated);
+    merge_dedicated(&records(WIRED, &data), &[], &mut dedicated)?;
     Ok((generic, dedicated))
 }
 

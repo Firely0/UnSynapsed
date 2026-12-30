@@ -236,6 +236,33 @@ pub(super) fn sample() -> Library {
 }
 
 #[test]
+fn dense_action_lists_round_trip_through_the_writer_and_older_folderless_files() -> Result<()> {
+    let mut lib = sample();
+    lib.macros[1].steps = (0..2048)
+        .flat_map(|_| [Step::Down(4), Step::Delay(1), Step::Up(4)])
+        .collect();
+    let dir = tempfile::tempdir()?;
+    let path = File::library(&lib, DONGLE)?.export(dir.path())?;
+    let mut bytes: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(bytes.get("folders").is_some());
+    for legacy in [false, true] {
+        if legacy {
+            bytes.as_object_mut().unwrap().remove("folders");
+            fs::write(&path, serde_json::to_vec(&bytes)?)?;
+        }
+        let file = File::open(&path, Some(DONGLE))?;
+        assert_eq!(file.editor(), WIRED);
+        let (imported, _) = file.merge(&Library::default(), route(WIRED).model)?;
+        assert_eq!(
+            imported.macros.iter().find(|m| m.name == "Tap"),
+            Some(&lib.macros[1])
+        );
+        assert_eq!(imported.folders.is_empty(), legacy);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_desktop_profile_action_never_transfers_its_program_or_device_approval() -> Result<()> {
     use crate::bindings::switch::{Action, Local, Scene};
     let dir = tempfile::tempdir()?;
@@ -293,6 +320,16 @@ fn a_desktop_profile_action_never_transfers_its_program_or_device_approval() -> 
         assert_eq!(again, copy);
     }
     assert_eq!(source.macros[1].steps, [local]);
+    Ok(())
+}
+
+#[test]
+fn transfer_counts_are_checked_before_decoding_any_profile_or_action() -> Result<()> {
+    let file = tempfile::NamedTempFile::with_suffix(".unsynapsed")?;
+    let doc = json!({"profiles":[0], "macros":vec![json!({"steps":[]});4097]});
+    fs::write(file.path(), serde_json::to_vec(&doc)?)?;
+    let error = File::open(file.path(), None).err().unwrap();
+    assert_eq!(error.to_string(), "Too many macros");
     Ok(())
 }
 

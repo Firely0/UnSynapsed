@@ -532,11 +532,30 @@ impl Portable {
         Ok(this)
     }
     pub(super) fn open(data: &[u8], options: &mut Options) -> Result<Self> {
-        let this: Self = serde_json::from_slice(data)?;
+        use serde::de::IgnoredAny;
+        // Count entries without constructing profiles, editor actions or
+        // arbitrary JSON switch selectors. IgnoredAny takes no space per row.
+        #[derive(Deserialize)]
+        struct Inventory {
+            profiles: Vec<IgnoredAny>,
+            macros: Vec<Steps>,
+        }
+        #[derive(Deserialize)]
+        struct Steps {
+            steps: Vec<IgnoredAny>,
+        }
+        crate::synapse::json::Budget::default().check(data)?;
+        let counts: Inventory = serde_json::from_slice(data)?;
         ensure!(
-            this.profiles.len() <= MAX_PROFILES,
+            counts.profiles.len() <= MAX_PROFILES,
             "Choose one to 512 profiles"
         );
+        ensure!(counts.macros.len() <= 4096, "Too many macros");
+        ensure!(
+            counts.macros.iter().all(|m| m.steps.len() <= 100_000),
+            "Too many rows in this draft"
+        );
+        let this: Self = serde_json::from_slice(data)?;
         this.choices(options)?;
         this.check()?;
         Ok(this)

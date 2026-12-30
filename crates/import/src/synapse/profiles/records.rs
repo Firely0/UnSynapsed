@@ -1,7 +1,20 @@
 //! Enumerate live records within the same device and account as their index.
 //! Reject malformed profiles individually, never select an entry by name alone.
 use super::*;
+use crate::synapse::{
+    json::{Budget, TooLarge},
+    sources::MAX_FILES,
+};
+use serde::Deserialize;
 use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub(super) struct Intake {
+    budget: Budget,
+    profiles: usize,
+}
+
+type Paths<'a> = BTreeMap<&'a str, Option<&'a Value>>;
 
 pub(super) struct Record {
     // Intake scope only. Never copy the account path to the local library.
@@ -18,11 +31,32 @@ pub(super) fn summary(warnings: &[String]) -> String {
     }
 }
 
-fn decode(docs: &[Value], root: &str, id: &str) -> Result<Value> {
+fn payload(node: &Value) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        payload: Option<String>,
+    }
+    let raw = node["common"]["body"]
+        .as_str()
+        .context("Missing profile body")?;
+    serde_json::from_str::<Envelope>(raw)?
+        .payload
+        .context("Missing profile payload")
+}
+
+fn body(node: &Value, budget: &mut Budget) -> Result<Value> {
+    let text = payload(node)?;
+    budget.check(text.as_bytes())?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn decode(paths: &Paths<'_>, root: &str, id: &str, budget: &mut Budget) -> Result<Value> {
     let path = format!("{root}{id}");
-    let mut rows = docs.iter().filter(|d| d["path"] == path);
-    let data = body(rows.next().context("Incomplete profile index")?)?;
-    ensure!(rows.next().is_none(), "Ambiguous profile ID");
+    let node = paths
+        .get(path.as_str())
+        .context("Incomplete profile index")?
+        .context("Duplicate profile identifier")?;
+    let data = body(node, budget)?;
     ensure!(data["guid"] == id, "Inconsistent profile ID");
     validated(data)
 }
@@ -50,28 +84,37 @@ pub(super) fn validated(data: Value) -> Result<Value> {
 // A device's metadata is keyed by unit. An installed archive may have
 // several units, and the importer has no verified unit to match against.
 // Keep only their choices in memory. A serial is never a profile identity.
-fn active_ids(docs: &[Value], device: &str) -> BTreeSet<String> {
+fn active_ids(paths: &Paths<'_>, device: &str) -> Option<BTreeSet<String>> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        #[serde(rename = "activeProfileGuid")]
+        id: String,
+    }
     let folder = format!("{device}deviceMetadatas/");
-    let index = docs
-        .iter()
-        .find(|d| d["path"] == folder)
-        .and_then(|d| d["common"]["itemsMap"].as_object());
-    docs.iter()
-        .filter_map(|d| {
-            let unit = d["path"].as_str()?.strip_prefix(&folder)?;
-            if unit.is_empty()
-                || unit.contains('/')
-                || index.is_some_and(|m| m.get(unit) != Some(&Value::Bool(true)))
-            {
-                return None;
-            }
-            let data = body(d).ok()?;
-            data["activeProfileGuid"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .collect()
+    let index = match paths.get(folder.as_str()) {
+        Some(None) => return None,
+        Some(Some(node)) => node["common"]["itemsMap"].as_object(),
+        None => None,
+    };
+    let mut active = BTreeSet::new();
+    for (&path, &entry) in paths.range(folder.as_str()..) {
+        let Some(unit) = path.strip_prefix(&folder) else {
+            break;
+        };
+        if unit.is_empty()
+            || unit.contains('/')
+            || index.is_some_and(|m| m.get(unit) != Some(&Value::Bool(true)))
+        {
+            continue;
+        }
+        if let Ok(text) = payload(entry?)
+            && let Ok(data) = serde_json::from_str::<Metadata>(&text)
+            && !data.id.is_empty()
+        {
+            active.insert(data.id);
+        }
+    }
+    Some(active)
 }
 
 fn has_rows(docs: &[Value], folder: &str) -> bool {
@@ -94,43 +137,74 @@ pub(super) fn source(docs: &[Value], editor: u16) -> u16 {
     }
 }
 
-pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<Record> {
+pub(super) fn read(
+    docs: &[Value],
+    pid: u16,
+    warnings: &mut Vec<String>,
+    intake: &mut Intake,
+) -> Result<Vec<Record>> {
     let mut records = Vec::new();
-    let suffix = format!("/devices/{pid}/profiles/");
-    let mut folders = docs
-        .iter()
-        .filter(|d| d["path"].as_str().is_some_and(|s| s.ends_with(&suffix)))
-        .collect::<Vec<_>>();
-    if folders.is_empty() && has_rows(docs, &suffix) {
+    let device = format!("/devices/{pid}/");
+    let suffix = format!("{device}profiles/");
+    // Index paths once for this device. A repeated index is reviewable
+    // and keeps switch references ambiguous even if the user chooses one
+    // copy. A repeated body has no safe way to identify the right copy.
+    let mut paths = Paths::new();
+    let mut folders = BTreeMap::new();
+    for doc in docs {
+        if let Some(path) = doc["path"].as_str().filter(|s| s.contains(&device)) {
+            if path.ends_with(&suffix) {
+                let roots = folders.entry(path).or_insert_with(Vec::new);
+                if let Some(ids) = doc["common"]["itemsMap"].as_object() {
+                    roots.push(ids);
+                } else {
+                    warnings.push(format!("Skipped {pid:04X} · missing profile index"));
+                }
+                continue;
+            }
+            paths
+                .entry(path)
+                .and_modify(|node| *node = None)
+                .or_insert(Some(doc));
+        }
+    }
+    if folders.is_empty() && paths.keys().any(|k| k.contains(&suffix)) {
         warnings.push(format!("Skipped {pid:04X} · missing profile index"));
     }
     // Stable rename-on-conflict order, even for two roots with the same
     // profile GUIDs and names. A GUID is scoped to its account and model.
-    folders.sort_by_key(|d| d["path"].as_str());
     let mut choices = 0;
-    for folder in folders {
-        let root = folder["path"].as_str().unwrap();
+    let mut ambiguous = false;
+    for (root, indices) in folders {
+        if indices.is_empty() {
+            continue;
+        }
         let scope: std::sync::Arc<str> = root.strip_suffix(&suffix).unwrap().into();
         let device = root.strip_suffix("profiles/").unwrap();
-        let active = active_ids(docs, device);
+        let active = active_ids(&paths, device).unwrap_or_else(|| {
+            ambiguous = true;
+            BTreeSet::new()
+        });
         choices += active.len();
-        let Some(ids) = folder["common"]["itemsMap"].as_object() else {
-            warnings.push(format!("Skipped {pid:04X} · missing profile index"));
-            continue;
-        };
+        ambiguous |= indices.len() > 1 && !active.is_empty();
         // Device-wide calibration, power and sound settings live in main.json
         // beside profiles/. Per-profile values always take precedence.
         let path = format!("{device}main.json");
-        let shared = docs
-            .iter()
-            .find(|d| d["path"] == path)
-            .and_then(|node| body(node).ok())
-            .filter(|d| d["productId"].is_null() || d["productId"] == pid);
-        for (id, live) in ids {
+        let shared = match paths.get(path.as_str()) {
+            Some(Some(node)) => match body(node, &mut intake.budget) {
+                Ok(d) if d["productId"].is_null() || d["productId"] == pid => Some(d),
+                Err(e) if e.is::<TooLarge>() => return Err(e),
+                _ => None,
+            },
+            _ => None,
+        };
+        for (id, live) in indices.into_iter().flatten() {
             if live != true {
                 continue;
             }
-            match decode(docs, root, id) {
+            ensure!(intake.profiles < MAX_FILES, "Invalid number of profiles");
+            intake.profiles += 1;
+            match decode(&paths, root, id, &mut intake.budget) {
                 Ok(mut data) => {
                     if pid == 708
                         && let Some(shared) = &shared
@@ -148,6 +222,7 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
                             if data.get(k).is_none()
                                 && let Some(value) = shared.get(k)
                             {
+                                intake.budget.inherit(k, value)?;
                                 data[k] = value.clone();
                             }
                         }
@@ -170,6 +245,7 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
                             if data.get(k).is_none()
                                 && let Some(v) = shared.get(k)
                             {
+                                intake.budget.inherit(k, v)?;
                                 data[k] = v.clone();
                             }
                         }
@@ -180,11 +256,12 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
                         active: active.contains(id),
                     });
                 }
+                Err(e) if e.is::<TooLarge>() => return Err(e),
                 Err(e) => warnings.push(format!("Skipped {pid:04X} profile · {e:#}")),
             }
         }
     }
-    if choices > 1 || choices == 1 && !records.iter().any(|r| r.active) {
+    if ambiguous || choices > 1 || choices == 1 && !records.iter().any(|r| r.active) {
         for record in &mut records {
             record.active = false;
         }
@@ -192,7 +269,7 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
             "{pid:04X} · Active profile unclear. Check the selection after import."
         ));
     }
-    records
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -202,6 +279,77 @@ mod tests {
     use serde_json::json;
 
     const CATALOG: u16 = 0xa7;
+
+    #[test]
+    fn shared_fields_are_charged_for_each_copy_but_explicit_overrides_do_not_expand() -> Result<()>
+    {
+        for (pid, field) in [(CATALOG, "powerSaving"), (708, "quickEffects")] {
+            let base = format!("/account/devices/{pid}/");
+            let shared = json!({"steps": ["x".repeat(1300)]});
+            let mut docs = [
+                json!({"path":format!("{base}profiles/"),"common":{"itemsMap":{"a":true, "b":true}}}),
+                doc(&format!("{base}main.json"), json!({(field):shared})),
+                doc(
+                    &format!("{base}profiles/a"),
+                    json!({"guid":"a","name":"First"}),
+                ),
+                doc(
+                    &format!("{base}profiles/b"),
+                    json!({"guid":"b","name":"Second"}),
+                ),
+            ];
+            let limited = |docs: &[Value]| -> Result<Vec<Record>> {
+                let mut intake = Intake::default();
+                intake.budget.charge(store::LIMIT - 4096)?;
+                read(docs, pid, &mut vec![], &mut intake)
+            };
+            assert!(limited(&docs).err().unwrap().is::<TooLarge>());
+            docs[3] = doc(
+                &format!("{base}profiles/b"),
+                json!({"guid":"b","name":"Second",(field):false}),
+            );
+            let rows = limited(&docs)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].data[field], shared);
+            assert_eq!(rows[1].data[field], false);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_installed_paths_cannot_select_a_profile_or_silently_win() -> Result<()> {
+        let original = source("test", &["a"], "KEY_A");
+        let mut capped = Intake {
+            profiles: MAX_FILES - 1,
+            ..Default::default()
+        };
+        assert!(read(&original, CATALOG, &mut Vec::new(), &mut capped).is_err());
+        for (tail, count) in [
+            ("profiles/", 4),
+            ("profiles/a", 1),
+            ("deviceMetadatas/private-unit-0", 2),
+        ] {
+            let mut docs = original.clone();
+            let key = format!("/test/devices/{CATALOG}/{tail}");
+            let node = docs.iter().find(|doc| doc["path"] == key).unwrap().clone();
+            docs.push(node);
+            for _ in 0..2 {
+                docs.reverse();
+                let mut notes = Vec::new();
+                let rows = read(&docs, CATALOG, &mut notes, &mut Intake::default())?;
+                assert_eq!(rows.len(), count);
+                assert!(rows.iter().all(|r| !r.active));
+                assert!(!notes.is_empty());
+            }
+        }
+        let path = format!("/test/devices/{CATALOG}/main.json");
+        let mut docs = original;
+        docs.push(doc(&path, json!({"volume": 11})));
+        docs.push(doc(&path, json!({"volume": 13})));
+        let rows = read(&docs, CATALOG, &mut vec![], &mut Intake::default())?;
+        assert!(rows.iter().all(|r| r.data.get("volume").is_none()));
+        Ok(())
+    }
 
     fn source(root: &str, units: &[&str], first: &str) -> Vec<Value> {
         let mut rows = Vec::new();

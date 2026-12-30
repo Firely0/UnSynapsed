@@ -86,7 +86,7 @@ pub(super) fn stage_selected(
         0
     };
     if profiles {
-        let (mut devices, bindings) = merge_dedicated(&docs, &records, &mut batch);
+        let (mut devices, bindings) = merge_dedicated(&docs, &records, &mut batch)?;
         let mut assignments = 0;
         let mut settings = 0;
         for pid in models {
@@ -106,7 +106,7 @@ pub(super) fn stage_selected(
         // conflict handling or the list of profiles offered for import.
         if let Some(review) = batch.fields.as_deref_mut() {
             for pid in unsupported {
-                for record in records::read(&docs, pid, &mut Vec::new()) {
+                for record in records::read(&docs, pid, &mut Vec::new(), &mut batch.intake)? {
                     review.unsupported(pid, &record.data);
                 }
             }

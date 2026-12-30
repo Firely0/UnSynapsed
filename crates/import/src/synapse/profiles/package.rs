@@ -2,6 +2,7 @@
 //! Decode only the explicit profile and macro records. The vendor's
 //! per-record checksum detects corruption, it does not authenticate a file.
 use super::*;
+use crate::synapse::json::{Budget, TooLarge};
 use crate::{
     catalog::PRODUCTS,
     profile_file::{Choice, Options},
@@ -24,8 +25,33 @@ struct Envelope {
     payload: String,
     hash: String,
 }
+
+// Count entries without allocating a String for each envelope field.
+// The macro-only picker is independent of the profile list.
+fn check_counts(data: &[u8], profiles: bool) -> Result<()> {
+    use serde::de::IgnoredAny;
+    #[derive(Deserialize)]
+    struct Counts<'a> {
+        #[serde(borrow)]
+        profiles: Option<&'a serde_json::value::RawValue>,
+        #[serde(default)]
+        macros: Vec<IgnoredAny>,
+    }
+    let counts: Counts<'_> = serde_json::from_slice(data)?;
+    ensure!(counts.macros.len() <= 4096, "Too many macros");
+    if profiles {
+        let rows = counts.profiles.context("Invalid number of profiles")?;
+        let count = serde_json::from_str::<Vec<IgnoredAny>>(rows.get())?.len();
+        ensure!(
+            (1..=crate::profile_file::MAX_PROFILES).contains(&count),
+            "Invalid number of profiles"
+        );
+    }
+    Ok(())
+}
+
 impl Envelope {
-    fn unpack(self) -> Result<Value> {
+    fn unpack(self, budget: &mut Budget) -> Result<Value> {
         ensure!(
             !self.name.trim().is_empty() && self.name.len() <= 512 && !self.name.contains('\0'),
             "Invalid name"
@@ -36,6 +62,7 @@ impl Envelope {
             .replace('-', "+")
             .replace('_', "/");
         let bytes = BASE64_STANDARD_NO_PAD.decode(encoded)?;
+        budget.check(&bytes)?;
         let mut obj: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
         obj.remove("hash");
         obj.remove("gamemode");
@@ -56,6 +83,33 @@ impl Envelope {
         );
         Ok(data)
     }
+}
+
+#[test]
+fn envelope_counts_precede_decoding_and_macro_only_reads_stay_independent() -> Result<()> {
+    let invalid = serde_json::json!({"profiles": vec![0; 513], "macros": []});
+    let bytes = serde_json::to_vec(&invalid)?;
+    assert_eq!(
+        check_counts(&bytes, true).unwrap_err().to_string(),
+        "Invalid number of profiles"
+    );
+    check_counts(&bytes, false)?;
+    let macros = serde_json::json!({"macros":vec![0;4097]});
+    assert_eq!(
+        check_counts(&serde_json::to_vec(&macros)?, false)
+            .unwrap_err()
+            .to_string(),
+        "Too many macros"
+    );
+    let mut budget = Budget::default();
+    budget.charge(super::super::store::LIMIT - 20)?;
+    let entry = Envelope {
+        name: "Shared".into(),
+        payload: BASE64_STANDARD_NO_PAD.encode(b"[1,2]"),
+        hash: String::new(),
+    };
+    assert!(entry.unpack(&mut budget).unwrap_err().is::<TooLarge>());
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -151,13 +205,14 @@ fn unpack_macros(
     entries: Vec<Envelope>,
     options: &mut Options,
     for_profiles: bool,
+    budget: &mut Budget,
 ) -> Result<(Vec<Value>, BTreeMap<String, String>)> {
-    ensure!(entries.len() <= 4096, "Too many macros");
     let mut macros = Vec::new();
     let mut names = BTreeMap::new();
     for (i, entry) in entries.into_iter().enumerate() {
-        let mut m = match entry.unpack() {
+        let mut m = match entry.unpack(budget) {
             Ok(m) => m,
+            Err(e) if e.is::<TooLarge>() => return Err(e),
             Err(e) => {
                 options
                     .warnings
@@ -241,9 +296,10 @@ pub(in crate::synapse) fn macro_records(
     struct MacroFile {
         macros: Vec<Envelope>,
     }
+    check_counts(bytes, false)?;
     let doc: MacroFile = serde_json::from_slice(bytes)?;
     let count = doc.macros.len();
-    let (macros, _) = unpack_macros(doc.macros, options, false)?;
+    let (macros, _) = unpack_macros(doc.macros, options, false, &mut Budget::default())?;
     if options.wheel {
         options
             .warnings
@@ -278,6 +334,7 @@ impl Package {
     }
 
     pub fn open(data: &[u8], options: &mut Options) -> Result<Self> {
+        check_counts(data, true)?;
         let doc: Document = serde_json::from_slice(data)?;
         let pid = crate::profile_file::editor_pid(doc.product_id)
             .context("This file targets an unknown device")?;
@@ -289,16 +346,14 @@ impl Package {
             "This model has no readable profile fields"
         );
         options.model = product.model;
-        ensure!(
-            !doc.profiles.is_empty() && doc.profiles.len() <= 512,
-            "Invalid number of profiles"
-        );
         let mut profiles = Vec::new();
-        let (macros, names) = unpack_macros(doc.macros, options, true)?;
+        let mut budget = Budget::default();
+        let (macros, names) = unpack_macros(doc.macros, options, true, &mut budget)?;
         let mut seen = BTreeSet::new();
         for (i, entry) in doc.profiles.into_iter().enumerate() {
-            let mut data = match entry.unpack().and_then(records::validated) {
+            let mut data = match entry.unpack(&mut budget).and_then(records::validated) {
                 Ok(d) => d,
+                Err(e) if e.is::<TooLarge>() => return Err(e),
                 Err(e) => {
                     options
                         .warnings
