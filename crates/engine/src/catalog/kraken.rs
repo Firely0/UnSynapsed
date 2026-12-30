@@ -12,6 +12,7 @@
 use super::{Change, Control, Value};
 use anyhow::{Context, Result, bail, ensure};
 mod game;
+pub(super) use game::Dimmer;
 pub use game::{GameLights, game_candidate};
 
 pub const INLINE: u16 = 0x0520;

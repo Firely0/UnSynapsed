@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Write};
 mod game;
 mod protocol;
+pub(super) use game::Dimmer;
 pub use game::GameLights;
 use protocol::{Board, Query};
 

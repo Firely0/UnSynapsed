@@ -1122,6 +1122,18 @@ After you approve a monitor, UnSynapsed waits up to 15 seconds for the portal to
 
 Wayland capture needs a local session with logind, a desktop portal supporting ScreenCast and PipeWire 0.3.50 or later with CPU-readable video buffers. Restart UnSynapsed after installing PipeWire. When a compositor stops producing frames between updates, the app can request a final frame. If the compositor ignores that request, the colors may lag until the next desktop change. X11 uses its own local capture path.
 
+### Display and idle lighting
+
+Open **Lighting → Switch Off Lighting**. On Monitor Stand Chroma, use **Customize → Switch Off Lighting**. Choose **When display is turned off** or set an idle time where available. A keypress or pointer movement resets the idle timer. If the display is still off, that rule keeps the lights dark. The desktop must report the selected condition. Use **Start saved rules** to apply all the choices in a profile. **Stop rules** ends them on this device.
+
+Some models can only dim colors that UnSynapsed is already playing. Start a live effect first on a Kitsune in PC mode, a Nommo V2 or V2 Pro over USB, the Kraken V4 Pro control hub, or a wired Kraken V4 X Sensa HD Haptics, Kraken Kitty V3, Hammerhead V3 Chroma or Mako X. Then enable the display or idle rule. Stored brightness stays unchanged. Ending or replacing the effect, disconnecting or losing control ends the rule. Start Ambient again after waking if capture stopped.
+
+On **Kraken Ultimate** and **Kraken Kitty V2**, choose a lit **Static** or **Breathing** effect first. On **Kraken V3 Pro**, connect either the USB cable or the receiver and choose a lit preset. A custom frame from another controller cannot be restored. The rule uses a temporary effect. Editing headset lighting ends the rule. If you disconnect the headset before it wakes, check its lighting after reconnecting.
+
+For the original **Kraken Kitty Edition**, choose **Kraken Kitty Edition (Chroma Control)**. Check the device before enabling the rule. The audio connection has a separate profile. For **Kraken V4 Pro**, use the receiver’s lighting controls.
+
+Where the app cannot safely restore lighting, the card explains why automatic dimming is unavailable. A working brightness slider alone does not guarantee that the app can make a temporary change.
+
 ### Windows and macOS sleep lighting
 
 On supported devices, open **Lighting → Switch Off Lighting**. When desktop power notifications are available, Windows offers **Sleep or Shutdown** and macOS offers **Sleep**. These experimental rules are off by default. Keep UnSynapsed running so it can respond to system notifications.

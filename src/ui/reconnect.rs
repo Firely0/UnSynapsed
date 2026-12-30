@@ -603,6 +603,9 @@ impl App {
                 });
             }
             Job::LightingRule(r) => {
+                if r.scene.is_some() || !adaptive::candidate(r.pid) {
+                    return None;
+                }
                 let unit = self.reconnect.watches.get(&r.pid)?.unit;
                 #[cfg(target_os = "linux")]
                 if r.pid == crate::catalog::display::FAST
@@ -1547,6 +1550,47 @@ mod tests {
     }
 
     #[test]
+    fn a_playback_rule_never_approves_a_later_connection() {
+        let mut app = App::workspace(&Context::default());
+        let dir = tempfile::tempdir().unwrap();
+        app.test_desktop(&dir);
+        for pid in PRODUCTS
+            .keys()
+            .copied()
+            .filter(|&pid| adaptive::playback_only(pid) || adaptive::headset_effect(pid))
+        {
+            let unit = Unit::new(pid, b"USB", 1);
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            app.reconnect.observe(&[(pid, unit)].into());
+            let settings = adaptive::Settings {
+                profile: "Default".into(),
+                slot: None,
+                options: adaptive::Options {
+                    display: true,
+                    ..Default::default()
+                },
+            };
+            for scene in [None, Some(1)] {
+                app.hardware.lighting_rules.clear();
+                let start = Job::LightingRule(adaptive::Request {
+                    pid,
+                    scene,
+                    target: Some(settings.clone()),
+                });
+                assert!(app.rule_edit(&start).is_none());
+                app.hardware.lighting_rules.insert(pid, settings.clone());
+                let stop = Job::LightingRule(adaptive::Request {
+                    pid,
+                    scene,
+                    target: None,
+                });
+                assert!(app.rule_edit(&stop).is_none());
+            }
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn raptor_lighting_start_and_stop_belong_only_to_the_selected_stand() {
         use crate::catalog::display::{FAST, Target};
@@ -1574,6 +1618,7 @@ mod tests {
         };
         let start = Job::LightingRule(adaptive::Request {
             pid: FAST,
+            scene: None,
             target: Some(active.clone()),
         });
         assert!(app.rule_edit(&start).is_none());
@@ -1595,6 +1640,7 @@ mod tests {
         app.hardware.lighting_rules.insert(FAST, active);
         let stop = Job::LightingRule(adaptive::Request {
             pid: FAST,
+            scene: None,
             target: None,
         });
         app.reconnect.rule = app.rule_edit(&stop);
@@ -1630,6 +1676,7 @@ mod tests {
         app.hardware.lighting_rules.insert(unit.pid, active);
         let stop = Job::LightingRule(adaptive::Request {
             pid: unit.pid,
+            scene: None,
             target: None,
         });
         // A session-only rule must not create an approval on Stop.

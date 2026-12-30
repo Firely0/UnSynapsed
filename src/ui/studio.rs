@@ -1063,6 +1063,11 @@ impl App {
                 .is_some_and(|(_, run)| run.routes.get(&target) == Some(&(pid, unit)))
         })
     }
+    pub(super) fn lighting_rule_scene(&self, pid: u16) -> Option<u64> {
+        let target = Output::Product(PRODUCTS.get(&pid)?.model);
+        let (token, run) = self.studio.running(target)?;
+        (!run.game && self.scene_on_connection(target, pid)).then_some(token)
+    }
     // A port preference edit may update its own quick preview, but must
     // not implicitly replace a Studio scene or game lighting session.
     pub(super) fn quick_port_playing(&self, target: Output, pid: u16) -> bool {

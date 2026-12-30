@@ -6,14 +6,48 @@ use crate::catalog::{
     onboard,
     scenes::{
         self,
-        adaptive::{Options, Request, Settings, options, wireless},
+        adaptive::{Options, Request, Settings, display_key, options, wireless},
     },
 };
 
 const OFF: &str = "Switch Off Lighting";
 const DIM: &str = "Smart Dimming";
 pub(super) fn panel(pid: u16, g: &Group) -> bool {
-    (g.name == OFF || (g.name == DIM && g.hardware.is_none())) && scenes::adaptive::candidate(pid)
+    (g.name == OFF && scenes::adaptive::supports_rules(pid))
+        || (g.name == DIM && g.hardware.is_none() && scenes::adaptive::candidate(pid))
+}
+pub(super) fn hidden_idle(pid: u16) -> bool {
+    // These profiles define idle values but hide the timer. The V4 Pro's
+    // hub shares the USB headset's setting. Indicate the app-only option.
+    matches!(
+        pid,
+        0x055c | 0x0560 | 0x0568 | 0x059f | 0x05ad | 0x05b9 | 0x0f19
+    )
+}
+fn headset_note() -> &'static str {
+    tr("Turn on a supported headset effect first. Editing headset lighting stops these rules.")
+}
+pub(super) fn unavailable(pid: u16, g: &Group) -> bool {
+    g.name == OFF && g.hardware.is_none() && !power_sources::panel(pid, g.name) && !panel(pid, g)
+}
+pub(super) fn unavailable_note() -> &'static str {
+    tr(
+        "Automatic dimming is unavailable on this connection. UnSynapsed cannot safely restore the previous lighting.",
+    )
+}
+pub(super) fn other_controller(pid: u16) -> Option<String> {
+    let controller = match pid {
+        0x0521 => PRODUCTS[&0x0f19].name.to_owned(),
+        0x0567 => {
+            let p = &PRODUCTS[&0x0568];
+            format!("{} · {}", p.name, tr(p.variant))
+        }
+        _ => return None,
+    };
+    Some(trf!(
+        "For automatic dimming, select {0} in the device list.",
+        controller
+    ))
 }
 impl App {
     // Keep the existing local policy editable until the user turns it off.
@@ -63,6 +97,17 @@ impl App {
     }
 }
 pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
+    if section == "Lighting"
+        && let Some(panel) = scenes::adaptive::companion_switch(p.model)
+        && !groups.iter().any(|g| g.name == OFF)
+    {
+        groups.push(Group {
+            name: OFF,
+            hardware: None,
+            fields: panel.fields.iter().collect(),
+            model_fields: vec![],
+        });
+    }
     if section == "Lighting" && scenes::adaptive::idle_range(p.pid).is_some() {
         static OFF_FIELDS: std::sync::LazyLock<Vec<Field>> = std::sync::LazyLock::new(|| {
             serde_json::from_str(
@@ -137,12 +182,12 @@ fn power_label(caps: unsynapsed_base::power_events::Capabilities) -> Option<&'st
     }
 }
 
-fn merge(mut active: Options, saved: Options, keys: &[String]) -> Options {
+fn merge(pid: u16, mut active: Options, saved: Options, keys: &[String]) -> Options {
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     if keys.contains(&pref(OFF, "Sleep or Shutdown")) {
         active.sleep = saved.sleep;
     }
-    if keys.contains(&pref(OFF, "Display Off")) {
+    if keys.contains(&display_key(pid)) {
         active.display = saved.display;
     }
     if keys.contains(&pref(OFF, "Idle")) || keys.contains(&pref(OFF, "Idle Timeout")) {
@@ -154,9 +199,22 @@ fn merge(mut active: Options, saved: Options, keys: &[String]) -> Options {
     active
 }
 impl App {
+    fn ambiguous_headset(&self, pid: u16) -> bool {
+        crate::catalog::nxp::known(pid)
+            && self
+                .hardware
+                .connected
+                .iter()
+                .copied()
+                .filter(|p| crate::catalog::nxp::known(*p))
+                .count()
+                > 1
+    }
     fn rule_target(&self, p: &Product, values: &Preferences) -> Option<Settings> {
         if !self.hardware.allows_lighting(p.pid)
+            || self.ambiguous_headset(p.pid)
             || self.hardware.lighting_arrival(p.pid).is_none()
+            || (scenes::adaptive::playback_only(p.pid) && self.lighting_rule_scene(p.pid).is_none())
             || self.product.preview
             || self.catalog_preview(p.pid)
         {
@@ -200,7 +258,7 @@ impl App {
     ) {
         if !self.hardware.allows_lighting(p.pid)
             || crate::catalog::system::dual_power(p.pid)
-            || !scenes::adaptive::candidate(p.pid)
+            || !scenes::adaptive::supports_rules(p.pid)
             || self.pending.is_some()
         {
             return;
@@ -213,16 +271,24 @@ impl App {
             .filter(|old| old.profile == target.profile && old.slot == target.slot)
             .map(|r| r.options)
             .unwrap_or_default();
-        target.options = merge(previous, target.options, keys);
+        target.options = merge(p.pid, previous, target.options, keys);
         if target.options != previous {
             self.send(Job::LightingRule(Request {
                 pid: p.pid,
+                scene: self.playback_rule_token(p.pid),
                 target: target.options.enabled().then_some(target),
             }));
         }
     }
+    fn playback_rule_token(&self, pid: u16) -> Option<u64> {
+        if scenes::adaptive::playback_only(pid) {
+            self.lighting_rule_scene(pid)
+        } else {
+            None
+        }
+    }
     pub(super) fn power_event_label(&self, pid: u16) -> Option<&'static str> {
-        if crate::catalog::system::dual_power(pid) {
+        if !scenes::adaptive::power_rule(pid) {
             return None;
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -244,6 +310,18 @@ impl App {
 
     pub(super) fn light_rule_card(&mut self, ui: &mut Ui, p: &Product, g: &Group, form: &mut Form) {
         let dim = g.name == DIM;
+        let playback = scenes::adaptive::playback_only(p.pid);
+        let headset = scenes::adaptive::headset_effect(p.pid);
+        if playback {
+            caption(
+                ui,
+                tr(
+                    "Start a lighting effect in UnSynapsed first. These rules affect only that playback and end when it stops or changes.",
+                ),
+            );
+        } else if headset {
+            caption(ui, headset_note());
+        }
         let motion = wireless(p.pid, &self.hardware.radios);
         let power = if dim {
             None
@@ -267,7 +345,11 @@ impl App {
                 });
             }
             for field in &g.fields {
-                let k = pref(g.name, &field.label);
+                let k = if g.name == OFF && field.label == "Display Off" {
+                    display_key(p.pid)
+                } else {
+                    pref(g.name, &field.label)
+                };
                 let enabled = match field.label.as_str() {
                     "Idle Timeout" => {
                         matches!(form.get(&pref(OFF, "Idle")), Some(Preference::Toggle(true)))
@@ -303,12 +385,16 @@ impl App {
                                 } else {
                                     tr("When display is turned off")
                                 };
-                                let changed = if field.label == "Idle"
-                                    && scenes::adaptive::idle_fallback(p.pid)
+                                let changed = if headset || playback || (field.label == "Idle"
+                                    && (scenes::adaptive::idle_fallback(p.pid) || hidden_idle(p.pid)))
                                 {
                                     ui.horizontal_wrapped(|ui| {
                                         let changed = check_option(ui, &mut on, label).changed();
-                                        show_rule_beta(ui);
+                                        if field.label == "Idle" && hidden_idle(p.pid) {
+                                            crate::ui::style::FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show_inline(ui);
+                                        } else {
+                                            show_rule_beta(ui);
+                                        }
                                         changed
                                     }).inner
                                 } else {
@@ -350,14 +436,16 @@ impl App {
         let can_start = wanted
             .as_ref()
             .is_some_and(|t| t.options.enabled() && current.as_ref() != Some(t));
-        if wanted.is_none() {
+        if self.ambiguous_headset(p.pid) {
+            caption(ui, tr("Connect just one USB audio device of this model."));
+        } else if wanted.is_none() && !playback {
             caption(
                 ui,
                 tr(
                     "Saved locally. Connect the device and read its active profile to run lighting rules.",
                 ),
             );
-        } else if current.is_none() {
+        } else if current.is_none() && !playback {
             caption(ui, tr("Lighting rules run while UnSynapsed is open."));
         }
         if dim {
@@ -366,8 +454,10 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let free = self.pending.is_none()
                 && !self.stopped
+                && !self.ambiguous_headset(p.pid)
                 && self.hardware.allows_lighting(p.pid)
-                && self.hardware.lighting_arrival(p.pid).is_some();
+                && self.hardware.lighting_arrival(p.pid).is_some()
+                && (!playback || self.playback_rule_token(p.pid).is_some());
             let mut change = None;
             if let Some(running) = &current {
                 ui.colored_label(GREEN, trf!("Running · {0}", running.profile));
@@ -392,7 +482,11 @@ impl App {
                 change = Some(wanted);
             }
             if let Some(target) = change {
-                self.send(Job::LightingRule(Request { pid: p.pid, target }));
+                self.send(Job::LightingRule(Request {
+                    pid: p.pid,
+                    target,
+                    scene: self.playback_rule_token(p.pid),
+                }));
             }
         });
     }
@@ -400,6 +494,154 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reviewed_switch_off_cards_only_offer_rules_with_a_reversible_path() {
+        use crate::i18n::Language;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let initial = Language::current();
+        let playback = tr(
+            "Start a lighting effect in UnSynapsed first. These rules affect only that playback and end when it stops or changes.",
+        );
+        let mut live = 0;
+        // All 41 primary review rows, two receivers and the original
+        // Kitty's separate Chroma controller.
+        for pid in [
+            0x0046, 0x0050, 0x0053, 0x0203, 0x0209, 0x0211, 0x0216, 0x0221, 0x028e, 0x030a, 0x051a,
+            0x051c, 0x0521, 0x0526, 0x0527, 0x052c, 0x052d, 0x0533, 0x0537, 0x0549, 0x0554, 0x055a,
+            0x055c, 0x0560, 0x0562, 0x0567, 0x0568, 0x056b, 0x056d, 0x0574, 0x057e, 0x057f, 0x0587,
+            0x059f, 0x05ab, 0x05ad, 0x05b6, 0x05b9, 0x0c00, 0x0f19, 0x0f36, 0x0f51, 0x0f59, 0x1013,
+        ] {
+            let p = &PRODUCTS[&pid];
+            let tab = scenes::adaptive::display_tab(pid);
+            let cards = groups(&app, p, tab);
+            let card = cards
+                .iter()
+                .find(|g| g.name == OFF)
+                .unwrap_or_else(|| panic!("Missing switch for {pid:04X}"));
+            assert!(app.rule_target(p, &Preferences::new()).is_none());
+            let active = panel(pid, card);
+            assert_eq!(
+                active,
+                matches!(pid, 0x0f19 | 0x0f59 | 0x0527 | 0x052c | 0x052d | 0x0560)
+                    || scenes::adaptive::playback_only(pid),
+                "{pid:04X}"
+            );
+            if !matches!(pid, 0x0f19 | 0x0f59) {
+                assert!(app.power_event_label(pid).is_none());
+            }
+            assert_ne!(active, unavailable(pid, card));
+            live += usize::from(active);
+            let text = if matches!(pid, 0x0f19 | 0x0f59) {
+                tr(
+                    "Saved locally. Connect the device and read its active profile to run lighting rules.",
+                )
+            } else if scenes::adaptive::headset_effect(pid) {
+                headset_note()
+            } else if active {
+                playback
+            } else {
+                unavailable_note()
+            };
+            let f = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(280.);
+                app.render_group(ui, p, tab, card, &mut Form::default(), false);
+            });
+            assert!(
+                f.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == text)),
+                "{pid:04X}"
+            );
+        }
+        assert_eq!(live, 14);
+        for &language in Language::ALL {
+            language.activate();
+            crate::ui::configure_fonts(&ctx);
+            let notes = [
+                unavailable_note(),
+                headset_note(),
+                tr(
+                    "Start a lighting effect in UnSynapsed first. These rules affect only that playback and end when it stops or changes.",
+                ),
+            ];
+            let f = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(244.);
+                for note in notes {
+                    caption(ui, note);
+                }
+            });
+            for note in notes {
+                assert!(f.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == note && t.galley.size().x <= 245.)), "{language:?} {note}");
+            }
+        }
+        initial.activate();
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn separate_headset_routes_keep_their_own_card_and_identity() {
+        use crate::i18n::Language;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let initial = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            crate::ui::configure_fonts(&ctx);
+            for (pid, other) in [(0x0521, 0x0f19), (0x0567, 0x0568)] {
+                let p = &PRODUCTS[&pid];
+                let source = groups(&app, p, "Lighting");
+                let origin = source.iter().find(|g| g.name == OFF).unwrap();
+                assert!(unavailable(pid, origin));
+                let target = groups(&app, &PRODUCTS[&other], "Lighting");
+                assert_eq!(
+                    target
+                        .iter()
+                        .filter(|g| g.name == OFF && panel(other, g))
+                        .count(),
+                    1
+                );
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(260.);
+                    app.render_group(ui, p, "Lighting", origin, &mut Form::default(), false);
+                });
+                let text = other_controller(pid).unwrap();
+                assert!(text.contains(PRODUCTS[&other].name));
+                assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == text && t.galley.size().x <= 261.)), "{language:?} {text}");
+            }
+        }
+        initial.activate();
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn a_headset_rule_uses_one_connection_without_power_or_reconnect_rights() {
+        let mut app = App::workspace(&Context::default());
+        for pid in [0x0527, 0x052c, 0x052d, 0x0560] {
+            let p = &PRODUCTS[&pid];
+            let prefs = Preferences::from([
+                (pref(OFF, "Display Off"), Preference::Toggle(true)),
+                (pref(OFF, "Idle"), Preference::Toggle(true)),
+                (pref(OFF, "Sleep or Shutdown"), Preference::Toggle(true)),
+            ]);
+            let unit = crate::catalog::units::Unit::new(pid, b"headset", 1);
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            let active = app.rule_target(p, &prefs).unwrap();
+            assert!(active.options.display);
+            assert_eq!(active.options.minutes.is_some(), pid != 0x0527);
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+            assert!(!active.options.sleep);
+            assert!(app.playback_rule_token(pid).is_none());
+            if crate::catalog::nxp::known(pid) {
+                app.hardware.connected.push(pid ^ 1);
+                assert!(app.rule_target(p, &prefs).is_none());
+                app.lighting_preferences_changed(p, &prefs, &[display_key(pid)]);
+                assert!(app.pending.is_none());
+            }
+        }
+    }
+
     #[test]
     fn power_labels_follow_listener_capabilities() {
         use unsynapsed_base::power_events::Capabilities;
@@ -575,11 +817,16 @@ mod tests {
             (pref(OFF, "Display Off"), Preference::Toggle(true)),
         ]);
         let saved = options(0xf52, &prefs, false);
-        let active = merge(Options::default(), saved, &[key]);
+        let active = merge(0xf52, Options::default(), saved, &[key]);
         assert!(active.enabled());
         assert!(!active.display);
         assert_eq!(
-            merge(active, Options::default(), &[pref(OFF, "Display Off")]),
+            merge(
+                0xf52,
+                active,
+                Options::default(),
+                &[pref(OFF, "Display Off")]
+            ),
             active
         );
     }
@@ -605,7 +852,7 @@ mod tests {
             }
         );
         assert_eq!(options(175, &saved, false).moving, None);
-        let active = merge(Options::default(), all, &[pref(OFF, "Idle Timeout")]);
+        let active = merge(175, Options::default(), all, &[pref(OFF, "Idle Timeout")]);
         assert_eq!(
             active,
             Options {
@@ -613,7 +860,7 @@ mod tests {
                 ..Default::default()
             }
         );
-        assert_eq!(merge(active, all, &[pref("Effects", "Color")]), active);
+        assert_eq!(merge(175, active, all, &[pref("Effects", "Color")]), active);
         saved.insert(pref(OFF, "Idle Timeout"), Preference::Number(48));
         assert_eq!(scenes::adaptive::idle_range(563), None);
         assert_eq!(options(175, &saved, false).minutes, Some(15));

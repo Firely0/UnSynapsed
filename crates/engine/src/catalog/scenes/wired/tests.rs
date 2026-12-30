@@ -175,6 +175,24 @@ impl Transport for Endpoint {
 }
 
 #[test]
+fn display_and_idle_scale_only_the_reviewed_scene_on_the_same_usb_arrival() -> Result<()> {
+    for pid in PIDS.into_iter().chain([MAKO_X]) {
+        let h = Mock::new(pid);
+        let mut bank = Bank::default();
+        h.start(&mut bank, &h.group()?)?;
+        let before = h.take().pop().unwrap();
+        adaptive::exercise_playback(h.unit(), &mut bank)?;
+        let mut dark = before.clone();
+        dark[8..].fill(0);
+        assert_eq!(h.take(), [dark, before]);
+        bank.stop(None, None, None)?;
+        assert_eq!(h.take(), [NATIVE.to_vec(), NORMAL.to_vec()]);
+        assert_eq!(h.0.borrow().level, 187);
+    }
+    Ok(())
+}
+
+#[test]
 fn mako_x_orders_the_ring_by_wire_address_and_releases_after_power_loss() -> Result<()> {
     let h = Mock::new(MAKO_X);
     assert_eq!(h.probe()?.labels().collect::<Vec<_>>(), [(0, "Speaker")]);

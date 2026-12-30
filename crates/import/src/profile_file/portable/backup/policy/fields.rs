@@ -174,6 +174,7 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
     }
     let panel = crate::panels::for_tab(model, tab)
         .iter()
+        .chain(adaptive::companion_switch(model).filter(|_| tab == "Lighting"))
         .find(|p| preference_key(tab, &p.title, label) == key);
     let Some(panel) = panel else {
         return false;
@@ -201,14 +202,7 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
 fn adaptive_field(model: u16, title: &str, label: &str, value: &Preference) -> bool {
     match (title, label, value) {
         ("Switch Off Lighting", "Sleep or Shutdown", Preference::Toggle(_)) => {
-            routes(model).any(|p| {
-                adaptive::candidate(p.pid)
-                    && !catalog::system::dual_power(p.pid)
-                    && (adaptive::idle_range(p.pid).is_some()
-                        || crate::panels::for_tab(model, "Lighting")
-                            .iter()
-                            .any(|g| g.title == title))
-            })
+            routes(model).any(|p| adaptive::power_rule(p.pid))
         }
         ("Switch Off Lighting", "Idle", Preference::Toggle(_))
         | ("Switch Off Lighting", "Idle Timeout", Preference::Number(1..=15)) => {

@@ -1488,7 +1488,7 @@ impl App {
         let mut local_header = None;
         let mut native_header = None;
         if !inline_lighting_heading {
-            let software = (section == "Lighting"
+            let software = (section == crate::catalog::scenes::adaptive::display_tab(p.pid)
                 && g.name == "Switch Off Lighting"
                 && adaptive::panel(p.pid, g))
                 || (section == "Sound" && g.hardware.is_none() && headphones::monitored(p, g.name))
@@ -1690,8 +1690,18 @@ impl App {
             self.power_source_card(ui, p, g, form);
             return;
         }
-        if section == "Lighting" && adaptive::panel(p.pid, g) {
+        if (section == "Lighting"
+            || section == crate::catalog::scenes::adaptive::display_tab(p.pid))
+            && adaptive::panel(p.pid, g)
+        {
             self.light_rule_card(ui, p, g, form);
+            return;
+        }
+        if section == "Lighting" && adaptive::unavailable(p.pid, g) {
+            caption(ui, adaptive::unavailable_note());
+            if let Some(note) = adaptive::other_controller(p.pid) {
+                caption(ui, note);
+            }
             return;
         }
         if section == "Lighting"
@@ -2486,7 +2496,7 @@ pub(in crate::ui) fn experimental(
         if crate::catalog::quick_lighting::matrix::still::supported(pid) {
             rows.push(("Still picture from Studio", Badge::UNOFFICIAL_NATIVE_BETA));
         }
-        for g in groups(app, p, "Lighting") {
+        for g in groups(app, p, scenes::adaptive::display_tab(pid)) {
             if g.name == "Smart Dimming" {
                 if adaptive::panel(pid, &g) {
                     rows.push((g.name, Badge::software_dimming(p.model)));
@@ -2496,10 +2506,21 @@ pub(in crate::ui) fn experimental(
                     rows.push((g.name, Badge::UNOFFICIAL_NATIVE_BETA));
                 }
             } else if adaptive::panel(pid, &g) {
-                if scenes::adaptive::idle_fallback(pid) {
+                let temporary =
+                    scenes::adaptive::playback_only(pid) || scenes::adaptive::headset_effect(pid);
+                if temporary {
+                    rows.push((
+                        "When display is turned off",
+                        Badge::software_with_origin(true, true),
+                    ));
+                }
+                if adaptive::hidden_idle(pid)
+                    || scenes::adaptive::idle_fallback(pid)
+                    || (temporary && scenes::adaptive::idle_range(pid).is_some())
+                {
                     rows.push((
                         "Dim lighting when idle",
-                        Badge::software_with_origin(true, true),
+                        Badge::software_with_origin(!adaptive::hidden_idle(pid), true),
                     ));
                 }
                 if let Some(label) = app.power_event_label(pid) {

@@ -2645,7 +2645,19 @@ impl Session {
         if let Job::LightingRule(rule) = &request.job {
             // Stop can restore hardware too. Reject stale and unscoped
             // requests before releasing any active player or overrides.
-            return request.arrival.is_some()
+            if crate::catalog::nxp::known(rule.pid)
+                && !self
+                    .usb
+                    .iter()
+                    .copied()
+                    .filter(|p| crate::catalog::nxp::known(*p))
+                    .eq([rule.pid])
+            {
+                return false;
+            }
+            return request
+                .arrival
+                .is_some_and(|u| rule.current_scene(&self.panels, u))
                 && self
                     .catalog_lighting_scope(rule.pid, request.arrival)
                     .is_ok();
@@ -3185,9 +3197,14 @@ impl Session {
                     if enabled && !self.usb.contains(&pid) && !self.radios.contains_key(&pid) {
                         Err("Reconnect the lighting device.".to_owned())
                     } else {
-                        self.lighting_request(|s| s.adaptive.change(r, &mut s.panels, &s.radios))
-                            .map(|()| enabled)
-                            .map_err(|e| device_error(e, status))
+                        self.lighting_request(|s| {
+                            if scenes::adaptive::headset_effect(pid) {
+                                scenes::adaptive::Rules::prepare_headset(pid, s.extra.get(pid));
+                            }
+                            s.adaptive.change(r, &mut s.panels, &s.radios)
+                        })
+                        .map(|()| enabled)
+                        .map_err(|e| device_error(e, status))
                     };
                 return Ok(Reply::LightingRule(pid, result));
             }
@@ -3702,6 +3719,7 @@ impl Session {
                                         state.adaptive.change(
                                             scenes::adaptive::Request {
                                                 pid,
+                                                scene: None,
                                                 target: Some(settings),
                                             },
                                             &mut state.panels,

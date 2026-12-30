@@ -682,6 +682,11 @@ impl Session {
                 return self.adaptive.release(c.pid, &mut self.panels);
             }
             Job::Change(c)
+                if scenes::adaptive::headset_effect(c.pid) && c.control.device_lighting() =>
+            {
+                return self.adaptive.stop(Some(c.pid), &mut self.panels);
+            }
+            Job::Change(c)
                 if matches!(
                     c.control,
                     Control::Zone { .. }
@@ -731,6 +736,7 @@ impl Session {
         status: &mut Option<DeviceStatus>,
     ) -> Result<crate::catalog::Readings> {
         self.legacy_headsets.settle(pid)?;
+        self.adaptive.settle_headset(pid)?;
         let editor = self.extra.get(pid);
         let mut failure = crate::catalog::ReadFailure::default();
         let mut rows = editor.read_via_observed(pid, &self.radios, &mut failure)?;
@@ -988,32 +994,44 @@ mod tests {
 
     #[test]
     fn starting_and_stopping_rules_never_acquires_a_later_arrival() {
-        let pid = 0x025d;
-        let unit = Unit::new(pid, b"keyboard", 1);
-        let mut session = Session::default();
-        session.usb.push(pid);
-        let settings = scenes::adaptive::Settings {
-            profile: "Work".into(),
-            slot: None,
-            options: scenes::adaptive::Options {
-                display: true,
-                ..Default::default()
-            },
-        };
-        for target in [None, Some(settings)] {
-            let mut request = super::super::Request {
-                id: RequestId(1),
-                job: Job::LightingRule(scenes::adaptive::Request { pid, target }),
-                arrival: None,
+        for pid in [0x025d, 0x0527, 0x0560, 0x052c, 0x052d] {
+            let unit = Unit::new(pid, b"lighting device", 1);
+            let mut session = Session::default();
+            session.usb.push(pid);
+            let settings = scenes::adaptive::Settings {
+                profile: "Work".into(),
+                slot: None,
+                options: scenes::adaptive::Options {
+                    display: true,
+                    ..Default::default()
+                },
             };
-            session.arrivals.insert(pid, unit);
-            assert!(!session.current_request(&request));
-            request.arrival = Some(unit);
-            assert!(session.current_request(&request));
-            session.arrivals.insert(pid, Unit::new(pid, b"keyboard", 2));
-            assert!(!session.current_request(&request));
-            session.arrivals.clear();
-            assert!(!session.current_request(&request));
+            for target in [None, Some(settings)] {
+                let mut request = super::super::Request {
+                    id: RequestId(1),
+                    job: Job::LightingRule(scenes::adaptive::Request {
+                        pid,
+                        target,
+                        scene: None,
+                    }),
+                    arrival: None,
+                };
+                session.arrivals.insert(pid, unit);
+                assert!(!session.current_request(&request));
+                request.arrival = Some(unit);
+                assert!(session.current_request(&request));
+                if crate::catalog::nxp::known(pid) {
+                    session.usb.push(pid ^ 1);
+                    assert!(!session.current_request(&request));
+                    session.usb.pop();
+                }
+                session
+                    .arrivals
+                    .insert(pid, Unit::new(pid, b"lighting device", 2));
+                assert!(!session.current_request(&request));
+                session.arrivals.clear();
+                assert!(!session.current_request(&request));
+            }
         }
     }
 

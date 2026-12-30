@@ -304,7 +304,10 @@ impl App {
             ("Lighting", "Effects") => Some(tr(
                 "Choose a quick effect or edit individual lighting zones.",
             )),
-            ("Lighting", "Switch Off Lighting") => Some(tr(
+            ("Lighting", "Switch Off Lighting") if adaptive::unavailable(p.pid, g) => {
+                Some(adaptive::unavailable_note())
+            }
+            ("Lighting" | "Customize", "Switch Off Lighting") => Some(tr(
                 "Configure lighting rules for display power and inactivity.",
             )),
             ("Lighting", "Smart Dimming")

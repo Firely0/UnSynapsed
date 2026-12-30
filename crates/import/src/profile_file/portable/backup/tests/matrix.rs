@@ -306,14 +306,18 @@ fn supplemental_lighting_and_sensor_rules_follow_their_connection() -> Result<()
     let dim = |label| preference_key("Lighting", "Smart Dimming", label);
     for p in PRODUCTS.values().filter(|p| !p.dedicated()) {
         let mut prefs = Preferences::default();
-        if adaptive::candidate(p.pid)
-            && !crate::catalog::system::dual_power(p.pid)
-            && (adaptive::idle_range(p.pid).is_some()
-                || crate::panels::for_tab(p.model, "Lighting")
-                    .iter()
-                    .any(|g| g.title == "Switch Off Lighting"))
-        {
+        if adaptive::power_rule(p.pid) {
             prefs.insert(off("Sleep or Shutdown"), Preference::Toggle(true));
+        }
+        if p.pid == 0x0f59
+            || adaptive::playback_only(p.pid)
+            || adaptive::companion_switch(p.model).is_some()
+        {
+            prefs.insert(adaptive::display_key(p.pid), Preference::Toggle(true));
+        }
+        if p.pid == 0x0f19 {
+            prefs.insert(off("Idle"), Preference::Toggle(true));
+            prefs.insert(off("Idle Timeout"), Preference::Number(2));
         }
         if adaptive::idle_fallback(p.pid) {
             prefs.insert(off("Idle"), Preference::Toggle(true));

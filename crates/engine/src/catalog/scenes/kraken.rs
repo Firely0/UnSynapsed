@@ -451,6 +451,25 @@ mod tests {
     }
 
     #[test]
+    fn hub_desktop_rules_scale_the_studio_row_and_leave_the_headset_level_alone() -> Result<()> {
+        let unit = Unit::new(HUB, b"hub", 1);
+        let h = hub();
+        let mut p = Scope::Device(unit).run(|| player(&h, None))?;
+        p.frame()?;
+        h.borrow_mut().writes.clear();
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(PRODUCTS[&HUB].model), p);
+        adaptive::exercise_playback(unit, &mut bank)?;
+        let writes = std::mem::take(&mut h.borrow_mut().writes);
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0][8..], [0; 27]);
+        assert_eq!(writes[1][8..], [255, 0, 0].repeat(9));
+        bank.stop(None, None, None)?;
+        assert_eq!(h.borrow().level, 140);
+        Ok(())
+    }
+
+    #[test]
     fn kraken_streams_red_and_restores_the_prior_selector_once() -> Result<()> {
         let h = hub();
         h.borrow_mut().lose = Some(MODE);

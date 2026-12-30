@@ -189,6 +189,25 @@ fn kitsune_uses_clockwise_led_addresses_and_restores_once_across_studio_replacem
 }
 
 #[test]
+fn kitsune_desktop_rules_scale_both_halves_without_touching_saved_brightness() -> Result<()> {
+    let h = strip();
+    let mut bank = Bank::default();
+    start(&mut bank, &h, &group(&h)?)?;
+    let before = std::mem::take(&mut h.borrow_mut().writes);
+    adaptive::exercise_playback(unit(), &mut bank)?;
+    let writes = std::mem::take(&mut h.borrow_mut().writes);
+    assert_eq!(writes.len(), 4);
+    for i in 0..2 {
+        assert_eq!(writes[i][..8], before[i + 1][..8]);
+        assert!(writes[i][8..].iter().all(|&b| b == 0));
+        assert_eq!(writes[i + 2], before[i + 1]);
+    }
+    bank.stop(None, None, None)?;
+    assert_eq!(h.borrow().level, 181);
+    Ok(())
+}
+
+#[test]
 fn kitsune_game_link_frames_restore_the_arrival_and_yield_to_a_different_owner() {
     assert!(candidate(PID) && game_candidate(PID) && ambient_candidate(PID));
     assert!(!reset_candidate(PID));
