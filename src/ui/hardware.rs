@@ -5135,11 +5135,22 @@ fn value_editor(
         {
             // Show exactly what the timer returned. Do not snap it to the
             // nearest minute on render or make that minute unselectable.
-            ui.label(if seconds.is_multiple_of(60) {
+            let reading = if seconds.is_multiple_of(60) {
                 trf!("{0} min", *seconds / 60)
             } else {
                 trf!("{0} min {1} sec", *seconds / 60, *seconds % 60)
-            });
+            };
+            if !(60..=900).contains(seconds) {
+                ui.label(trf!("Device reading · {0}", reading));
+                caption(
+                    ui,
+                    tr(
+                        "This reading is outside the 1–15 minute range. The actual sleep time is unknown.",
+                    ),
+                );
+            } else {
+                ui.label(reading);
+            }
             caption(
                 ui,
                 tr("If you change this timer, UnSynapsed can’t restore the exact value shown."),
@@ -6253,7 +6264,7 @@ mod tests {
     #[test]
     fn nonstandard_idle_values_stay_visible_without_changing_the_timer() {
         let warning = "If you change this timer, UnSynapsed can’t restore the exact value shown.";
-        for (seconds, label) in [(10_800, "180 min"), (125, "2 min 5 sec")] {
+        for (seconds, label) in [(10_800, "Device reading · 180 min"), (125, "2 min 5 sec")] {
             let ctx = Context::default();
             let mut value = Value::Sleep(seconds);
             let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
@@ -6269,6 +6280,10 @@ mod tests {
             });
             assert_eq!(value, Value::Sleep(seconds));
             assert!(!savable(0x3f, Control::Sleep(0xff), value));
+            let out_of_range = output.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("actual sleep time is unknown"))
+            });
+            assert_eq!(out_of_range, seconds == 10_800);
             for text in [label, warning, "1 min", "15 min"] {
                 assert!(
                     output
