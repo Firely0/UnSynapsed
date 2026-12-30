@@ -9,32 +9,48 @@ use crate::game_keys::{
     pad::Mapping,
 };
 
-fn points(model: u16, data: &Value) -> Option<[u16; 2]> {
-    let read = |i: usize| {
-        data.get(i)
-            .or_else(|| data.get(i.to_string()))?
-            .as_f64()
-            .filter(|n| n.is_finite() && *n >= 0.)
+fn points(model: u16, first: &Value, second: &Value) -> Option<[[u16; 2]; 2]> {
+    let read_pair = |data: &Value| {
+        let read = |i: usize| {
+            data.get(i)
+                .or_else(|| data.get(i.to_string()))?
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.)
+        };
+        Some([read(0)?, read(1)?])
     };
-    let [press, release] = [read(0)?, read(1)?];
+    let a = read_pair(&first["actuationPoint"])?;
+    let b = read_pair(&second["actuationPoint"])?;
+    // Both stages share one unit. A raw first threshold of 3 on a byte
+    // sensor would otherwise look like 3 mm next to a second threshold of 189.
     let [lo, hi] = if stages::byte_sensor(model) {
         [1.5, 3.6]
     } else {
         [0.1, 4.]
     };
-    if (lo..=hi).contains(&press) && (lo..=press).contains(&release) {
-        let mm = |n: f64| {
+    let mm = [a, b]
+        .iter()
+        .all(|&[press, release]| (lo..=hi).contains(&press) && (lo..=press).contains(&release));
+    let convert = |n: f64| {
+        if mm {
             let ticks = n * 10.;
             ((ticks - ticks.round()).abs() < 1e-6).then(|| stages::raw(model, ticks.round() as u8))
-        };
-        return Some([mm(press)?, mm(release)?]);
-    }
-    let raw = |n: f64| (n <= f64::from(u16::MAX) && n.fract() == 0.).then_some(n as u16);
-    Some([raw(press)?, raw(release)?])
+        } else {
+            (n <= f64::from(u16::MAX) && n.fract() == 0.).then_some(n as u16)
+        }
+    };
+    Some([
+        [convert(a[0])?, convert(a[1])?],
+        [convert(b[0])?, convert(b[1])?],
+    ])
 }
 
-fn stage(p: &Product, action: &Value, original: Option<u8>) -> Option<Stage> {
-    let [press, release] = points(p.model, &action["actuationPoint"])?;
+fn stage(
+    p: &Product,
+    action: &Value,
+    original: Option<u8>,
+    [press, release]: [u16; 2],
+) -> Option<Stage> {
     if action
         .get("rapidTrigger")
         .is_some_and(|v| !v.is_null() && v["continuous"] != false)
@@ -89,10 +105,11 @@ pub(super) fn import(
         return None;
     };
     let b = p.layout().buttons.iter().find(|b| b.id == id)?;
+    let [a_points, b_points] = points(p.model, first, second)?;
     let pair = Pair {
         stages: [
-            stage(p, first, Some(depth::original(p, b).ok()?))?,
-            stage(p, second, None)?,
+            stage(p, first, Some(depth::original(p, b).ok()?), a_points)?,
+            stage(p, second, None, b_points)?,
         ],
     };
     let action = depth::Action::Stages(pair);
@@ -126,6 +143,30 @@ mod tests {
             {"outputType":"keyboardGroup","keyboardGroup":{"key":"KEY_X","modifiers":["KEY_LEFT_CTRL"]},"actuationPoint":{"0":a[0],"1":a[1]}},
             {"outputType":"keyboardGroup","keyboardGroup":{"key":"KEY_Y"},"actuationPoint":b}
         ]})
+    }
+
+    #[test]
+    fn two_stage_depths_use_one_unit_even_for_small_native_sensor_values() {
+        for pid in [0x0244, 0x0266, 0x0282] {
+            let p = &PRODUCTS[&pid];
+            let parse = |first: Value, second: Value| {
+                let mut row = example(p);
+                row["mapping"][0]["actuationPoint"] = first;
+                row["mapping"][1]["actuationPoint"] = second;
+                let action = import(p, &key(p).id, &row, &depth::Mappings::default())?;
+                Some(action.stages()?.stages.map(|s| [s.press, s.release]))
+            };
+            assert_eq!(
+                parse(json!({"0":3,"1":2}), json!([189, 171])),
+                Some([[3, 2], [189, 171]])
+            );
+            let raw = |mm| stages::raw(p.model, mm);
+            assert_eq!(
+                parse(json!([2, 2]), json!([3.5, 3.2])),
+                Some([[raw(20), raw(20)], [raw(35), raw(32)]])
+            );
+            assert!(parse(json!([2.4, 2.3]), json!([189, 171])).is_none());
+        }
     }
 
     #[test]
