@@ -44,6 +44,10 @@ impl State {
         sample
     }
 
+    pub(super) fn rising(&self, selected: &[u8]) -> bool {
+        selected.iter().any(|&k| self.rise[usize::from(k)])
+    }
+
     pub(super) fn apply(&self, keys: &BTreeSet<u8>, button: &mut Button, now: Instant) {
         let any = |flags: &[bool; 256]| keys.iter().any(|&key| flags[usize::from(key)]);
         button.update(any(&self.rise), any(&self.fall), any(&self.down), now);
@@ -126,10 +130,13 @@ mod tests {
         keys.set(4, false);
         keys.set(5, true);
         let first = keys.take();
+        assert!(!first.rising(&[6]));
+        assert!(first.rising(&[4, 6]));
         assert!(!first.down[4] && first.rise[4] && first.fall[4]);
         assert!(first.rise[5] && first.down[5] && !first.fall[5]);
         keys.set(5, true);
         let second = keys.take();
+        assert!(!second.rising(&[4, 5]));
         assert!(second.down[5]);
         assert_eq!(second.rise, [false; 256]);
         assert_eq!(second.fall, [false; 256]);

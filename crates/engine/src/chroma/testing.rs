@@ -51,6 +51,22 @@ pub fn with_server(f: impl FnOnce(&Feed, u16)) {
     with_servers(|feed, http, _| f(feed, http));
 }
 
+/// One cooperating registration, with no input or lighting approval.
+pub fn with_reactive_client(pid: u16, f: impl FnOnce(&Feed, u16, u64)) {
+    with_server(|feed, discovery| {
+        let mut devices = Inventory::default();
+        devices.add(&crate::catalog::PRODUCTS[&pid]);
+        feed.configure(devices, &Rules::new());
+        let mut info = registration("Local example", "game");
+        info["unsynapsed_reactive"] = json!(1);
+        let joined = send(discovery, "POST", "/razer/chromasdk", &info);
+        assert_eq!(joined["unsynapsed_reactive"], 1);
+        let port = joined["sessionid"].as_u64().unwrap() as u16;
+        let session = feed.applications()[0].session;
+        f(feed, port, session);
+    })
+}
+
 pub fn with_servers(f: impl FnOnce(&Feed, u16, u16)) {
     let feed = Feed::default();
     let server_feed = feed.clone();

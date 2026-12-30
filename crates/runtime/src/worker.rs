@@ -843,6 +843,7 @@ impl DeferredHybrid {
 enum Message {
     Keypad(crate::catalog::onboard::local::map_light::Watch),
     Request(Box<Request>),
+    Reactive(Box<crate::chroma::reactive::Ticket>),
     #[cfg(windows)]
     AfterHybrid(DeferredHybrid),
     Wake,
@@ -894,6 +895,13 @@ const POWER_INTERVAL: Duration = Duration::from_secs(5);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(20);
 
 impl Worker {
+    /// Only the desktop can deliver the separate foreground approval.
+    /// A queued or discarded ticket cannot outlive that permission.
+    pub fn allow_reactive(&self, ticket: crate::chroma::reactive::Ticket) -> bool {
+        !self.lighting_disabled.load(Ordering::Acquire)
+            && self.tx.send(Message::Reactive(Box::new(ticket))).is_ok()
+    }
+
     pub fn gaming_active(
         &self,
         pid: u16,
@@ -1324,9 +1332,9 @@ impl Worker {
                 // Merely enabling the listener doesn't start any USB polling.
                 let watching = pairing.is_none()
                     && !state.lighting_disabled
-                    && events
-                        .get()
-                        .is_some_and(|s| s.listening() || state.games.active());
+                    && events.get().is_some_and(|s| {
+                        s.listening() || state.games.active() || state.games.reactive.is_some()
+                    });
                 let wake_at = if watching {
                     wake_at.min(sdk_poll)
                 } else {
@@ -1460,6 +1468,9 @@ impl Worker {
                     }
                     blocked
                 };
+                if power_blocked || pairing.is_some() {
+                    state.games.reactive = None;
+                }
                 #[cfg(any(windows, target_os = "macos"))]
                 let blade_power = || {
                     let p = desktop_power.drain();
@@ -1502,6 +1513,14 @@ impl Worker {
                         continue;
                     }
                     Ok(Message::Wake) => continue,
+                    Ok(Message::Reactive(ticket)) => {
+                        if watching && !power_blocked && !blocked.load(Ordering::Acquire) {
+                            state.games.reactive =
+                                Some(crate::chroma::reactive::Player::new(*ticket));
+                            sdk_poll = Instant::now();
+                        }
+                        continue;
+                    }
                     Ok(Message::CancelLighting(request)) => {
                         rejected(
                             request.id,
@@ -1663,7 +1682,7 @@ impl Worker {
                     }
                 }
                 // Release held keys on focus loss before any potentially slow
-                // game lighting reads. There is no input work in the SDK.
+                // game lighting reads. The service has no access to input.
                 if watching
                     && !state.lighting_disabled
                     && matches!(received, Err(RecvTimeoutError::Timeout))

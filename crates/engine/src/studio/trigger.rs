@@ -8,6 +8,7 @@ mod session;
 pub(super) use session::Binding;
 #[cfg(windows)]
 pub use session::foreground_message;
+pub(crate) use session::{Buttons, Lease, Presses};
 pub use session::{Focus, Monitor, Review, STOPPED};
 #[cfg(test)]
 mod tests;

@@ -178,7 +178,7 @@ The core functions return zero on success. Useful status codes include 8 for cap
 
 | Client | Apply immediately | Store and select | Failure cases covered by the local tests |
 | --- | --- | --- | --- |
-| REST v4 | `PUT` on the class, `devid=` model or Desktop | `POST` to the same endpoint, then `PUT /effect` with the returned ID | Bad plane, missing class registration or reactive request returns 87. A deleted ID returns 1168. HTTP 200 alone does not indicate success. |
+| REST v4 | `PUT` on the class, `devid=` model or Desktop | `POST` to the same endpoint, then `PUT /effect` with the returned ID | Bad plane, missing class registration or Reactive without negotiation returns 87. A deleted ID returns 1168. HTTP 200 alone does not indicate success. |
 | WebSocket v4 | `endpoint` with class or model GUID, `devid=` for Desktop | Unavailable | Sending `effect` as the endpoint returns 87. The same color, key masks and class restrictions apply as on REST. |
 | Unity REST path form | Bare color or plane with the operation in the path | Same path plus REST ID operations | Endpoint names and accepted shapes are specific to the operation. |
 | Native core and Unicode facade | Class constants or the host’s supported model GUIDs, including the older v3.4 set | Pass an output ID, then call `SetEffect` | Unsupported effect constants return 50. An unregistered class returns 87. The core takes an ID by value and the facade takes a pointer. |
@@ -200,7 +200,7 @@ Use unsigned 32-bit colors in `0x00BBGGRR` order, with red in the low byte. Arra
 | `CreateEffect` with a supported model GUID | `USC_GenericStatic` | `USC_GenericCustom` with a padded 30 × 30 plane. For both structs, set `size` to the struct size and `param` to zero. |
 | `CreateEffect` with virtual Desktop GUID `EB96AB11-E327-4BC0-B3E3-862BBB963B5D` | One color | 19 × 37 colors |
 
-Use the class-specific constants in the header. Effect numbers differ across classes. The host determines which model GUIDs have a routing rule. Reactive effects that would require monitoring user input and reserved effect IDs remain unsupported.
+Use the class-specific constants in the header. Effect numbers differ across classes. The host determines which model GUIDs have a routing rule. Reserved effect IDs remain unsupported.
 
 ### Older games and lighting effects
 
@@ -215,6 +215,21 @@ UnSynapsed renders these [legacy patterns](https://assets.razerzone.com/dev_port
 Mouse `BLINKING` uses `USC_MouseStatic`. Mouse `NONE` accepts the same selector as spectrum cycling. Selectors 1, 2 and 3 address the wheel, logo and backlight. The left strip uses 4–10 and the right strip uses 11–17. Physical zones depend on the mouse.
 
 Give the session a full mouse frame first, for example with `USC_MOUSE_STATIC2`. A single-LED change patches that session’s current frame and its model overrides at application time. It leaves other LEDs alone. With no class frame, an immediate call or `SetEffect` returns 50 and leaves all lights unchanged. A new full frame replaces previous partial changes. The client uses an explicit `USC_MOUSE_LED` host message so older servers reject partial changes safely.
+
+### Reactive lighting with foreground approval
+
+The kit offers `unsynapsed_reactive` version 1 when registering a keyboard, keypad or mouse. The host must acknowledge this extension for a Reactive call. The user must separately [approve this live registration](../../docs/game-lighting.md#try-reactive-lighting-in-the-foreground), choose the controls and one eligible direct USB output, and keep UnSynapsed focused on the lighting settings. No key, button, input device or action history is sent to the client. The extension is unavailable over WebSocket or from a browser.
+
+| Function | Effect | Data |
+| --- | --- | --- |
+| `CreateKeyboardEffect` | `USC_KEYBOARD_REACTIVE` | `USC_Reactive` |
+| `CreateKeypadEffect` | `USC_KEYPAD_REACTIVE` | `USC_Reactive` |
+| `CreateMouseEffect` | `USC_MOUSE_REACTIVE` | `USC_MouseReactive` with `USC_MOUSE_ALL_LEDS` or one of the LED selectors above |
+| `CreateEffect` for one supported model in these classes | `USC_GENERIC_REACTIVE` | `USC_GenericReactive` with `size` set to the struct size and `param` set to zero |
+
+Use `USC_DURATION_SHORT`, `USC_DURATION_MEDIUM` or `USC_DURATION_LONG` and a 24-bit color. The corresponding core facade calls accept the same data. Desktop and the flat color-array facade do not accept Reactive. A successful store has no playback authority. Immediate application and `SetEffect` return 50 without a matching live grant. An older host also causes the kit to return 50. A denied request does not replace the previous lighting.
+
+The worker lights the approved output on a selected press and fades to black over 500, 1,500 or 2,000 ms. The mouse LED form requires this session's own class frame and preserves other positions. Physical LED placement and sample timing depend on the device. The worker may miss short taps. A competing paint, focus loss, pause, device change or disconnect can end the grant. Approval never follows a title to another session.
 
 ### Windows notifications
 

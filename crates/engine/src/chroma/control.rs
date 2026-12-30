@@ -77,6 +77,8 @@ pub struct AppInfo {
     /// Only this host's opt-in, native REST game registrations qualify.
     /// Session eligibility is independent of the user's playback grant.
     pub haptic_source: bool,
+    /// Eligible for a separate foreground grant on the desktop.
+    pub reactive_source: bool,
     pub warning: Option<String>,
 }
 
@@ -150,6 +152,11 @@ impl State {
                     available &= !kind.bit();
                 }
             }
+            if let Some(super::Address(kind, Some(model))) = source.reactive.address()
+                && available & allowed & kind.bit() != 0
+            {
+                claimed.insert(model);
+            }
             for kind in Kind::ALL {
                 if available & allowed & kind.bit() != 0
                     && source.events.visible(&self.library, kind, now)
@@ -185,6 +192,7 @@ impl Feed {
             state.rules.clone_from(rules);
             state.revoke_paused_haptics();
         }
+        state.check_reactive();
     }
     pub fn applications(&self) -> Vec<AppInfo> {
         let state = self.state();
@@ -234,6 +242,7 @@ impl Feed {
                     foreground: c.foreground,
                     focus_reported: c.focus_reported,
                     haptic_source: c.haptic_source,
+                    reactive_source: c.reactive.eligible,
                     warning: c.warning.clone(),
                 }
             })

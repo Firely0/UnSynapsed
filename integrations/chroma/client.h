@@ -44,6 +44,7 @@ public:
     bool open_instance = false;
     bool forward_events = false;
     bool haptic_events = false;
+    bool reactive = false;
 
     void open(const USC_AppInfo& app);
     void close();

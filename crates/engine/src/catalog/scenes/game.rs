@@ -95,6 +95,11 @@ impl Player {
             },
         );
         let game = self.game.as_mut().context("No active game frame")?;
+        // The UI can revoke a button grant between a game tick and this
+        // transfer. Wait for normal game release and its restore checks.
+        if !game.paint.can_paint(self.link.pid, self.arrival) {
+            return Ok(());
+        }
         let frame = &game.paint.frame;
         if let Some(mouse) = &mut self.elite {
             return mouse.show(&mut self.link, frame, Instant::now());
@@ -167,6 +172,7 @@ impl Bank {
             link.pid == pid
                 && link.io.paired_receiver().is_none()
                 && paint.owner != 0
+                && paint.can_paint(pid, super::super::units::selected())
                 && paint.frame.kind == crate::chroma::Kind::Mouse
                 && !self.0.contains_key(&target),
             "Lighting connection changed"
@@ -221,6 +227,7 @@ impl Bank {
         let receiver = routes.get(&pid).copied();
         ensure!(
             paint.owner != 0
+                && paint.can_paint(pid, arrival)
                 && paint.frame.kind == crate::chroma::Kind::for_product(product)
                 && arrival.is_none_or(|u| !u.bluetooth && u.pid == receiver.unwrap_or(pid))
                 && same_arrival(pid, arrival),

@@ -166,6 +166,8 @@ class Scenario:
             if self.scenario == "wrong-path":
                 uri += "?next=elsewhere"
             response = {"sessionid": self.port, "uri": uri}
+            if self.scenario == "--reactive":
+                response["unsynapsed_reactive"] = 1
             if self.scenario == "--plugin":
                 assert data["unsynapsed_haptics"] == 1
                 response["unsynapsed_haptics"] = 1
@@ -277,6 +279,12 @@ def exercise(root, instance, scenario, error=None, cwd=None, extra=(), editor_sc
 
     assert case.calls[1][0:2] == ("POST", ROOT)
     assert case.calls[1][2]["unsynapsed_editor"] == 1
+    for method, path, info in case.calls:
+        if method == "POST" and path == ROOT:
+            if {"keyboard", "keypad", "mouse"}.intersection(info["device_supported"]):
+                assert info["unsynapsed_reactive"] == 1
+            else:
+                assert "unsynapsed_reactive" not in info
     assert case.beats
     if scenario == "--lost":
         assert len(case.calls) == 4
@@ -297,7 +305,7 @@ def direct_frames(case):
 def frames(case):
     assert case.calls[1][2] == {
         "title": 'Tests "雪" \\ 🎨', "category": "application", "device_supported": CLASSES,
-        "unsynapsed_editor": 1, "unsynapsed_routing": 1,
+        "unsynapsed_editor": 1, "unsynapsed_routing": 1, "unsynapsed_reactive": 1,
     }
     assert ("POST", PREFIX + "/event", {"name": 'Test "雪" 🎨'}) in case.calls
     assert ("POST", PREFIX + "/keyboard", {"effect": "CHROMA_STATIC", "param": {"color": 0x12345}}) in case.calls
@@ -354,7 +362,7 @@ def layers(root, instance):
 def plugin(case):
     assert case.calls[1][2] == {
         "title": "Plugin runtime", "category": "game", "device_supported": CLASSES,
-        "unsynapsed_editor": 1, "unsynapsed_routing": 1, "unsynapsed_haptics": 1,
+        "unsynapsed_editor": 1, "unsynapsed_routing": 1, "unsynapsed_haptics": 1, "unsynapsed_reactive": 1,
     }
     assert [body for method, path, body in case.calls if method == "POST" and path == PREFIX + "/event"] == [
         {"name": "@Idle_Green;hotkeys=W,A,S,D"},
@@ -586,7 +594,7 @@ def editor_dialog(root, instance):
             classes = ["keyboard", "chromalink"] if mode == "--editor-files" else ["keyboard"]
             assert case.calls[1][2] == {"title": "Editor test", "device_supported": classes,
                                         "category": "game", "unsynapsed_editor": 1, "unsynapsed_routing": 1,
-                                        "unsynapsed_haptics": 1}
+                                        "unsynapsed_haptics": 1, "unsynapsed_reactive": 1}
 
         run("--editor-dialog", [closed] * 3 + [grant, *transfer(keyboard, True)] +
             [opened] * 3 + [closed] * 3)
@@ -633,6 +641,30 @@ def device_state(root, instance):
         strip("headset", [12] * 5),
         ("keyboard", {"effect": "CHROMA_CUSTOM2", "param": blank}),
         strip("chromalink", [0] * 5),
+    ]
+
+
+def reactive_effects(root, instance):
+    admin = {("GET", ROOT), ("POST", ROOT), ("DELETE", PREFIX), ("PUT", PREFIX + "/heartbeat")}
+    old = exercise(root, instance, "--reactive-old")
+    assert not [call for call in old.calls if call[:2] not in admin]
+    case = exercise(root, instance, "--reactive")
+
+    def pulse(duration, color):
+        return {"effect": "CHROMA_REACTIVE", "param": {"duration": duration, "color": color}}
+
+    def mouse(led):
+        return {"effect": "USC_MOUSE_LED", "param": {"led": led, "value": pulse(3, 0x8001)}}
+
+    assert [call for call in case.calls if call[:2] not in admin] == [
+        ("PUT", PREFIX + "/keyboard", pulse(1, 255)),
+        ("PUT", PREFIX + "/keypad", pulse(2, 0xff0000)),
+        ("PUT", PREFIX + "/mouse", pulse(3, 0x8001)),
+        ("PUT", PREFIX + "/mouse", mouse(1)),
+        ("POST", PREFIX + "/mouse", mouse(17)),
+        ("PUT", PREFIX + "/effect", {"id": EFFECT_ID}),
+        ("DELETE", PREFIX + "/effect", {"id": EFFECT_ID}),
+        ("PUT", PREFIX + "/" + MODEL, pulse(1, 0xfedcba)),
     ]
 
 
@@ -873,6 +905,7 @@ with serve() as root, serve() as instance:
     premade(root, instance)
     playback(root, instance)
     legacy_effects(root, instance)
+    reactive_effects(root, instance)
     timeline(root, instance)
     device_state(root, instance)
     if os.name == "nt":
@@ -894,7 +927,7 @@ with serve() as root, serve() as instance:
     limits = exercise(root, instance, "--limits")
     assert limits.calls[1][2] == {
         "title": "x" * 63 + "🎨", "category": "application", "device_supported": ["keyboard", "chromalink"],
-        "unsynapsed_editor": 1, "unsynapsed_routing": 1,
+        "unsynapsed_editor": 1, "unsynapsed_routing": 1, "unsynapsed_reactive": 1,
     }
     assert ("POST", PREFIX + "/event", {"name": "a" * 128}) in limits.calls
     assert not any(path == PREFIX + "/mouse" for _, path, _ in limits.calls)

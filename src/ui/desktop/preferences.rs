@@ -2069,7 +2069,8 @@ impl App {
                 && enabled
                 && let Some(feed) = self.worker.chroma.get().cloned()
             {
-                self.game_lights.applications(ui, &feed);
+                let clients = self.game_lights.applications(ui, &feed);
+                self.game_reactive(ui, &feed, &clients);
             }
         });
         if let Some(url) = guide {

@@ -404,7 +404,7 @@ impl Session {
         let request = group.dedicated().context("The lighting target changed.")?;
         self.live.preview_on(link, request, self.power.0, Some(key))
     }
-    fn button_source(&self, unit: Unit) -> bool {
+    pub(super) fn button_source(&self, unit: Unit) -> bool {
         #[cfg(windows)]
         if self.require_lighting_route(unit.pid, None).is_err() {
             return false;

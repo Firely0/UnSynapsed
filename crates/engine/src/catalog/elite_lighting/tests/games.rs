@@ -19,6 +19,74 @@ fn unit() -> Unit {
 }
 
 #[test]
+fn sdk_button_light_needs_an_authorized_worker_and_fresh_focus_through_the_transfer() {
+    use crate::{
+        chroma::{
+            reactive::{Player, Route},
+            testing::{send, with_reactive_client},
+        },
+        studio::{
+            layout::Selection,
+            trigger::{Keys, keyboard_keys},
+        },
+    };
+    with_reactive_client(PID, |feed, port, session| {
+        let source = Unit::new(0x026c, b"keyboard", 8);
+        let selected = Route {
+            session,
+            source,
+            output: unit(),
+            layout: 1,
+            keys: Keys::Linked {
+                model: source.pid,
+                selection: Selection {
+                    layout: 1,
+                    cells: keyboard_keys(source.pid, 1).unwrap()[&4].clone(),
+                },
+            },
+        };
+        Scope::Device(unit()).run(|| {
+            for cancel in [true, false] {
+                let (focus, ticket) = feed.allow_reactive(&selected, true).unwrap();
+                let request =
+                    json!({"effect":"CHROMA_REACTIVE","param":{"duration":2,"color":0x332211}});
+                assert_eq!(send(port, "PUT", "/chromasdk/mouse", &request)["result"], 0);
+                let mut paint = feed.snapshot().product(&PRODUCTS[&PID]).unwrap().clone();
+                let m = mouse();
+                let before = m.borrow().effects.clone();
+                let mut bank = scenes::Bank::default();
+                assert!(bank.begin_elite(link(&m), &paint).is_err());
+                assert_eq!(m.borrow().reports, 0);
+                let mut player = Player::new(ticket);
+                player.simulate(|| Ok(true));
+                player
+                    .render(PID, &mut paint, |u| u == source || u == unit())
+                    .unwrap();
+                bank.begin_elite(link(&m), &paint).unwrap();
+                if cancel {
+                    assert!(!focus.update(false));
+                }
+                bank.tick().unwrap();
+                if cancel {
+                    assert!(m.borrow().writes.is_empty());
+                } else {
+                    assert_eq!(
+                        m.borrow().writes,
+                        [
+                            vec![0, 1, 1, 0, 0, 1, 17, 34, 51],
+                            vec![0, 4, 1, 0, 0, 1, 17, 34, 51],
+                        ]
+                    );
+                }
+                bank.end_games(&Default::default()).unwrap();
+                assert_eq!(m.borrow().effects, before);
+                assert_eq!(m.borrow().writes.len(), if cancel { 0 } else { 4 });
+            }
+        })
+    })
+}
+
+#[test]
 fn the_two_cells_keep_the_original_effects_through_game_handoff() -> Result<()> {
     assert!(scenes::game_candidate(PID));
     assert!(scenes::candidate(PID));

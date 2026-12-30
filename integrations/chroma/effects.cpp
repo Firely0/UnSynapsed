@@ -90,6 +90,15 @@ std::string one_color(uint32_t color, bool blink = false) {
     return std::string(R"({"effect":")") + name + R"(","param":{"color":)" + std::to_string(color) + "}}";
 }
 
+std::string reactive(const void* data, size_t offset = 0) {
+    const auto value = read<USC_Reactive>(data, offset);
+    if (value.duration < USC_DURATION_SHORT || value.duration > USC_DURATION_LONG)
+        throw Error{USC_INVALID_PARAMETER};
+    check_color(value.color, false);
+    return R"({"effect":"CHROMA_REACTIVE","param":{"duration":)" + std::to_string(value.duration)
+        + R"(,"color":)" + std::to_string(value.color) + "}}";
+}
+
 // Mouse has an extra LED selector and a single-color mode. Read only
 // populated fields, particularly when callers choose random colors.
 std::string breathing(const void* data, bool mouse = false) {
@@ -113,6 +122,7 @@ std::string by_class(uint32_t device, int effect, const void* data) {
     }
     switch (device) {
     case USC_SUPPORT_KEYBOARD:
+        if (effect == USC_KEYBOARD_REACTIVE) return reactive(data);
         if (effect == USC_KEYBOARD_SPECTRUMCYCLING) return spectrum;
         if (effect == USC_KEYBOARD_BREATHING) return breathing(data);
         if (effect == USC_KEYBOARD_WAVE) return wave(data);
@@ -122,6 +132,8 @@ std::string by_class(uint32_t device, int effect, const void* data) {
         if (effect == USC_KEYBOARD_CUSTOM2) return keyboard_keys(data, true);
         break;
     case USC_SUPPORT_MOUSE:
+        if (effect == USC_MOUSE_REACTIVE)
+            return mouse_led(read<uint32_t>(data), reactive(data, offsetof(USC_MouseReactive, duration)));
         if (effect == USC_MOUSE_STATIC || effect == USC_MOUSE_BLINKING) {
             const auto mouse = read<USC_MouseStatic>(data);
             return mouse_led(mouse.led, effect == USC_MOUSE_STATIC ? solid(mouse.color) : one_color(mouse.color, true));
@@ -150,6 +162,7 @@ std::string by_class(uint32_t device, int effect, const void* data) {
         if (effect == USC_MOUSEPAD_CUSTOM2) return custom(data, 1, 20, true);
         break;
     case USC_SUPPORT_KEYPAD:
+        if (effect == USC_KEYPAD_REACTIVE) return reactive(data);
         if (effect == USC_KEYPAD_SPECTRUMCYCLING) return spectrum;
         if (effect == USC_KEYPAD_BREATHING) return breathing(data);
         if (effect == USC_KEYPAD_WAVE) return wave(data);
@@ -172,6 +185,11 @@ void check_header(const void* data) {
 
 std::string by_model(USC_Guid model, int effect, const void* data) {
     if (effect == USC_NONE) return none;
+    if (effect == USC_GENERIC_REACTIVE) {
+        if (std::memcmp(&model, &desktop, sizeof model) == 0) throw Error{USC_NOT_SUPPORTED};
+        check_header<USC_GenericReactive>(data);
+        return reactive(data, offsetof(USC_GenericReactive, duration));
+    }
     if (effect == USC_GENERIC_STATIC) {
         if (std::memcmp(&model, &desktop, sizeof model) == 0) return solid(read<uint32_t>(data));
         check_header<USC_GenericStatic>(data);

@@ -2,7 +2,7 @@
 
 [User guide](guide.md) · [Chroma Studio](controls.md#lighting-and-displays) · [Native integration kit](../integrations/chroma/README.md)
 
-Open **Settings > Lighting**. Keep **Manage device lighting** enabled globally and for the devices you want to use. Close other Chroma servers, enable **Allow Chroma game lighting** and start your game. UnSynapsed must stay running. The tray is fine.
+Open **Settings > Lighting**. Keep **Manage device lighting** enabled globally and for the devices you want to use. Close other Chroma servers, enable **Allow Chroma game lighting** and start your game. UnSynapsed must stay running. Ordinary lighting can run in the tray. Reactive lighting requires the focused window.
 
 ## Will my game work?
 
@@ -132,7 +132,18 @@ Each device type checks the actions in order. **Only while idle** also runs when
 2. Give each health event its own level. The latest value replaces the previous bar. It covers only the listed keys, up to 22 distinct positions. Ordinary key highlights appear above it.
 3. A protected effect, a higher-priority loop or an equal- or higher-priority one-shot hides the bar. Updates can still arrive during an alert. The latest value returns when the alert ends. Use a named stop, a category stop, `@ClearHotkeys` or a direct keyboard paint to clear it.
 
-These local actions respond to lighting events sent by the game. UnSynapsed does not inspect health, player input or game memory.
+These local actions respond to lighting events sent by the game. The health bar does not inspect health, player input or game memory.
+
+## Try Reactive lighting in the foreground
+
+This optional effect lets a local app supply a color and fade time. You choose which controls can trigger it and which device lights up. It starts off and each run needs fresh approval. It only works while **Settings > Lighting** is open and UnSynapsed has focus.
+
+1. Start a compatible native client. Look for **Reactive game lighting** and choose its current session. Titles come from the sender. Approve only clients you recognize.
+2. Select a direct USB keyboard, keypad or mouse and the keys or buttons that may trigger the effect. For a keyboard or keypad, check the layout in Studio. Choose a single managed USB output in the same workspace. It can be the input device itself. Only eligible devices appear. Receivers and Bluetooth are excluded.
+3. Review the session, both devices and the selected controls. Choose **Allow Reactive for this run**. Have the client apply its effect while UnSynapsed stays in focus. When the client owns that output, press a selected control. The whole output or the requested mouse LED lights up and fades to black. Short taps between samples may be missed.
+4. Choose **Stop** to end access. Switching windows or pages, losing a device, pausing the client, losing lighting control or ending its session can also end the run. The previous game lighting or normal device lighting can resume.
+
+UnSynapsed checks the selected controls locally for this effect. It keeps no action history and sends the client no keys, mouse input or press notifications. The client cannot supply the controls or approve itself. This feature does not follow input in a background window.
 
 ## Game haptics on a USB seat
 
@@ -166,7 +177,9 @@ A GET on the REST discovery endpoint returns the wire revisions in `version`, `c
 
 For REST, POST a JSON registration with a title, a category (`game` or `application`) and a `device_supported` array. Use the returned instance URI for effects and `PUT /heartbeat`. Delete that instance to release it. Stored IDs are private to a session. The host allows up to eight simultaneous registrations. Use `POST /event` on the instance with a JSON body such as `{"name":"Shield_ON"}` for a named event. For WebSocket, send a registration first, then JSON frames with an `endpoint`, `effect` and the corresponding parameters. WebSocket uses direct frames, without the REST effect store.
 
-The host accepts both `{"effect":"CHROMA_STATIC","param":{"color":255}}` and [Colore’s numeric form](https://github.com/chroma-sdk/Colore/blob/db4fdf039b9bada64ede59d590466f48d37bfab6/src/Colore/Serialization/MouseStaticConverter.cs#L52-L57) with `"param":255`. Both mean red. It can also render [older Unity REST effects](https://github.com/tgraupmann/UnityRESTChromaSDK#chroma_breathing) such as breathing, spectrum cycling and wave. UnSynapsed supplies the animation timing. Game lighting does not monitor key presses for reactive effects.
+The host accepts both `{"effect":"CHROMA_STATIC","param":{"color":255}}` and [Colore’s numeric form](https://github.com/chroma-sdk/Colore/blob/db4fdf039b9bada64ede59d590466f48d37bfab6/src/Colore/Serialization/MouseStaticConverter.cs#L52-L57) with `"param":255`. Both mean red. It can also render [older Unity REST effects](https://github.com/tgraupmann/UnityRESTChromaSDK#chroma_breathing) such as breathing, spectrum cycling and wave. UnSynapsed supplies the animation timing.
+
+Native REST clients can offer [foreground Reactive lighting](#try-reactive-lighting-in-the-foreground) by sending `"unsynapsed_reactive":1` at registration and checking for the same field in the reply. Use `{"effect":"CHROMA_REACTIVE","param":{"color":255,"duration":1}}` on a registered keyboard, keypad or mouse route. Durations 1, 2 and 3 fade over 500, 1,500 and 2,000 ms respectively. Storing an effect does not start it. Applying one without a matching current approval returns 50. Browsers and WebSocket clients cannot enroll.
 
 Native requests must omit browser metadata. Some libraries, including Node’s built-in `fetch`, add `Sec-Fetch-Mode` automatically. For a Node-based native client, use `node:http` or `node:https`. For a website, follow the browser steps below.
 

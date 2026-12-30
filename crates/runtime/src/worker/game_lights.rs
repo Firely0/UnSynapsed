@@ -4,9 +4,12 @@
 use super::*;
 use crate::catalog::{PRODUCTS, kraken, nxp, onboard::Request as Memory};
 use crate::chroma::{Feed, Kind, Paint};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod dock;
+#[cfg(test)]
+mod reactive;
 
 fn target_owner(
     live: &crate::live_effects::LiveEffects,
@@ -27,6 +30,7 @@ struct Claim {
     underlay: Vec<u64>,
     paused: bool,
 }
+type Requests<'a> = BTreeMap<Output, (u16, Cow<'a, Paint>)>;
 
 impl Claim {
     fn dismiss(&self, out: Output, yielded: &mut BTreeSet<(Output, u16, u64)>) {
@@ -40,6 +44,7 @@ pub(super) struct Games {
     current: BTreeMap<Output, Claim>,
     yielded: BTreeSet<(Output, u16, u64)>,
     base: Option<crate::device::DockGame>,
+    pub(super) reactive: Option<crate::chroma::reactive::Player>,
 }
 
 impl Games {
@@ -159,6 +164,13 @@ impl Games {
         self.yielded.retain(|(out, _, _)| *out != Output::Mouse);
     }
     pub fn retain(&mut self, pids: &[u16]) {
+        if self
+            .reactive
+            .as_ref()
+            .is_some_and(|reader| !reader.valid(|u| pids.contains(&u.pid)))
+        {
+            self.reactive = None;
+        }
         if !pids.contains(&DOCK) {
             self.base = None;
         }
@@ -286,12 +298,39 @@ impl Session {
         panels.and(headset).and(legacy).and(base)
     }
 
+    /// A service frame contains no button state. After normal arbitration
+    /// only the worker that owns both arrivals may render this response.
+    fn apply_reactive(&mut self, requested: &mut Requests<'_>) {
+        let mut player = self.games.reactive.take();
+        let mut encountered = false;
+        let mut displayed = false;
+        let allow =
+            |unit| self.button_source(unit) && !self.reset_lighting.contains(&(unit.pid, unit));
+        requested.retain(|_, (pid, paint)| {
+            if !paint.reactive() {
+                return true;
+            }
+            encountered = true;
+            let Some(player) = &mut player else {
+                return false;
+            };
+            displayed = player.render(*pid, paint.to_mut(), allow).is_ok();
+            displayed
+        });
+        if let Some(player) = player
+            && (displayed || !encountered && !player.started())
+            && player.valid(allow)
+        {
+            self.games.reactive = Some(player);
+        }
+    }
+
     pub(super) fn game_lights(&mut self, feed: &Feed, blocked: &AtomicBool) -> Result<()> {
         if self.lighting_disabled {
             return Ok(());
         }
         let frames = feed.snapshot();
-        if !frames.active() && !self.games.active() {
+        if !frames.active() && !self.games.active() && self.games.reactive.is_none() {
             return Ok(());
         }
         self.games
@@ -307,7 +346,7 @@ impl Session {
             self.games.base = None;
             self.games.stop(Output::Dock);
         }
-        let mut requested: BTreeMap<Output, (u16, &Paint)> = BTreeMap::new();
+        let mut requested = Requests::new();
         if frames.active() {
             let power = self.extra.power_status();
             let adaptive = self.adaptive.status();
@@ -337,7 +376,7 @@ impl Session {
                 let Some(paint) = frames.product(p) else {
                     continue;
                 };
-                if let Some((other, _)) = requested.insert(out, (pid, paint))
+                if let Some((other, _)) = requested.insert(out, (pid, Cow::Borrowed(paint)))
                     && other != pid
                 {
                     ambiguous.insert(out);
@@ -349,7 +388,7 @@ impl Session {
             if independent.is_some()
                 && let Some(paint) = frames.get(Kind::Link)
             {
-                requested.insert(Output::Dock, (DOCK, paint));
+                requested.insert(Output::Dock, (DOCK, Cow::Borrowed(paint)));
             }
             if let Some(link) = &self.link
                 && self.observed_slot.is_some()
@@ -374,12 +413,17 @@ impl Session {
                         continue;
                     }
                     if let Some(paint) = frames.get(kind) {
-                        requested.insert(out, (r.pid, paint));
+                        requested.insert(out, (r.pid, Cow::Borrowed(paint)));
                     }
                 }
             }
         }
         requested.retain(|out, (pid, paint)| self.games.allows(*out, *pid, paint));
+        if blocked.load(Ordering::Acquire) {
+            self.manage_lighting(false);
+            return Ok(());
+        }
+        self.apply_reactive(&mut requested);
         let keep = requested.keys().copied().collect();
         self.games
             .current
@@ -397,6 +441,7 @@ impl Session {
                 self.manage_lighting(false);
                 return ended;
             }
+            let paint = paint.as_ref();
             let begin = self.games.begin_frame(out, pid, paint);
             let result = if out == Output::Dock
                 && let Some(base) = independent
@@ -432,6 +477,9 @@ impl Session {
                 })
             };
             if let Err(e) = result {
+                if paint.reactive() {
+                    self.games.reactive = None;
+                }
                 self.games.stop(out);
                 feed.warn(paint.owner, format!("{} · {e:#}", out.name()));
             }

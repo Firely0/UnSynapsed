@@ -75,6 +75,23 @@ impl Drop for Focus {
     }
 }
 
+/// A local service can test or revoke this grant, never renew it. It has
+/// no access to the selected controls, device identity or trigger state.
+pub(crate) struct Lease(Arc<Guard>);
+impl Lease {
+    pub(crate) fn valid(&self) -> bool {
+        self.0.check(false).is_ok()
+    }
+    pub(crate) fn cancel(&self) {
+        self.0.cancel();
+    }
+}
+impl Focus {
+    pub(crate) fn lease(&self) -> Lease {
+        Lease(self.0.clone())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Source {
     unit: Unit,
@@ -84,28 +101,57 @@ struct Source {
 impl Source {
     fn resolve(layer: &Layer, resolve: &impl Fn(u16) -> Option<(Unit, u8)>) -> Result<Self> {
         if let Some(Trigger::Input {
-            keys: Keys::Mouse { model, buttons },
+            keys: keys @ (Keys::Mouse { model, .. } | Keys::Linked { model, .. }),
             ..
         }) = &layer.motion.trigger
         {
-            let (unit, _) = resolve(*model).context(INPUT_REVIEW)?;
-            ensure!(
-                !unit.bluetooth
-                    && mouse_model(unit.pid) == Some(*model)
-                    && !buttons.is_empty()
-                    && buttons.is_subset(&mouse_buttons(*model)),
-                INPUT_REVIEW
-            );
-            return Ok(Self {
-                unit,
-                layout: 0,
-                usages: buttons.iter().map(|&button| button as u8).collect(),
-            });
+            let (unit, layout) = resolve(*model).context(INPUT_REVIEW)?;
+            return Self::selected(unit, layout, keys);
         }
         let (model, saved, usages) = layer.trigger_keys().context(INPUT_REVIEW)?;
         let (unit, layout) = resolve(model).context(INPUT_REVIEW)?;
+        Self::keyboard(unit, layout, model, saved, usages)
+    }
+    fn selected(unit: Unit, layout: u8, keys: &Keys) -> Result<Self> {
+        match keys {
+            Keys::Mouse { model, buttons } => {
+                ensure!(
+                    !unit.bluetooth
+                        && mouse_model(unit.pid) == Some(*model)
+                        && !buttons.is_empty()
+                        && buttons.is_subset(&mouse_buttons(*model)),
+                    INPUT_REVIEW
+                );
+                Ok(Self {
+                    unit,
+                    layout: 0,
+                    usages: buttons.iter().map(|&button| button as u8).collect(),
+                })
+            }
+            Keys::Linked { model, selection } => Self::keyboard(
+                unit,
+                layout,
+                *model,
+                selection.layout,
+                linked_keys(*model, selection).context(INPUT_REVIEW)?,
+            ),
+            Keys::Any | Keys::Selected => anyhow::bail!(INPUT_REVIEW),
+        }
+    }
+    fn keyboard(
+        unit: Unit,
+        layout: u8,
+        model: u16,
+        saved: u8,
+        usages: BTreeSet<u8>,
+    ) -> Result<Self> {
         ensure!(
             !unit.bluetooth
+                && !usages.is_empty()
+                && usages
+                    .iter()
+                    .copied()
+                    .all(crate::catalog::onboard::output::supports)
                 && PRODUCTS.get(&unit.pid).is_some_and(|p| {
                     p.model == model
                         && !p.bluetooth
@@ -288,19 +334,7 @@ impl Group {
     }
     /// Call after routing and before any lighting changes.
     pub fn arm_buttons(&mut self, allow: impl Fn(Unit) -> bool) -> Result<Option<Monitor>> {
-        self.monitor(&allow, |unit, keys, guard| {
-            units::Scope::Device(unit).run(|| -> Result<Reader> {
-                ensure!(
-                    allow(unit) && units::unique_usb(unit.pid)? == unit,
-                    INPUT_REVIEW
-                );
-                guard.check(false)?;
-                let mut reader = Selected::open(unit, keys, guard)?;
-                ensure!(units::unique_usb(unit.pid)? == unit && allow(unit), STOPPED);
-                guard.check(false)?;
-                Ok(Box::new(move || reader.sample()))
-            })
-        })
+        self.monitor(&allow, |unit, keys, guard| open(unit, keys, guard, &allow))
     }
 
     #[cfg(feature = "test-support")]
@@ -418,6 +452,58 @@ impl Plan {
 }
 
 type Reader = Box<dyn FnMut() -> Result<inputs::State>>;
+
+fn open(
+    unit: Unit,
+    keys: &[u8],
+    guard: &Arc<Guard>,
+    allow: impl Fn(Unit) -> bool,
+) -> Result<Reader> {
+    units::Scope::Device(unit).run(|| -> Result<Reader> {
+        ensure!(
+            allow(unit) && units::unique_usb(unit.pid)? == unit,
+            INPUT_REVIEW
+        );
+        guard.check(false)?;
+        let mut reader = Selected::open(unit, keys, guard)?;
+        ensure!(units::unique_usb(unit.pid)? == unit && allow(unit), STOPPED);
+        guard.check(false)?;
+        Ok(Box::new(move || reader.sample()))
+    })
+}
+
+/// The game lighting worker only needs a press across the selected set.
+/// Never supply a key, timestamp or device handle to the game service.
+pub(crate) struct Buttons(Source);
+impl Buttons {
+    pub(crate) fn review(unit: Unit, layout: u8, keys: &Keys) -> Result<Self> {
+        Source::selected(unit, layout, keys).map(Self)
+    }
+    pub(crate) fn unit(&self) -> Unit {
+        self.0.unit
+    }
+    pub(crate) fn open(&self, lease: &Lease, allow: impl Fn(Unit) -> bool) -> Result<Presses> {
+        let keys = self.0.usages.iter().copied().collect::<Vec<_>>();
+        let mut reader = open(self.unit(), &keys, &lease.0, allow)?;
+        let guard = lease.0.clone();
+        Ok(Presses(Box::new(move || {
+            guard.check(false)?;
+            let state = reader()?;
+            guard.check(false)?;
+            Ok(state.rising(&keys))
+        })))
+    }
+}
+pub(crate) struct Presses(Box<dyn FnMut() -> Result<bool>>);
+impl Presses {
+    pub(crate) fn sample(&mut self) -> Result<bool> {
+        self.0()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn simulated(read: impl FnMut() -> Result<bool> + 'static) -> Self {
+        Self(Box::new(read))
+    }
+}
 
 struct Input {
     unit: Unit,

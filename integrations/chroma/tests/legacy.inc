@@ -1,4 +1,54 @@
 // Core entry points and the animation facade share the same effect encoder.
+void reactive_effects(Api& api, bool legacy) {
+    OK(api.Init());
+    USC_Guid id = desktop;
+    if (legacy) {
+        // An older host never receives the request, even with valid data.
+        const USC_Reactive pulse{USC_DURATION_SHORT, 255};
+        EXPECT(api.CreateKeyboardEffect(USC_KEYBOARD_REACTIVE, &pulse, &id), 50);
+        EXPECT(api.CreateMouseEffect(USC_MOUSE_REACTIVE, nullptr, &id), 50);
+        EXPECT(api.CreateKeypadEffect(USC_KEYPAD_REACTIVE, nullptr, &id), 50);
+        EXPECT(api.CreateEffect(huntsman, USC_GENERIC_REACTIVE, nullptr, &id), 50);
+        CHECK(id == desktop);
+        OK(api.UnInit());
+        return;
+    }
+    USC_Reactive pulse{USC_DURATION_SHORT, 255};
+    OK(api.CreateKeyboardEffect(USC_KEYBOARD_REACTIVE, &pulse, nullptr));
+    pulse = {USC_DURATION_MEDIUM, 0xff0000};
+    OK(api.PluginCoreCreateKeypadEffect(USC_KEYPAD_REACTIVE, &pulse, nullptr));
+    USC_MouseReactive mouse{USC_MOUSE_ALL_LEDS, USC_DURATION_LONG, 0x8001};
+    OK(api.CreateMouseEffect(USC_MOUSE_REACTIVE, &mouse, nullptr));
+    mouse.led = USC_MOUSE_WHEEL;
+    OK(api.PluginCoreCreateMouseEffect(USC_MOUSE_REACTIVE, &mouse, nullptr));
+    mouse.led = USC_MOUSE_RIGHT_7;
+    OK(api.CreateMouseEffect(USC_MOUSE_REACTIVE, &mouse, &id));
+    OK(api.SetEffect(id));
+    OK(api.DeleteEffect(id));
+    USC_GenericReactive model{sizeof(USC_GenericReactive), 0, USC_DURATION_SHORT, 0xfedcba};
+    OK(api.CreateEffect(huntsman, USC_GENERIC_REACTIVE, &model, nullptr));
+
+    id = desktop;
+    pulse.duration = 0;
+    EXPECT(api.CreateKeyboardEffect(USC_KEYBOARD_REACTIVE, &pulse, &id), 87);
+    pulse.duration = 4;
+    EXPECT(api.CreateKeypadEffect(USC_KEYPAD_REACTIVE, &pulse, &id), 87);
+    EXPECT(api.CreateMouseEffect(USC_MOUSE_REACTIVE, nullptr, &id), 87);
+    mouse.color = 0x01000000;
+    EXPECT(api.CreateMouseEffect(USC_MOUSE_REACTIVE, &mouse, &id), 87);
+    mouse.color = 0;
+    mouse.led = 18;
+    EXPECT(api.CreateMouseEffect(USC_MOUSE_REACTIVE, &mouse, &id), 50);
+    EXPECT(api.CreateEffect(desktop, USC_GENERIC_REACTIVE, nullptr, &id), 50);
+    model.param = 1;
+    EXPECT(api.CreateEffect(huntsman, USC_GENERIC_REACTIVE, &model, &id), 50);
+    model.param = 0;
+    --model.size;
+    EXPECT(api.CreateEffect(huntsman, USC_GENERIC_REACTIVE, &model, &id), 87);
+    CHECK(id == desktop);
+    OK(api.UnInit());
+}
+
 void legacy_effects(Api& api) {
     OK(api.Init());
     const uint32_t red = 255;

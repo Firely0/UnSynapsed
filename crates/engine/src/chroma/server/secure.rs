@@ -117,6 +117,7 @@ fn secure_game_lighting_with_an_explicit_browser_origin() {
     assert!(host.generation().is_some() && host.ports().browser);
     let mut registration = registration("TLS client", "game");
     registration["unsynapsed_haptics"] = 1.into();
+    registration["unsynapsed_reactive"] = 1.into();
     let allowed = format!("Access-Control-Allow-Origin: {ORIGIN}\r\n");
     let preflight = web(connect(&config, https), https, "OPTIONS", ROOT, Value::Null);
     assert!(preflight.contains(&allowed));
@@ -131,7 +132,9 @@ fn secure_game_lighting_with_an_explicit_browser_origin() {
     assert!(on_web.contains(&allowed));
     let reply: Value = serde_json::from_str(on_web.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert!(reply.get("unsynapsed_haptics").is_none());
+    assert!(reply.get("unsynapsed_reactive").is_none());
     assert!(!host.applications()[0].haptic_source);
+    assert!(!host.applications()[0].reactive_source);
     let web_port = u16::try_from(reply["sessionid"].as_u64().unwrap()).unwrap();
     // A native client cannot change a browser-owned session, and even an
     // authorized website cannot query which devices the user has connected.
@@ -185,7 +188,9 @@ fn secure_game_lighting_with_an_explicit_browser_origin() {
     );
     let port = u16::try_from(reply["sessionid"].as_u64().unwrap()).unwrap();
     assert_eq!(reply["unsynapsed_haptics"], 1);
+    assert_eq!(reply["unsynapsed_reactive"], 1);
     assert!(host.applications()[0].haptic_source);
+    assert!(host.applications()[0].reactive_source);
     assert_eq!(reply["uri"], format!("https://localhost:{port}/chromasdk"));
     let status = send(
         connect(&config, port),
@@ -260,13 +265,14 @@ fn secure_game_lighting_with_an_explicit_browser_origin() {
     let (mut game, _) = ws::client(url.as_str(), local()).unwrap();
     let mut native_registration = crate::chroma::testing::registration("Native client", "game");
     native_registration["unsynapsed_haptics"] = 1.into();
+    native_registration["unsynapsed_reactive"] = 1.into();
     game.send(ws::Message::text(native_registration.to_string()))
         .unwrap();
     assert_eq!(game.read().unwrap().to_text().unwrap(), r#"{"result":0}"#);
     assert!(
         host.applications()
             .iter()
-            .any(|app| app.title == "Native client" && !app.haptic_source)
+            .any(|app| app.title == "Native client" && !app.haptic_source && !app.reactive_source)
     );
     for command in [
         registration,
@@ -279,6 +285,7 @@ fn secure_game_lighting_with_an_explicit_browser_origin() {
         host.snapshot().get(Kind::Link).unwrap().frame.zone(0, 0, 1),
         [255, 0, 0]
     );
+    assert!(host.applications().iter().all(|app| !app.reactive_source));
     assert!(
         host.applications()
             .iter()

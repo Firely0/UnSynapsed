@@ -6,6 +6,8 @@ mod desktop;
 mod keyboard;
 pub(super) mod legacy;
 mod mouse;
+mod response;
+pub(super) use response::Response;
 #[cfg(test)]
 mod tests;
 use crate::studio::{

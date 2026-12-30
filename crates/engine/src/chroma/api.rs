@@ -247,7 +247,15 @@ impl Session {
         if matches!(endpoint, Endpoint::Device(_, [])) {
             return Some(result(DEVICE_NOT_AVAILABLE));
         }
-        let parse = |v| endpoint.decode(&self.kinds, v);
+        let parse = |v| {
+            let effect = endpoint.decode(&self.kinds, v)?;
+            if matches!(effect, Effect::Reactive(..))
+                && !self.feed.state().clients.get(&self.id)?.reactive.eligible
+            {
+                return None;
+            }
+            Some(effect)
+        };
         if !store {
             let effect = parse(body)?;
             let applied = self

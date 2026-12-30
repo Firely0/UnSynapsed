@@ -1,5 +1,8 @@
 //! Map public SDK device identifiers to catalog models, independently of hardware I/O.
-use super::{Frame, Kind, frame::legacy};
+use super::{
+    Frame, Kind,
+    frame::{Response, legacy},
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -255,6 +258,12 @@ impl<'a> Endpoint<'a> {
         }
         let frames: Box<[_]> = match self {
             Self::Device(kind, models) if !models.is_empty() => {
+                if let [model] = models
+                    && let Some(response) = Response::parse(kind, v)
+                    && !response.partial()
+                {
+                    return Some(Effect::Reactive(Address(kind, Some(*model)), response));
+                }
                 let frame = Arc::new(match (kind, models) {
                     (Kind::Link, [HDK]) => Frame::hdk(v)?,
                     _ => Frame::device(kind, v)?,
@@ -270,6 +279,9 @@ impl<'a> Endpoint<'a> {
                 .map(|frame| (Address(frame.kind, None), Arc::new(frame)))
                 .collect(),
             Self::Class(kind) => {
+                if let Some(response) = Response::parse(kind, v) {
+                    return Some(Effect::Reactive(Address(kind, None), response));
+                }
                 if let Some(program) = legacy::Program::parse(kind, v) {
                     return Some(Effect::Legacy(Address(kind, None), program));
                 }
@@ -287,19 +299,21 @@ impl<'a> Endpoint<'a> {
 pub(super) enum Effect {
     Frames(Box<[(Address, Arc<Frame>)]>),
     Legacy(Address, legacy::Program),
+    Reactive(Address, Response),
 }
 
 impl Effect {
     pub(super) fn addresses(&self) -> impl Iterator<Item = Address> + '_ {
         let (frames, extra) = match self {
             Self::Frames(items) => (&**items, None),
-            Self::Legacy(target, _) => (&[][..], Some(*target)),
+            Self::Legacy(target, _) | Self::Reactive(target, _) => (&[][..], Some(*target)),
         };
         frames.iter().map(|(address, _)| *address).chain(extra)
     }
 
     pub(super) fn partial(&self) -> bool {
         matches!(self, Self::Legacy(_, program) if program.partial())
+            || matches!(self, Self::Reactive(_, response) if response.partial())
     }
 
     pub(super) fn publish(&self, frames: &mut BTreeMap<Address, legacy::Canvas>) -> bool {
@@ -312,6 +326,7 @@ impl Effect {
             Self::Legacy(target, program) => {
                 return program.apply(*target, frames, std::time::Instant::now());
             }
+            Self::Reactive(..) => return false, // Requires a live per-registration grant.
         }
         true
     }
@@ -324,7 +339,7 @@ impl Effect {
                     size_of_val(&**items)
                         + items.iter().map(|(_, frame)| frame.bytes()).sum::<usize>()
                 }
-                Self::Legacy(..) => 0,
+                Self::Legacy(..) | Self::Reactive(..) => 0,
             }
     }
 }

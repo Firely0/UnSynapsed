@@ -10,6 +10,7 @@ pub mod events;
 mod frame;
 pub mod haptics;
 mod http;
+pub mod reactive;
 mod server;
 mod stream;
 mod transport;
@@ -44,6 +45,7 @@ pub struct Paint {
     pub owner: u64,
     pub frame: Arc<Frame>,
     underlay: Vec<u64>,
+    reactive: Option<reactive::Marker>,
 }
 
 impl Paint {
@@ -52,6 +54,7 @@ impl Paint {
             owner,
             frame,
             underlay: Vec::new(),
+            reactive: None,
         }
     }
 
@@ -99,6 +102,7 @@ struct Client {
     last_frame: Option<std::time::Instant>,
     editor_source: bool,
     haptic_source: bool,
+    reactive: reactive::Slot,
     last_focus: Option<std::time::Instant>,
     events: events::Events,
     frames: BTreeMap<Address, frame::legacy::Canvas>,
@@ -136,6 +140,7 @@ impl State {
                 last_frame: None,
                 editor_source: false,
                 haptic_source: false,
+                reactive: reactive::Slot::default(),
                 last_focus: None,
                 events: events::Events::default(),
                 frames: Default::default(),
@@ -157,6 +162,7 @@ impl State {
                 }
                 address.publish(&mut frames, Paint::new(owner, frame.sample(now)));
             }
+            source.reactive_frame(owner, allowed, &mut frames, now);
             source
                 .events
                 .overlay(&self.library, now, owner, allowed, &mut frames);

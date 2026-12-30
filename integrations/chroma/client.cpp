@@ -45,6 +45,7 @@ void diagnostic(const USC_Char* message) noexcept {
     });
 }
 constexpr const char* instance_path = "/chromasdk";
+constexpr uint32_t reactive_classes = USC_SUPPORT_KEYBOARD | USC_SUPPORT_KEYPAD | USC_SUPPORT_MOUSE;
 
 std::string registration(const USC_AppInfo& app) {
     if (!app.supported || app.supported > USC_SUPPORT_ALL ||
@@ -62,6 +63,7 @@ std::string registration(const USC_AppInfo& app) {
         }
     }
     json += R"(],"unsynapsed_editor":1,"unsynapsed_routing":1)";
+    if (app.supported & reactive_classes) json += R"(,"unsynapsed_reactive":1)";
     if (app.category == USC_GAME) json += R"(,"unsynapsed_haptics":1)";
     return json + "}";
 }
@@ -124,6 +126,8 @@ void Session::open(const USC_AppInfo& app) {
     const auto server = exchange("GET", root, {}, false);
     if (server.text("provider") != "UnSynapsed") throw Error{USC_SERVICE_NOT_ACTIVE};
     const auto instance_info = exchange("POST", root, body, false);
+    reactive = (supported & reactive_classes) && instance_info.has("unsynapsed_reactive") &&
+               instance_info.number("unsynapsed_reactive") == 1;
     haptic_events = app.category == USC_GAME && instance_info.has("unsynapsed_haptics") &&
                     instance_info.number("unsynapsed_haptics") == 1;
     const auto port = instance_info.number("sessionid", 65535);
@@ -179,6 +183,10 @@ uint32_t Session::publish(const Frame& frame, USC_Guid* output) {
 
 void Session::draw(uint32_t device, int effect, const void* data, USC_Guid* output) {
     if (!(supported & device)) throw Error{USC_INVALID_PARAMETER};
+    if (!reactive && ((device == USC_SUPPORT_KEYBOARD && effect == USC_KEYBOARD_REACTIVE) ||
+                      (device == USC_SUPPORT_KEYPAD && effect == USC_KEYPAD_REACTIVE) ||
+                      (device == USC_SUPPORT_MOUSE && effect == USC_MOUSE_REACTIVE)))
+        throw Error{USC_NOT_SUPPORTED};
     publish(encode(device, effect, data), output);
     if (!output) player.take_over(device);
 }
@@ -627,6 +635,7 @@ USC_Result USC_CALL SetEventName(const USC_Char* name) {
 
 USC_Result USC_CALL CreateEffect(USC_Guid device, int effect, const void* data, USC_Guid* id) {
     return invoke([=](Session& s) {
+        if (!s.reactive && effect == USC_GENERIC_REACTIVE) throw Error{USC_NOT_SUPPORTED};
         const auto mask = s.publish(encode(device, effect, data), id);
         if (id) return;
         if (std::memcmp(&device, &desktop, sizeof device) == 0) {

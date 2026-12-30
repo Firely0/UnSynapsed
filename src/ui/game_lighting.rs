@@ -6,6 +6,7 @@ use crate::chroma::{self, Feed, Kind, Policy, Rules};
 use std::collections::{BTreeMap, BTreeSet};
 mod clips;
 mod commands;
+mod reactive;
 pub(in crate::ui) use clips::native_limit;
 
 #[derive(Default)]
@@ -13,6 +14,7 @@ pub(super) struct State {
     pub rules: Rules,
     pub request: Option<Rules>,
     clips: clips::Manager,
+    reactive: reactive::Choice,
     pub(super) confirm_exit: bool,
 }
 
@@ -192,6 +194,7 @@ impl App {
         self.game_lights.clips.pending() || self.game_haptics.pending()
     }
     pub(super) fn poll_game_library(&mut self, ctx: &Context, enabled: bool) {
+        self.poll_game_reactive(ctx, enabled);
         self.game_haptics.poll(ctx);
         if self.freyja.game_active()
             && (!enabled || ctx.input(|i| i.viewport().minimized == Some(true)))
@@ -306,11 +309,12 @@ impl State {
         self.request = Some(rules);
         true
     }
-    pub(super) fn applications(&mut self, ui: &mut Ui, feed: &Feed) {
+    pub(super) fn applications(&mut self, ui: &mut Ui, feed: &Feed) -> Vec<reactive::Candidate> {
+        let mut candidates = Vec::new();
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         if !feed.listening() {
             caption(ui, notice(feed.status()));
-            return;
+            return candidates;
         }
         let ports = feed.ports();
         let mut ready = vec!["REST"];
@@ -343,6 +347,9 @@ impl State {
         }
         let mut active = BTreeMap::<String, Vec<chroma::AppInfo>>::new();
         for client in feed.applications() {
+            if client.reactive_source {
+                candidates.push(reactive::Candidate::from(&client));
+            }
             active.entry(client.title.clone()).or_default().push(client);
         }
         if active.is_empty() {
@@ -406,6 +413,7 @@ impl State {
                 caption(ui, tr("Reset a saved app before adding more."));
             }
         }
+        candidates
     }
 }
 

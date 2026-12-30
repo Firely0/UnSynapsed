@@ -72,6 +72,13 @@ impl Worker {
 }
 
 impl Script {
+    pub fn take_reactive(&self) -> crate::chroma::reactive::Ticket {
+        let Message::Reactive(ticket) = self.commands.try_recv().expect("expected a grant") else {
+            panic!("unexpected operation before reactive lighting");
+        };
+        *ticket
+    }
+
     /// A scripted device must acknowledge its own exit and reset work.
     pub fn acknowledge_lighting(&self, result: Result<(), String>) -> LightingRelease {
         let Message::ReleaseLighting(action, _, ack) =
@@ -115,6 +122,7 @@ impl Script {
                 | Message::EnableLighting(_)
                 | Message::DeviceLighting(_) => continue,
                 Message::ReleaseLighting(..) => panic!("Unexpected lighting release"),
+                Message::Reactive(_) => panic!("Unexpected reactive lighting grant"),
                 #[cfg(windows)]
                 Message::AfterHybrid(_) => panic!("Unexpected Hybrid handover"),
             }

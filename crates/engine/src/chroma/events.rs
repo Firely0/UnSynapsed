@@ -289,9 +289,24 @@ pub(super) struct Events {
 
 impl Client {
     pub(super) fn publish(&mut self, effect: &super::address::Effect) -> bool {
-        if !effect.publish(&mut self.frames) {
-            return false;
-        }
+        use super::address::Effect;
+        let scoped;
+        let effect = if let Effect::Reactive(address, response) = *effect {
+            let Some(target) = self.start_response(address, response) else {
+                return false;
+            };
+            // The approval narrows even a class operation to one model.
+            scoped = Effect::Reactive(target, response);
+            &scoped
+        } else {
+            if !effect.publish(&mut self.frames) {
+                return false;
+            }
+            for address in effect.addresses() {
+                self.reactive.replaced(address);
+            }
+            effect
+        };
         self.last_frame = Some(Instant::now());
         // A direct paint takes back its own canvases only. A partial
         // update remains underneath any event that is still playing.

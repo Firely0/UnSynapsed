@@ -25,6 +25,11 @@ static_assert(sizeof(USC_AppInfo) == 3592 && offsetof(USC_AppInfo, supported) ==
 static_assert(sizeof(USC_Result) == 4 && sizeof(USC_Guid) == 16 && sizeof(USC_Char) == 2);
 static_assert(sizeof(USC_Bool) == 4 && sizeof(bool) == 1 && sizeof(float) == 4);
 static_assert(sizeof(USC_DeviceInfo) == 8 && sizeof(USC_MouseStatic) == 8);
+static_assert(sizeof(USC_Reactive) == 8 && sizeof(USC_MouseReactive) == 12);
+static_assert(sizeof(USC_GenericReactive) == (sizeof(void*) == 8 ? 24 : 16));
+static_assert(offsetof(USC_GenericReactive, duration) == sizeof(size_t) + 4);
+static_assert(USC_KEYBOARD_REACTIVE == 3 && USC_KEYPAD_REACTIVE == 3 &&
+              USC_MOUSE_REACTIVE == 4 && USC_GENERIC_REACTIVE == 5);
 static_assert(sizeof(USC_KeyboardKeys) == 1056 && sizeof(USC_KeyboardExtended) == 1296);
 static_assert(sizeof(USC_GenericStatic) == (sizeof(void*) == 8 ? 16 : 12));
 static_assert(sizeof(USC_GenericCustom) == (sizeof(void*) == 8 ? 3616 : 3608));
@@ -1889,8 +1894,15 @@ void revision_host(Api& api) {
     USC_Guid id = desktop;
     const uint32_t base = 0x563412;
     EXPECT(api.CreateKeyboardEffect(USC_KEYBOARD_STATIC, &base, &id), 87);
-    EXPECT(api.CreateMouseEffect(4, nullptr, &id), 50); // Reactive
+    EXPECT(api.CreateMouseEffect(USC_MOUSE_REACTIVE, nullptr, &id), 87);
     CHECK(id == desktop);
+    // Offering color and duration does not grant physical playback.
+    const USC_MouseReactive pulse{USC_MOUSE_ALL_LEDS, USC_DURATION_SHORT, 255};
+    EXPECT(api.CreateMouseEffect(USC_MOUSE_REACTIVE, &pulse, nullptr), 50);
+    OK(api.CreateMouseEffect(USC_MOUSE_REACTIVE, &pulse, &id));
+    EXPECT(api.SetEffect(id), 50);
+    OK(api.DeleteEffect(id));
+    EXPECT(api.SetEffect(id), 1168);
     USC_MouseStatic wheel{USC_MOUSE_WHEEL, 0x778899};
     EXPECT(api.CreateMouseEffect(USC_MOUSE_STATIC, &wheel, nullptr), 50);
     OK(api.CreateMouseEffect(USC_MOUSE_STATIC, &wheel, &id));
@@ -2285,6 +2297,8 @@ int main(int argc, char** argv) {
         editing(api);
     } else if (mode == "--legacy-effects") {
         legacy_effects(api);
+    } else if (mode == "--reactive" || mode == "--reactive-old") {
+        reactive_effects(api, mode == "--reactive-old");
     } else if (mode == "--timeline") {
         timeline(api);
     } else if (mode == "--device-state") {

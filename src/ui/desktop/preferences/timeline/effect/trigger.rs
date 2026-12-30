@@ -176,19 +176,7 @@ pub(in crate::ui::desktop::preferences::timeline) fn controls(
         crate::ui::studio::buttons::select_keys(ui, *model, selection);
     }
     if let Keys::Mouse { model, buttons } = keys {
-        ui.label(tr("Mouse buttons"));
-        ui.horizontal_wrapped(|ui| {
-            for button in trigger::mouse_buttons(*model) {
-                let active = buttons.contains(&button);
-                if ui.selectable_label(active, tr(button.label())).clicked() {
-                    if !active {
-                        buttons.insert(button);
-                    } else if buttons.len() > 1 {
-                        buttons.remove(&button);
-                    }
-                }
-            }
-        });
+        crate::ui::studio::buttons::select_mouse(ui, *model, buttons);
     }
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Stop"));

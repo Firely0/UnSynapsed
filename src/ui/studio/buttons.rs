@@ -17,7 +17,7 @@ pub(in crate::ui) fn all_keys(model: u16, layout: u8) -> Option<Keys> {
     })
 }
 
-fn label(key: u8) -> String {
+pub(in crate::ui) fn label(key: u8) -> String {
     match crate::bindings::key_name(key) {
         "?" => trf!("Key {0}", key),
         name => name.to_owned(),
@@ -66,6 +66,26 @@ pub(in crate::ui) fn select_keys(ui: &mut Ui, model: u16, selection: &mut Select
     });
 }
 
+pub(in crate::ui) fn select_mouse(
+    ui: &mut Ui,
+    model: u16,
+    buttons: &mut BTreeSet<trigger::MouseButton>,
+) {
+    ui.label(tr("Mouse buttons"));
+    ui.horizontal_wrapped(|ui| {
+        for button in trigger::mouse_buttons(model) {
+            let active = buttons.contains(&button);
+            if ui.selectable_label(active, tr(button.label())).clicked() {
+                if !active {
+                    buttons.insert(button);
+                } else if buttons.len() > 1 {
+                    buttons.remove(&button);
+                }
+            }
+        }
+    });
+}
+
 #[derive(Default)]
 pub(super) struct Buttons {
     approved: Option<Confirmation>,
@@ -78,7 +98,7 @@ struct Confirmation {
     frame: u64,
 }
 
-fn focused(ctx: &Context) -> bool {
+pub(in crate::ui) fn focused(ctx: &Context) -> bool {
     ctx.input(|i| {
         i.focused
             && i.viewport().minimized != Some(true)
@@ -91,6 +111,7 @@ fn focused(ctx: &Context) -> bool {
 impl App {
     pub(in crate::ui) fn clear_button_playback(&mut self) {
         self.studio.buttons = Buttons::default();
+        self.stop_game_reactive();
     }
 
     pub(in crate::ui) fn guard_scene_buttons(&mut self, ctx: &Context) {
@@ -130,7 +151,7 @@ impl App {
             .collect()
     }
 
-    fn button_source(&self, model: u16) -> Option<(Unit, u8)> {
+    pub(in crate::ui) fn button_source(&self, model: u16) -> Option<(Unit, u8)> {
         if PRODUCTS.get(&model)?.family == "Mouse" {
             let mut devices = self
                 .hardware
@@ -151,7 +172,13 @@ impl App {
             return None;
         };
         let (pid, unit) = self.scene_route(Output::Product(model))?;
-        (pid == unit.pid && self.hardware.connected.contains(&pid)).then_some((unit, layout))
+        (pid == unit.pid
+            && !unit.bluetooth
+            && self.hardware.allows_lighting(pid)
+            && PRODUCTS
+                .get(&pid)
+                .is_some_and(|p| matches!(p.variant, "Main" | "USB") && !p.bluetooth))
+        .then_some((unit, layout))
     }
 }
 
