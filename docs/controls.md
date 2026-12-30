@@ -239,6 +239,19 @@ If a route fails to start, close any app holding the endpoint exclusively, confi
 
 Closing the window to the tray stops the microphone by default. To keep a call going, explicitly enable **Keep this mic active in the tray** after starting the app mic. Choose **Stop app mic** from the tray to stop capture immediately. This permission ends with the session.
 
+## Stream Controller profiles
+
+The Stream Controller (`0D06`) and Stream Controller X (`0D09`) can use an optional Windows connection to [Loupedeck](https://loupedeck.com/blog/important-update-razer-device-support-restored/). UnSynapsed leaves automatic profile switching to Loupedeck. **Stream Mixer** presets control audio independently.
+
+1. Connect one controller of this model and open its profile in Loupedeck. In UnSynapsed choose **Home → Loupedeck Profiles → Check Loupedeck**. This reads profiles, the current choice and the app switching setting. The list expires after a minute and stays out of saved profiles.
+2. For automatic switching, use [Adapt to App](https://support.loupedeck.com/dynamic-mode-on/off.html) in Loupedeck. Older versions call it **Dynamic Mode**. While it is on, UnSynapsed shows the current profile only. Click **Check Loupedeck** for a fresh reading.
+3. For manual switching, turn **Adapt to App** off in Loupedeck and check again. Select a profile, click **Review**, check both names, then click **Use profile**. This can change the actions on the controller. UnSynapsed checks the list and device again before sending one request and reads the active profile back over a fresh connection. If unconfirmed, check Loupedeck before trying again. Select the previous profile the same way to return.
+4. For firmware or brightness, close Loupedeck first and read the controller again. These controls need exclusive serial access. They work independently of the optional companion.
+
+No app is installed or launched. On request the bridge looks for Loupedeck2 or Logi Plugin Service under Program Files in your Windows session. It accepts one [process-owned IPv4 loopback listener](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable) and verifies the connection owner before the WebSocket handshake. It cannot use ambiguous ports, duplicate controllers or incompatible profile responses. A check can fail even with the software installed. Use Loupedeck directly in that case.
+
+The [controller](https://apps.razer.com/synapse/products/3334/mw/rzDeviceChelsea.aa78d816159a2ebaca55.js) and [controller X](https://apps.razer.com/synapse/products/3337/mw/rzDeviceChelsea.40adef0271dd60c37826.js) providers define the local requests. Their [profile](https://apps.razer.com/synapse/products/3334/mw/183.d3148d8cccf118d171d9.js) and [follow mode](https://apps.razer.com/synapse/products/3337/mw/183.0de891d05f9e02bdf723.js) handlers describe the response fields. This integration has been tested against simulated responses.
+
 ## Mixers
 
 For a supported **Stream Mixer**, use **Add input**, choose the source and select distinct playback and stream outputs. **Link levels** moves both gains together. **Monitor Stream Mix** lets you hear the stream mix. Review the source and destination names with **Start mixer**. Choose **Start audio** to open the streams.

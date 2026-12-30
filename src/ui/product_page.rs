@@ -188,6 +188,8 @@ pub(super) struct Page {
     calibration: pad_calibration::Editor,
     input_test: gamepad_input::Test,
     mic_check: Option<Box<settings::setup::Check>>,
+    #[cfg(windows)]
+    loupedeck: Option<Box<settings::loupedeck::Panel>>,
     shortcuts: settings::instructions::Selection,
     report: Option<Box<settings::report::Viewer>>,
     pod_confirm: Option<crate::catalog::ble::pod::Destination>,
@@ -425,6 +427,10 @@ impl Page {
     }
     pub(super) fn stop_previews(&mut self) {
         self.mic_check = None;
+        #[cfg(windows)]
+        {
+            self.loupedeck = None;
+        }
         self.input_test = Default::default();
         self.calibration.stop();
         #[cfg(any(windows, target_os = "linux"))]
@@ -468,6 +474,10 @@ impl Page {
     }
     fn profile_selected(&mut self) {
         self.mic_check = None;
+        #[cfg(windows)]
+        {
+            self.loupedeck = None;
+        }
         self.emote = Default::default();
         self.switchblade = Default::default();
         self.oled = Default::default();
@@ -490,6 +500,10 @@ impl Page {
         self.reveal_setting = None;
         if self.section != i {
             self.mic_check = None;
+            #[cfg(windows)]
+            {
+                self.loupedeck = None;
+            }
             self.oled.leave();
             self.input_test = Default::default();
             self.shortcuts = None;

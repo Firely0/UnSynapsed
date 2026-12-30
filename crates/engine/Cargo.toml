@@ -67,7 +67,7 @@ objc2-foundation = { workspace = true, features = ["NSError", "NSPropertyList"] 
 windows = { workspace = true, features = ["ApplicationModel_Core", "Management_Deployment", "Win32_Media_Audio_Endpoints", "Win32_Media_KernelStreaming"] }
 windows-core.workspace = true
 windows-future.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_System_RemoteDesktop"] }
 vigem-client.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

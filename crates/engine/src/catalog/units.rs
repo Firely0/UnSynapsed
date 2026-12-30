@@ -146,6 +146,18 @@ pub(crate) fn unique_usb(pid: u16) -> Result<Unit> {
     Ok(unit)
 }
 
+/// The companion can address a controller model, never its USB port. Even
+/// a per-unit editor must reject another identical attached controller.
+#[cfg(windows)]
+pub(super) fn sole_usb(expected: Unit) -> Result<bool> {
+    Ok(!expected.bluetooth
+        && accepts(expected.pid, || Some(expected))
+        && physical()?
+            .into_iter()
+            .filter(|u| u.pid == expected.pid && !u.bluetooth)
+            .eq([expected]))
+}
+
 // A two-device operation starts inside one selected editor. Validate
 // the exact, unambiguous physical pair independently of that editor's
 // filter, without ever granting unrestricted transport access.

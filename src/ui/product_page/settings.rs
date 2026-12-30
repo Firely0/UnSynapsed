@@ -24,6 +24,8 @@ pub(super) mod instructions;
 mod layout;
 mod lighting;
 pub(in crate::ui) use lighting::draw_still;
+#[cfg(windows)]
+pub(super) mod loupedeck;
 mod performance;
 mod port_effects;
 mod power_sources;
@@ -2109,6 +2111,16 @@ impl App {
                 #[cfg(any(windows, target_os = "linux"))]
                 if crate::catalog::camera::known(p.pid) && self.hardware.connected.contains(&p.pid) && !self.product.preview {
                     self.product.video.show(ui, p.pid);
+                }
+                if matches!(p.pid, 0x0d06 | 0x0d09) && section == "Home" {
+                    card(ui, |ui| {
+                        heading(ui, tr("Loupedeck Profiles"));
+                        caption(ui, tr("Loupedeck switches profiles by app. Stream Mixer presets are separate."));
+                        #[cfg(windows)]
+                        self.controller_profiles(ui, p);
+                        #[cfg(not(windows))]
+                        caption(ui, tr("The optional Loupedeck connection requires Windows."));
+                    });
                 }
                 let tutorial = p.controls.contains(&crate::catalog::Control::Dynamic)
                     && section == crate::catalog::Control::Dynamic.tab_for(p.pid);

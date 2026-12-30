@@ -4,6 +4,14 @@
 use super::{Change, Control, Readings, Value};
 use anyhow::{Result, ensure};
 
+#[cfg(windows)]
+pub mod companion;
+
+// A local profile request and a direct serial transaction must not race.
+// The OS keeps the actual serial handle exclusive across processes.
+#[cfg(windows)]
+static ACTIVITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) fn known(pid: u16) -> bool {
     matches!(pid, 0x0d06 | 0x0d09)
 }
@@ -24,6 +32,11 @@ fn with_port<T>(pid: u16, run: impl FnOnce(&mut std::fs::File, u8) -> Result<T>)
     };
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     ensure!(known(pid), "Stream Controller unavailable");
+    #[cfg(windows)]
+    let _owner = ACTIVITY
+        .try_lock()
+        .ok()
+        .context("The Stream Controller is busy. Try again.")?;
     super::serial::with(pid, |port| {
         thread::sleep(Duration::from_millis(100));
         // Each exchange uses up to three consecutive transaction IDs in 2..=30.
