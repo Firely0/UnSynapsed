@@ -609,6 +609,14 @@ If your compositor lacks those portals, open **App Shortcuts > Wayland without d
 - Text playback replaces the clipboard and requires the compositor’s ext-data-control or wlr-data-control protocol. UnSynapsed only offers the requested text. It never reads an existing selection. Absolute positions need one connected display. Adding another display stops absolute pointer playback until you review the setup.
 - The USB source cannot receive shortcuts from a second keyboard or another app. Switch to portals to use those triggers or a Blade’s software multimedia row.
 
+## Sharing local profiles
+
+Open **Export** in the profile menu to share local profiles for one model. Choose up to 512 profiles per `.unsynapsed` file, including any required profiles. You can pick a smaller group from a larger library. The file includes the selected macro assignments and their dependencies. It excludes onboard slot ownership and desktop permissions.
+
+For a Tartarus keypad, choose **Include entire bank** to keep all local keymap switches. To share fewer profiles, include the target of each numbered switch and uncheck switches you want to leave out. Next, Previous and cycling depend on the order of the entire bank. When a different local bank uses the same name, the incoming bank gets a numbered copy. These mappings remain local.
+
+If **Perfect 180** uses a game file, the exact path stays private unless you select **Include Perfect 180 game paths**. Review the paths before sharing or importing. The direction and report count travel with the assignment. Choose a game on the new computer and confirm the assignment before enabling it. Reimporting matching settings preserves any approval you already granted on that computer.
+
 ## Moving device profiles from Synapse 4
 
 Choose **Settings → Profiles → Import Razer profiles** to import supported models and the macros their assignments use. If Synapse is unavailable, use a [copied database](#copy-a-synapse-4-database-from-windows). To include standalone macros, use **Open setup** or **Macro → … → Import**.

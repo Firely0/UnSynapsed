@@ -86,27 +86,39 @@ impl Settings {
                 self.skipped += 1;
             }
         }
-        if p.model == 0x593 && !d["mfbMappings"].is_null() {
-            let mappings = &d["mfbMappings"];
+        if p.model == 0x593
+            && let Some(mappings) = d.get("mfbMappings")
+        {
             if let Some(list) = mappings
                 .as_array()
                 .or_else(|| mappings["mappingList"].as_array())
             {
-                for row in list {
-                    let field = match row["trigger"].as_str() {
-                        Some("singlepress") => Field::Single,
-                        Some("doublepress") => Field::Double,
-                        Some("longpress") => Field::Hold,
-                        _ => {
-                            self.skipped += 1;
-                            continue;
-                        }
-                    };
-                    match row["function"].as_u64().and_then(|x| u16::try_from(x).ok()) {
-                        Some(v) if field.accepts(v) => values.push((field, v)),
-                        _ => self.skipped += 1,
+                // Product 1427, ON_SET_MFB_MAPPING restore task 3484.
+                // An explicit empty list disables each trigger. An absent
+                // field, malformed list or omitted trigger authorizes none.
+                self.empty_headset_gestures = list.is_empty();
+                let mut matched = 0;
+                for (trigger, field) in [
+                    ("singlepress", Field::Single),
+                    ("doublepress", Field::Double),
+                    ("longpress", Field::Hold),
+                ] {
+                    if list.is_empty() {
+                        values.push((field, 255));
+                        continue;
+                    }
+                    let mut rows = list.iter().filter(|row| row["trigger"] == trigger);
+                    let Some(row) = rows.next() else { continue };
+                    let duplicates = rows.count();
+                    matched += 1 + duplicates;
+                    let function = row["function"].as_u64().and_then(|x| u16::try_from(x).ok());
+                    if let Some(v) = function.filter(|&v| duplicates == 0 && field.accepts(v)) {
+                        values.push((field, v));
+                    } else {
+                        self.skipped += 1 + duplicates;
                     }
                 }
+                self.skipped += list.len() - matched;
             } else {
                 self.skipped += 1;
             }

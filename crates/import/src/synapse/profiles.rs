@@ -606,6 +606,9 @@ fn merge_catalog(
             continue;
         }
         totals.omitted += settings.skipped;
+        if settings.empty_headset_gestures {
+            warnings.push(format!("{name} · empty headset button list. Review all three disabled presses before applying."));
+        }
         if settings.skipped > 0 {
             warnings.push(format!("{name} · skipped {} settings", settings.skipped));
         }

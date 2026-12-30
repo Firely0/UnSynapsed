@@ -1014,6 +1014,76 @@ fn audio_assignments_import_per_model_and_only_for_existing_connections() {
 }
 
 #[test]
+fn headset_gestures_preserve_missing_empty_and_three_independent_disables() {
+    use crate::catalog::headset::Setting as F;
+    let p = &PRODUCTS[&0x0593];
+    let fields = [F::Single, F::Double, F::Hold];
+    let disabled = json!({"mappingList":[
+        {"trigger":"doublepress","function":255},
+        {"trigger":"longpress","function":255},
+        {"trigger":"singlepress","function":255}
+    ]});
+    for (data, inferred) in [
+        (json!({"mfbMappings":[]}), true),
+        (json!({"mfbMappings":{"mappingList":[]}}), true),
+        (json!({"mfbMappings":disabled}), false),
+        (json!({"mfbMappings":disabled["mappingList"]}), false),
+    ] {
+        let settings = Settings::read(p, &data);
+        assert_eq!(settings.empty_headset_gestures, inferred);
+        assert_eq!(settings.skipped, 0);
+        let path = format!("/account/devices/{}/profiles/", p.model);
+        let mut record = data;
+        record["guid"] = json!("id");
+        record["name"] = json!("Headset");
+        let docs = vec![
+            json!({"path":path,"common":{"itemsMap":{"id":true}}}),
+            json!({"path":format!("{path}id"),"common":{"body":json!({"payload":record.to_string()}).to_string()}}),
+        ];
+        let (lib, report) = convert_buttons(p, &Library::default(), &docs, &[]).unwrap();
+        assert_eq!(
+            report.contains("empty headset button list"),
+            inferred,
+            "{report}"
+        );
+        assert_eq!(settings.connections.len(), 2);
+        let stored = &lib.products[&p.model].settings["Headset"];
+        for pid in [0x0592, 0x0593] {
+            for field in fields {
+                assert_eq!(stored[&pid][field.label()], Setting::Headset(field, 255));
+            }
+        }
+    }
+    for data in [
+        json!({}),
+        json!({"mfbMappings":null}),
+        json!({"mfbMappings":{}}),
+        json!({"mfbMappings":{"mappingList":false}}),
+        json!({"mfbMappings":[{}]}),
+    ] {
+        let settings = Settings::read(p, &data);
+        assert!(!settings.empty_headset_gestures);
+        assert!(settings.connections.is_empty());
+    }
+    let partial = Settings::read(
+        p,
+        &json!({"mfbMappings":[
+            {"trigger":"doublepress","function":255},
+            {"trigger":"doublepress","function":null},
+            {"trigger":"longpress","function":4}
+        ]}),
+    );
+    assert!(!partial.empty_headset_gestures);
+    assert_eq!(partial.skipped, 2);
+    for v in partial.connections.values() {
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[F::Hold.label()], Setting::Headset(F::Hold, 4));
+    }
+    let other = Settings::read(&PRODUCTS[&0x0567], &json!({"mfbMappings":[]}));
+    assert!(!other.empty_headset_gestures && other.connections.is_empty());
+}
+
+#[test]
 fn audio_assignments_import_receiver_knob_order_independently_of_list_order() {
     use crate::catalog::headset::Setting as F;
     let controls: Vec<_> = [

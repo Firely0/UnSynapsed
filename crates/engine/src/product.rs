@@ -339,7 +339,7 @@ pub enum Preference {
 impl Preference {
     /// Copies keep the game selection. Only a verified assignment on this
     /// device and profile can arm a foreground rule.
-    pub(crate) fn clear_hardware_approval(&mut self) {
+    pub fn clear_hardware_approval(&mut self) {
         if let Self::Turn(game) = self {
             game.approved_for = None;
         }

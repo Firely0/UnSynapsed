@@ -48,6 +48,154 @@ fn sample() -> Library {
 }
 
 #[test]
+fn the_profile_limit_applies_to_the_selected_file_and_never_to_the_library() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut source = Library::default();
+    let set = source.products.entry(NAGA_V2).or_default();
+    for n in 1..=MAX_PROFILES {
+        set.entries.insert(format!("Work {n}"), Default::default());
+    }
+    let mut picker = File::library(&source, NAGA_V2)?;
+    assert_eq!(picker.options.rows.len(), MAX_PROFILES + 1);
+    for row in &mut picker.options.rows {
+        row.select(row.name == "Work 512");
+    }
+    let path = picker.export(dir.path())?;
+    let one = File::open(&path, None)?;
+    assert_eq!(one.options.rows.len(), 1);
+    assert_eq!(one.options.rows[0].name, "Work 512");
+    let mut picker = File::library(&source, NAGA_V2)?;
+    picker.options.rows[0].select(false);
+    let path = picker.export(dir.path())?;
+    assert_eq!(File::open(&path, None)?.options.rows.len(), MAX_PROFILES);
+    let over = File::library(&source, NAGA_V2)?
+        .export(dir.path())
+        .unwrap_err();
+    assert!(over.to_string().contains("512"));
+    let mut data: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let profiles = data["profiles"].as_array_mut().unwrap();
+    let mut extra = profiles[0].clone();
+    extra["Controls"]["name"] = json!("Extra");
+    profiles.push(extra);
+    fs::write(&path, serde_json::to_vec(&data)?)?;
+    assert!(
+        File::open(&path, None)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("512")
+    );
+    Ok(())
+}
+
+#[test]
+fn turn_paths_are_opt_in_and_source_approval_never_changes_local_identity() -> Result<()> {
+    use crate::{
+        catalog::turn::{Game, Program},
+        product::{Assignment as Button, Preference},
+    };
+    let dir = tempfile::tempdir()?;
+    let model = PRODUCTS[&235].model;
+    let path = dir.path().join("private-path").join("game.exe");
+    let key = Game::field("Button4", false);
+    let source = |program: Program, approved_for, value| {
+        let mut library = Library::default();
+        let set = library.products.entry(model).or_default();
+        set.entries.get_mut("Default").unwrap()[0].insert(
+            "Button4".into(),
+            Button {
+                binding: Binding {
+                    value,
+                    ..Binding::new(ActionKind::Perfect180)
+                },
+                name: None,
+            },
+        );
+        Game::save(
+            set,
+            "Button4",
+            false,
+            Some(Game {
+                program,
+                approved_for,
+            }),
+        );
+        library
+    };
+    let approved = source(Program::File(path.clone()), Some(model), 2050);
+    for with_path in [false, true] {
+        for approval in [None, Some(model)] {
+            let folder = tempfile::tempdir()?;
+            let original = source(Program::File(path.clone()), approval, 2050);
+            let mut share = File::library(&original, model)?;
+            assert_eq!(
+                share.options.rows[0].turn_paths,
+                std::slice::from_ref(&path)
+            );
+            assert!(!share.options.include_turn_paths);
+            share.options.include_turn_paths = with_path;
+            let file = share.export(folder.path())?;
+            let text = fs::read_to_string(&file)?;
+            assert_eq!(text.contains("private-path"), with_path);
+            assert!(!text.contains("approved_for"));
+            if with_path {
+                // A file made by an older version could include a source PID.
+                let mut old: Value = serde_json::from_str(&text)?;
+                old["profiles"][0]["Controls"]["preferences"][&key]["Turn"]["approved_for"] =
+                    json!(model);
+                fs::write(&file, serde_json::to_vec(&old)?)?;
+            }
+            let import = |destination: &Library, include| -> Result<Library> {
+                let mut incoming = File::open(&file, Some(model))?;
+                assert!(!incoming.options.include_turn_paths);
+                incoming.options.include_turn_paths = include;
+                Ok(incoming.merge(destination, route(DOCK).model)?.0)
+            };
+            for include in [false, true] {
+                let new = import(&Library::default(), include)?;
+                assert_eq!(import(&new, include)?, new);
+                assert_eq!(import(&approved, include)?, approved);
+                let set = &new.products[&model];
+                let game = set.preferences.get("Default (2)").and_then(|s| s.get(&key));
+                if with_path && include {
+                    assert_eq!(
+                        game,
+                        Some(&Preference::Turn(Game {
+                            program: Program::File(path.clone()),
+                            approved_for: None,
+                        }))
+                    );
+                } else {
+                    assert!(game.is_none());
+                }
+                let different = source(Program::File(path.clone()), Some(model), 1900);
+                let changed = import(&different, include)?;
+                assert_eq!(changed.products[&model].entries.len(), 2);
+                assert_eq!(import(&changed, include)?, changed);
+                assert_eq!(
+                    Game::saved(&changed.products[&model], "Button4", false)
+                        .unwrap()
+                        .approved_for,
+                    Some(model)
+                );
+            }
+        }
+    }
+    // Built-in game IDs have no private path, but also never confer approval.
+    let preset = source(Program::Preset("valorant".into()), Some(model), 2050);
+    let file = File::library(&preset, model)?.export(dir.path())?;
+    let text = fs::read_to_string(&file)?;
+    assert!(text.contains("valorant") && !text.contains("approved_for"));
+    assert_eq!(
+        File::open(&file, None)?
+            .merge(&preset, route(DOCK).model)?
+            .0,
+        preset
+    );
+    Ok(())
+}
+
+#[test]
 fn imported_device_profiles_cannot_shadow_live_editor_names() -> Result<()> {
     for (pid, target, name) in [
         (WIRED, Target::Mouse, "On mouse"),

@@ -190,8 +190,6 @@ pub(super) fn assignments(
     }
 }
 
-// A local keymap switch is deliberately not a hardware-encodable action.
-// Only a workspace backup can check its target against the other profiles.
 fn check_assignment(
     p: &catalog::Product,
     profile: &str,
@@ -199,29 +197,11 @@ fn check_assignment(
     key: &str,
     a: &crate::product::Assignment,
 ) -> Result<()> {
-    if let Some(action) = Action::from_binding(&a.binding) {
-        let route = p
-            .layout()
-            .buttons
-            .iter()
-            .find(|b| b.id == key && b.editable(p))
-            .and_then(|b| catalog::onboard::inputs::route(p, b));
-        ensure!(
-            !shift
-                && a.name.is_none()
-                && keymaps::supported(p.model)
-                && route.is_some_and(|r| {
-                    r.local_layers(p.model) && !(r.pulse() && matches!(action, Action::Hold(_)))
-                }),
-            "Unsupported keymap switch"
-        );
-        return Ok(());
-    }
     ensure!(
         supported_layer(p, key, shift, a),
         "Unsupported assignment layer"
     );
-    Controls::check_assignment(p, profile, shift, key, a)
+    Controls::check_banked_assignment(p, profile, shift, key, a)
 }
 
 fn supported_layer(

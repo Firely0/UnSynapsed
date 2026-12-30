@@ -115,7 +115,6 @@ impl Picker {
     fn options(ui: &mut Ui, file: &mut File, checks: &mut Confirmations) {
         let vendor = file.vendor();
         let o = &mut file.options;
-        let count = o.rows.iter().filter(|c| c.enabled).count();
         ui.horizontal_wrapped(|ui| {
             if small(ui, tr("Select all")).clicked() {
                 for p in &mut o.rows {
@@ -127,9 +126,14 @@ impl Picker {
                     p.select(false);
                 }
             }
+            let count = o.rows.iter().filter(|c| c.enabled).count();
             caption(ui, trf!("{0} of {1} profiles", count, o.rows.len()));
+            if !vendor && count > crate::profile_file::MAX_PROFILES {
+                ui.colored_label(ui.visuals().warn_fg_color, tr("Choose one to 512 profiles"));
+            }
         });
         ui.separator();
+        let mut include = None;
         for (index, p) in o.rows.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
                 if ui
@@ -137,6 +141,26 @@ impl Picker {
                     .changed()
                 {
                     p.select(p.enabled);
+                }
+                if p.enabled && (p.member.is_some() || !p.switches.is_empty()) {
+                    ui.indent("keymap-switches", |ui| {
+                        if let Some(member) = &p.member {
+                            ui.horizontal_wrapped(|ui| {
+                                caption(ui, trf!("Keymap {0} · {1}", member.id, member.bank));
+                                if small(ui, tr("Include entire bank")).clicked() {
+                                    include = Some(member.bank.clone());
+                                }
+                            });
+                        }
+                        for switch in &mut p.switches {
+                            let input = PRODUCTS.get(&o.model)
+                                .and_then(|product| product.layout().buttons.iter().find(|b| b.id == switch.input))
+                                .map_or(switch.input.as_str(), |key| key.label.as_str());
+                            ui.checkbox(&mut switch.enabled, format!(
+                                "{} · {}", input_caption(input), notice(switch.action.label())
+                            ));
+                        }
+                    });
                 }
                 if p.enabled && !p.assignments.is_empty() {
                     ui.indent("macro-assignments", |ui| {
@@ -153,6 +177,9 @@ impl Picker {
                 }
             });
         }
+        if let Some(bank) = include {
+            o.include_bank(&bank);
+        }
         if o.rows.iter().any(|p| !p.assignments.is_empty()) {
             caption(
                 ui,
@@ -160,6 +187,29 @@ impl Picker {
                     "Unchecked macros leave out their button assignments. Selected macros include any macros they call.",
                 ),
             );
+        }
+        if o.rows.iter().any(|p| p.enabled && !p.turn_paths.is_empty()) {
+            ui.separator();
+            ui.checkbox(
+                &mut o.include_turn_paths,
+                tr("Include Perfect 180 game paths"),
+            );
+            caption(
+                ui,
+                tr("Paths can reveal personal folder names. Device approval always stays local."),
+            );
+            if o.include_turn_paths {
+                for path in o
+                    .rows
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .flat_map(|p| &p.turn_paths)
+                {
+                    ui.add(Label::new(path.display().to_string()).wrap());
+                }
+            }
+        } else {
+            o.include_turn_paths = false;
         }
         if vendor && o.rows.iter().any(|p| !p.assignments.is_empty()) {
             ui.separator();
@@ -228,8 +278,14 @@ impl Picker {
                 }
                 if let Some(file) = self.file.as_mut() {
                     Self::options(ui, file, &mut self.confirmations);
+                    if let Err(error) = file.check_keymaps() {
+                        ui.colored_label(ui.visuals().warn_fg_color, notice(error.to_string()));
+                        return;
+                    }
                     let o = &file.options;
-                    ok = o.rows.iter().any(|p| p.enabled)
+                    let selected = o.rows.iter().filter(|p| p.enabled).count();
+                    ok = selected > 0
+                        && (!self.exporting || selected <= crate::profile_file::MAX_PROFILES)
                         && (!o.movement || o.screen.iter().all(|n| *n > 0))
                         && (!self.exporting || !self.path.trim().is_empty())
                         && confirmed(file, &self.confirmations);
@@ -509,6 +565,83 @@ mod tests {
             },
         ];
         app
+    }
+
+    #[test]
+    fn profile_picker_offers_the_complete_bank_without_selecting_an_unrelated_map() -> Result<()> {
+        use crate::{
+            bindings::keymaps::Action as Switch,
+            product::{
+                Assignment,
+                keymaps::{self, Member},
+            },
+        };
+        let pid = 0x022b;
+        let mut lib = Library::default();
+        let set = lib.products.entry(pid).or_default();
+        for (name, bank, id) in [
+            ("Default", "Work", 1),
+            ("Alt", "Work", 3),
+            ("Unrelated", "Game", 3),
+        ] {
+            set.entries.entry(name.into()).or_default();
+            keymaps::attach(
+                set,
+                name,
+                Some(Member {
+                    bank: bank.into(),
+                    id,
+                }),
+            )?;
+        }
+        set.entries.get_mut("Default").unwrap()[0].insert(
+            "KEY_1".into(),
+            Assignment {
+                binding: Switch::Hold(3).binding(),
+                name: None,
+            },
+        );
+        let mut file = File::library(&lib, pid)?;
+        for row in &mut file.options.rows {
+            row.select(row.name == "Default");
+        }
+        assert!(file.check_keymaps().is_err());
+        let ctx = Context::default();
+        let mut frame = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(380., 760.))),
+                    ..Default::default()
+                },
+                |ui| Picker::options(ui, &mut file, &mut Confirmations::new()),
+            )
+        };
+        let point = frame(vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == tr("Include entire bank") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        frame(vec![Event::PointerMoved(point)]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos: point,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        file.check_keymaps()?;
+        for row in &file.options.rows {
+            assert_eq!(row.enabled, row.name != "Unrelated");
+        }
+        Ok(())
     }
 
     #[test]

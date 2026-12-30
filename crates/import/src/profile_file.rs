@@ -19,10 +19,17 @@ use std::{
 };
 
 const LIMIT: u64 = 32 * 1024 * 1024;
+/// Applies to one .unsynapsed file, including any profile dependencies.
+pub const MAX_PROFILES: usize = 512;
 
 pub struct Assignment {
     id: String,
     pub name: String,
+    pub enabled: bool,
+}
+pub struct KeymapSwitch {
+    pub input: String,
+    pub action: crate::bindings::keymaps::Action,
     pub enabled: bool,
 }
 pub struct Choice {
@@ -30,6 +37,9 @@ pub struct Choice {
     pub enabled: bool,
     pub assignments: Vec<Assignment>,
     pub missing: BTreeSet<String>,
+    pub turn_paths: Vec<PathBuf>,
+    pub member: Option<crate::product::keymaps::Member>,
+    pub switches: Vec<KeymapSwitch>,
 }
 impl Choice {
     pub fn new(name: &str) -> Self {
@@ -38,6 +48,9 @@ impl Choice {
             enabled: true,
             assignments: vec![],
             missing: BTreeSet::new(),
+            turn_paths: vec![],
+            member: None,
+            switches: vec![],
         }
     }
     pub fn add(&mut self, id: &str, name: &str) {
@@ -65,6 +78,9 @@ impl Choice {
             for row in &mut self.assignments {
                 row.enabled = true;
             }
+            for row in &mut self.switches {
+                row.enabled = true;
+            }
         }
     }
 }
@@ -80,6 +96,17 @@ pub struct Options {
     pub screen: [i32; 2],
     pub scale: f64,
     pub timing: bool,
+    /// Local file exchange only. Inclusion never transfers device approval.
+    pub include_turn_paths: bool,
+}
+impl Options {
+    pub fn include_bank(&mut self, bank: &str) {
+        for row in &mut self.rows {
+            if !row.enabled && row.member.as_ref().is_some_and(|m| m.bank == bank) {
+                row.select(true);
+            }
+        }
+    }
 }
 enum Data {
     Local(Portable),
@@ -143,6 +170,12 @@ impl File {
     }
     pub fn vendor(&self) -> bool {
         matches!(self.data, Data::Vendor(_))
+    }
+    pub fn check_keymaps(&self) -> Result<()> {
+        match &self.data {
+            Data::Local(bundle) => bundle.check_links(&self.options),
+            Data::Vendor(_) => Ok(()),
+        }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn merge(self, before: &Library, model: &Model) -> Result<(Library, String)> {

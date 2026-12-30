@@ -1,11 +1,12 @@
 //! The transfer format can contain a profile, its assignments and named
 //! dependencies only. It cannot carry a slot claim or desktop shortcut.
 pub mod backup;
+mod keymaps;
 use super::*;
 use crate::bindings::{Sequence, Step};
 use crate::catalog::Value;
 use crate::model::{DOCK, Profile, Target, WIRED, folders::Folders};
-use crate::product::{Layers, Preferences, Profiles, StageOptions};
+use crate::product::{Layers, Preference, Preferences, Profiles, StageOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -19,6 +20,32 @@ struct Controls {
     stages: BTreeMap<u16, StageOptions>,
 }
 impl Controls {
+    fn turn_path(value: &Preference) -> Option<&Path> {
+        if let Preference::Turn(game) = value
+            && let crate::catalog::turn::Program::File(path) = &game.program
+        {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    fn clear_approvals(&mut self) {
+        for value in self.preferences.values_mut() {
+            value.clear_hardware_approval();
+        }
+    }
+
+    fn matches(&self, set: &Profiles) -> bool {
+        // Compare only exchanged content. A missing path must not revoke an
+        // independently approved local game or make a numbered copy of it.
+        let mut local = Self::from(set, &self.name);
+        local.preferences.retain(|key, value| {
+            Self::turn_path(value).is_none() || self.preferences.contains_key(key)
+        });
+        self == &local
+    }
+
     fn check_assignment(
         p: &crate::catalog::Product,
         profile: &str,
@@ -52,22 +79,24 @@ impl Controls {
     }
 
     fn from(set: &Profiles, name: &str) -> Self {
-        Self {
+        let mut c = Self {
             name: name.into(),
             buttons: set.entries[name].clone(),
             settings: set.settings.get(name).cloned().unwrap_or_default(),
             preferences: set.preferences.get(name).cloned().unwrap_or_default(),
             stages: set.stage_options.get(name).cloned().unwrap_or_default(),
-        }
+        };
+        c.clear_approvals();
+        c
     }
     fn insert(mut self, set: &mut Profiles) -> Result<String> {
         let original = self.name.clone();
         let mut n = 2;
         while set.entries.contains_key(&self.name) {
-            if self == Self::from(set, &self.name) {
+            if self.matches(set) {
                 return Ok(self.name);
             }
-            self.name = format!("{original} ({n})");
+            self.name = keymaps::numbered(&original, n);
             n += 1;
         }
         let name = self.insert_fresh(set);
@@ -78,14 +107,11 @@ impl Controls {
         Ok(name)
     }
     fn insert_fresh(mut self, set: &mut Profiles) -> String {
+        // Backup restoration also inserts directly, bypassing the picker.
+        self.clear_approvals();
         let name = self.name;
         if !self.settings.is_empty() {
             set.settings.insert(name.clone(), self.settings);
-        }
-        for v in self.preferences.values_mut() {
-            if let crate::product::Preference::Turn(game) = v {
-                game.approved_for = None;
-            }
         }
         if !self.preferences.is_empty() {
             set.preferences.insert(name.clone(), self.preferences);
@@ -302,12 +328,7 @@ impl Item {
             }
         }
     }
-    fn merge(
-        self,
-        lib: &mut Library,
-        model: u16,
-        names: &BTreeMap<&str, String>,
-    ) -> Result<String> {
+    fn relink(&mut self, names: &BTreeMap<&str, String>) -> Result<()> {
         let relink = |s: &mut String| -> Result<()> {
             *s = names
                 .get(s.as_str())
@@ -316,10 +337,27 @@ impl Item {
             Ok(())
         };
         match self {
-            Self::Device(mut p) => {
+            Self::Device(p) => {
                 for n in p.macro_names.values_mut() {
                     relink(n)?;
                 }
+            }
+            Self::Controls(c) => {
+                for s in c
+                    .buttons
+                    .iter_mut()
+                    .flat_map(|l| l.values_mut())
+                    .filter_map(|a| a.name.as_mut())
+                {
+                    relink(s)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn merge(self, lib: &mut Library, model: u16) -> Result<String> {
+        match self {
+            Self::Device(mut p) => {
                 p.disambiguate_import();
                 let base = p.name.clone();
                 let mut n = 2;
@@ -338,17 +376,7 @@ impl Item {
                 lib.profiles.push(*p);
                 Ok(name)
             }
-            Self::Controls(mut c) => {
-                for s in c
-                    .buttons
-                    .iter_mut()
-                    .flat_map(|l| l.values_mut())
-                    .filter_map(|a| a.name.as_mut())
-                {
-                    relink(s)?;
-                }
-                c.insert(lib.products.entry(model).or_default())
-            }
+            Self::Controls(c) => c.insert(lib.products.entry(model).or_default()),
         }
     }
 }
@@ -374,13 +402,21 @@ pub(super) struct Portable {
 impl Portable {
     fn choices(&self, options: &mut Options) -> Result<()> {
         ensure!(self.version == 1, "Unsupported profile file version");
-        ensure!(
-            (1..=512).contains(&self.profiles.len()),
-            "Choose one to 512 profiles"
-        );
+        // The picker may view a larger library. Enforce the transfer limit
+        // on the actual selection and on the full contents of incoming files.
+        ensure!(!self.profiles.is_empty(), "Choose one to 512 profiles");
         options.model = self.model;
         for p in &self.profiles {
             let mut row = Choice::new(p.name());
+            if let Item::Controls(c) = p {
+                c.keymap_options(&mut row);
+                row.turn_paths = c
+                    .preferences
+                    .values()
+                    .filter_map(Controls::turn_path)
+                    .map(Path::to_owned)
+                    .collect();
+            }
             for name in p.references() {
                 row.add(name, name);
             }
@@ -425,6 +461,10 @@ impl Portable {
     }
     pub(super) fn open(data: &[u8], options: &mut Options) -> Result<Self> {
         let this: Self = serde_json::from_slice(data)?;
+        ensure!(
+            this.profiles.len() <= MAX_PROFILES,
+            "Choose one to 512 profiles"
+        );
         this.choices(options)?;
         this.check()?;
         Ok(this)
@@ -446,7 +486,7 @@ impl Portable {
         let mut seen = BTreeSet::new();
         for p in &self.profiles {
             ensure!(seen.insert(p.name()), "Duplicate profile in file");
-            p.check(self.model)?;
+            p.check_portable(self.model)?;
         }
         ensure!(
             self.dependencies()?.len() == self.macros.len(),
@@ -473,6 +513,7 @@ impl Portable {
         Sequence::dependency_order(roots, &self.macros)
     }
     pub(super) fn select(mut self, options: &Options) -> Result<Self> {
+        self.check_links(options)?;
         self.profiles = self
             .profiles
             .into_iter()
@@ -482,17 +523,33 @@ impl Portable {
                     return None;
                 }
                 item.omit(&c.omissions());
+                if let Item::Controls(controls) = &mut item {
+                    controls.omit_switches(c);
+                    // Older exports can contain the source PID. Remove it
+                    // before duplicate detection, never just on insertion.
+                    controls.clear_approvals();
+                    if !options.include_turn_paths {
+                        // Never widen an exact path into a filename match.
+                        controls
+                            .preferences
+                            .retain(|_, value| Controls::turn_path(value).is_none());
+                    }
+                }
                 Some(item)
             })
             .collect();
         ensure!(!self.profiles.is_empty(), "Select at least one profile");
+        ensure!(
+            self.profiles.len() <= MAX_PROFILES,
+            "Choose one to 512 profiles"
+        );
         self.macros = self.dependencies()?.into_iter().cloned().collect();
         self.folders = self.folders.subset(&self.macros);
         self.check()?;
         Ok(self)
     }
     pub(super) fn merge(
-        self,
+        mut self,
         lib: &Library,
         choices: &crate::model::reuse::Choices,
     ) -> Result<(Library, String)> {
@@ -506,9 +563,14 @@ impl Portable {
         }
         out.folders
             .import(&self.folders, &out.macros[lib.macros.len()..], Some(&names));
-        for item in self.profiles {
-            let before = item.name().to_owned();
-            let name = item.merge(&mut out, self.model, &names)?;
+        let mut original = Vec::with_capacity(self.profiles.len());
+        for item in &mut self.profiles {
+            original.push(item.name().to_owned());
+            item.relink(&names)?;
+        }
+        self.resolve_banks(lib, &mut messages)?;
+        for (item, before) in self.profiles.into_iter().zip(original) {
+            let name = item.merge(&mut out, self.model)?;
             if name != before {
                 messages.push(format!("Profile · {before} → {name}"));
             }

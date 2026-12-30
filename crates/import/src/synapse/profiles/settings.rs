@@ -31,6 +31,7 @@ pub(super) struct Settings {
     axes: BTreeMap<u16, StageOptions>,
     pub(super) local: Preferences,
     pub(super) skipped: usize,
+    pub(super) empty_headset_gestures: bool,
 }
 
 impl Settings {
