@@ -280,7 +280,7 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
             ui.vertical(|ui| {
                 caption(ui, trf!("Pan  {0}", notice(x.label())));
                 caption(ui, trf!("Tilt  {0}", notice(y.label())));
-                if small(ui, tr("Center")).clicked() {
+                if command(ui, tr("Center")).clicked() {
                     v.center();
                 }
             });
