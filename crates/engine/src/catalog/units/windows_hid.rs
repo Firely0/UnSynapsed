@@ -9,10 +9,9 @@ use super::{
 use anyhow::{Result, ensure};
 use hidapi::{BusType, DeviceInfo, HidApi};
 use std::{
-    cell::RefCell,
     collections::BTreeSet,
     ffi::CStr,
-    rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows_sys::core::GUID;
@@ -77,82 +76,104 @@ struct Snapshot<T> {
     topology: Topology,
     sampled: Instant,
     lifetime: Duration,
-    data: Rc<T>,
+    data: Arc<T>,
 }
 
-thread_local! {
-    static SNAPSHOT: RefCell<Option<Snapshot<HidApi>>> = const { RefCell::new(None) };
+// Several workers can consult the same list. Hold the lock only for the
+// snapshot itself. A late result from a superseded walk must never repopulate
+// the list after Refresh, a disconnect or an error.
+#[derive(Default)]
+struct Cache<T> {
+    generation: u64,
+    snapshot: Option<Snapshot<T>>,
 }
+
+impl<T> Cache<T> {
+    fn clear(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.snapshot = None;
+        self.generation
+    }
+}
+
+static SNAPSHOT: Mutex<Cache<HidApi>> = Mutex::new(Cache {
+    generation: 0,
+    snapshot: None,
+});
 
 /// A user-requested USB rescan should also retry a previously missing path.
 pub fn refresh_usb() {
-    SNAPSHOT.set(None);
+    SNAPSHOT.lock().unwrap().clear();
 }
 
 fn lookup<T>(
-    slot: &RefCell<Option<Snapshot<T>>>,
+    slot: &Mutex<Cache<T>>,
     mut observe: impl FnMut() -> Result<Topology>,
     enumerate: impl FnOnce() -> Result<(T, BTreeSet<Unit>)>,
     now: impl Fn() -> Instant,
-) -> Result<Option<Rc<T>>> {
-    let previous = slot.take();
-    let topology = observe()?;
-    if topology.nodes.is_empty() {
-        return Ok(None);
-    }
-    if let Some(snapshot) = previous
-        && snapshot.topology == topology
-        && now().saturating_duration_since(snapshot.sampled) < snapshot.lifetime
-    {
-        let data = Rc::clone(&snapshot.data);
-        slot.replace(Some(snapshot));
-        return Ok(Some(data));
-    }
-    // No cache borrow or app lock spans HIDAPI. A change during discovery
-    // invalidates both generations, including same-path unplug/replug.
+) -> Result<Option<Arc<T>>> {
+    let topology = observe().inspect_err(|_| {
+        slot.lock().unwrap().clear();
+    })?;
+    let at = now();
+    let generation = {
+        let mut cache = slot.lock().unwrap();
+        if topology.nodes.is_empty() {
+            cache.clear();
+            return Ok(None);
+        }
+        if let Some(snapshot) = &cache.snapshot
+            && snapshot.topology == topology
+            && at.saturating_duration_since(snapshot.sampled) < snapshot.lifetime
+        {
+            return Ok(Some(Arc::clone(&snapshot.data)));
+        }
+        cache.clear()
+    };
     let (data, paths) = enumerate()?;
     ensure!(
         topology == observe()?,
         "USB devices changed during discovery"
     );
-    let data = Rc::new(data);
+    let data = Arc::new(data);
     if !topology.missing_arrival {
         let lifetime = if paths == topology.paths {
             MAX_AGE
         } else {
             INCOMPLETE
         };
-        slot.replace(Some(Snapshot {
-            topology,
-            sampled: now(),
-            lifetime,
-            data: Rc::clone(&data),
-        }));
+        let sampled = now();
+        let mut cache = slot.lock().unwrap();
+        if cache.generation == generation {
+            cache.snapshot = Some(Snapshot {
+                topology,
+                sampled,
+                lifetime,
+                data: Arc::clone(&data),
+            });
+        }
     }
     Ok(Some(data))
 }
 
-pub(crate) fn inventory() -> Result<Option<Rc<HidApi>>> {
-    SNAPSHOT.with(|slot| {
-        lookup(
-            slot,
-            Topology::read,
-            || {
-                let api = HidApi::new()?;
-                let paths = api
-                    .device_list()
-                    .filter(|d| {
-                        d.vendor_id() == 0x1532
-                            || (d.vendor_id(), d.product_id()) == (0x26ce, 0x01a2)
-                    })
-                    .filter(|d| !matches!(d.bus_type(), BusType::Bluetooth))
-                    .map(|d| path_key(d.path().to_bytes()))
-                    .collect();
-                Ok((api, paths))
-            },
-            Instant::now,
-        )
-    })
+pub(crate) fn inventory() -> Result<Option<Arc<HidApi>>> {
+    lookup(
+        &SNAPSHOT,
+        Topology::read,
+        || {
+            let api = HidApi::new()?;
+            let paths = api
+                .device_list()
+                .filter(|d| {
+                    d.vendor_id() == 0x1532 || (d.vendor_id(), d.product_id()) == (0x26ce, 0x01a2)
+                })
+                .filter(|d| !matches!(d.bus_type(), BusType::Bluetooth))
+                .map(|d| path_key(d.path().to_bytes()))
+                .collect();
+            Ok((api, paths))
+        },
+        Instant::now,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

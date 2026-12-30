@@ -22,7 +22,7 @@ fn topology(usb: u64, collection: u64, other: bool) -> Topology {
 
 #[derive(Default)]
 struct Fixture {
-    slot: RefCell<Option<Snapshot<usize>>>,
+    slot: Mutex<Cache<usize>>,
     enumerations: Cell<usize>,
 }
 
@@ -139,10 +139,10 @@ fn failed_probe_or_change_mid_enumeration_discards_both_snapshots() -> Result<()
         || Ok((42, BTreeSet::new())),
         || now,
     );
-    assert!(result.is_err() && f.slot.borrow().is_none());
+    assert!(result.is_err() && f.slot.lock().unwrap().snapshot.is_none());
     assert_eq!(f.count(now, || topology(1, 1, false))?, Some(2));
     let result = lookup(&f.slot, || anyhow::bail!("gone"), || unreachable!(), || now);
-    assert!(result.is_err() && f.slot.borrow().is_none());
+    assert!(result.is_err() && f.slot.lock().unwrap().snapshot.is_none());
     Ok(())
 }
 
@@ -162,9 +162,47 @@ fn bounded_retry_for_incomplete_descriptors_and_no_reuse_without_arrival() -> Re
     assert_eq!(f.count(start + INCOMPLETE + MAX_AGE, observe)?, Some(2));
     for _ in 0..2 {
         f.count(start, || topology(1, 0, false))?;
-        assert!(f.slot.borrow().is_none());
+        assert!(f.slot.lock().unwrap().snapshot.is_none());
     }
     assert_eq!(f.enumerations.get(), 4);
+    Ok(())
+}
+
+#[test]
+fn a_worker_reuses_descriptors_until_a_refresh_on_another_thread() -> Result<()> {
+    let f = Fixture::default();
+    let now = Instant::now();
+    let scan = || topology(1, 2, false);
+    assert_eq!(f.count(now, scan)?, Some(1));
+    let slot = &f.slot;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let data = lookup(slot, || Ok(scan()), || unreachable!(), || now).unwrap();
+            assert_eq!(data.as_deref(), Some(&1));
+            slot.lock().unwrap().clear();
+        });
+    });
+    assert_eq!(f.count(now, scan)?, Some(2));
+    Ok(())
+}
+
+#[test]
+fn a_late_enumeration_cannot_reinstall_descriptors_after_refresh() -> Result<()> {
+    let f = Fixture::default();
+    let now = Instant::now();
+    let scan = || topology(1, 2, true);
+    let result = lookup(
+        &f.slot,
+        || Ok(scan()),
+        || {
+            f.slot.try_lock().unwrap().clear();
+            assert_eq!(f.count(now, scan)?, Some(1));
+            Ok((42, scan().paths))
+        },
+        || now,
+    )?;
+    assert_eq!(result.as_deref(), Some(&42));
+    assert_eq!(f.count(now, scan)?, Some(1));
     Ok(())
 }
 

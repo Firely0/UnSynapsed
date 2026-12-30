@@ -92,11 +92,18 @@ fn mask(wanted: u16, desc: &[u8]) -> u16 {
 
 #[cfg(not(target_os = "macos"))]
 fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Device, Vec<u8>)>> {
-    use hidapi::{BusType, HidApi};
-    let api = HidApi::new()?;
+    use crate::catalog::units;
+    use hidapi::BusType;
+    // The control pod is Bluetooth only. A new pairing can appear without
+    // any USB change, so keep its lookup independent of the USB snapshot.
+    let api = if pid == pod::PID {
+        std::sync::Arc::new(hidapi::HidApi::new()?)
+    } else {
+        units::usb_hid_api()?
+    };
     let mut opened = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
-    for d in api.device_list().filter(|d| crate::catalog::units::hid(d)) {
+    for d in api.device_list().filter(|d| units::hid(d)) {
         let valid = if pid == pod::PID {
             matches!(d.bus_type(), BusType::Bluetooth) && matches!(d.vendor_id(), 0x1532 | 0x068e)
         } else {
@@ -114,7 +121,12 @@ fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Device, Vec<u8>
         ) {
             continue;
         }
-        let Ok(dev) = crate::catalog::units::open_hid(d, &api) else {
+        let device = if pid == pod::PID {
+            units::open_hid(d, &api)
+        } else {
+            units::open_usb_hid(d, &api)
+        };
+        let Ok(dev) = device else {
             continue;
         };
         let mut desc = [0; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];

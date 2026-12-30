@@ -389,12 +389,12 @@ pub(crate) use windows_hid::inventory as hid_inventory;
 pub use windows_hid::refresh_usb;
 
 #[cfg(target_os = "linux")]
-pub(crate) fn hid_inventory() -> Result<Option<std::rc::Rc<hidapi::HidApi>>> {
-    Ok(Some(std::rc::Rc::new(hidapi::HidApi::new()?)))
+pub(crate) fn hid_inventory() -> Result<Option<std::sync::Arc<hidapi::HidApi>>> {
+    Ok(Some(std::sync::Arc::new(hidapi::HidApi::new()?)))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn usb_hid_api() -> Result<std::rc::Rc<hidapi::HidApi>> {
+pub(crate) fn usb_hid_api() -> Result<std::sync::Arc<hidapi::HidApi>> {
     hid_inventory()?
         .ok_or_else(|| anyhow::anyhow!("USB device disconnected. Refresh the device list."))
 }
