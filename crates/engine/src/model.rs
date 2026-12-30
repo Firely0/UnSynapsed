@@ -59,6 +59,9 @@ pub struct Light {
     pub level: u8,
     pub speed: u8,
     pub reverse: bool,
+    /// Studio playback only. Omit defaults to keep saved profiles and shortcut revisions stable.
+    #[serde(default, skip_serializing_if = "crate::studio::Playback::is_default")]
+    pub playback: crate::studio::Playback,
 }
 impl Light {
     pub fn live(self) -> bool {
@@ -110,6 +113,7 @@ impl Default for Light {
             level: 33,
             speed: 2,
             reverse: false,
+            playback: Default::default(),
         }
     }
 }
@@ -376,9 +380,8 @@ impl Profile {
         for (&led, l) in &self.lights {
             ensure!(
                 (r.model.zones.iter().any(|z| z.0 == led) || led == DOCK_ZONE)
-                    && l.level <= 100
-                    && (1..=3).contains(&l.speed)
-                    && l.effect <= 10
+                    && l.valid_scene()
+                    && l.playback.is_default()
                     && (!matches!(l.effect, 7..=9) || led == DOCK_ZONE),
                 "Invalid lighting"
             );

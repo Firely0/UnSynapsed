@@ -17,6 +17,8 @@ pub struct Area(pub [u8; 4]);
 pub const SIZE_KEYS: [&str; 4] = ["Left", "Top", "Right", "Bottom"];
 pub const FPS_KEY: &str = "Frame rate";
 pub const ARGB_FPS_KEY: &str = "Animation frame rate";
+pub const FIRE_SPEED_KEY: &str = "Fire Speed";
+pub const FRAME_FIELDS: [&str; 3] = [ARGB_FPS_KEY, "Color boost", FIRE_SPEED_KEY];
 pub const MAP_KEY: &str = "Map colors to LEDs";
 
 pub fn ambient_settings<'a>(
@@ -291,7 +293,29 @@ pub fn make_frame<'a>(
         layout: id,
         cells: map.all(),
     });
+    if l.kind == Kind::Fire {
+        let speed = match get(FIRE_SPEED_KEY) {
+            Some(Preference::Number(n @ 0..=3)) => *n as u8,
+            None => 0,
+            _ => bail!("Invalid lighting scene"),
+        };
+        l.motion.period = Some(
+            Playback {
+                speed,
+                ..Default::default()
+            }
+            .period(4000),
+        );
+    }
     let fps = match get(ARGB_FPS_KEY) {
+        None | Some(Preference::Number(0))
+            if matches!(
+                l.kind,
+                Kind::Audio | Kind::Fire | Kind::Spectrum | Kind::Breathing
+            ) =>
+        {
+            30
+        }
         None | Some(Preference::Number(0)) => 10,
         Some(Preference::Number(n @ (10 | 15 | 20 | 30))) => *n as u8,
         _ => bail!("Invalid lighting frame rate"),
@@ -403,6 +427,42 @@ pub fn make<'a>(
 mod tests {
     use super::ambient::Rate;
     use super::*;
+    #[test]
+    fn linked_quick_effects_keep_their_own_rate_and_two_complete_pulses() -> Result<()> {
+        use crate::product::Preferences;
+        let map = layout::find(0x28d, 1).unwrap();
+        let make = |prefs: &Preferences| make_frame(0x28d, 1, map, |k| prefs.get(k));
+        let mut prefs = Preferences::from([
+            (
+                "Quick Effect".into(),
+                Preference::Choice("Breathing".into()),
+            ),
+            ("Color Mode".into(), Preference::Choice("Two colors".into())),
+            ("Color".into(), Preference::Color([255, 0, 0])),
+            ("Second Color".into(), Preference::Color([0, 0, 255])),
+        ]);
+        let Program::Layers(t) = make(&prefs)? else {
+            unreachable!()
+        };
+        assert_eq!(t.frame_interval(), Rate::new(30).interval());
+        for (ms, expected) in [(1000, [255, 0, 0]), (2000, [0; 3]), (3000, [0, 0, 255])] {
+            assert_eq!(t.pixel(ms, 5, map, &map.cells[0], 0.)?, expected);
+        }
+        prefs.insert("Quick Effect".into(), Preference::Choice("Fire".into()));
+        prefs.insert(ARGB_FPS_KEY.into(), Preference::Number(20));
+        for (speed, period) in [(1, 2000), (2, 4000), (3, 8000)] {
+            prefs.insert(FIRE_SPEED_KEY.into(), Preference::Number(speed));
+            let Program::Layers(t) = make(&prefs)? else {
+                unreachable!()
+            };
+            assert_eq!(t.frame_interval(), Rate::new(20).interval());
+            assert_eq!(t.layers[0].motion.period, Some(period));
+        }
+        prefs.insert(FIRE_SPEED_KEY.into(), Preference::Number(4));
+        assert!(make(&prefs).is_err());
+        Ok(())
+    }
+
     #[test]
     fn argb_startup_only_allows_non_capturing_quick_effects() -> Result<()> {
         use crate::product::Preferences;

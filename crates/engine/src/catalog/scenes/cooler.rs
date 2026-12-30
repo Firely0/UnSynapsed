@@ -95,21 +95,24 @@ impl Cooler {
     ) -> Result<Self> {
         ensure!(
             requested == &panel()
-                && requested.supports(p)
                 && previous.map(|s| s.token) == g.replacing.get(&TARGET).copied()
                 && previous.is_none_or(|s| s.token != g.token),
             "Check the cooler and previous lighting scene"
         );
-        let rows = selected(p)?;
+        let p = requested
+            .resolve(p)
+            .context("Choose a cooler lighting scene")?
+            .into_owned();
+        let rows = selected(&p)?;
         ensure!(rows.contains(&true), "Select a light on the cooler.");
         Ok(Self {
-            program: p.clone(),
+            meter: p.audio().then(meter::open).transpose()?,
+            program: p,
             game: None,
             rows,
             token: g.token,
             start: g.start,
             verified: Instant::now(),
-            meter: p.audio().then(meter::open).transpose()?,
             lights: Lights::open(previous.map(|s| &s.lights))?,
         })
     }
@@ -174,6 +177,30 @@ fn render(program: &Program, now: Duration, peak: f32) -> Result<[u8; 162]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cooler_streams_both_colors_of_a_dual_breathing_preset() -> Result<()> {
+        let dual = Light {
+            effect: 6,
+            level: 100,
+            ..Default::default()
+        };
+        let preset = Program::Preset(dual);
+        let program = panel().resolve(&preset).unwrap();
+        assert_eq!(selected(&program)?, [true; 3]);
+        for (ms, color) in [
+            (0, [0; 3]),
+            (1000, dual.rgb),
+            (2000, [0; 3]),
+            (3000, dual.alt),
+        ] {
+            let frame = render(&program, Duration::from_millis(ms), 0.)?;
+            for row in frame.chunks_exact(54) {
+                assert_eq!(row[..3], color);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fan_only_layers_do_not_claim_the_cap() -> Result<()> {
         let (g, _, _) = super::super::tests::fixture()?;

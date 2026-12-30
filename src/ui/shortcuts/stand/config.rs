@@ -68,10 +68,7 @@ impl Action {
             |s: &str| !s.trim().is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control);
         match self {
             Self::Quick { light: l, .. } => {
-                kind == Kind::Chroma
-                    && l.level <= 100
-                    && matches!(l.effect,0..=4|6|8..=10)
-                    && (1..=3).contains(&l.speed)
+                kind == Kind::Chroma && l.valid_scene() && matches!(l.effect,0..=4|6|8..=10)
             }
             Self::Scene(name) => kind == Kind::Chroma && valid(name),
             Self::Endpoint(k, name) => kind.flow().is_some() && *k != [0; 32] && valid(name),

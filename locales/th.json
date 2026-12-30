@@ -2234,6 +2234,7 @@
   "Custom lighting (mode 8)": "แสงไฟที่กำหนดเอง (โหมด 8)",
   "Custom or asymmetric tracking is active. Restore default tracking first.": "กำลังใช้การติดตามแบบกำหนดเองหรือไม่สมมาตร โปรดคืนค่าการติดตามเริ่มต้นก่อน",
   "Custom or unknown lift mode. Smart Tracking was left unchanged.": "โหมดยกเมาส์เป็นแบบกำหนดเองหรือไม่รู้จัก จึงคงการติดตามอัจฉริยะไว้ตามเดิม",
+  "Custom playback settings are only available in Chroma Studio. Reset them before staging this scene.": "การตั้งค่าการเล่นแบบกำหนดเองใช้ได้เฉพาะใน Chroma Studio เท่านั้น โปรดรีเซ็ตการตั้งค่าเหล่านี้ก่อนเตรียมฉากนี้สำหรับอุปกรณ์",
   "Custom preset already active": "ใช้งานค่าที่ตั้งไว้แบบกำหนดเองอยู่แล้ว",
   "Custom preset was not activated": "ไม่ได้เปิดใช้ค่าที่ตั้งไว้แบบกำหนดเอง",
   "Custom preset was not confirmed": "ยังไม่ได้ยืนยันค่าที่ตั้งไว้แบบกำหนดเอง",

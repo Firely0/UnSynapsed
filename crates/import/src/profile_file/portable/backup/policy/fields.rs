@@ -144,7 +144,8 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
         }
     }
     if tab == "Lighting"
-        && ((title == "Effects" && port_field(model, label, value))
+        && ((title == "Effects"
+            && (port_field(model, label, value) || frame_field(model, label, value)))
             || adaptive_field(model, title, label, value))
     {
         return true;
@@ -195,6 +196,21 @@ fn adaptive_field(model: u16, title: &str, label: &str, value: &Preference) -> b
         }
         _ => false,
     }
+}
+
+// A profile may use software-only choices omitted from a device's native
+// effect menu. Restoring a preference never opens or grants a frame stream.
+fn frame_field(model: u16, label: &str, value: &Preference) -> bool {
+    let valid = match (label, value) {
+        ("Quick Effect", Preference::Choice(s)) => quick::FRAME_EFFECTS.contains(&s.as_str()),
+        (quick::ARGB_FPS_KEY, Preference::Number(0 | 10 | 15 | 20 | 30))
+        | (quick::FIRE_SPEED_KEY, Preference::Number(0..=3))
+        | ("Color boost", Preference::Number(1..=200)) => true,
+        _ => false,
+    };
+    valid
+        && unsynapsed_engine::studio::layout::variants(model).any(|(_, layout)| layout.frames)
+        && routes(model).any(|p| !quick::handles(p.pid) && catalog::scenes::candidate(p.pid))
 }
 
 fn quick_field(label: &str, value: &Preference) -> bool {
@@ -254,6 +270,7 @@ fn port_field(model: u16, label: &str, value: &Preference) -> bool {
             presets::quick_field(model).is_some_and(|f| f.options.contains(s))
         }
         (quick::MAP_KEY, Preference::Toggle(_)) => strips::spec(model).is_some(),
+        (quick::ARGB_FPS_KEY, Preference::Number(0 | 30 | 45 | 60)) => model == strips::USB,
         (quick::FPS_KEY, Preference::Number(n)) => {
             unsynapsed_engine::studio::ambient::Rate::from_fps(*n).is_ok()
         }

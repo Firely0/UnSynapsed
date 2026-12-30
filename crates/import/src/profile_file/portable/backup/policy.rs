@@ -86,7 +86,7 @@ pub(super) fn unsupported_output(t: &Timeline) -> Option<u16> {
 }
 
 pub(super) fn scene(title: &str, light: &Light) -> bool {
-    name(title, 512) && light.effect <= 10 && light.level <= 100 && (1..=3).contains(&light.speed)
+    name(title, 512) && light.valid_scene()
 }
 
 fn preference(model: u16, key: &str, value: &Preference) -> bool {

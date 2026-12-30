@@ -31,13 +31,15 @@ pub(crate) struct FrameDeadline {
 impl FrameDeadline {
     /// A tick services every program on this controller. Only shorten its
     /// usual USB pause if every active output requested a faster rate.
+    /// Respect the lowest of those fast rates: a 30 fps preset must not
+    /// also send 30 frames per second to a device set to 15.
     pub(crate) fn interval(periods: impl Iterator<Item = Duration>) -> Duration {
         periods
             .reduce(|a, b| {
-                if (a < FRAME) != (b < FRAME) {
-                    FRAME
+                if a < FRAME && b < FRAME {
+                    a.max(b)
                 } else {
-                    a.min(b)
+                    FRAME.max(a.min(b))
                 }
             })
             .unwrap_or(FRAME)

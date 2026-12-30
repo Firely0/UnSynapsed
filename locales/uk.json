@@ -2234,6 +2234,7 @@
   "Custom lighting (mode 8)": "Власне підсвічування (режим 8)",
   "Custom or asymmetric tracking is active. Restore default tracking first.": "Увімкнено власне або асиметричне відстеження. Спочатку відновіть стандартне відстеження.",
   "Custom or unknown lift mode. Smart Tracking was left unchanged.": "Власний або невідомий режим відриву. Розумне відстеження залишено без змін.",
+  "Custom playback settings are only available in Chroma Studio. Reset them before staging this scene.": "Власні налаштування відтворення діють лише в Chroma Studio. Скиньте їх перед підготовкою цієї сцени для пристрою.",
   "Custom preset already active": "Власний пресет уже активний",
   "Custom preset was not activated": "Власний пресет не активовано",
   "Custom preset was not confirmed": "Власний пресет не підтверджено",

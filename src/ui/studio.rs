@@ -27,6 +27,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
 };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RoomEffects {
+    pub available: [bool; FX.len()],
+    pub adjustable_spectrum: bool,
+}
+
+impl RoomEffects {
+    pub const OFFLINE: Self = Self {
+        available: [true; FX.len()],
+        adjustable_spectrum: true,
+    };
+}
+
 pub(super) struct StudioMap {
     pub id: Option<u8>,
     pub frames: Result<(), scenes::FrameIssue>,
@@ -920,8 +933,11 @@ impl App {
     // Check each live connection, including its verified layout and cable
     // map. Keep offline scene authoring available. The worker always checks
     // the actual program again before replacing any live effect.
-    pub(super) fn room_effects(&self, ctx: &Context) -> [bool; FX.len()] {
-        let mut available = [false; FX.len()];
+    pub(super) fn room_effects(&self, ctx: &Context) -> RoomEffects {
+        let mut available = RoomEffects {
+            available: [false; FX.len()],
+            adjustable_spectrum: false,
+        };
         let mut online = false;
         for out in self.scene_outputs() {
             if !self.can_play_target(out) || self.scene_route(out).is_none() {
@@ -937,32 +953,50 @@ impl App {
                     // Cache by the full checked panel, not only by product ID.
                     ctx.data_mut(|data| {
                         let id = Id::new(("room-effects", model));
-                        let last =
-                            data.get_temp_mut_or_default::<Option<(Panel, [bool; FX.len()])>>(id);
+                        let last = data.get_temp_mut_or_default::<Option<(Panel, RoomEffects)>>(id);
                         if let Some((previous, effects)) = last
                             && *previous == panel
                         {
                             return *effects;
                         }
-                        let effects = std::array::from_fn(|i| {
-                            panel.supports(&Program::Preset(Light {
-                                effect: i as u8,
+                        let effects = RoomEffects {
+                            available: std::array::from_fn(|i| {
+                                panel.supports(&Program::Preset(Light {
+                                    effect: i as u8,
+                                    ..Light::default()
+                                }))
+                            }),
+                            // A native Spectrum command alone cannot change its speed.
+                            adjustable_spectrum: panel.supports(&Program::Preset(Light {
+                                effect: 3,
+                                playback: crate::studio::Playback {
+                                    speed: 1,
+                                    ..Default::default()
+                                },
                                 ..Light::default()
-                            }))
-                        });
+                            })),
+                        };
                         *last = Some((panel, effects));
                         effects
                     })
                 }
-                Output::Mouse | Output::Dock => {
-                    std::array::from_fn(|i| Light::available(i as u8, out == Output::Dock))
-                }
+                Output::Mouse | Output::Dock => RoomEffects {
+                    available: std::array::from_fn(|i| {
+                        Light::available(i as u8, out == Output::Dock)
+                    }),
+                    adjustable_spectrum: true,
+                },
             };
-            for (enabled, supported) in available.iter_mut().zip(effects) {
+            available.adjustable_spectrum |= effects.adjustable_spectrum;
+            for (enabled, supported) in available.available.iter_mut().zip(effects.available) {
                 *enabled |= supported;
             }
         }
-        if online { available } else { [true; FX.len()] }
+        if online {
+            available
+        } else {
+            RoomEffects::OFFLINE
+        }
     }
 
     pub(super) fn scene_supported(&self, p: &Program, t: Output) -> bool {
@@ -1414,7 +1448,7 @@ mod tests {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         let pid = 0x28d;
-        assert_eq!(app.room_effects(&ctx), [true; FX.len()]);
+        assert_eq!(app.room_effects(&ctx), RoomEffects::OFFLINE);
         app.hardware.connected.push(pid);
         let unit = Unit::new(pid, b"check", 1);
         app.hardware.arrivals.insert(pid, unit);
@@ -1422,14 +1456,16 @@ mod tests {
             app.studio
                 .panels
                 .insert(pid, (unit, Ok(Panel::ambient_sample(pid, 5, 1, frames))));
-            let effects = app.room_effects(&ctx);
+            let caps = app.room_effects(&ctx);
+            assert_eq!(caps.adjustable_spectrum, frames);
+            let effects = caps.available;
             assert!(effects[1]);
             assert!(!effects[7]);
             for i in [4, 5, 6, 8, 9] {
                 assert_eq!(effects[i], frames, "effect {i}");
             }
             assert_eq!(effects[10], frames && crate::meter::AVAILABLE);
-            assert_eq!(effects, app.room_effects(&ctx));
+            assert_eq!(caps, app.room_effects(&ctx));
             assert!(app.studio.current.is_empty());
         }
     }

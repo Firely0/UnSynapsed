@@ -1,7 +1,7 @@
 //! User-controlled desktop settings. No listeners or services outside the app.
 use super::*;
 use crate::catalog::levels::surround::broadcast::Bank as MixerBank;
-use crate::ui::studio::Startup;
+use crate::ui::studio::{RoomEffects, Startup};
 use crate::ui::units::{LightingPreference, WindowOptions};
 mod backup;
 mod lighting;
@@ -311,9 +311,7 @@ impl Preferences {
             "Unknown shortcut destination"
         );
         ensure!(
-            value.scenes.values().all(|l| (l.effect as usize) < FX.len()
-                && l.level <= 100
-                && (1..=3).contains(&l.speed)),
+            value.scenes.values().all(Light::valid_scene),
             "Invalid lighting scene"
         );
         ensure!(
@@ -2344,7 +2342,7 @@ impl App {
                 }
             });
             let l = &mut state.light;
-            room_effect_controls(ui, l, [true; FX.len()]);
+            room_effect_controls(ui, l, RoomEffects::OFFLINE);
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -2476,6 +2474,13 @@ impl App {
                 );
             });
             ui.horizontal_wrapped(|ui| {
+                if !self.desk.prefs.light.playback.is_default() {
+                    caption(ui, tr("Custom playback settings are only available in Chroma Studio. Reset them before staging this scene."));
+                    if small(ui, tr("Reset")).clicked() {
+                        self.desk.prefs.light.playback = Default::default();
+                    }
+                    return;
+                }
                 for (label, mouse, dock) in [
                     (tr("Stage mouse"), true, false),
                     (tr("Stage dock"), false, true),
@@ -2596,7 +2601,8 @@ impl App {
 
 // A single local editor for both preset drafts. Only explicit playback or
 // saving a named scene changes anything outside these UI fields.
-fn room_effect_controls(ui: &mut Ui, l: &mut Light, available: [bool; FX.len()]) {
+fn room_effect_controls(ui: &mut Ui, l: &mut Light, caps: RoomEffects) {
+    let available = caps.available;
     ui.horizontal_wrapped(|ui| {
         for (i, name) in FX.iter().enumerate() {
             if i == 10 && !crate::meter::AVAILABLE {
@@ -2608,36 +2614,84 @@ fn room_effect_controls(ui: &mut Ui, l: &mut Light, available: [bool; FX.len()])
                     Button::selectable(l.effect == i as u8, tr(name)),
                 )
                 .on_disabled_hover_text(tr("No compatible lighting zones"));
-            if response.clicked() && available[i] {
+            if response.clicked() && available[i] && l.effect != i as u8 {
+                l.playback = Default::default();
                 l.effect = i as u8;
                 l.random = false;
             }
         }
     });
     ui.add_space(8.);
-    ui.horizontal_wrapped(|ui| {
-        if matches!(l.effect, 1 | 2 | 5 | 6 | 9 | 10) {
+    if matches!(l.effect, 1 | 2 | 5 | 6 | 9 | 10) {
+        ui.horizontal_wrapped(|ui| {
             ui.label(tr("Color"));
             ui.color_edit_button_srgb(&mut l.rgb);
             if matches!(l.effect, 6 | 9 | 10) {
                 ui.label(tr("Second color"));
                 ui.color_edit_button_srgb(&mut l.alt);
             }
-        }
-        if l.effect != 0 {
-            ui.add(
-                Slider::new(&mut l.level, 0..=100)
-                    .suffix("%")
-                    .text(tr("Brightness")),
-            );
-        }
-        if matches!(l.effect, 4 | 5) {
-            ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
-        }
-        if l.effect == 4 {
-            ui.checkbox(&mut l.reverse, tr("Reverse direction"));
+        });
+    }
+    if l.effect != 0 {
+        ui.add(
+            Slider::new(&mut l.level, 0..=100)
+                .suffix("%")
+                .text(tr("Brightness")),
+        );
+    }
+    if matches!(l.effect, 4 | 5) {
+        ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
+    }
+    if l.effect == 4 {
+        ui.checkbox(&mut l.reverse, tr("Reverse direction"));
+    }
+    if crate::studio::Playback::available(l.effect)
+        && (l.effect != 3 || caps.adjustable_spectrum || !l.playback.is_default())
+    {
+        studio_playback_controls(ui, l);
+    }
+}
+
+fn studio_playback_controls(ui: &mut Ui, light: &mut Light) {
+    let playback = &mut light.playback;
+    if light.effect == 10 {
+        ui.add(
+            Slider::new(&mut playback.sensitivity, 1..=200)
+                .suffix("%")
+                .text(tr("Sensitivity")),
+        );
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Speed"));
+            for (speed, label) in [(0, "Default"), (3, "Slow"), (2, "Medium"), (1, "Fast")] {
+                ui.selectable_value(&mut playback.speed, speed, tr(label));
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("Frame rate"));
+        for fps in crate::studio::Playback::RATES {
+            let label = if fps == 0 {
+                tr("Auto").to_string()
+            } else {
+                fps.to_string()
+            };
+            let button = ui.selectable_value(&mut playback.fps, fps, label);
+            if fps != 0 {
+                button.on_hover_text(trf!("Up to {0} fps", fps));
+            }
         }
     });
+    if !playback.is_default()
+        && card_action_row(
+            ui,
+            Some(tr("Live effect · app must stay open")),
+            &[tr("Reset")],
+        )
+        .is_some()
+    {
+        *playback = Default::default();
+    }
 }
 
 #[cfg(windows)]
@@ -3500,6 +3554,83 @@ mod tests {
     }
 
     #[test]
+    fn room_effect_controls_fit_in_each_language() {
+        let ctx = Context::default();
+        configure(&ctx);
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for effect in 0..FX.len() as u8 {
+                let scale = [1., 1.25, 1.5, 1.75, 2.][effect as usize % 5];
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 720.))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut light = Light {
+                    effect,
+                    ..Default::default()
+                };
+                if crate::studio::Playback::available(effect) {
+                    light.playback.fps = 20;
+                }
+                let frame = offscreen_frame(&ctx, input, |ui| {
+                    room_effect_controls(ui, &mut light, RoomEffects::OFFLINE);
+                    assert!(
+                        ui.min_rect().right() <= 421.,
+                        "{language:?} {effect}: {:?}",
+                        ui.min_rect()
+                    );
+                });
+                let check = |label| {
+                    assert_eq!(
+                        text_rects(&frame, tr(label)).len(),
+                        1,
+                        "{language:?} {effect}: {label}"
+                    );
+                };
+                if effect != 0 {
+                    check("Brightness");
+                }
+                if crate::studio::Playback::available(effect) {
+                    for label in [
+                        "Frame rate",
+                        "Auto",
+                        "20",
+                        "Reset",
+                        "Live effect · app must stay open",
+                        if effect == 10 { "Sensitivity" } else { "Speed" },
+                    ] {
+                        check(label);
+                    }
+                }
+                for shape in &frame.shapes {
+                    if let Shape::Text(text) = &shape.shape
+                        && !text.galley.text().is_empty()
+                    {
+                        assert!(
+                            !text.galley.elided
+                                && shape
+                                    .clip_rect
+                                    .expand(1.)
+                                    .contains_rect(text.visual_bounding_rect()),
+                            "{language:?} {effect}: {:?} {:?} {:?}",
+                            text.galley.text(),
+                            text.visual_bounding_rect(),
+                            shape.clip_rect
+                        );
+                    }
+                }
+            }
+        }
+        Language::English.activate();
+    }
+
+    #[test]
     fn quick_effects_keeps_scene_staging_separate_from_live_playback() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -3528,6 +3659,29 @@ mod tests {
         click(&mut app, "Quick Effects");
         let applied = frame(&mut app, vec![]);
         assert_eq!(text_rects(&applied, "APPLY EFFECTS").len(), 1);
+        click(&mut app, "Spectrum");
+        click(&mut app, "Slow");
+        click(&mut app, "20");
+        assert_eq!(app.desk.prefs.quick_light.playback.speed, 3);
+        assert_eq!(app.desk.prefs.quick_light.playback.fps, 20);
+        click(&mut app, "Fire");
+        assert!(app.desk.prefs.quick_light.playback.is_default());
+        click(&mut app, "Fast");
+        assert_eq!(app.desk.prefs.quick_light.playback.speed, 1);
+        if crate::meter::AVAILABLE {
+            click(&mut app, "Audio Meter");
+            let meter = frame(&mut app, vec![]);
+            assert!(!text_rects(&meter, "Sensitivity").is_empty());
+            assert!(text_rects(&meter, "Speed").is_empty());
+            assert!(app.desk.prefs.quick_light.playback.is_default());
+        }
+        click(&mut app, "Dual breathing");
+        click(&mut app, "15");
+        assert_eq!(app.desk.prefs.quick_light.playback.fps, 15);
+        click(&mut app, "Reset");
+        assert!(app.desk.prefs.quick_light.playback.is_default());
+        click(&mut app, "Spectrum");
+        assert!(app.desk.prefs.light.playback.is_default());
         assert!(text_rects(&applied, "Sync lighting").is_empty());
         click(&mut app, "Lighting scenes");
         assert_eq!(app.page, app.shortcut_page(33).unwrap());

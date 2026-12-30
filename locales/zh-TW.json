@@ -2234,6 +2234,7 @@
   "Custom lighting (mode 8)": "自訂燈光（模式 8）",
   "Custom or asymmetric tracking is active. Restore default tracking first.": "已啟用自訂或非對稱追蹤。請先還原預設追蹤設定。",
   "Custom or unknown lift mode. Smart Tracking was left unchanged.": "抬升模式為自訂或未知模式。智慧追蹤維持不變。",
+  "Custom playback settings are only available in Chroma Studio. Reset them before staging this scene.": "自訂播放設定僅適用於 Chroma Studio。為裝置準備此場景前，請先重設這些設定。",
   "Custom preset already active": "自訂預設已啟用",
   "Custom preset was not activated": "未啟用自訂預設",
   "Custom preset was not confirmed": "未確認自訂預設",

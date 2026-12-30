@@ -2234,6 +2234,7 @@
   "Custom lighting (mode 8)": "カスタムライティング（モード 8）",
   "Custom or asymmetric tracking is active. Restore default tracking first.": "カスタムまたは非対称トラッキングが有効です。先に既定のトラッキングに戻してください。",
   "Custom or unknown lift mode. Smart Tracking was left unchanged.": "カスタムまたは不明なリフトオフモードです。スマートトラッキングは変更していません。",
+  "Custom playback settings are only available in Chroma Studio. Reset them before staging this scene.": "カスタム再生設定は Chroma Studio でのみ使用できます。このシーンをデバイス用に準備する前に、再生設定をリセットしてください。",
   "Custom preset already active": "カスタムプリセットはすでに有効です",
   "Custom preset was not activated": "カスタムプリセットが有効になりませんでした",
   "Custom preset was not confirmed": "カスタムプリセットを確認できませんでした",

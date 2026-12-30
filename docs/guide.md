@@ -763,7 +763,11 @@ Choose **Chroma Studio** for **Studio**, **Quick Effects** or **Ambient**. Quick
 
 In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. The device card shows the running effect until you play a different one or stop it. An effect is dimmed if none of the checked devices can play it. A verified LED layout lets Studio render Wave, Dual breathing, Fire, Tidal and, where supported, Audio Meter while the app runs. Reactive uses the device’s own effect when available or follows key presses on supported per-key layouts. Battery Level needs a compatible live battery source.
 
-Use **Lighting scenes** to edit a saved scene. From there, **Sync lighting** stages the scene in a device profile and **Quick Effects** returns to your temporary draft.
+**Speed** changes how quickly Spectrum, Dual breathing and Fire animate. **Frame rate** sets the target for software playback independently of speed. Leave **Speed** at **Default** and **Frame rate** at **Auto** to use the device effect where available. With a verified layout, Studio can render these effects at up to 30 fps. Transfer time and other active effects can lower the actual rate.
+
+On Windows, **Audio Meter** follows the default audio output. Raise **Sensitivity** for quieter audio or lower it if the meter stays full. The meter rises through the keys separately from the wrist rest. Changing **Frame rate** affects how often the lights update. Choose **Play** again to apply edits to a running effect.
+
+Use **Lighting scenes** to edit a saved scene. Saved scenes remember playback settings. Custom timing and sensitivity require UnSynapsed to stay open. To stage lighting in a device profile, go to **Sync lighting** and reset any custom playback settings in the draft first. This leaves the saved scene unchanged. **Quick Effects** returns to your temporary draft.
 
 Manage **Startup lighting** under **Settings > Lighting**. Add and open **Wi-Fi lights** under **Devices & Modules**. Existing app shortcuts still open the corresponding controls.
 

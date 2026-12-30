@@ -176,6 +176,36 @@ fn software_snap_tap_keeps_its_enable_switch_and_both_gaming_restrictions() -> R
 }
 
 #[test]
+fn software_lighting_timing_and_meter_preferences_survive_backup() -> Result<()> {
+    let mut library = Library::default();
+    let prefs = library
+        .products
+        .entry(0x28d)
+        .or_default()
+        .preferences
+        .entry("Default".into())
+        .or_default();
+    for (label, value) in [
+        ("Quick Effect", Preference::Choice("Fire".into())),
+        (quick::FIRE_SPEED_KEY, Preference::Number(1)),
+        (quick::ARGB_FPS_KEY, Preference::Number(20)),
+        ("Color boost", Preference::Number(133)),
+    ] {
+        prefs.insert(preference_key("Lighting", "Effects", label), value);
+    }
+    let port = library
+        .products
+        .entry(strips::USB)
+        .or_default()
+        .preferences
+        .entry("Default".into())
+        .or_default();
+    port.insert(port_key(None, quick::ARGB_FPS_KEY), Preference::Number(45));
+    round_trip(&library)?;
+    Ok(())
+}
+
+#[test]
 fn supplemental_lighting_and_sensor_rules_follow_their_connection() -> Result<()> {
     let mut lib = Library::default();
     let mut routes = vec![];

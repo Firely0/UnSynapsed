@@ -892,6 +892,96 @@ fn ambient_backlight(pid: u16, [rows, cols]: [u8; 2]) -> Result<(Player, Rc<RefC
 }
 
 #[test]
+fn studio_preset_timing_uses_only_verified_leds_and_keeps_native_spectrum() -> Result<()> {
+    use crate::studio::{Playback, ambient::Rate};
+    for (pid, rows, cols) in [(0x28d, 9, 24), (0x26c, 6, 22)] {
+        let (mut link, state) = device(pid, &[3]);
+        state.borrow_mut().regions = vec![5, 1, 3, rows, cols];
+        let (mut panel, _, _) = Panel::capture(&mut link, &radio::Routes::new())?;
+        let native = Program::Preset(Light::default());
+        assert!(matches!(
+            panel.resolve(&native),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+        let preset = |effect| {
+            Program::Preset(Light {
+                effect,
+                playback: Playback {
+                    speed: 3,
+                    fps: 20,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        for effect in [3, 6, 8] {
+            let request = preset(effect);
+            let live = panel.resolve(&request).unwrap();
+            assert_eq!(live.frame_interval(), Rate::new(20).interval());
+            let Program::Layers(t) = live.as_ref() else {
+                panic!("expected live frames")
+            };
+            assert_eq!(
+                t.layers[0].motion.period,
+                Some(if effect == 3 { 24000 } else { 8000 })
+            );
+            let mut stream = matrix::Stream::create(&panel, &live)?.unwrap();
+            let frame = stream.render(t, 0, 0.)?;
+            assert_ne!(frame, stream.render(t, 750, 0.)?);
+            let mapped_rows = if pid == 0x28d { 8 } else { 6 };
+            assert_eq!(frame.len(), mapped_rows * usize::from(cols) * 3);
+        }
+        panel.map.as_mut().unwrap().frames = Err(FrameIssue::NoCustomFrame);
+        assert!(panel.supports(&native));
+        for effect in [3, 6, 8] {
+            assert!(!panel.supports(&preset(effect)));
+        }
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn blackwidow_audio_meter_lights_physical_key_rows_without_addressing_a_ninth_row() -> Result<()> {
+    let (mut link, state) = device(0x28d, &[3]);
+    state.borrow_mut().regions = vec![5, 1, 3, 9, 24];
+    let (panel, _, _) = Panel::capture(&mut link, &radio::Routes::new())?;
+    let image = |sensitivity, peak| -> Result<Vec<u8>> {
+        let program = Program::Preset(Light {
+            effect: 10,
+            playback: crate::studio::Playback {
+                sensitivity,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let live = panel.resolve(&program).unwrap();
+        assert_eq!(
+            live.frame_interval(),
+            crate::studio::ambient::Rate::new(30).interval()
+        );
+        let Program::Layers(t) = live.as_ref() else {
+            panic!("expected live frames")
+        };
+        let mut stream = matrix::Stream::create(&panel, &live)?.unwrap();
+        stream.render(t, 0, peak)
+    };
+    let stride = 24 * 3;
+    assert_eq!(image(100, 0.)?, vec![0; 8 * stride]);
+    let quiet = image(100, 0.04)?;
+    assert_eq!(quiet.len(), 8 * stride);
+    assert!(quiet[5 * stride..6 * stride].iter().any(|b| *b > 0));
+    assert!(quiet[7 * stride..].iter().any(|b| *b > 0));
+    assert!(quiet[..stride].iter().all(|b| *b == 0));
+    let lit = |data: &[u8]| data.chunks_exact(3).filter(|c| *c != [0; 3]).count();
+    assert!(lit(&image(200, 0.08)?) > lit(&image(50, 0.08)?));
+    assert_eq!(image(200, 0.75)?, image(100, 1.)?);
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn quick_room_presets_map_to_live_frames_and_restore_the_previous_effect() -> Result<()> {
     for (pid, rows, cols) in [(0x28d, 9, 24), (0x26c, 6, 22)] {
         for effect in [4, 6, 8, 9] {

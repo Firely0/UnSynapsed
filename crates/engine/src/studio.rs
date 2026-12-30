@@ -3,6 +3,8 @@
 pub mod ambient;
 mod layers;
 mod motion;
+mod preset;
+pub use preset::Playback;
 mod reactive;
 pub use reactive::{Press, REACTIVE_DURATIONS};
 pub mod quick;
@@ -137,6 +139,9 @@ pub struct Layer {
     /// Temporary device effects are constructed by an explicit gesture, never deserialized.
     #[serde(skip)]
     pub quick: Option<quick::Live>,
+    /// Generated Studio presets are distinct from a device's linked Quick Effect.
+    #[serde(skip)]
+    pub(crate) preset_rate: Option<ambient::Rate>,
     /// Live output colors are private to the rendering worker.
     #[serde(skip)]
     pub(crate) projection: Option<ambient::Projection>,
@@ -178,6 +183,7 @@ impl Layer {
             name: kind.label().into(),
             kind,
             quick: None,
+            preset_rate: None,
             projection: None,
             ambient_average: None,
             display: Default::default(),
@@ -304,6 +310,15 @@ impl Layer {
             // requires a key press or the device's own Reactive effect.
             Kind::Static | Kind::Reactive => self.gradient(0),
             Kind::Gradient => g,
+            // A single envelope peaks only on the second color. Give the two
+            // generated colors a smooth pulse each, leaving authored gradients alone.
+            Kind::Breathing
+                if self.preset_rate.is_some()
+                    || (self.quick.is_some_and(|q| !q.random) && light.rgb != light.alt) =>
+            {
+                let color = if p < 0.5 { light.rgb } else { light.alt };
+                lerp([0; 3], color, 0.5 - 0.5 * (2. * wave).cos())
+            }
             Kind::Breathing => lerp([0; 3], g, 0.5 - 0.5 * wave.cos()),
             Kind::Spectrum => self.spectrum(p),
             Kind::Wheel | Kind::Wave => self.spectrum(p - self.spread(index as f32 / 4.)),
@@ -397,12 +412,15 @@ impl Timeline {
             .map(|l| {
                 l.screen().map_or_else(
                     || {
+                        if let Some(rate) = l.preset_rate {
+                            return rate.interval();
+                        }
                         // Generic quick frames use the guarded worker, not
                         // the USB ARGB independent sender.
                         if matches!(l.target, Some(Output::Product(model)) if model != crate::catalog::strips::USB)
                             && let Some(fps @ (10 | 15 | 20 | 30)) = l.quick.and_then(|q| q.argb_fps)
                         {
-                            return std::time::Duration::from_nanos(1_000_000_000 / u64::from(fps));
+                            return ambient::Rate::new(fps).interval();
                         }
                         crate::live_effects::FRAME
                     },
@@ -680,7 +698,7 @@ impl Program {
             if t.validate().is_ok()
                 && !t.reactive()
                 && !program.audio()
-                && t.layers.iter().all(|l| l.quick.is_none() && l.projection.is_none()))
+                && t.layers.iter().all(|l| l.quick.is_none() && l.preset_rate.is_none() && l.projection.is_none()))
     }
     /// Quick ARGB startup is a separate, explicitly scoped profile opt-in.
     /// Only generated, non-capturing port programs may use this path.
@@ -746,13 +764,11 @@ impl Program {
                         (id == crate::model::DOCK_ZONE) == dock
                             && light.effect != 10
                             && Light::available(light.effect, dock)
-                            && light.level <= 100
-                            && (1..=3).contains(&light.speed)
+                            && light.valid_scene()
+                            && light.playback.is_default()
                     })
             }
-            Self::Preset(l) => {
-                Light::available(l.effect, dock) && l.level <= 100 && (1..=3).contains(&l.speed)
-            }
+            Self::Preset(l) => Light::available(l.effect, dock) && l.valid_scene(),
             Self::Layers(t) => {
                 t.validate().is_ok()
                     && (!self.screen()

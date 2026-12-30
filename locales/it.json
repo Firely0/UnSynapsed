@@ -2234,6 +2234,7 @@
   "Custom lighting (mode 8)": "Illuminazione personalizzata (modalità 8)",
   "Custom or asymmetric tracking is active. Restore default tracking first.": "È attivo il tracciamento personalizzato o asimmetrico. Ripristina prima il tracciamento predefinito.",
   "Custom or unknown lift mode. Smart Tracking was left unchanged.": "Modalità di sollevamento personalizzata o sconosciuta. Il tracciamento intelligente non è stato modificato.",
+  "Custom playback settings are only available in Chroma Studio. Reset them before staging this scene.": "Le impostazioni di riproduzione personalizzate valgono solo in Chroma Studio. Ripristina i valori predefiniti prima di preparare questa scena per il dispositivo.",
   "Custom preset already active": "Preset personalizzato già attivo",
   "Custom preset was not activated": "Preset personalizzato non attivato",
   "Custom preset was not confirmed": "Preset personalizzato non confermato",

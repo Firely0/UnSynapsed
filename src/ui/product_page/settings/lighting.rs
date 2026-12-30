@@ -679,8 +679,7 @@ impl App {
                 if software_frame {
                     let field = g.fields.iter().copied().find(|f| f.label == "Quick Effect");
                     let mut ed = Editor::read(|k| form.get(&effects(k)));
-                    let fps_key = crate::studio::quick::ARGB_FPS_KEY;
-                    for k in [fps_key, "Color boost"] {
+                    for k in crate::studio::quick::FRAME_FIELDS {
                         if let Some(v) = form.get(&effects(k)) {
                             ed.0.insert(k, v.clone());
                         }
@@ -767,7 +766,7 @@ impl App {
         } else {
             presets::FIELDS
                 .into_iter()
-                .chain([crate::studio::quick::ARGB_FPS_KEY, "Color boost"])
+                .chain(crate::studio::quick::FRAME_FIELDS)
                 .map(effects)
                 .collect()
         };

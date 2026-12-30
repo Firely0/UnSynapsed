@@ -154,7 +154,11 @@ impl Editor {
         choices: &[(i32, &str)],
     ) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr(label));
+            ui.label(tr(if label == crate::studio::quick::FIRE_SPEED_KEY {
+                "Speed"
+            } else {
+                label
+            }));
             for &(value, title) in choices {
                 if ui.selectable_label(current == value, tr(title)).clicked() {
                     self.0.insert(label, Preference::Number(value));
@@ -473,14 +477,19 @@ impl Editor {
                 "Wave" | "Wheel" | "Starlight" | "Tidal" | "Breathing" | "Spectrum Cycling"
             );
         let frame_fps = !port && !extra.is_empty() && !is_native && !name.is_empty();
-        let speed = if name == "Breathing" {
-            "Breathing Speed"
-        } else {
-            "Spectrum Speed"
+        let speed = match name.as_str() {
+            "Breathing" => "Breathing Speed",
+            "Fire" => crate::studio::quick::FIRE_SPEED_KEY,
+            _ => "Spectrum Speed",
         };
-        let has_speed = matches!(name.as_str(), "Breathing" | "Spectrum Cycling")
-            && (field.is_some_and(|f| f.effect_speed)
-                || matches!(self.0.get(speed), Some(Preference::Number(1..=3))));
+        let has_speed = if name == "Fire" {
+            frame_fps
+        } else {
+            matches!(name.as_str(), "Breathing" | "Spectrum Cycling")
+                && (!extra.is_empty()
+                    || field.is_some_and(|f| f.effect_speed)
+                    || matches!(self.0.get(speed), Some(Preference::Number(1..=3))))
+        };
         if has_speed
             || argb_fps
             || frame_fps

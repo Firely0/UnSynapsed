@@ -2234,6 +2234,7 @@
   "Custom lighting (mode 8)": "Пользовательская подсветка (режим 8)",
   "Custom or asymmetric tracking is active. Restore default tracking first.": "Активно пользовательское или асимметричное отслеживание. Сначала восстановите отслеживание по умолчанию.",
   "Custom or unknown lift mode. Smart Tracking was left unchanged.": "Настроен пользовательский или неизвестный режим отрыва. Умное отслеживание оставлено без изменений.",
+  "Custom playback settings are only available in Chroma Studio. Reset them before staging this scene.": "Пользовательские настройки воспроизведения действуют только в Chroma Studio. Сбросьте их перед подготовкой сцены для устройства.",
   "Custom preset already active": "Пользовательская предустановка уже активна",
   "Custom preset was not activated": "Пользовательская предустановка не активирована",
   "Custom preset was not confirmed": "Пользовательская предустановка не подтверждена",

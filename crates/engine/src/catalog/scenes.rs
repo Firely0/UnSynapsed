@@ -770,8 +770,9 @@ impl Panel {
             Program::Zones(_) => false,
             Program::Preset(l) => {
                 l.effect <= 3
+                    && l.playback.is_default()
+                    && l.valid_scene()
                     && !(l.effect == 2 && l.random)
-                    && l.level <= 100
                     && self.zones.values().all(|r| r.mask & (1 << l.effect) != 0)
             }
             Program::Layers(t) => {

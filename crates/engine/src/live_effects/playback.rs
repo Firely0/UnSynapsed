@@ -140,6 +140,14 @@ impl LiveEffects {
         );
         let mut prepared = BTreeMap::new();
         for (target, program) in request.targets {
+            // Explicit Studio tuning needs timed colors. The normal preset
+            // stays native, and profile/zone programs never enter this path.
+            let program = match program {
+                Program::Preset(light) if !light.playback.is_default() => {
+                    Program::Layers(light.preset_timeline().context("Invalid lighting scene")?)
+                }
+                other => other,
+            };
             let previous = self.previews.get(&target);
             let slot_key = if let Some((_, prior)) = previous {
                 prior.check_slot(l, slot, true)?;
@@ -278,6 +286,52 @@ impl LiveEffects {
 mod tests {
     use super::*;
     use crate::studio::{Kind, Layer, Timeline};
+    #[test]
+    fn tuned_quick_effects_use_live_colors_and_restore_mouse_and_dock() -> Result<()> {
+        let mut link = LiveEffects::lit_mock()?;
+        let slot = link.slot()?;
+        let ids = [route(link.pid).model.zones[0].0, DOCK_ZONE];
+        let original = ids.map(|id| link.read_light_raw(id, 0).unwrap());
+        let stored = ids.map(|id| link.read_light_raw(id, slot).unwrap());
+        let mut live = LiveEffects::default();
+        let preset = |effect, fps| {
+            Program::Preset(Light {
+                effect,
+                playback: crate::studio::Playback {
+                    fps,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        let request = Request {
+            pid: link.pid,
+            slot,
+            token: 57,
+            start: Instant::now(),
+            replacing: BTreeMap::new(),
+            targets: [
+                (Target::Mouse, preset(3, 30)),
+                (Target::Dock, preset(6, 15)),
+            ]
+            .into(),
+        };
+        live.preview(&mut link, request, None)?;
+        assert!(live.animated());
+        assert_eq!(
+            live.frame_interval(),
+            crate::studio::ambient::Rate::new(15).interval()
+        );
+        for id in ids {
+            assert_eq!(link.read_light(id, 0)?.effect, 1);
+        }
+        live.stop_preview(&mut link, Some(57))?;
+        assert!(!live.animated());
+        assert_eq!(ids.map(|id| link.read_light_raw(id, 0).unwrap()), original);
+        assert_eq!(ids.map(|id| link.read_light_raw(id, slot).unwrap()), stored);
+        Ok(())
+    }
+
     #[test]
     fn linked_profile_lighting_is_zone_scoped_reversible_and_never_stored() -> Result<()> {
         let mut l = LiveEffects::lit_mock()?;

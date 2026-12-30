@@ -2234,6 +2234,7 @@
   "Custom lighting (mode 8)": "Benutzerdefinierte Beleuchtung (Modus 8)",
   "Custom or asymmetric tracking is active. Restore default tracking first.": "Benutzerdefinierte oder asymmetrische Abtastung ist aktiv. Zuerst die Standardabtastung wiederherstellen.",
   "Custom or unknown lift mode. Smart Tracking was left unchanged.": "Benutzerdefinierter oder unbekannter Abhebemodus. Die intelligente Abtastung bleibt unverändert.",
+  "Custom playback settings are only available in Chroma Studio. Reset them before staging this scene.": "Eigene Wiedergabeeinstellungen gelten nur in Chroma Studio. Setzen Sie sie zurück, um diese Szene für das Gerät vorzubereiten.",
   "Custom preset already active": "Benutzerdefinierte Vorgabe bereits aktiv",
   "Custom preset was not activated": "Benutzerdefinierte Vorgabe nicht aktiviert",
   "Custom preset was not confirmed": "Benutzerdefinierte Vorgabe nicht bestätigt",
