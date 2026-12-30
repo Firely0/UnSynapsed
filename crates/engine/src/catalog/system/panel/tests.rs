@@ -12,6 +12,8 @@ struct Laptop {
     mask: u8,
     fixed: bool,
     support: bool,
+    mode_reads: usize,
+    empty_sku: bool,
     ignore: bool,
     writes: Vec<Vec<u8>>,
 }
@@ -28,7 +30,11 @@ impl Transport for Bus {
             (137, 2) => [r[8], r[9]] = [2, d.mode],
             (138, 2) => [r[8], r[9]] = [2, d.mask],
             (139, 2) => [r[8], r[9]] = [2, 0x50 | u8::from(d.fixed)],
-            (142, 1) => r[8] = d.resolution,
+            (142, 1) => {
+                d.mode_reads += 1;
+                r[8] = d.resolution;
+            }
+            (143, 1) if d.empty_sku => r[5] = 0,
             (143, 1) => r[8] = u8::from(d.support) * 2,
             (9, 2) => {
                 assert_eq!(b[8], 0);
@@ -70,7 +76,7 @@ fn link(pid: u16) -> (Link, Rc<RefCell<Laptop>>) {
 fn system_controls_follow_laptop_tabs_and_stay_out_of_profiles() {
     for (field, count) in [
         (Field::Gpu, 25),
-        (Field::Resolution, 9),
+        (Field::Resolution, 8),
         (
             Field::Trackpad,
             if cfg!(target_os = "macos") { 0 } else { 15 },
@@ -140,9 +146,70 @@ fn sku_capabilities_keep_driver_only_switches_read_only() -> Result<()> {
 }
 
 #[test]
+fn blade_18_2024_keeps_os_refresh_without_exposing_a_firmware_switch() {
+    use crate::catalog::system::screen;
+    let pid = 0x02b8;
+    assert_eq!(screen::laptop_rate(pid), Some(screen::DISPLAY));
+    assert!(
+        !PRODUCTS[&pid]
+            .controls
+            .contains(&Control::Laptop(Field::Resolution))
+    );
+    let (mut l, d) = link(pid);
+    d.borrow_mut().support = true;
+    assert!(Field::Resolution.simulated(&mut l).is_err());
+    assert!(
+        commit(
+            &mut l,
+            Field::Resolution,
+            Setting::Resolution {
+                high: true,
+                fast: false
+            },
+            Setting::Resolution {
+                high: false,
+                fast: false
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(d.borrow().mode_reads, 0);
+    assert!(d.borrow().writes.is_empty());
+}
+
+#[test]
+fn a_fixed_panel_is_a_known_capability_and_never_a_write_target() -> Result<()> {
+    for pid in PRODUCTS
+        .keys()
+        .copied()
+        .filter(|&p| Field::Resolution.available(p))
+    {
+        let (mut l, d) = link(pid);
+        let setting = read_resolution(&mut l)?;
+        if pid == 711 {
+            assert!(setting.choices().is_some());
+            assert_eq!(d.borrow().mode_reads, 1);
+            continue;
+        }
+        assert_eq!(setting, Setting::SingleResolution);
+        assert!(setting.choices().is_none());
+        let next = Setting::Resolution {
+            high: true,
+            fast: false,
+        };
+        assert!(commit(&mut l, Field::Resolution, setting, next).is_err());
+        d.borrow_mut().empty_sku = true;
+        assert!(read_resolution(&mut l).is_err());
+        assert_eq!(d.borrow().mode_reads, 0);
+        assert!(d.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn dual_mode_panel_is_gated_by_hardware_and_model() -> Result<()> {
     let (mut l, d) = link(671);
-    assert!(read_resolution(&mut l).is_err());
+    assert_eq!(read_resolution(&mut l)?, Setting::SingleResolution);
     d.borrow_mut().support = true;
     let hi = read_resolution(&mut l)?;
     assert!(hi.label().ends_with("120 Hz"));

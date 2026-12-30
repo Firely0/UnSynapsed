@@ -6834,6 +6834,7 @@
   "Read the audio display first": "請先讀取音訊顯示設定",
   "Read the button on the active mouse before saving this shortcut.": "儲存此快速鍵前，請先讀取目前滑鼠的按鈕設定。",
   "Read the camera before editing": "編輯前請先讀取攝影機設定",
+  "Read the charge settings again before editing. The one-time charge status is unavailable.": "無法取得「允許一次充飽電」的狀態。請重新讀取充電設定後再修改。",
   "Read the controller profile first": "請先讀取控制器設定檔",
   "Read the controller to see connected strips and their LED counts.": "讀取控制器資訊以查看已連接的燈條和各自的 LED 數量。",
   "Read the controller to see measured RPM.": "讀取控制器資料以查看實測轉速。",

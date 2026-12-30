@@ -6834,6 +6834,7 @@
   "Read the audio display first": "Сначала считайте настройки отображения звука",
   "Read the button on the active mouse before saving this shortcut.": "Перед сохранением горячей клавиши считайте назначение кнопки активной мыши.",
   "Read the camera before editing": "Перед изменением считайте настройки камеры",
+  "Read the charge settings again before editing. The one-time charge status is unavailable.": "Перед изменением настроек зарядки считайте их ещё раз. Состояние разовой полной зарядки недоступно.",
   "Read the controller profile first": "Сначала считайте профиль контроллера",
   "Read the controller to see connected strips and their LED counts.": "Считайте данные контроллера, чтобы увидеть подключённые ленты и число светодиодов на каждой.",
   "Read the controller to see measured RPM.": "Считайте данные контроллера, чтобы увидеть измеренную скорость вращения в об/мин.",

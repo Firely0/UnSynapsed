@@ -6834,6 +6834,7 @@
   "Read the audio display first": "먼저 오디오 표시 설정을 읽으세요",
   "Read the button on the active mouse before saving this shortcut.": "이 단축키를 저장하기 전에 활성 마우스의 버튼 설정을 읽으세요.",
   "Read the camera before editing": "편집하기 전에 카메라 설정을 읽으세요",
+  "Read the charge settings again before editing. The one-time charge status is unavailable.": "한 번만 완전 충전 허용 설정의 상태를 확인할 수 없습니다. 수정하기 전에 충전 설정을 다시 읽어 오세요.",
   "Read the controller profile first": "먼저 컨트롤러 프로필을 읽으세요",
   "Read the controller to see connected strips and their LED counts.": "컨트롤러 정보를 읽어 연결된 스트립과 각 스트립의 LED 수를 확인하세요.",
   "Read the controller to see measured RPM.": "측정된 RPM을 보려면 컨트롤러 데이터를 읽으세요.",

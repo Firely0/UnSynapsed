@@ -747,6 +747,33 @@ mod tests {
     use crate::i18n::trf;
 
     #[test]
+    fn blade_messages_translate_the_reason_without_losing_the_action() {
+        let support = "HyperBoost requires a matching Blade model and USB controller.";
+        for &lang in Language::ALL {
+            lang.activate();
+            for text in [
+                "Windows denied access to display brightness. Use the brightness slider in Windows Settings.",
+                "Quick effects change only the keyboard. The lid logo stays unchanged.",
+                "Lid logo effect",
+                "Chroma logo effect",
+                "Read the charge settings again before editing. The one-time charge status is unavailable.",
+                "This laptop has a single native display mode",
+                support,
+            ] {
+                assert_eq!(notice(text), tr(text));
+                if lang != Language::English {
+                    assert_ne!(tr(text), text, "{lang:?}");
+                }
+            }
+            assert_eq!(
+                notice(format!("Check the current performance settings. {support}")),
+                trf!("Check the current performance settings. {0}", tr(support)),
+                "{lang:?}"
+            );
+        }
+    }
+
+    #[test]
     fn game_lighting_and_audio_messages_keep_codes_and_filenames_intact() {
         for &lang in Language::ALL {
             lang.activate();

@@ -326,6 +326,71 @@ fn assignment_diagnostics_report_the_checked_step_without_the_error_or_profile()
     assert!(!report(&app, pid).contains("Activation step"));
 }
 #[test]
+fn blade_reports_distinguish_physical_controls_and_read_only_capabilities() {
+    use crate::catalog::system::{Field, Optimizer, panel};
+    use crate::catalog::{Control, Value};
+    let mut app = App::workspace(&Context::default());
+    let pid = 0x02b7;
+    connect(&mut app, pid, 1);
+    let rows = vec![
+        (
+            Control::Effect {
+                tx: 31,
+                zone: 4,
+                mask: 1,
+            },
+            Err("private zone".into()),
+        ),
+        (Control::System(Field::Lid), Err("private lid".into())),
+        (
+            Control::Laptop(panel::Field::Resolution),
+            Ok(Value::Laptop(panel::Setting::SingleResolution)),
+        ),
+        (
+            Control::System(Field::Charge),
+            Ok(Value::Optimizer(Optimizer {
+                enabled: true,
+                limit: 75,
+                full: None,
+            })),
+        ),
+    ];
+    deliver(
+        &mut app,
+        Job::Inspect(pid),
+        Reply::Controls(pid, Ok(rows.clone())),
+    );
+    let text = report(&app, pid);
+    for line in [
+        "First unavailable control = Chroma logo effect",
+        "Also unavailable = Lid logo effect",
+        "Native display = single mode",
+        "Charge limit = read only, one-time override unavailable",
+        "Controls read = 2/4",
+    ] {
+        assert!(text.lines().any(|s| s == line), "{text}");
+    }
+    assert!(!text.contains("private") && !text.contains("75%"));
+    deliver(
+        &mut app,
+        Job::Inspect(pid),
+        Reply::Controls(pid, Ok(rows[3..].to_vec())),
+    );
+    let text = report(&app, pid);
+    assert!(text.contains("Result = partial read"));
+    assert!(!text.contains("Native display"));
+    let other = 0x025c;
+    connect(&mut app, other, 2);
+    deliver(
+        &mut app,
+        Job::Inspect(other),
+        Reply::Controls(other, Ok(rows)),
+    );
+    let text = report(&app, other);
+    assert!(!text.contains("Native display") && !text.contains("Charge limit"));
+}
+
+#[test]
 fn a_matching_request_can_share_only_a_typed_device_status_and_control_name() {
     let mut app = App::workspace(&Context::default());
     let pid = 0x025c;

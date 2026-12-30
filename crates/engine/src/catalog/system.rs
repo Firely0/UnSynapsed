@@ -55,6 +55,12 @@ pub struct Optimizer {
     pub full: Option<bool>,
 }
 impl Optimizer {
+    /// On older models no override exists. On newer Blades an unreadable
+    /// override makes the limit informative only, never an editable baseline.
+    pub fn missing_override(self, pid: u16) -> bool {
+        has_override(pid) && self.full.is_none()
+    }
+
     pub fn display(self) -> String {
         if !self.enabled {
             "Off".into()
@@ -127,7 +133,9 @@ fn read_charge(l: &mut Link) -> Result<Optimizer> {
     };
     ensure!(valid_limit(limit), "Unsupported charging limit");
     let full = if has_override(l.pid) {
-        Some(get_byte(l, 15)? & ONCE != 0)
+        // 07/92 and 07/8F are independent. A failed second read cannot
+        // tell us the override is off or invalidate a verified charge limit.
+        get_byte(l, 15).ok().map(|flags| flags & ONCE != 0)
     } else {
         None
     };
@@ -138,6 +146,10 @@ fn read_charge(l: &mut Link) -> Result<Optimizer> {
     })
 }
 fn write_charge(l: &mut Link, old: Optimizer, new: Optimizer) -> Result<()> {
+    ensure!(
+        !old.missing_override(l.pid),
+        "Read the charge settings again before editing. The one-time charge status is unavailable."
+    );
     ensure!(
         new.valid(l.pid),
         "Use a charge limit from 50% to 80% in steps of 5%"

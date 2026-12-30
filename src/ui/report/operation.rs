@@ -2,7 +2,7 @@
 //! evidence is used only for equality checks, never for formatting.
 use super::*;
 use crate::catalog::levels::Flow;
-use crate::catalog::{Control, Readings, onboard};
+use crate::catalog::{Control, Readings, Value, onboard};
 use crate::worker::{Delivery, profiles::Active};
 
 #[derive(PartialEq, Eq)]
@@ -61,6 +61,8 @@ pub(in crate::ui) struct Completed {
     // Local UI only. This identifier is never written into the shared text.
     pub(in crate::ui) save_revision: Option<u64>,
     failed_controls: Vec<Control>,
+    single_display: bool,
+    charge_read_only: bool,
     unavailable: Option<usize>,
     // Opening or switching can establish a new active slot. Only retain that
     // operation if this exact result also made it into the current editor.
@@ -563,6 +565,8 @@ impl Completed {
             verification: None,
             save_revision: None,
             failed_controls: Vec::new(),
+            single_display: false,
+            charge_read_only: false,
             unavailable: None,
             selected: None,
         };
@@ -795,6 +799,27 @@ impl Completed {
     }
 
     fn readings(&mut self, rows: &Readings) {
+        use crate::catalog::system::{Field, panel};
+        let pid = self.request.device.product();
+        if let Some(p) = PRODUCTS.get(&pid) {
+            for (c, value) in rows {
+                if !p.controls.contains(c) {
+                    continue;
+                }
+                match (c, value) {
+                    (
+                        Control::Laptop(panel::Field::Resolution),
+                        Ok(Value::Laptop(panel::Setting::SingleResolution)),
+                    ) => self.single_display = true,
+                    (Control::System(Field::Charge), Ok(Value::Optimizer(limit)))
+                        if limit.missing_override(pid) =>
+                    {
+                        self.charge_read_only = true
+                    }
+                    _ => {}
+                }
+            }
+        }
         let read = rows.iter().filter(|(_, result)| result.is_ok()).count();
         self.read = Some((read, rows.len()));
         // Multiple independent failures can be hidden behind one partial
@@ -804,7 +829,7 @@ impl Completed {
             .filter_map(|(c, value)| value.is_err().then_some(*c))
             .take(4)
             .collect();
-        if read < rows.len() {
+        if read < rows.len() || self.charge_read_only {
             self.result = if read == 0 {
                 Outcome::Unavailable
             } else {
@@ -862,6 +887,12 @@ impl Completed {
             if !others.is_empty() {
                 lines.push(format!("Also unavailable = {}", others.join(", ")));
             }
+        }
+        if self.single_display {
+            lines.push("Native display = single mode".into());
+        }
+        if self.charge_read_only {
+            lines.push("Charge limit = read only, one-time override unavailable".into());
         }
         lines.push(format!("Result = {}", self.result.label()));
         if let Some(verification) = self.verification {

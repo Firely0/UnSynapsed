@@ -3844,6 +3844,52 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn incomplete_charge_read_preserves_the_limit_but_never_enables_writes() -> Result<()> {
+        let c = Control::System(system::Field::Charge);
+        let mut partial = 0;
+        for p in PRODUCTS.values().filter(|p| p.controls.contains(&c)) {
+            let mut transport = Simulated::default();
+            let writes = transport.writes.clone();
+            transport.values.insert((7, 18, 0, 0), vec![0xc1]);
+            transport.values.insert((7, 15, 0, 0), vec![]);
+            let mut l = Link {
+                pid: p.pid,
+                io: Box::new(transport),
+            };
+            let old = c.read(&mut l)?;
+            let Value::Optimizer(mut charge) = old else {
+                unreachable!()
+            };
+            assert_eq!(charge.display(), "65%");
+            assert_eq!(charge.full, None);
+            let unavailable = charge.missing_override(p.pid);
+            charge.limit = 70;
+            let edit = c.change(&mut l, old, Value::Optimizer(charge));
+            if unavailable {
+                partial += 1;
+                assert!(edit.is_err());
+                charge.full = Some(false);
+                assert!(c.change(&mut l, old, Value::Optimizer(charge)).is_err());
+                assert!(writes.borrow().is_empty());
+            } else {
+                edit?;
+                assert_eq!(*writes.borrow(), [vec![31, 7, 18, 0xc6]]);
+            }
+        }
+        assert_eq!(partial, 8);
+        for invalid in [vec![], vec![0x80], vec![0xff], vec![52], vec![80, 0]] {
+            let mut sim = Simulated::default();
+            sim.values.insert((7, 18, 0, 0), invalid);
+            let mut l = Link {
+                pid: 0x02b7,
+                io: Box::new(sim),
+            };
+            assert!(c.read(&mut l).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn system_charge_is_global_and_never_replaces_other_power_bits() -> Result<()> {
         use system::Field;
         let c = Control::System(Field::Charge);

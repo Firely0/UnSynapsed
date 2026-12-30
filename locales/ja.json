@@ -6834,6 +6834,7 @@
   "Read the audio display first": "先にオーディオ表示の設定を読み取ってください",
   "Read the button on the active mouse before saving this shortcut.": "このショートカットを保存する前に、使用中のマウスのボタン設定を読み取ってください。",
   "Read the camera before editing": "編集する前にカメラの設定を読み取ってください",
+  "Read the charge settings again before editing. The one-time charge status is unavailable.": "今回だけフル充電を許可する設定の状態を取得できません。変更する前に充電設定をもう一度読み込んでください。",
   "Read the controller profile first": "先にコントローラープロファイルを読み取ってください",
   "Read the controller to see connected strips and their LED counts.": "コントローラーの情報を読み取ると、接続したストリップと各 LED 数を確認できます。",
   "Read the controller to see measured RPM.": "実測の回転数を確認するにはコントローラーから読み取ってください。",

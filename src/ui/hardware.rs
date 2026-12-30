@@ -4140,6 +4140,8 @@ fn value_editor(
                 if field != Field::Trackpad {
                     caption(ui, tr("Switches across all profiles after a restart."));
                 }
+            } else if *setting == Setting::SingleResolution {
+                caption(ui, tr(setting.label()));
             } else if matches!(
                 *setting,
                 Setting::Gpu {
@@ -4169,6 +4171,19 @@ fn value_editor(
             });
         }
         (Control::System(_), Value::Optimizer(rule)) => {
+            if rule.missing_override(pid) {
+                caption(
+                    ui,
+                    format!("{} · {}", tr("Charge Limit"), notice(rule.display())),
+                );
+                caption(
+                    ui,
+                    tr(
+                        "Read the charge settings again before editing. The one-time charge status is unavailable.",
+                    ),
+                );
+                return;
+            }
             if master_switch(ui, header, &mut rule.enabled, tr("Enabled")).changed()
                 && !rule.enabled
                 && let Some(full) = rule.full.as_mut()

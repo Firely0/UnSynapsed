@@ -33,6 +33,7 @@ pub enum Setting {
     Gpu { mode: u8, path: Path },
     Resolution { high: bool, fast: bool },
     Trackpad(Pad),
+    SingleResolution,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pad {
@@ -63,7 +64,9 @@ impl Field {
                 matches!(pid,650..=652|669..=672|694..=696|709..=711|736|737)
                     && cfg!(any(windows, target_os = "linux"))
             }
-            Self::Resolution => matches!(pid, 671 | 672 | 695 | 696 | 709..=711 | 736 | 737),
+            // Blade 18 (2024, 02B8) uses the Mini LED bit for local
+            // dimming only. Its two panel options are separate SKUs.
+            Self::Resolution => matches!(pid, 671 | 672 | 695 | 709..=711 | 736 | 737),
         }
     }
     pub fn label(self) -> &'static str {
@@ -156,6 +159,7 @@ impl Setting {
             Self::Gpu { mode: 0, .. } => "NVIDIA Optimus",
             Self::Gpu { mode: 1, .. } => "Dedicated GPU Only",
             Self::Gpu { .. } => "Dynamic Display Switch",
+            Self::SingleResolution => "This laptop has a single native display mode",
             Self::Resolution {
                 high: true,
                 fast: true,
@@ -186,7 +190,7 @@ impl Setting {
                 mode,
                 path: Path::Firmware,
             })),
-            Self::Gpu { .. } => None,
+            Self::Gpu { .. } | Self::SingleResolution => None,
             Self::Resolution { fast, .. } => {
                 Some([true, false].map(|high| Self::Resolution { fast, high }))
             }
@@ -235,10 +239,11 @@ fn read_gpu(link: &mut Link, id: SystemId) -> Result<Setting> {
 fn read_resolution(link: &mut Link) -> Result<Setting> {
     // Only the 2025 18-inch model explicitly bypasses the SKU capability
     // bit. Other sizes may have a single fixed panel under the same PID.
-    ensure!(
-        link.pid == 711 || byte(link, 0x8f)? & 2 != 0,
-        "This laptop has a single native display mode"
-    );
+    // A valid single-mode SKU is a successful capability read. Never send
+    // the mode query or offer a switch on it. A missing SKU still fails.
+    if link.pid != 711 && byte(link, 0x8f)? & 2 == 0 {
+        return Ok(Setting::SingleResolution);
+    }
     let high = match byte(link, 0x8e)? {
         0 => true,
         1 => false,

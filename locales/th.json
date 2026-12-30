@@ -6834,6 +6834,7 @@
   "Read the audio display first": "อ่านการตั้งค่าจอแสดงผลเสียงก่อน",
   "Read the button on the active mouse before saving this shortcut.": "อ่านค่าปุ่มบนเมาส์ที่ใช้งานอยู่ก่อนบันทึกทางลัดนี้",
   "Read the camera before editing": "อ่านการตั้งค่ากล้องก่อนแก้ไข",
+  "Read the charge settings again before editing. The one-time charge status is unavailable.": "อ่านการตั้งค่าการชาร์จอีกครั้งก่อนแก้ไข เนื่องจากไม่สามารถตรวจสอบสถานะการอนุญาตให้ชาร์จเต็มหนึ่งครั้งได้",
   "Read the controller profile first": "อ่านโปรไฟล์คอนโทรลเลอร์ก่อน",
   "Read the controller to see connected strips and their LED counts.": "อ่านข้อมูลคอนโทรลเลอร์เพื่อดูแถบไฟที่เชื่อมต่อและจำนวน LED ในแต่ละแถบ",
   "Read the controller to see measured RPM.": "อ่านค่าจากตัวควบคุมเพื่อดูความเร็วรอบที่วัดได้",

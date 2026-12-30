@@ -6834,6 +6834,7 @@
   "Read the audio display first": "Primeiro leia os dados do visor de áudio",
   "Read the button on the active mouse before saving this shortcut.": "Leia o botão do mouse ativo antes de salvar este atalho.",
   "Read the camera before editing": "Leia as configurações da câmera antes de editar",
+  "Read the charge settings again before editing. The one-time charge status is unavailable.": "Leia as configurações de carga novamente antes de editá-las. O status da carga completa única não está disponível.",
   "Read the controller profile first": "Primeiro leia o perfil do controle",
   "Read the controller to see connected strips and their LED counts.": "Leia os dados do controlador para ver as fitas conectadas e a quantidade de LEDs de cada uma.",
   "Read the controller to see measured RPM.": "Leia os dados do controlador para ver as RPM medidas.",

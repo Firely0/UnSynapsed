@@ -312,11 +312,21 @@ fn main() -> eframe::Result {
                             println!("{info}");
                         }
                     }
-                    println!(
-                        "{}  {}",
-                        ctrl.label(),
-                        v.map(|n| n.display()).unwrap_or_else(|e| e)
-                    );
+                    let name = catalog::PRODUCTS
+                        .get(&pid)
+                        .and_then(|product| product.diagnostic_label(ctrl))
+                        .unwrap_or_else(|| ctrl.label());
+                    let value = match v {
+                        Ok(catalog::Value::Optimizer(s)) if s.missing_override(pid) => {
+                            format!(
+                                "{} (read only, one-time charge status unavailable)",
+                                s.display()
+                            )
+                        }
+                        Ok(n) => n.display(),
+                        Err(e) => e,
+                    };
+                    println!("{name}  {value}");
                 }
                 if let Some(summary) = session.input_diagnostic() {
                     println!("{summary}");
