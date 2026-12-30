@@ -213,7 +213,11 @@ impl Picker {
         } else {
             o.include_turn_paths = false;
         }
-        if vendor && o.rows.iter().any(|p| !p.assignments.is_empty()) {
+        if vendor
+            && o.rows
+                .iter()
+                .any(|p| p.enabled && p.assignments.iter().any(|a| a.enabled))
+        {
             ui.separator();
             macro_files::options(ui, o);
         }
@@ -546,6 +550,59 @@ mod tests {
             },
         ];
         app
+    }
+
+    #[test]
+    fn profile_review_hides_geometry_and_wheel_when_their_assignment_is_omitted() -> Result<()> {
+        use serde_json::json;
+        use synapse::profiles::fixtures::envelope;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pointer.synapse4");
+        let bytes = serde_json::to_vec(&json!({"productId":719,
+            "profiles":[envelope("Office",json!({"guid":"p","mappings":[
+                {"inputID":"KEY_D","outputType":"macroGroup","macroGroup":{"guid":"a"}},
+                {"inputID":"KEY_F","outputType":"macroGroup","macroGroup":{"guid":"b"}}
+            ]}))?],
+            "macros":[
+                envelope("Pointer",json!({"guid":"a","macroEvents":[
+                    {"Type":3,"MouseEvent":{"Buffer":[{"x":10,"y":10,"time":2}]}},
+                    {"Type":2,"MouseEvent":{"MouseButton":6}}
+                ]}))?,
+                envelope("Pause",json!({"guid":"b","macroEvents":[{"Type":0,"Number":0.02}]}))?
+            ]
+        }))?;
+        std::fs::write(&path, &bytes)?;
+        let mut file = File::open(&path, None)?;
+        file.options.target_screen = None;
+        file.options.screen = [0, 0];
+        let ctx = Context::default();
+        for selected in [true, false, true] {
+            file.options.rows[0].assignments[0].enabled = selected;
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 900.))),
+                    ..Default::default()
+                },
+                |ui| Picker::options(ui, &mut file, &mut Confirmations::new()),
+            );
+            let visible = |key| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr(key)))
+            };
+            assert!(visible("Include Synapse playback delays"));
+            assert_eq!(visible("Use older wheel codes (6 up, 7 down)"), selected);
+            assert_eq!(visible("Source screen origin"), selected);
+            assert_eq!(
+                visible("Check the source screen size and scaling"),
+                selected
+            );
+            assert_eq!(file.options.valid_geometry(), !selected);
+        }
+        assert_eq!(std::fs::read(path)?, bytes);
+        Ok(())
     }
 
     #[test]

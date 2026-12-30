@@ -5,7 +5,7 @@ use super::*;
 use crate::synapse::json::{Budget, TooLarge};
 use crate::{
     catalog::PRODUCTS,
-    profile_file::{Choice, Options},
+    profile_file::{Choice, MacroHints, Options},
 };
 use base64::prelude::*;
 use serde::Deserialize;
@@ -206,9 +206,8 @@ fn unpack_macros(
     options: &mut Options,
     for_profiles: bool,
     budget: &mut Budget,
-) -> Result<(Vec<Value>, BTreeMap<String, String>)> {
+) -> Result<Vec<Value>> {
     let mut macros = Vec::new();
-    let mut names = BTreeMap::new();
     for (i, entry) in entries.into_iter().enumerate() {
         let mut m = match entry.unpack(budget) {
             Ok(m) => m,
@@ -220,14 +219,6 @@ fn unpack_macros(
                 continue;
             }
         };
-        let id = m["guid"].as_str().unwrap().to_owned();
-        ensure!(
-            names
-                .insert(id, m["name"].as_str().unwrap().to_owned())
-                .is_none()
-                || !for_profiles,
-            "Ambiguous macro identifier"
-        );
         for k in [
             "sourceScreen",
             "sourceScale",
@@ -245,10 +236,39 @@ fn unpack_macros(
             continue;
         };
         ensure!(rows.len() <= 100_000, "Too many editor rows");
+        macros.push(m);
+    }
+    Ok(macros)
+}
+
+type MacroChoices<'a> = BTreeMap<&'a str, (&'a str, MacroHints)>;
+
+// Compute each assignment's requirements once, off the UI thread. A macro
+// can be called from several profiles or through a chain of other macros.
+fn macro_choices<'a>(
+    macros: &'a [Value],
+    options: &mut Options,
+    for_profiles: bool,
+) -> Result<MacroChoices<'a>> {
+    let mut names = MacroChoices::new();
+    let mut callers = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut all = MacroHints::default();
+    for m in macros {
+        let Some(rows) = m["macroEvents"].as_array() else {
+            continue;
+        };
+        let id = m["guid"].as_str().unwrap();
+        let mut hints = MacroHints::default();
         for row in rows {
             use super::super::editor_rows::natural;
             use crate::bindings::motion::Space;
             let kind = natural(&row["Type"]).ok();
+            if for_profiles
+                && kind == Some(7)
+                && let Some(child) = row["guid"].as_str()
+            {
+                callers.entry(child).or_default().insert(id);
+            }
             if kind == Some(3) {
                 let mode = &m["macroEvents"][0]["recordProfile"]["mmtSetting"];
                 let space = match natural(mode).ok() {
@@ -258,23 +278,46 @@ fn unpack_macros(
                     _ if mode.is_null() => Space::Screen,
                     _ => continue, // the decoder will report this row
                 };
-                options.movement = true;
-                options.assume_screen |= mode.is_null();
-                if !options.spaces.contains(&space) {
-                    options.spaces.push(space);
+                hints.assume_screen |= mode.is_null();
+                if !hints.spaces.contains(&space) {
+                    hints.spaces.push(space);
                 }
             }
             if kind == Some(2)
                 && matches!(natural(&row["MouseEvent"]["MouseButton"]).ok(), Some(6 | 7))
                 && row["MouseEvent"]["State"].is_null()
             {
-                options.wheel = true;
+                hints.wheel = true;
             }
         }
-        macros.push(m);
+        if for_profiles {
+            ensure!(
+                names
+                    .insert(id, (m["name"].as_str().unwrap(), hints))
+                    .is_none(),
+                "Ambiguous macro identifier"
+            );
+        } else {
+            all.include(&hints);
+        }
     }
-
-    Ok((macros, names))
+    if !for_profiles {
+        options.set_macro_hints(all);
+    }
+    // Only a new mode or flag can enqueue a caller again. Invalid cycles
+    // terminate here and are still rejected by the normal dependency check.
+    let mut todo: Vec<_> = names.keys().copied().collect();
+    while let Some(id) = todo.pop() {
+        if let Some(parents) = callers.get(id) {
+            let child = names[id].1.clone();
+            for &parent in parents {
+                if names.get_mut(parent).unwrap().1.include(&child) {
+                    todo.push(parent);
+                }
+            }
+        }
+    }
+    Ok(names)
 }
 
 pub(in crate::synapse) fn suggest_display(options: &mut Options) {
@@ -299,7 +342,8 @@ pub(in crate::synapse) fn macro_records(
     check_counts(bytes, false)?;
     let doc: MacroFile = serde_json::from_slice(bytes)?;
     let count = doc.macros.len();
-    let (macros, _) = unpack_macros(doc.macros, options, false, &mut Budget::default())?;
+    let macros = unpack_macros(doc.macros, options, false, &mut Budget::default())?;
+    macro_choices(&macros, options, false)?;
     if options.wheel {
         options
             .warnings
@@ -312,12 +356,12 @@ pub(in crate::synapse) fn macro_records(
 // Share envelopes contain editor rows. The author cannot force a custom
 // origin, wheel layout, conversion scale or generated compatibility timeline.
 pub(in crate::synapse) fn apply_choices(macros: &mut [Value], options: &Options) -> Result<()> {
+    ensure!(
+        options.valid_geometry(),
+        "Check the source screen size and scaling"
+    );
     for m in macros {
         if options.movement {
-            ensure!(
-                options.valid_geometry(),
-                "Check the source screen size and scaling"
-            );
             m["sourceScreen"] = serde_json::to_value(options.screen)?;
             m["sourceScale"] = Value::from(options.scale);
             m["sourceOrigin"] = serde_json::to_value(options.source_origin)?;
@@ -348,7 +392,8 @@ impl Package {
         options.model = product.model;
         let mut profiles = Vec::new();
         let mut budget = Budget::default();
-        let (macros, names) = unpack_macros(doc.macros, options, true, &mut budget)?;
+        let macros = unpack_macros(doc.macros, options, true, &mut budget)?;
+        let names = macro_choices(&macros, options, true)?;
         let mut seen = BTreeSet::new();
         for (i, entry) in doc.profiles.into_iter().enumerate() {
             let mut data = match entry.unpack(&mut budget).and_then(records::validated) {
@@ -367,8 +412,8 @@ impl Package {
             );
             let mut choice = Choice::new(data["name"].as_str().unwrap());
             for key in references(&mut data, pid) {
-                if let Some(name) = names.get(&key) {
-                    choice.add(&key, name);
+                if let Some((name, hints)) = names.get(key.as_str()) {
+                    choice.add_with_hints(&key, name, hints.clone());
                 } else {
                     options.warnings.push(format!(
                         "{} · missing macro. Its assignment will be omitted.",
@@ -385,6 +430,7 @@ impl Package {
             "No readable profiles. {}",
             options.warnings.join("\n")
         );
+        options.set_macro_hints(options.selected_macro_hints());
         suggest_display(options);
         Ok(Self {
             editor: pid,

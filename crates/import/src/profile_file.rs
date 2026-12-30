@@ -7,6 +7,7 @@ pub use portable::sharing::{Contents, Sharing};
 #[cfg(test)]
 mod tests;
 use crate::{
+    bindings::motion::Space,
     catalog::PRODUCTS,
     model::{Library, Model},
     synapse::profiles::package::Package,
@@ -24,8 +25,32 @@ const LIMIT: u64 = 32 * 1024 * 1024;
 /// Applies to one .unsynapsed file, including any profile dependencies.
 pub const MAX_PROFILES: usize = 512;
 
+/// Conversion choices for one source macro and its transitive calls.
+/// Keep only the movement modes and wheel conventions in the picker.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MacroHints {
+    pub wheel: bool,
+    pub assume_screen: bool,
+    pub spaces: Vec<Space>,
+}
+
+impl MacroHints {
+    pub(crate) fn include(&mut self, other: &Self) -> bool {
+        let before = (self.wheel, self.assume_screen, self.spaces.len());
+        self.wheel |= other.wheel;
+        self.assume_screen |= other.assume_screen;
+        for &space in &other.spaces {
+            if !self.spaces.contains(&space) {
+                self.spaces.push(space);
+            }
+        }
+        before != (self.wheel, self.assume_screen, self.spaces.len())
+    }
+}
+
 pub struct Assignment {
     id: String,
+    hints: MacroHints,
     pub name: String,
     pub enabled: bool,
 }
@@ -56,8 +81,12 @@ impl Choice {
         }
     }
     pub fn add(&mut self, id: &str, name: &str) {
+        self.add_with_hints(id, name, MacroHints::default());
+    }
+    pub(crate) fn add_with_hints(&mut self, id: &str, name: &str, hints: MacroHints) {
         self.assignments.push(Assignment {
             id: id.into(),
+            hints,
             name: name.into(),
             enabled: true,
         });
@@ -95,7 +124,7 @@ pub struct Options {
     pub legacy: bool,
     pub movement: bool,
     pub assume_screen: bool,
-    pub spaces: Vec<crate::bindings::motion::Space>,
+    pub spaces: Vec<Space>,
     pub source_origin: [i32; 2],
     pub target_screen: Option<[i32; 2]>,
     pub screen: [i32; 2],
@@ -106,14 +135,44 @@ pub struct Options {
     pub sharing: Sharing,
 }
 impl Options {
+    pub fn selected_macro_hints(&self) -> MacroHints {
+        // In the macro-only picker all records in this file are reviewed.
+        if self.rows.is_empty() {
+            return MacroHints {
+                wheel: self.wheel,
+                spaces: self.spaces.clone(),
+                assume_screen: self.assume_screen,
+            };
+        }
+        let mut selected = MacroHints::default();
+        for assignment in self
+            .rows
+            .iter()
+            .filter(|p| p.enabled)
+            .flat_map(|p| &p.assignments)
+            .filter(|a| a.enabled)
+        {
+            selected.include(&assignment.hints);
+        }
+        selected
+    }
+
+    pub(crate) fn set_macro_hints(&mut self, hints: MacroHints) {
+        self.wheel = hints.wheel;
+        self.assume_screen = hints.assume_screen;
+        self.movement = !hints.spaces.is_empty();
+        self.spaces = hints.spaces;
+    }
+
     pub fn valid_geometry(&self) -> bool {
-        !self.movement
+        let spaces = self.selected_macro_hints().spaces;
+        spaces.is_empty()
             || ((0.25..=8.).contains(&self.scale)
                 && self
                     .source_origin
                     .iter()
                     .all(|n| (-131072..=131072).contains(n))
-                && (self.spaces == [crate::bindings::motion::Space::Start]
+                && (spaces == [Space::Start]
                     || self.screen.iter().all(|n| (1..=131072).contains(n))))
     }
 

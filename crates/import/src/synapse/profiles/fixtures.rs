@@ -2,6 +2,16 @@
 use super::*;
 use serde_json::json;
 
+pub fn envelope(name: &str, data: Value) -> Result<Value> {
+    use base64::prelude::*;
+    let body = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&data)?);
+    let hash = format!(
+        "{:x}",
+        md5::compute(serde_json_canonicalizer::to_vec(&data)?)
+    );
+    Ok(json!({"name":name,"payload":body,"hash":hash}))
+}
+
 pub fn doc(path: &str, body: Value) -> Value {
     json!({"path":path,"common":{"body":json!({"payload":body.to_string()}).to_string()}})
 }

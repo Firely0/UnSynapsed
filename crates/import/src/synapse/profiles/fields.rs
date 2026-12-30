@@ -46,6 +46,26 @@ struct Path<'a> {
     part: Option<&'a str>,
 }
 
+// An older field can have exactly the same value as its replacement.
+// Ignore it in every trial to isolate the field used by the real parser.
+// Dual-transport mice still need both independent desktop rates.
+fn overridden(key: &str, data: &Value, pid: u16) -> bool {
+    match key {
+        "powerSavingValue" => {
+            data.pointer("/powerSaving/value").is_some()
+                && PRODUCTS.get(&pid).is_some_and(|p| p.family == "Keyboard")
+        }
+        "pollingRate" => {
+            data.get("pollingRateWireless").is_some()
+                && PRODUCTS
+                    .get(&pid)
+                    .is_some_and(|p| p.variant == "Main" && p.mouse_receiver())
+        }
+        "lowPowerMode" => pid == 0x62 && data.get("lowBatteryEffects").is_some(),
+        _ => false,
+    }
+}
+
 impl Path<'_> {
     fn name(&self) -> String {
         match self.part {
@@ -73,10 +93,7 @@ impl Path<'_> {
         let group = &data[self.group];
         match self.group {
             "inGamePollingRate" => group["state"] == 0 || group["state"] == false,
-            "powerSavingValue" => {
-                data.pointer("/powerSaving/value").is_some()
-                    && PRODUCTS.get(&pid).is_some_and(|p| p.family == "Keyboard")
-            }
+            key if overridden(key, data, pid) => true,
             "dpi" => data["dpiStages"]["enable"] == true,
             "quickEffects" if self.part == Some("selectedEffectSetting") => {
                 matches!(group["selectedEffectId"].as_u64(), Some(0 | 3))
@@ -239,15 +256,11 @@ impl FieldReview {
         let draft = |data: &Value| settings::Settings::draft(p, data, view.map).0;
         let full = draft(data);
         let mut trial = data.clone();
-        // Never mistake an equal fallback for evidence that the canonical
-        // timeout was unused. The fallback is inactive in this case.
-        let fallback = if p.family == "Keyboard" && data.pointer("/powerSaving/value").is_some() {
-            trial.as_object_mut()?.remove("powerSavingValue")
-        } else {
-            None
-        };
+        trial
+            .as_object_mut()?
+            .retain(|key, _| !overridden(key, data, row.model));
         for path in paths {
-            if path.group == "powerSavingValue" && fallback.is_some() {
+            if overridden(path.group, data, row.model) {
                 row.record(data, &path, false, false);
                 continue;
             }

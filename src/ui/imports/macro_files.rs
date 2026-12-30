@@ -66,6 +66,7 @@ impl Picker {
 }
 
 pub(super) fn options(ui: &mut Ui, o: &mut Options) {
+    let selected = o.selected_macro_hints();
     ui.checkbox(&mut o.timing, tr("Include Synapse playback delays"));
     caption(
         ui,
@@ -73,13 +74,13 @@ pub(super) fn options(ui: &mut Ui, o: &mut Options) {
             "Standard macros add short pauses and 500 ms after each text action. Existing delays stay separate.",
         ),
     );
-    if o.wheel {
+    if selected.wheel {
         ui.checkbox(&mut o.legacy, tr("Use older wheel codes (6 up, 7 down)"))
             .on_hover_text(tr(
                 "Use when vertical scroll steps appear as horizontal tilt.",
             ));
     }
-    if !o.movement {
+    if selected.spaces.is_empty() {
         return;
     }
     ui.label(tr("Original screen size and scale"));
@@ -108,7 +109,7 @@ pub(super) fn options(ui: &mut Ui, o: &mut Options) {
                 .suffix("×"),
         );
     });
-    if o.spaces.contains(&Space::Screen) {
+    if selected.spaces.contains(&Space::Screen) {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Source screen origin"));
             for (axis, n) in ["X", "Y"].into_iter().zip(&mut o.source_origin) {
@@ -127,7 +128,7 @@ pub(super) fn options(ui: &mut Ui, o: &mut Options) {
             );
         }
     }
-    for space in &o.spaces {
+    for space in &selected.spaces {
         ui.label(match space {
             Space::Screen => tr("Screen (absolute position)"),
             Space::Window => tr("Foreground (relative position)"),
@@ -140,7 +141,7 @@ pub(super) fn options(ui: &mut Ui, o: &mut Options) {
             "Screen uses absolute positions. Foreground scales to the active window. Start Point measures from the initial cursor position. All three modes need local playback.",
         ),
     );
-    if o.assume_screen {
+    if selected.assume_screen {
         caption(
             ui,
             tr("Mouse movements with no recording mode use screen coordinates."),

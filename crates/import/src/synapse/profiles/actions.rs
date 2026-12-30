@@ -350,7 +350,9 @@ pub(super) fn import_macro(
         for &(_, key) in groups {
             for event in source[key].as_array().context("Missing events")? {
                 if if raw {
-                    event["Type"] == 7
+                    // Use the editor decoder's number rules so "7" and 7.0
+                    // bring the same child into the reviewed import as 7.
+                    crate::synapse::editor_rows::natural(&event["Type"]).ok() == Some(7)
                 } else {
                     event["type"] == "macro"
                 } {

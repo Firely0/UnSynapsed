@@ -222,6 +222,67 @@ fn reviewed_keymaps_follow_the_final_bank_and_imported_assignments() -> Result<(
 }
 
 #[test]
+fn radio_only_polling_reports_the_winning_field_even_when_the_rates_match() -> Result<()> {
+    use crate::catalog::Value as Setting;
+    let mut models = 0;
+    for p in PRODUCTS
+        .values()
+        .filter(|p| p.pid == p.model && p.variant == "Main" && p.mouse_receiver() && can_import(p))
+    {
+        let mut source = database(
+            p.pid,
+            vec![
+                json!({"guid":"a","name":"Equal","pollingRate":1000,"pollingRateWireless":1000}),
+                json!({"guid":"b","name":"Different","pollingRate":500,"pollingRateWireless":1000}),
+                json!({"guid":"c","name":"Legacy","pollingRate":1000}),
+            ],
+        );
+        let output = review(&mut source, None)?;
+        let rows = &source.fields.profiles;
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let saved = &output.products[&p.model].settings[&row.name];
+            assert_eq!(saved[&p.pid]["Polling"], Setting::Polling(1000));
+            assert!(row.unsupported.is_empty(), "{:04X} {row:?}", p.pid);
+            if row.name == "Legacy" {
+                assert_eq!(row.converted, ["pollingRate"]);
+                assert!(row.inactive.is_empty());
+            } else {
+                assert_eq!(row.converted, ["pollingRateWireless"]);
+                assert_eq!(row.inactive, ["pollingRate"]);
+            }
+        }
+        models += 1;
+    }
+    assert!(models >= 12);
+    Ok(())
+}
+
+#[test]
+fn atheris_review_separates_two_equal_fallbacks_from_invalid_values() -> Result<()> {
+    let mut source = database(
+        0x62,
+        vec![
+            json!({"guid":"a","name":"Equal","lowBatteryEffects":7,"lowPowerMode":7,
+                "pollingRate":500,"pollingRateWireless":500}),
+            json!({"guid":"b","name":"Malformed","lowBatteryEffects":7,
+                "pollingRate":500,"pollingRateWireless":"bad"}),
+        ],
+    );
+    review(&mut source, None)?;
+    let rows = &source.fields.profiles;
+    assert_eq!(
+        rows[0].converted,
+        ["lowBatteryEffects", "pollingRateWireless"]
+    );
+    assert_eq!(rows[0].inactive, ["lowPowerMode", "pollingRate"]);
+    assert_eq!(rows[1].converted, ["lowBatteryEffects"]);
+    assert_eq!(rows[1].incomplete, ["pollingRateWireless"]);
+    assert_eq!(rows[1].inactive, ["pollingRate"]);
+    Ok(())
+}
+
+#[test]
 fn equal_older_timeout_does_not_hide_the_value_that_wins() -> Result<()> {
     let mut snapshot = database(
         0x2d7,

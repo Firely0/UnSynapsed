@@ -1338,7 +1338,7 @@ mod turbo;
 #[cfg(test)]
 mod tests {
     pub(super) use super::fixtures::example;
-    use super::fixtures::{convert, doc, mouse_records};
+    use super::fixtures::{convert, doc, envelope, mouse_records};
     use super::*;
     use serde_json::json;
     #[test]
@@ -1559,16 +1559,6 @@ mod tests {
         data["sidePanelMappings"]["12ButtonSide"][0]["inputID"] = json!("HPAD_NUM_2");
         assert!(parse(&data, Target::Mouse).is_err());
         Ok(())
-    }
-
-    fn envelope(name: &str, data: Value) -> Result<Value> {
-        use base64::prelude::*;
-        let body = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&data)?);
-        let hash = format!(
-            "{:x}",
-            md5::compute(serde_json_canonicalizer::to_vec(&data)?)
-        );
-        Ok(json!({"name":name,"payload":body,"hash":hash}))
     }
 
     #[test]
@@ -1811,6 +1801,124 @@ mod tests {
         let tuning = Tuning::get(&profile.preferences["Keys"]).unwrap();
         assert_eq!(tuning.keys["KEY_A"].point, Some(12));
         assert_eq!(tuning.keys["KEY_A"].rapid.unwrap().down, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_display_requirements_follow_only_selected_macros_and_nested_calls() -> Result<()> {
+        use crate::{bindings::motion::Space, profile_file::Options};
+        let plain = envelope("Settings", json!({"guid":"a","pollingRate":500}))?;
+        let screen = envelope(
+            "Screen",
+            json!({"guid":"s","macroEvents":[
+                {"Type":3,"MouseEvent":{"Buffer":[{"x":40,"y":40,"time":5}]}},
+                {"Type":2,"MouseEvent":{"MouseButton":6}}
+            ]}),
+        )?;
+        let open = |doc: Value| -> Result<_> {
+            let mut options = Options::default();
+            let package = package::Package::open(&serde_json::to_vec(&doc)?, &mut options)?;
+            // Simulate a platform where no display size was available at review.
+            options.target_screen = None;
+            options.screen = [0, 0];
+            options.scale = 1.;
+            Ok((package, options))
+        };
+        let load = |package: &package::Package, options: &Options| {
+            package
+                .clone()
+                .merge(options, &Library::default(), &Default::default())
+        };
+        let (plain_package, plain_options) = open(json!({
+            "productId":0xcc,"profiles":[plain],"macros":[screen]
+        }))?;
+        assert!(plain_options.valid_geometry());
+        assert!(!plain_options.movement && !plain_options.wheel);
+        assert!(load(&plain_package, &plain_options)?.0.macros.is_empty());
+
+        let action = |id: &str| {
+            json!({"inputID":"KEY_A","outputType":"macroGroup",
+            "macroGroup":{"guid":id,"macroPlaybackOption":"Once"}})
+        };
+        let (package, mut options) = open(json!({"productId":719,
+            "profiles":[
+                envelope("Pointer",json!({"guid":"p","mappings":[action("call")]}))?,
+                envelope("Cursor",json!({"guid":"q","mappings":[action("offset")]}))?
+            ],
+            "macros":[
+                envelope("Call",json!({"guid":"call","macroEvents":[{"Type":"7","guid":"s"}]}))?,
+                screen,
+                envelope("Offset",json!({"guid":"offset","macroEvents":[
+                    {"Type":"actionBar","recordProfile":{"mmtSetting":3}},
+                    {"Type":3,"MouseEvent":{"Buffer":[{"x":-20,"y":30,"time":5}]}}
+                ]}))?
+            ]
+        }))?;
+        assert!(!options.valid_geometry());
+        assert!(options.selected_macro_hints().wheel);
+        assert!(options.selected_macro_hints().assume_screen);
+        assert!(load(&package, &options).is_err());
+        options.rows[0].assignments[0].enabled = false;
+        assert!(options.valid_geometry());
+        let hints = options.selected_macro_hints();
+        assert_eq!(hints.spaces, [Space::Start]);
+        assert!(!hints.assume_screen && !hints.wheel);
+        let (subset, _) = load(&package, &options)?;
+        assert_eq!(subset.macros.len(), 1);
+        assert_eq!(subset.macros[0].name, "Offset");
+        options.rows[0].select(true);
+        assert!(!options.valid_geometry());
+        options.rows[0].select(false);
+        assert!(options.valid_geometry());
+        options.rows[0].select(true);
+        options.screen = [1920, 1080];
+        assert!(options.valid_geometry());
+        assert_eq!(
+            options.selected_macro_hints().spaces,
+            [Space::Screen, Space::Start]
+        );
+        assert_eq!(load(&package, &options)?.0.macros.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_calls_follow_editor_row_numbers_and_keep_an_unrelated_local_macro() -> Result<()> {
+        use crate::{
+            bindings::{Sequence, Step},
+            profile_file::Options,
+        };
+        let mut before = Library::default();
+        before.macros.push(Sequence {
+            name: "Child".into(),
+            steps: vec![Step::Delay(77)],
+        });
+        for kind in [json!(7), json!("7"), json!(7.0)] {
+            let doc = json!({"productId": WIRED, "profiles": [envelope("First", example())?],
+                "macros": [
+                    envelope("Parent", json!({"guid":"g", "macroEvents":[{"Type":kind,"guid":"child"}]}))?,
+                    envelope("Child", json!({"guid":"child", "macroEvents":[{"Type":0,"Number":0.125}]}))?
+                ]
+            });
+            let mut options = Options::default();
+            let package = package::Package::open(&serde_json::to_vec(&doc)?, &mut options)?;
+            let (saved, _) = package
+                .clone()
+                .merge(&options, &before, &Default::default())?;
+            assert_eq!(saved.macros.len(), 3, "Type {kind}");
+            assert_eq!(saved.macros[0], before.macros[0]);
+            let parent = &saved.profiles[0].macro_names[&65];
+            let parent = saved.macros.iter().find(|m| m.name == *parent).unwrap();
+            let [Step::Macro(child)] = parent.steps.as_slice() else {
+                panic!()
+            };
+            assert_ne!(child, "Child");
+            let child = saved.macros.iter().find(|m| m.name == *child).unwrap();
+            assert_eq!(child.steps, [Step::Delay(125)]);
+            assert_eq!(
+                package.merge(&options, &saved, &Default::default())?.0,
+                saved
+            );
+        }
         Ok(())
     }
 
