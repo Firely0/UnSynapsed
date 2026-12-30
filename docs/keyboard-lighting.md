@@ -92,6 +92,8 @@ Pro Type Ergo `02C4` layouts 13 and 14 keep a generic ten-light grid. Their othe
 
 When several round media buttons share one light, clicking a button face or drawing a selection inside it selects the group. The preview still colors only the illuminated rims. The gaps between buttons stay outside the selection.
 
+On Japanese layout 12 of the [Huntsman V2 Analog](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_614_0.json), the volume selector matches the position and outline on layout 1. Studio assigns it to the volume ring at (0, 22). The three media buttons keep their shared selection at (0, 20). Other layouts keep their existing assignments.
+
 ### Blade 15 backlight
 
 The Blade 15 diagrams here control the backlight as a single zone. On ISO layouts 3, 4, 6 and 7 of [`0245`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_581_0.json) and [`024B`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_587_0.json), and layout 3 of [`024D`](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_589_0.json), the Enter lamp and ISO backslash share a drawing label. The separate selectors and input codes place Enter at (2, 14) and backslash at (4, 1). Studio uses shape set 53 from layout 6 of `024D`. The outline matches set 63 exactly when assigned to Enter.
@@ -107,3 +109,7 @@ The `028D` frame uses eight rows of 24 columns. Row 7 carries 20 wrist rest ligh
 All 34 regional definitions across editions [0](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_653_0.json), [128](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_653_128.json), [129](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_653_129.json) and [130](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_653_130.json) agree on the 20 visual and wire address pairs. Layouts 8 and 9 number the lamps 1 through 20 in that order. The selection positions agree with the lamp positions in both drawings. Layout 2 includes the 20 selectors but omits their lamp shapes. Its complete numeric table matches layout 9, apart from the layout number.
 
 Studio uses the wrist rest geometry from layout 9, shape set 105, for these shared positions. This also aligns regions where the original lamp drawings and hit areas disagree. The key positions and addresses stay unchanged. Older settings readers preserve new wrist selections on layout 2 in the lighting extension. The [report tests](../crates/engine/src/catalog/scenes/mode_tests/wrist.rs) exercise each address and the restore sequence in simulation. The physical order and colors still need a hardware check.
+
+### BlackWidow V4 Pro media buttons
+
+The same 34 definitions assign the four media buttons to visual positions (1, 21) through (1, 24) and hardware positions (0, 19) through (0, 22), from left to right. On layouts 4, 6, 7, 10, 12 and 15–18 the drawings label the illuminated rings in reverse order. Studio matches each ring to the corresponding input and selector. The centers match layout 3. No saved selection or wire address changes.

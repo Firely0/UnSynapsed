@@ -256,6 +256,165 @@ fn wrist_rest_selectors_reach_only_the_assigned_light_after_a_rotation() {
 }
 
 #[test]
+fn clicks_and_small_drags_agree_on_the_painted_light_or_its_external_handle() {
+    let mut points = vec![
+        // Painted mouse strips. The corresponding handles are outside.
+        (0x0059, 0, 34., 577., Some(0x100)),
+        (0x0060, 0, 34., 577., Some(0x100)),
+        (0x006c, 0, 103., 1007., Some(0x100)),
+        (0x0070, 0, 34., 577., Some(0x100)),
+        (0x0086, 0, 72., 810., Some(0x100)),
+        (0x0059, 0, -175., 577., Some(0x100)),
+        (0x0287, 1, 4079., 219., Some(0x119)),
+        (0x02b3, 1, 25., 532., Some(0x200)),
+        (0x0f08, 0, 34., 330., Some(0)),
+        (0x0f08, 0, -177., 330., Some(0)),
+        (0x0f08, 0, 4062., 330., Some(6)),
+        (0x0f08, 0, 4250., 330., Some(6)),
+        (0x0f13, 0, 1087., 3122., Some(1)),
+        (0x0f13, 0, 2080., 3122., Some(1)),
+        (0x0c06, 0, 5., 942., Some(0)),
+        (0x0c06, 0, 2048., 942., None),
+        // Grouped media lights, volume and microphone controls.
+        (0x0266, 12, 3408., 198., Some(0x14)),
+        (0x0266, 12, 3582., 198., Some(0x14)),
+        (0x0266, 12, 3755., 198., Some(0x14)),
+        (0x0266, 12, 3985., 198., Some(0x16)),
+        (0x056f, 0, 1069., 1024., Some(3)),
+        (0x056f, 0, 1782., 1024., Some(6)),
+        (0x056f, 0, 2494., 1024., Some(9)),
+        // These smaller keyboard zones overlap the bounds of a larger zone.
+        (0x028f, 1, 909., 473., Some(2)),
+        (0x028f, 1, 320., 565., Some(0)),
+        (0x02a1, 2, 903., 467., Some(1)),
+        (0x02a3, 1, 1148., 582., Some(2)),
+        (0x02c4, 1, 2669., 624., Some(11)),
+    ];
+    for (edition, _) in layout::design::variants(0x028d) {
+        for (x, id) in [
+            (3416., 0x115),
+            (3584., 0x116),
+            (3743., 0x117),
+            (3907., 0x118),
+        ] {
+            points.push((0x028d, edition, x, 217., Some(id)));
+        }
+    }
+    for (model, edition, x, y, id) in points {
+        let map = layout::design::find(model, edition).unwrap();
+        let art = art::for_layout(map);
+        for turn in crate::studio::Orientation::ALL {
+            for scale in [0.08, 0.36] {
+                let view = art::View::centered(pos2(200., 180.), Rect::ZERO, scale, turn);
+                let rects = display_cells(map, view);
+                let point = view.point(pos2(x, y));
+                let desc = format!("{model:04X}.{edition} {point:?} {turn:?}");
+                assert_eq!(
+                    hit_cell(&rects, &art, point, view).map(|c| c.id),
+                    id,
+                    "{desc}"
+                );
+                let marquee = Rect::from_center_size(point, Vec2::splat(2.25));
+                assert_eq!(
+                    marquee_hits(&rects, &art, marquee, view),
+                    id.into_iter().collect(),
+                    "{desc}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn marquee_keeps_crossed_lights_and_full_zone_selections() {
+    for (model, edition, from, to, expected) in [
+        (0x028f, 1, [909., 473.], [1740., 473.], vec![2, 3, 4]),
+        (
+            0x0266,
+            12,
+            [3408., 198.],
+            [4067., 22.],
+            vec![0x14, 0x16, 0x17],
+        ),
+        (0x0f08, 0, [-100., 330.], [4250., 330.], vec![0, 6]),
+    ] {
+        let map = layout::design::find(model, edition).unwrap();
+        let art = art::for_layout(map);
+        let expected: Set = expected.into_iter().collect();
+        for turn in crate::studio::Orientation::ALL {
+            let view = art::View::centered(pos2(200., 180.), Rect::ZERO, 0.08, turn);
+            let cells = display_cells(map, view);
+            let marquee = Rect::from_two_pos(view.point(from.into()), view.point(to.into()));
+            assert_eq!(
+                marquee_hits(&cells, &art, marquee, view),
+                expected,
+                "{model:04X}.{edition} {turn:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_distinct_map_has_individually_reachable_canvas_targets() {
+    let mut seen = BTreeSet::new();
+    for model in layout::design::models() {
+        for (id, map) in layout::design::variants(model) {
+            if !seen.insert(std::ptr::from_ref(map)) {
+                continue;
+            }
+            let art = art::for_layout(map);
+            let bounds =
+                Rect::from_min_size(Pos2::ZERO, vec2(map.size[0] as f32, map.size[1] as f32));
+            for turn in crate::studio::Orientation::ALL {
+                for scale in [0.08, 0.36] {
+                    let view = art::View::centered(pos2(220., 180.), bounds, scale, turn);
+                    let rects = display_cells(map, view);
+                    for (cell, rect) in &rects {
+                        let selected = |x, y| {
+                            let pt = rect.min + rect.size() * vec2(x, y);
+                            if !art.hit(cell.id, *rect, pt, view)
+                                || hit_cell(&rects, &art, pt, view) != Some(*cell)
+                            {
+                                return false;
+                            }
+                            // All drags pass the canvas threshold of three points.
+                            [Vec2::splat(2.25), vec2(0.4, 3.2), vec2(3.2, 0.4)]
+                                .into_iter()
+                                .any(|size| {
+                                    marquee_hits(
+                                        &rects,
+                                        &art,
+                                        Rect::from_center_size(pt, size),
+                                        view,
+                                    ) == Set::from([cell.id])
+                                })
+                        };
+                        // Include the far edges for hollow and slanted targets.
+                        let samples = [
+                            0.5, 0.25, 0.75, 0.1, 0.9, 0.05, 0.95, 0.025, 0.975, 0.01, 0.99,
+                        ];
+                        let reached = samples
+                            .into_iter()
+                            .any(|x| samples.into_iter().any(|y| selected(x, y)))
+                            || (0..49).any(|i| {
+                                (0..49).any(|j| {
+                                    selected((i as f32 + 0.5) / 49., (j as f32 + 0.5) / 49.)
+                                })
+                            });
+                        assert!(
+                            reached,
+                            "{model:04X}.{id} selector {:X} {turn:?} {scale}",
+                            cell.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen.len() >= 400);
+}
+
+#[test]
 fn regional_grids_keep_every_light_reachable_at_four_rotations() {
     for (model, id) in [
         (0x028f, 13),

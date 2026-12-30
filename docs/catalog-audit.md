@@ -300,6 +300,8 @@ The synthetic package tests cover the dedicated 00E7 and catalog 00A7 paths, mat
 
 ### Studio import and offline layouts
 
+On the [Seiren V3 Chroma](https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_1391_0.json), the four top lights follow columns 0, 3, 6 and 9 on the drawing and positions 6 through 9 on the device. Three selection areas were rotated among the last three lights. Studio aligns each area with the matching illuminated shape. The diagram keeps its existing zone controls.
+
 The Synapse 3 `.ChromaEffects` importer reads visual rows and columns from XML. Synapse Studio’s migration code (`main.0b34ec4f.js`, modules 8480, 2904 and 6257) establishes layer order, group visibility, timing units, the two left Shift positions and the Firefly V2 Pro column offset. The [lighting import guide](guide.md#import-studio-lighting) covers approximations and review.
 
 Module 8480 takes the Wheel direction and global canvas center from the first region of the layer. It multiplies Synapse 3 grid positions and center coordinates by 40 and preserves the angle in degrees. Studio 4 swaps exposed device dimensions on quarter turns. The canvas editor (`EditorCanvas.3e7d9a22.js`) rotates clockwise and stores both precise canvas coordinates and a grid approximation. The importer uses one scale for the device rectangles and off-device centers. Missing sizes use the local drawing scale. Extra drawings retain local ordinals without source identifiers and share the model output. A missing position or invalid center gets a review note. Module 2904 has no Synapse 3 Tidal conversion. The Synapse 4 JSON importer still accepts Tidal’s own color pair and speed.

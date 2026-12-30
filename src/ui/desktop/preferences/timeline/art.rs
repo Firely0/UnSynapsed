@@ -35,19 +35,21 @@ impl Area {
         if !self.bounds.intersects(rect) {
             return false;
         }
-        self.contains(rect.center())
-            || self.rings.iter().any(|ring| {
-                ring.windows(2).any(|edge| {
-                    let (a, b) = (edge[0], edge[1]);
-                    if !rect.intersects(Rect::from_two_pos(a, b)) {
-                        return false;
-                    }
-                    // The box overlaps on both axes. Check the remaining
-                    // separating axis, the normal of the edge.
-                    let n = (b - a).rot90();
-                    n.dot(rect.center() - a).abs() <= n.abs().dot(rect.size()) * 0.5
-                })
+        self.contains(rect.center()) || self.boundary(rect)
+    }
+    fn boundary(&self, rect: Rect) -> bool {
+        self.rings.iter().any(|ring| {
+            ring.windows(2).any(|edge| {
+                let (a, b) = (edge[0], edge[1]);
+                if !rect.intersects(Rect::from_two_pos(a, b)) {
+                    return false;
+                }
+                // The box overlaps on both axes. Check the remaining
+                // separating axis, the normal of the edge.
+                let n = (b - a).rot90();
+                n.dot(rect.center() - a).abs() <= n.abs().dot(rect.size()) * 0.5
             })
+        })
     }
     fn new(mut rings: Vec<Path>, fill: bool) -> Self {
         let mut bounds = Rect::NOTHING;
@@ -186,6 +188,7 @@ pub(super) struct Drawing<'a> {
     base: &'a Art,
     enter: Option<(u16, Area)>,
     media_buttons: Option<u16>,
+    rectangular_handles: Vec<u16>,
 }
 impl Drawing<'_> {
     fn light(&self, id: u16) -> Option<&Area> {
@@ -193,9 +196,6 @@ impl Drawing<'_> {
             Some((key, area)) if *key == id => Some(area),
             _ => self.base.light.get(&id),
         }
-    }
-    fn selector(&self, id: u16) -> Option<&Area> {
-        self.base.hits.get(&id).or_else(|| self.light(id))
     }
     // A shared media light can outline two or three separate round
     // buttons. Their faces are selectable even though only the rims
@@ -209,21 +209,70 @@ impl Drawing<'_> {
                 .iter()
                 .any(|path| crate::ui::plates::inside_cap(path, p))
     }
-    pub fn hit(&self, id: u16, rect: Rect, at: Pos2, view: View) -> bool {
-        if let Some(area) = self.selector(id) {
+    // Side strips and keyboard zones can have thin handles outside the
+    // lit rectangle. They supplement the painted target. Preserve
+    // nonrectangular keys, logos, rims and their cutouts.
+    fn rectangle(&self, id: u16) -> bool {
+        !self.base.hits.contains_key(&id) || self.rectangular_handles.contains(&id)
+    }
+    pub fn on_light(&self, id: u16, rect: Rect, at: Pos2, view: View) -> bool {
+        if let Some(area) = self.light(id) {
             let p = view.local(at);
             area.contains(p) || self.button_face(id, area, p)
         } else {
-            rect.contains(at)
+            rect.contains(at) && self.rectangle(id)
+        }
+    }
+    pub fn hit(&self, id: u16, rect: Rect, at: Pos2, view: View) -> bool {
+        self.on_light(id, rect, at, view)
+            || self
+                .base
+                .hits
+                .get(&id)
+                .is_some_and(|area| area.contains(view.local(at)))
+    }
+    // A marquee lies inside a contour only if there is no boundary
+    // inside it, including the edge of any cutout.
+    pub fn covers(&self, id: u16, rect: Rect, marquee: Rect, view: View) -> bool {
+        let light = self.light(id);
+        if light.is_none() && rect.contains_rect(marquee) && self.rectangle(id) {
+            return true;
+        }
+        let r = Rect::from_two_pos(view.local(marquee.min), view.local(marquee.max));
+        light.is_some_and(|area| {
+            (area.contains(r.center()) || self.button_face(id, area, r.center()))
+                && !area.boundary(r)
+        }) || self
+            .base
+            .hits
+            .get(&id)
+            .is_some_and(|area| area.contains(r.center()) && !area.boundary(r))
+    }
+    // Preserve a thin light crossed by the middle of a drag, including
+    // a hollow contour whose corners all miss the selection. A larger
+    // fallback rectangle entirely behind the chosen cell has no exposed
+    // edge inside the marquee.
+    pub fn crosses(&self, id: u16, rect: Rect, marquee: Rect, view: View) -> bool {
+        match self.light(id) {
+            Some(area) => area.intersects(Rect::from_two_pos(
+                view.local(marquee.min),
+                view.local(marquee.max),
+            )),
+            None => rect.intersects(marquee) && !rect.contains_rect(marquee) && self.rectangle(id),
         }
     }
     pub fn intersects(&self, id: u16, rect: Rect, marquee: Rect, view: View) -> bool {
-        if let Some(area) = self.selector(id) {
-            let r = Rect::from_two_pos(view.local(marquee.min), view.local(marquee.max));
-            area.intersects(r) || self.button_face(id, area, r.center())
-        } else {
-            rect.intersects(marquee)
+        let light = self.light(id);
+        let handle = self.base.hits.get(&id);
+        if light.is_none() && rect.intersects(marquee) && self.rectangle(id) {
+            return true;
         }
+        if light.is_none() && handle.is_none() {
+            return false;
+        }
+        let r = Rect::from_two_pos(view.local(marquee.min), view.local(marquee.max));
+        light.is_some_and(|area| area.intersects(r) || self.button_face(id, area, r.center()))
+            || handle.is_some_and(|area| area.intersects(r))
     }
     pub fn bounds(&self) -> Option<Rect> {
         self.base.bounds
@@ -316,6 +365,16 @@ pub(super) fn for_layout(map: &Layout) -> Drawing<'static> {
     Drawing {
         base,
         enter: base.enter(map),
+        rectangular_handles: map
+            .visible()
+            .filter_map(|c| {
+                (((c.groups & (1 << 8) != 0 && c.key.is_none())
+                    || (map.rows == 1 && c.key.is_some()))
+                    && !base.light.contains_key(&c.id)
+                    && base.hits.contains_key(&c.id))
+                .then_some(c.id)
+            })
+            .collect(),
         media_buttons: base.light.iter().find_map(|(&id, area)| {
             (area.rings.len() >= 4
                 && !base.hits.contains_key(&id)
@@ -482,6 +541,68 @@ mod tests {
     }
 
     #[test]
+    fn media_rims_and_microphone_lights_match_their_own_selectors() {
+        for model in [0x028d, 0x0266, 0x056f] {
+            for (id, map) in layout::design::variants(model) {
+                let drawing = for_layout(map);
+                let lights: &[(u16, u16, u16)] = match (model, id) {
+                    // Visual ID, horizontal centre and existing LED address.
+                    (0x028d, _) => &[
+                        (0x115, 3416, 19),
+                        (0x116, 3584, 20),
+                        (0x117, 3743, 21),
+                        (0x118, 3907, 22),
+                    ],
+                    (0x0266, 12) => {
+                        assert_eq!(drawing.media_buttons, Some(0x14));
+                        assert_eq!(
+                            map.visible().find(|c| c.id == 0x14).unwrap().leds,
+                            [18, 19, 20]
+                        );
+                        &[(0x16, 3985, 21)]
+                    }
+                    (0x056f, 0) => &[(3, 1069, 7), (6, 1782, 8), (9, 2494, 9)],
+                    _ => continue,
+                };
+                for &(led, x, wire) in lights {
+                    let cell = map.visible().find(|c| c.id == led).unwrap();
+                    let point = pos2(x as f32, f32::from(cell.bounds[1]));
+                    let light = drawing.light(led).unwrap();
+                    let desc = format!("{model:04X}.{id} {led:X}");
+                    assert!(light.bounds.center().distance(point) < 1.5, "{desc}");
+                    assert!(cell.bounds[0].abs_diff(x) <= 1, "{desc}");
+                    assert_eq!(cell.leds, [wire], "{desc}");
+                    for turn in Orientation::ALL {
+                        let view =
+                            View::centered(pos2(160., 60.), drawing.bounds().unwrap(), 0.08, turn);
+                        let at = view.point(point);
+                        let box_at = Rect::from_center_size(at, Vec2::splat(3.));
+                        // Some keyboards also provide a large external
+                        // handle for the corner strip. Check the button
+                        // shapes against the other buttons here.
+                        for &other in drawing.base.light.keys().filter(|&&other| match model {
+                            0x0266 => matches!(other, 0x14 | 0x16),
+                            0x028d => (0x115..=0x118).contains(&other),
+                            _ => true,
+                        }) {
+                            assert_eq!(
+                                drawing.hit(other, Rect::NOTHING, at, view),
+                                other == led,
+                                "{desc} {other:X}"
+                            );
+                            assert_eq!(
+                                drawing.intersects(other, Rect::NOTHING, box_at, view),
+                                other == led,
+                                "{desc} {other:X}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn signature_edition_can_select_a_single_volume_ring_by_its_center() {
         for edition in [1, 3, 4, 6, 8, 9, 12] {
             let map = layout::design::find(0x02d8, edition).unwrap();
@@ -520,6 +641,7 @@ mod tests {
             base: &base,
             enter: None,
             media_buttons: None,
+            rectangular_handles: Vec::new(),
         };
         let v = View {
             origin: pos2(20., 10.),

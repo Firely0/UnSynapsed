@@ -884,6 +884,20 @@ fn chip(cell: &Cell, view: art::View) -> Rect {
     )
 }
 
+fn display_cells(layout: &Layout, view: art::View) -> Vec<(&Cell, Rect)> {
+    let mut cells = layout
+        .visible()
+        .map(|cell| (cell, chip(cell, view)))
+        .collect::<Vec<_>>();
+    if layout.rows == 1 && cells.iter().any(|(c, _)| c.key.is_some()) {
+        // A keyboard with one row of coarse lighting zones can have
+        // overlapping rectangular bounds. Draw smaller targets last
+        // to match pointer priority. Never reorder the actual LED map.
+        cells.sort_by(|a, b| b.1.area().total_cmp(&a.1.area()));
+    }
+    cells
+}
+
 fn hit_cell<'a>(
     rects: &[(&'a Cell, Rect)],
     art: &art::Drawing<'_>,
@@ -893,8 +907,45 @@ fn hit_cell<'a>(
     rects
         .iter()
         .filter(|(c, r)| art.hit(c.id, *r, at, view))
-        .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
+        // An outer handle can extend over its neighbor. Prefer what is
+        // painted under the pointer, then the smaller of two targets.
+        .min_by(|a, b| {
+            art.on_light(b.0.id, b.1, at, view)
+                .cmp(&art.on_light(a.0.id, a.1, at, view))
+                .then_with(|| a.1.area().total_cmp(&b.1.area()))
+        })
         .map(|(c, _)| *c)
+}
+
+fn marquee_hits(
+    rects: &[(&Cell, Rect)],
+    art: &art::Drawing<'_>,
+    marquee: Rect,
+    view: art::View,
+) -> Set {
+    let mut hits: Set = rects
+        .iter()
+        .filter(|(cell, r)| art.intersects(cell.id, *r, marquee, view))
+        .map(|(c, _)| c.id)
+        .collect();
+    // A small drag inside a single button must not select an oversized
+    // handle from the neighboring strip. Keep real edges and all drags
+    // spanning more than one foreground target.
+    if hits.len() > 1
+        && let Some(cell) = hit_cell(rects, art, marquee.center(), view)
+        && hits.contains(&cell.id)
+        && art.covers(cell.id, chip(cell, view), marquee, view)
+    {
+        for (other, r) in rects {
+            if other.id != cell.id
+                && hits.contains(&other.id)
+                && !art.crosses(other.id, *r, marquee, view)
+            {
+                hits.remove(&other.id);
+            }
+        }
+    }
+    hits
 }
 
 // Default positions span a normalized 2000-point field. Leave enough room
@@ -1101,7 +1152,7 @@ impl Canvas {
                         || layout.preview_only()
                         || selected.reactive();
                     let mut zone_colors = BTreeMap::new();
-                    for c in layout.visible() {
+                    for (c, r) in display_cells(layout, view) {
                         let evaluate = || {
                             board
                                 .color(&selected, c, position, battery, None)
@@ -1116,7 +1167,7 @@ impl Canvas {
                                 .or_insert_with(evaluate)
                         };
                         if !art.draw(&painter, c.id, view, color, Stroke::NONE) {
-                            painter.rect_filled(chip(c, view), 1, color);
+                            painter.rect_filled(r, 1, color);
                         }
                     }
                 }
@@ -1203,11 +1254,7 @@ impl Canvas {
         self.pan = self.pan.clamp(-limit, limit);
         let view = art::View::centered(frame.center() + self.pan, bounds, k, turn);
         art.outline(&p, view);
-        let rects = b
-            .layout
-            .visible()
-            .map(|cell| (cell, chip(cell, view)))
-            .collect::<Vec<_>>();
+        let rects = display_cells(b.layout, view);
         let hit_at = |pt: Pos2| hit_cell(&rects, &art, pt, view);
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let hot = response.hover_pos().and_then(hit_at);
@@ -1305,11 +1352,7 @@ impl Canvas {
                     } else {
                         p.rect_filled(marquee, 0, Color32::from_rgba_unmultiplied(68, 215, 44, 40));
                         p.rect_stroke(marquee, 0, Stroke::new(1., GREEN), StrokeKind::Inside);
-                        rects
-                            .iter()
-                            .filter(|(cell, r)| art.intersects(cell.id, *r, marquee, view))
-                            .map(|(c, _)| c.id)
-                            .collect()
+                        marquee_hits(&rects, &art, marquee, view)
                     };
                 }
                 Tool::Pen | Tool::Clear => {
