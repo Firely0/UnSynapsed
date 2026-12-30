@@ -2390,6 +2390,7 @@
   "Custom": "カスタム",
   "Custom EQ changed. Refresh before editing.": "カスタム EQ が変わりました。編集する前に情報を更新してください。",
   "Custom EQ changed. Review the current bands before editing.": "カスタム EQ が変わりました。編集する前に現在のバンドを確認してください。",
+  "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.": "カスタムフレームが有効です。先に他の RGB アプリを閉じてください。再生が中断された場合は「{0}」を選び、シーンをもう一度開始してください。",
   "Custom Profile": "カスタムプロファイル",
   "Custom bands did not apply. Previous preset restored.": "カスタムバンドを適用できなかったため、以前のプリセットに戻しました。",
   "Custom curve requires all four points": "カスタムカーブには 4 つの点がすべて必要です",

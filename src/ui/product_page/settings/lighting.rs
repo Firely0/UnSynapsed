@@ -672,7 +672,7 @@ impl App {
                 })
                 && form.get(&effects("Quick Effect")).is_some()
             {
-                self.studio.show_panel_error(ui, p.pid);
+                self.show_panel_error(ui, p.pid);
             }
         }
         if frame && can_write {

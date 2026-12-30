@@ -303,7 +303,7 @@ impl Session {
                     .is_some_and(|r| current(r.pid)),
             })
     }
-    fn dedicated_lighting_source(&self, pid: u16, expected: Option<Unit>) -> Result<()> {
+    pub(super) fn dedicated_lighting_source(&self, pid: u16, expected: Option<Unit>) -> Result<()> {
         let connection = ROUTES
             .iter()
             .find(|r| r.id == pid)
@@ -868,9 +868,19 @@ impl Session {
     fn update_owners(&mut self, retained: &[u16], observed: dynamic_lighting::Owners) -> Vec<u16> {
         // Missing readings must not turn into implicit permission. Only
         // remember a verified route for the same physical arrival.
+        // A dedicated dock can carry an endpoint absent from the USB
+        // inventory. Losing that endpoint's ownership reading must not
+        // authorize a final write on the still-connected dock.
+        let paired = self.link.as_ref().and_then(|l| {
+            let connection = route(l.pid);
+            retained
+                .contains(&connection.pid)
+                .then(|| connection.paired())
+                .flatten()
+        });
         self.owners.retain(|pid, owner| {
             *owner = Owner::Unverified;
-            retained.contains(pid)
+            retained.contains(pid) || paired == Some(*pid)
         });
         self.owners.extend(observed);
         retained

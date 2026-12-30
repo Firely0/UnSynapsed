@@ -336,7 +336,7 @@ impl App {
         {
             if !self.catalog_preview(p.pid)
                 && self.hardware.allows_lighting(p.pid)
-                && self.studio.show_panel_error(ui, p.pid)
+                && self.show_panel_error(ui, p.pid)
             {
                 return;
             }

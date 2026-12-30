@@ -2390,6 +2390,7 @@
   "Custom": "自定义",
   "Custom EQ changed. Refresh before editing.": "自定义均衡器已更改。请先刷新再编辑。",
   "Custom EQ changed. Review the current bands before editing.": "自定义均衡器已更改。编辑前请检查当前频段。",
+  "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.": "自定义帧已启用。请先关闭其他 RGB 应用。如果播放意外中断，请选择“{0}”并重新启动场景。",
   "Custom Profile": "自定义配置文件",
   "Custom bands did not apply. Previous preset restored.": "自定义频段未生效，已恢复之前的预设。",
   "Custom curve requires all four points": "自定义曲线需要全部四个点",

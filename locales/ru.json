@@ -2390,6 +2390,7 @@
   "Custom": "Пользовательский",
   "Custom EQ changed. Refresh before editing.": "Пользовательские настройки эквалайзера изменились. Перед редактированием обновите данные.",
   "Custom EQ changed. Review the current bands before editing.": "Пользовательские настройки эквалайзера изменились. Перед редактированием проверьте текущие настройки полос.",
+  "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.": "Активен пользовательский кадр. Сначала закройте другие приложения для управления RGB. Если воспроизведение прервалось, выберите «{0}» и снова запустите сцену.",
   "Custom Profile": "Пользовательский профиль",
   "Custom bands did not apply. Previous preset restored.": "Пользовательские полосы эквалайзера не применены. Предыдущая предустановка восстановлена.",
   "Custom curve requires all four points": "Для пользовательской кривой нужны все четыре точки",

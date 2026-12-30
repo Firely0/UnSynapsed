@@ -2390,6 +2390,7 @@
   "Custom": "Personalizat",
   "Custom EQ changed. Refresh before editing.": "EQ personalizat schimbat. Actualizează înainte de editare.",
   "Custom EQ changed. Review the current bands before editing.": "EQ personalizat schimbat. Examinați benzile curente înainte de a edita.",
+  "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.": "Este activ un cadru personalizat. Închideți mai întâi celelalte aplicații RGB. Dacă redarea a fost întreruptă, alegeți „{0}” și porniți din nou scena.",
   "Custom Profile": "Profil personalizat",
   "Custom bands did not apply. Previous preset restored.": "Nu s-au aplicat benzi personalizate. Setarea anterioară a fost restaurată.",
   "Custom curve requires all four points": "Curba personalizată necesită toate cele patru puncte",

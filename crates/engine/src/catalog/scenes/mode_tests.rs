@@ -960,6 +960,139 @@ fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn committed_restart_restores_the_huntsman_before_the_next_startup_probe() -> Result<()> {
+    struct Shared(Rc<RefCell<Box<dyn Transport>>>);
+    impl Transport for Shared {
+        fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+            self.0.borrow_mut().send(packet)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.0.borrow_mut().recv()
+        }
+    }
+    for lost_ack in [false, true] {
+        let pid = 0x026c;
+        let routes = radio::Routes::new();
+        let (mut player, state) = keyboard_player(pid, 6, 22, 0x61)?;
+        player.frame()?;
+        let io = Rc::new(RefCell::new(player.link.io));
+        player.link.io = Box::new(Shared(io.clone()));
+        let mut probe = Link {
+            pid,
+            io: Box::new(Shared(io)),
+        };
+        let before = state.borrow().writes.len();
+        // No process-local receipt means an active or abandoned Custom
+        // effect is indistinguishable from another controller.
+        let error = Panel::capture(&mut probe, &routes).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Stop the other lighting controller")
+        );
+        assert_eq!(state.borrow().writes.len(), before);
+        state.borrow_mut().lose_ack = lost_ack;
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(pid), player);
+        with_recovery_deadline(Instant::now() + Duration::from_secs(5), || {
+            bank.stop(None, None, None)
+        })?;
+        let (panel, _, baseline) = Panel::capture(&mut probe, &routes)?;
+        assert_eq!(panel.lighting_map(), Some((1, true)));
+        assert_eq!(baseline[&5].color, Value::Effect(1, [0, 255, 0]));
+        assert_eq!(baseline[&5].level, Value::Brightness(127));
+        assert_eq!(
+            &state.borrow().writes[before..],
+            &[
+                vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0],
+                vec![15, 4, 0, 5, 127]
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_stream_stays_untouched_until_an_explicit_static_recovery() -> Result<()> {
+    for (pid, address) in [(0x026c, 0x61), (0x02d7, 0x62)] {
+        assert!(reset_candidate(pid));
+        let routes = radio::Routes::new();
+        let (mut player, state) = keyboard_player(pid, 6, 22, address)?;
+        player.frame()?;
+        let mut link = player.link;
+        let before = state.borrow().writes.len();
+        for _ in 0..3 {
+            assert_eq!(
+                Panel::capture(&mut link, &routes)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                UNOWNED_CUSTOM
+            );
+        }
+        assert!(
+            with_recovery_deadline(Instant::now(), || reset_static_on(&mut link, &routes)).is_err()
+        );
+        assert_eq!(state.borrow().writes.len(), before);
+        reset_static_on(&mut link, &routes)?;
+        let (_, _, baseline) = Panel::capture(&mut link, &routes)?;
+        assert_eq!(baseline[&5].color, Value::Effect(1, [255; 3]));
+        assert_eq!(
+            &state.borrow().writes[before..],
+            &[vec![15, 2, 0, 5, 1, 0, 0, 1, 255, 255, 255]]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shutdown_release_refuses_changed_or_expired_keyboard_receipts() -> Result<()> {
+    let pid = 0x026c;
+    let unit = Unit::new(pid, b"selected", 1);
+    for change in [
+        "arrival",
+        "controller",
+        "geometry",
+        "deadline",
+        "slot",
+        "identity",
+        "disabled",
+    ] {
+        let policy = DeviceLighting::default();
+        with_device_lighting(policy.clone(), || -> Result<()> {
+            device_lighting_routes([(pid, unit)].into());
+            let (mut player, state) =
+                Scope::Device(unit).run(|| keyboard_player(pid, 6, 22, 0x61))?;
+            player.frame()?;
+            let before = state.borrow().writes.len();
+            let mut deadline = Instant::now() + Duration::from_secs(5);
+            match change {
+                "arrival" => device_lighting_routes([(pid, Unit::new(pid, b"selected", 2))].into()),
+                "controller" => {
+                    state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 3, 4, 5])
+                }
+                "geometry" => state.borrow_mut().regions = vec![5, 1, 3, 1, 1],
+                "slot" => state.borrow_mut().slot = 2,
+                "identity" => state.borrow_mut().identity += 1,
+                "deadline" => deadline = Instant::now(),
+                "disabled" => {
+                    policy.update(&[unit.folder()].into());
+                }
+                _ => unreachable!(),
+            }
+            let mut bank = Bank::default();
+            bank.0.insert(Output::Product(pid), player);
+            let result = with_recovery_deadline(deadline, || bank.stop(None, None, None));
+            assert_eq!(state.borrow().writes.len(), before, "{change}");
+            assert!(bank.0.is_empty());
+            assert_eq!(result.is_ok(), change == "disabled", "{change}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn keyboard_player(
     pid: u16,
     nrows: u8,

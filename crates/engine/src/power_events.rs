@@ -161,6 +161,19 @@ impl Listener {
             .unwrap_or_default()
     }
 
+    /// Only device workers participate in the bounded Windows shutdown
+    /// handoff. A desktop or room subscriber never delays their release.
+    #[cfg(windows)]
+    pub fn shutdown_worker(&self) -> Arc<unsynapsed_base::power_events::windows::Participant> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .monitor
+            .as_ref()
+            .map(Monitor::shutdown_worker)
+            .unwrap_or_default()
+    }
+
     pub fn drain(&self) -> Pending {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Shared {

@@ -2390,6 +2390,7 @@
   "Custom": "Personalizado",
   "Custom EQ changed. Refresh before editing.": "Ha cambiado el ecualizador personalizado. Actualiza los datos antes de editar.",
   "Custom EQ changed. Review the current bands before editing.": "Ha cambiado el ecualizador personalizado. Revisa las bandas actuales antes de editar.",
+  "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.": "Hay un fotograma personalizado activo. Cierra primero las demás aplicaciones RGB. Si se interrumpió la reproducción, elige «{0}» y vuelve a iniciar la escena.",
   "Custom Profile": "Perfil personalizado",
   "Custom bands did not apply. Previous preset restored.": "No se han aplicado las bandas personalizadas. Se ha restaurado el preajuste anterior.",
   "Custom curve requires all four points": "La curva personalizada requiere los cuatro puntos",

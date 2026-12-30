@@ -997,6 +997,41 @@ fn brightness(
     Ok(crate::brightness::percent(values[0].1))
 }
 
+impl Bank {
+    // The shutdown option must keep the LEDs off. A controller may retain
+    // Custom Frame across a warm restart, so release a fully confirmed
+    // dark stream's native effect while leaving its live brightness at 0.
+    // Other players have their own stop semantics and stay dark as before.
+    fn stop_dark(&mut self, pid: u16) -> Result<()> {
+        let mut error = None;
+        for (_, mut player) in self.0.extract_if(.., |_, p| p.link.pid == pid) {
+            if player.scale != 0
+                || player.stream.is_none()
+                || frame_effects_only(pid)
+                || player.zones.is_empty()
+                || !player.zones.values().all(|z| {
+                    z.last.color == matrix::CUSTOM
+                        && z.last.level == Value::Brightness(0)
+                        && if z.region.shared_argb {
+                            shared_argb_restorable(z.region.mask, z.saved.color)
+                        } else {
+                            super::super::presets::supported(z.region.mask, z.saved.color)
+                        }
+                })
+            {
+                continue;
+            }
+            for zone in player.zones.values_mut() {
+                zone.saved.level = zone.last.level;
+            }
+            if let Err(e) = player.restore() {
+                error = Some(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+}
+
 impl Rules {
     /// Modify the normal level behind a temporary idle or motion rule.
     /// No profile, effect or color write is involved. A playing scene owns
@@ -1398,6 +1433,15 @@ impl Rules {
         }
         Ok(())
     }
+    /// A committed Windows session end is final. Apply the shutdown rule
+    /// once during stop, without passing through wake or retry recovery.
+    #[cfg(windows)]
+    pub fn stop_on_shutdown(&mut self, scenes: &mut Bank) -> Result<()> {
+        self.desktop_preparing = true;
+        self.desktop_shutdown = true;
+        self.stop(None, scenes)
+    }
+
     pub fn stop(&mut self, pid: Option<u16>, scenes: &mut Bank) -> Result<()> {
         let mut error = self.stop_headsets(pid).err();
         self.release_playback(pid, scenes);
@@ -1422,9 +1466,10 @@ impl Rules {
         {
             for (id, mut rule) in self.active.extract_if(.., |_, r| r.settings.options.sleep) {
                 if let Err(e) = rule.apply(scenes, 0) {
-                    error = Some(e);
-                } else {
                     scenes.0.retain(|_, player| player.link.pid != id);
+                    error = Some(e);
+                } else if let Err(e) = scenes.stop_dark(id) {
+                    error = Some(e);
                 }
             }
             if let Some((_, mut c)) = self.cooler.take_if(|(s, _)| s.options.sleep)
@@ -1440,9 +1485,12 @@ impl Rules {
                 .extract_if(.., |_, r| r.settings.options.sleep())
             {
                 if let Err(e) = rule.apply(scenes, 0) {
-                    error = Some(e);
-                } else {
+                    // Do not let a subsequent Bank::stop relight a partly
+                    // darkened player or repeat an uncertain transfer.
                     scenes.0.retain(|_, player| player.link.pid != id);
+                    error = Some(e);
+                } else if let Err(e) = scenes.stop_dark(id) {
+                    error = Some(e);
                 }
             }
             if let Some((_, mut c)) = self.cooler.take_if(|(s, _)| s.options.sleep())
@@ -2390,6 +2438,94 @@ mod tests {
         }
         Ok(())
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_shutdown_releases_an_opted_in_keyboard_even_before_the_first_sleep_tick()
+    -> Result<()> {
+        use super::super::mode_tests::{device, keyboard_player};
+        let pid = 0x026c;
+        for failed in [false, true] {
+            let (mut link, rule_state) = device(pid, &[3]);
+            rule_state.borrow_mut().regions = vec![5, 1, 3, 6, 22];
+            let slot = Profile::current(&mut link)?.0.map(|(slot, _)| slot);
+            let mut rule = display_rule(link, slot)?;
+            rule.settings.options.sleep = true;
+            let mut rules = Rules::default();
+            rules.active.insert(pid, rule);
+            let (mut player, state) = keyboard_player(pid, 6, 22, 0x61)?;
+            player.frame()?;
+            let before = state.borrow().writes.len();
+            if failed {
+                rule_state.borrow_mut().identity += 1;
+            }
+            let mut scenes = Bank::default();
+            scenes.0.insert(Output::Product(pid), player);
+            let result = with_recovery_deadline(Instant::now() + Duration::from_secs(5), || {
+                rules.stop_on_shutdown(&mut scenes)
+            });
+            assert_eq!(result.is_err(), failed, "{result:?}");
+            assert!(scenes.0.is_empty());
+            scenes.stop(None, None, None)?;
+            assert!(rule_state.borrow().writes.is_empty());
+            let state = state.borrow();
+            let received = &state.writes[before..];
+            if failed {
+                assert!(received.is_empty());
+            } else {
+                assert!(received.iter().any(|w| w.as_slice() == [15, 4, 0, 5, 0]));
+                assert_eq!(
+                    received.last().unwrap().as_slice(),
+                    [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]
+                );
+                assert!(received.iter().all(|w| w[1] != 4 || w[4] == 0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_releases_custom_for_dark_keyboards_without_relighting_them() -> Result<()> {
+        for (pid, address) in [(0x026c, 0x61), (0x02d7, 0x62)] {
+            for change in ["unchanged", "controller", "geometry", "timeout"] {
+                let (mut player, state) =
+                    super::super::mode_tests::keyboard_player(pid, 6, 22, address)?;
+                player.frame()?;
+                player.scale = 0;
+                player.frame()?;
+                assert_eq!(player.zones[&5].last.level, Value::Brightness(0));
+                let mut scenes = Bank::default();
+                scenes
+                    .0
+                    .insert(Output::Product(PRODUCTS[&pid].model), player);
+                let before = state.borrow().writes.len();
+                match change {
+                    "controller" => {
+                        state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12])
+                    }
+                    "geometry" => state.borrow_mut().regions = vec![5, 1, 3, 1, 1],
+                    _ => (),
+                }
+                let result = if change == "timeout" {
+                    with_recovery_deadline(Instant::now(), || scenes.stop_dark(pid))
+                } else {
+                    scenes.stop_dark(pid)
+                };
+                assert!(scenes.0.is_empty());
+                let state = state.borrow();
+                let restored = &state.writes[before..];
+                if change == "unchanged" {
+                    result?;
+                    assert_eq!(restored, &[vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]]);
+                } else {
+                    assert!(result.is_err(), "{pid:04X} {change}");
+                    assert!(restored.is_empty(), "{pid:04X} {change}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn desktop_shutdown_keeps_studio_dark_but_cancel_and_sleep_exit_restore() -> Result<()> {

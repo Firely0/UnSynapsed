@@ -2390,6 +2390,7 @@
   "Custom": "Benutzerdefiniert",
   "Custom EQ changed. Refresh before editing.": "Die benutzerdefinierte EQ-Einstellung hat sich geändert. Daten vor dem Bearbeiten aktualisieren.",
   "Custom EQ changed. Review the current bands before editing.": "Die benutzerdefinierte EQ-Einstellung hat sich geändert. Vor dem Bearbeiten die aktuellen Frequenzbänder prüfen.",
+  "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.": "Ein benutzerdefinierter Frame ist aktiv. Schließen Sie zuerst andere RGB-Apps. Falls die Wiedergabe unterbrochen wurde, wählen Sie „{0}“ und starten Sie die Szene erneut.",
   "Custom Profile": "Eigenes Profil",
   "Custom bands did not apply. Previous preset restored.": "Die benutzerdefinierten Frequenzbänder wurden nicht übernommen. Die vorherige Voreinstellung wurde wiederhergestellt.",
   "Custom curve requires all four points": "Für eine benutzerdefinierte Kurve sind alle vier Punkte erforderlich",

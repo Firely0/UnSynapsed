@@ -2390,6 +2390,7 @@
   "Custom": "Własne",
   "Custom EQ changed. Refresh before editing.": "Zmieniono niestandardowe ustawienia korektora. Odśwież dane przed edycją.",
   "Custom EQ changed. Review the current bands before editing.": "Zmieniono niestandardowe ustawienia korektora. Przed edycją sprawdź bieżące ustawienia pasm.",
+  "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.": "Aktywna jest własna ramka. Najpierw zamknij inne aplikacje RGB. Jeśli odtwarzanie zostało przerwane, wybierz „{0}” i uruchom scenę ponownie.",
   "Custom Profile": "Profil niestandardowy",
   "Custom bands did not apply. Previous preset restored.": "Nie zastosowano niestandardowych pasm. Przywrócono poprzednie ustawienie wstępne.",
   "Custom curve requires all four points": "Krzywa niestandardowa wymaga wszystkich czterech punktów",

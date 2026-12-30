@@ -2430,7 +2430,7 @@ impl App {
                         Screen::SyncLighting => self.sync_lighting(ui),
                         _ => {
                             self.scene_stop_controls(ui);
-                            self.studio.panel_status(ui);
+                            self.panel_status(ui);
                             if self.room_tab() == RoomTab::Ambient {
                                 self.room_ambient(ui);
                             } else {
@@ -2541,7 +2541,7 @@ impl App {
 
     pub(super) fn lighting_scenes(&mut self, ui: &mut Ui) {
         self.scene_stop_controls(ui);
-        self.studio.panel_status(ui);
+        self.panel_status(ui);
         self.room_scene_editor(ui);
     }
 
@@ -2778,7 +2778,7 @@ impl App {
     pub(super) fn startup_lighting_page(&mut self, ui: &mut Ui) {
         self.reveal_card(ui, Screen::StartupLighting);
         // Settings already has per-connection stop controls in its Devices card.
-        self.studio.panel_status(ui);
+        self.panel_status(ui);
         if self
             .desk
             .prefs

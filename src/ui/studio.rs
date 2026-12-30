@@ -370,16 +370,6 @@ impl State {
             self.refresh_panel(pid);
         }
     }
-    pub(super) fn show_panel_error(&mut self, ui: &mut Ui, pid: u16) -> bool {
-        let Some((_, Err(reason))) = self.panels.get(&pid) else {
-            return false;
-        };
-        caption(ui, notice(reason));
-        if command(ui, tr("Check lighting again")).clicked() {
-            self.refresh_panel(pid);
-        }
-        true
-    }
     pub(super) fn retry(&mut self) {
         self.panels.retain(|_, (_, p)| p.is_ok());
     }
@@ -390,20 +380,62 @@ impl State {
             self.panels.remove(&pid);
         }
     }
+    // Inside the game editor, offer a retry but never open a second modal.
     pub(super) fn panel_status(&mut self, ui: &mut Ui) {
-        self.panels.retain(|pid, (_, panel)| {
-            if let Err(reason) = panel
-                && let Some(p) = PRODUCTS.get(pid)
-            {
-                return !ui
-                    .horizontal_wrapped(|ui| {
-                        caption(ui, format!("{} · {}", p.name, notice(&*reason)));
-                        command(ui, tr("Check lighting again")).clicked()
-                    })
-                    .inner;
+        self.panel_diagnostics(ui, None, None);
+    }
+    fn panel_diagnostics(
+        &mut self,
+        ui: &mut Ui,
+        only: Option<u16>,
+        mut recovery: Option<PanelRecovery<'_>>,
+    ) -> bool {
+        let mut shown = false;
+        self.panels.retain(|&pid, (unit, panel)| {
+            let Err(reason) = panel else { return true };
+            if only.is_some_and(|id| id != pid) {
+                return true;
             }
-            true
+            let Some(product) = PRODUCTS.get(&pid) else { return true };
+            shown = true;
+            let reset = recovery.as_mut().filter(|r| {
+                reason == scenes::UNOWNED_CUSTOM
+                    && scenes::reset_candidate(pid)
+                    && !unit.bluetooth
+                    && r.hardware.arrival(pid) == Some(*unit)
+                    && r.hardware.allows_lighting(pid)
+            });
+            let message = if reset.is_some() {
+                trf!(
+                    "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.",
+                    tr("Reset Lighting")
+                )
+            } else {
+                notice(&*reason)
+            };
+            ui.push_id(("lighting-probe", pid, *unit), |ui| {
+                // Leave room for tall marks at the top of a scroll area.
+                ui.add_space(3.);
+                if only.is_some() {
+                    caption(ui, message);
+                } else {
+                    caption(ui, format!("{} · {message}", product.name));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let retry = command(ui, tr("Check lighting again")).clicked();
+                    if let Some(recovery) = reset
+                        && ui.add_enabled(recovery.ready, Button::new(tr("Reset Lighting"))).clicked()
+                    {
+                        // Open the normal confirmation dialog. It rechecks
+                        // this exact connection and profile after consent.
+                        recovery.devices.device_lighting_request =
+                            Some(units::DeviceLightingRequest::Reset(pid, *unit));
+                    }
+                    !retry
+                }).inner
+            }).inner
         });
+        shown
     }
     pub(super) fn has_game_links(&self) -> bool {
         !self.requested.is_empty() || self.current.values().any(|s| s.game)
@@ -436,7 +468,30 @@ impl State {
         None
     }
 }
+struct PanelRecovery<'a> {
+    hardware: &'a hardware::Browser,
+    devices: &'a mut units::Navigation,
+    ready: bool,
+}
+
 impl App {
+    fn lighting_diagnostics(&mut self, ui: &mut Ui, pid: Option<u16>) -> bool {
+        let recovery = PanelRecovery {
+            ready: self.scene_ready() && self.inventory_available(),
+            hardware: &self.hardware,
+            devices: &mut self.devices,
+        };
+        self.studio.panel_diagnostics(ui, pid, Some(recovery))
+    }
+
+    pub(super) fn show_panel_error(&mut self, ui: &mut Ui, pid: u16) -> bool {
+        self.lighting_diagnostics(ui, Some(pid))
+    }
+
+    pub(super) fn panel_status(&mut self, ui: &mut Ui) {
+        self.lighting_diagnostics(ui, None);
+    }
+
     pub(super) fn poll_panels(&mut self, ctx: &Context) {
         if self.closing
             || self.stopped
@@ -1672,8 +1727,8 @@ mod tests {
         );
         let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             ui.set_width(300.);
-            assert!(!state.show_panel_error(ui, 0x567));
-            assert!(state.show_panel_error(ui, hub));
+            assert!(!state.panel_diagnostics(ui, Some(0x567), None));
+            assert!(state.panel_diagnostics(ui, Some(hub), None));
         });
         for label in ["Headset not connected", "Check lighting again"] {
             assert!(

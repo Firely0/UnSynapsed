@@ -1150,6 +1150,8 @@ impl Worker {
             let desktop_power = power_events::Listener::start(Wake::new(move || {
                 let _ = power_tx.send(Message::Wake);
             }));
+            #[cfg(windows)]
+            let shutdown = desktop_power.shutdown_worker();
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             let mut last_desktop_caps = desktop_power.capabilities();
             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1452,7 +1454,20 @@ impl Worker {
                         last_desktop_caps = caps;
                         send(Reply::DesktopPowerCapabilities(caps));
                     }
-                    if pairing.is_none() {
+                    #[cfg(windows)]
+                    if shutting_down && !state.session_ended {
+                        let claim = shutdown.take();
+                        let result = state.end_session_lighting(
+                            claim.as_ref().map_or_else(Instant::now, |c| c.deadline),
+                            sleeping || pairing.is_some(),
+                            &send,
+                        );
+                        drop(claim);
+                        if let Err(e) = result {
+                            send(Reply::Error(format!("{e:#}")));
+                        }
+                    }
+                    if pairing.is_none() && !(cfg!(windows) && shutting_down) {
                         let transition = power != lighting_power;
                         let resumed = !blocked && transition;
                         lighting_power = power;
@@ -1617,12 +1632,7 @@ impl Worker {
                         Ok(request)
                     }
                     Ok(Message::EnableLighting(next)) => {
-                        state.lighting_revoked = next;
-                        let enabled = !state.lighting_revoked.load(Ordering::Acquire);
-                        if enabled && state.lighting_disabled {
-                            state.reset_lighting.clear();
-                        }
-                        state.manage_lighting(enabled);
+                        state.replace_lighting_permission(next);
                         continue;
                     }
                     Ok(Message::Request(request)) => Ok(*request),
@@ -2568,6 +2578,8 @@ struct Session {
     // installs a fresh one after processing the queued enable message.
     lighting_revoked: Arc<AtomicBool>,
     lighting_disabled: bool,
+    #[cfg(windows)]
+    session_ended: bool,
     reset_lighting: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
     lighting: crate::lighting::Lighting,
     live: crate::live_effects::LiveEffects,
@@ -3323,23 +3335,31 @@ impl Session {
             self.forget_slot();
         }
     }
-    fn restore(&mut self) -> Result<()> {
-        self.managed_lighting(|s| {
-            s.live.interrupt_ambient(None, None);
-            if let Some(l) = &mut s.link {
-                for target in [Target::Mouse, Target::Dock] {
-                    // Exit can arrive after a shutdown signal. Returning a
-                    // player or a raw baseline would turn this zone back on.
-                    if s.lighting.sleeping(target) {
-                        continue;
-                    }
-                    let _ = s.lighting.stop(l, target);
-                    if s.live.stop(l, target).is_err() {
-                        s.games.stop_target(target);
-                    }
+    fn restore_live_lighting(&mut self) -> Result<()> {
+        let mut error = None;
+        self.live.interrupt_ambient(None, None);
+        if let Some(l) = &mut self.link {
+            for target in [Target::Mouse, Target::Dock] {
+                // Exit can arrive after a shutdown signal. Returning a
+                // player or a raw baseline would turn this zone back on.
+                if self.lighting.sleeping(target) {
+                    continue;
+                }
+                if let Err(e) = self.lighting.stop(l, target) {
+                    error = Some(e);
+                }
+                if let Err(e) = self.live.stop(l, target) {
+                    self.games.stop_target(target);
+                    error = Some(e);
                 }
             }
-        });
+        }
+        error.map_or(Ok(()), Err)
+    }
+    fn restore(&mut self) -> Result<()> {
+        if let Some(Err(error)) = self.managed_lighting(Self::restore_live_lighting) {
+            eprintln!("{error:#}");
+        }
         // The polling policy is independent of lighting ownership.
         self.restore_rate()
     }

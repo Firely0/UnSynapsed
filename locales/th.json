@@ -2390,6 +2390,7 @@
   "Custom": "กำหนดเอง",
   "Custom EQ changed. Refresh before editing.": "EQ ที่กำหนดเองเปลี่ยนไป รีเฟรชก่อนแก้ไข",
   "Custom EQ changed. Review the current bands before editing.": "EQ ที่กำหนดเองเปลี่ยนไป ตรวจสอบย่านความถี่ปัจจุบันก่อนแก้ไข",
+  "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.": "กำลังใช้เฟรมที่กำหนดเอง ปิดแอป RGB อื่นก่อน หากการเล่นหยุดกลางคัน ให้เลือก “{0}” แล้วเริ่มฉากอีกครั้ง",
   "Custom Profile": "โปรไฟล์กำหนดเอง",
   "Custom bands did not apply. Previous preset restored.": "ใช้ย่านความถี่ที่กำหนดเองไม่สำเร็จ คืนค่าที่ตั้งไว้ก่อนหน้าแล้ว",
   "Custom curve requires all four points": "เส้นโค้งที่กำหนดเองต้องใช้จุดครบทั้งสี่จุด",

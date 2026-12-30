@@ -353,6 +353,10 @@ pub fn candidate(pid: u16) -> bool {
         || nommo::supported(pid)
         || addresses(pid).next().is_some()
 }
+/// A readback alone cannot distinguish an interrupted Custom Frame stream
+/// from a different controller. Only the user can initiate native recovery.
+pub const UNOWNED_CUSTOM: &str = "Stop the other lighting controller before using Studio";
+
 /// Explicit recovery is available only for catalog devices with a discoverable
 /// native effect list. The live list must also advertise Static before writing.
 pub fn reset_candidate(pid: u16) -> bool {
@@ -649,7 +653,7 @@ impl Panel {
                             .is_some_and(|z| z.region == r
                                 && (z.last == frame
                                     || (follow_levels && z.unowned_level_matches(frame)))),
-                    "Stop the other lighting controller before using Studio"
+                    UNOWNED_CUSTOM
                 );
                 original.insert(zone, frame);
             }
@@ -1705,7 +1709,13 @@ impl Player {
         let follow_levels = self.unowned_frame_levels();
         // Stop can precede the next full check. Recheck the original map
         // before restoring either the custom effect or its brightness.
-        if (follow_levels && self.game.is_some()) || self.media_stream().is_some() {
+        let releasing_stream = self.stream.is_some()
+            && (self.scale == 0 || recovery_deadline().is_some())
+            && self.zones.values().any(|z| z.last.color == matrix::CUSTOM);
+        if (follow_levels && self.game.is_some())
+            || self.media_stream().is_some()
+            || releasing_stream
+        {
             self.verify_frame_map()?;
         }
         if follow_levels {

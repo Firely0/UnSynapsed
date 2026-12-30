@@ -714,6 +714,8 @@ If you remove the profile open in the dedicated mouse or dock editor, that edito
 
 UnSynapsed checks the device, connection, profile and active slot before starting. It skips playback if the device is busy with a game, a lighting rule or another effect. **Stop** ends playback for this session. Clear the checkbox to cancel future starts. You can clear it in **Settings > Lighting > Startup lighting** even with the device unplugged.
 
+If Studio reports that **Custom Frame** is active after a restart, close any other RGB apps and choose **Check lighting again**. The device can keep that mode after interrupted playback. UnSynapsed cannot tell who started it. If you know playback was interrupted and no other controller is using the device, choose **Reset Lighting** next to the message or on that device’s row under **Settings > Lighting > Devices**. Confirm the native Static effect, check brightness and start the scene manually. Reset is available only on supported devices. Your saved timeline and startup choice stay intact.
+
 For the USB Chroma Addressable RGB Controller, **Lighting > Quick Effects** also offers **Play on … when UnSynapsed opens**. This starts the approved local profile's saved per-port effects after checking the connected LED layout, without opening the device page. It replaces any startup Studio timeline for that controller. **Stop live effect** stops playback for the current session. Clear the checkbox to prevent playback on future launches.
 
 Start **Audio Meter**, **Reactive** and timelines with key toggles or button triggers manually. Startup playback never opens an audio or key listener or shares your screen.
@@ -1376,6 +1378,8 @@ Pausing lighting stops UnSynapsed from sending effects, automatic brightness cha
 You can still edit other settings individually. Onboard saves that include lighting require turning management back on. Switching onboard slots can still recall colors stored by the firmware. UnSynapsed keeps its device connection for other controls. If the RGB app needs exclusive access, exit UnSynapsed.
 
 When you quit the app, including from the tray, UnSynapsed waits up to 10 seconds for lighting to stop and the devices to confirm restoration. If restoration fails, choose **Cancel** to stay in the app or **Exit anyway** to quit. If restoration fails during an update, the restart is canceled. Retry the update after checking the device. Your saved lighting and startup preferences are kept. Closing the window to the tray leaves playback running.
+
+When Windows confirms a system shutdown or restart, active lighting workers share up to 1.5 seconds to release verified effects. A keyboard with shutdown darkening enabled can restore its native effect at zero brightness. A busy device, a disconnected cable, another controller, a forced shutdown or a crash can prevent restoration. Use **Exit** from the tray before restarting if you need time to verify the result.
 
 For catalog devices that expose a verified native effect list, **Reset Lighting** in the device row is an explicit recovery action, including when management is paused. Close other RGB apps first. Reset stops software playback on that connection, selects supported native Static lighting and verifies the live readback. It does not change saved profiles, brightness, polling or other device settings.
 

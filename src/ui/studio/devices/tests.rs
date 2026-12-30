@@ -56,6 +56,88 @@ fn click(app: &mut App, ctx: &Context, label: &str) {
 }
 
 #[test]
+fn interrupted_frame_shows_a_localized_manual_recovery_only_on_the_current_managed_device() {
+    let old = Language::current();
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    let pid = 0x026c;
+    let unit = Unit::new(pid, b"keyboard", 1);
+    app.hardware.connected.push(pid);
+    app.hardware.arrivals.insert(pid, unit);
+    app.studio
+        .panels
+        .insert(pid, (unit, Err(scenes::UNOWNED_CUSTOM.into())));
+    let render = |app: &mut App, events, single| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 600.))),
+                ..Default::default()
+            },
+            |ui| {
+                if single {
+                    assert!(app.show_panel_error(ui, pid));
+                } else {
+                    app.panel_status(ui);
+                }
+            },
+        )
+    };
+    for &language in Language::ALL {
+        language.activate();
+        crate::ui::style::configure(&ctx);
+        for (single, scale) in [(true, 1.), (false, 2.)] {
+            ctx.set_pixels_per_point(scale);
+            render(&mut app, vec![], single);
+            let frame = render(&mut app, vec![], single);
+            let hint = trf!(
+                "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.",
+                tr("Reset Lighting")
+            );
+            if language == Language::German {
+                assert!(hint.starts_with("Ein benutzerdefinierter Frame ist aktiv."));
+            }
+            for label in [&hint[..], tr("Reset Lighting"), tr("Check lighting again")] {
+                assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Text(t) if (t.galley.text() == label || label == hint && t.galley.text().ends_with(label))
+                    && !t.galley.elided && s.clip_rect.expand(1.).contains_rect(t.visual_bounding_rect())
+                )), "{language:?} {label} {scale}");
+            }
+        }
+    }
+    old.activate();
+    assert!(app.devices.device_lighting_request.is_none());
+    app.hardware.lighting_disabled = true;
+    assert!(point(&render(&mut app, vec![], true), tr("Reset Lighting")).is_none());
+    app.hardware.lighting_disabled = false;
+    app.hardware
+        .arrivals
+        .insert(pid, Unit::new(pid, b"keyboard", 2));
+    assert!(point(&render(&mut app, vec![], false), tr("Reset Lighting")).is_none());
+    app.hardware.arrivals.insert(pid, unit);
+    app.studio
+        .panels
+        .insert(pid, (unit, Err("Unavailable".into())));
+    assert!(point(&render(&mut app, vec![], true), tr("Reset Lighting")).is_none());
+    app.studio
+        .panels
+        .insert(pid, (unit, Err(scenes::UNOWNED_CUSTOM.into())));
+    let pos = point(&render(&mut app, vec![], false), tr("Reset Lighting")).unwrap();
+    render(
+        &mut app,
+        vec![Event::PointerMoved(pos), pointer(pos, true)],
+        false,
+    );
+    render(&mut app, vec![pointer(pos, false)], false);
+    assert!(matches!(app.devices.device_lighting_request.take(),
+        Some(units::DeviceLightingRequest::Reset(id, u)) if id == pid && u == unit));
+    assert!(app.pending.is_none() && app.studio.pending.is_none());
+    assert!(app.devices.reset_lighting.is_empty());
+    assert!(app.studio.panels[&pid].1.is_err());
+}
+
+#[test]
 fn a_device_button_plays_only_its_compatible_timeline_and_stop_remains_available() {
     let ctx = Context::default();
     let dir = tempfile::tempdir().unwrap();

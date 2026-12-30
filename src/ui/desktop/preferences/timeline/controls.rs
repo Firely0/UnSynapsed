@@ -409,7 +409,7 @@ impl App {
             .max_height(144.)
             .show(ui, |ui| {
                 self.scene_stop_controls(ui);
-                self.studio.panel_status(ui);
+                self.panel_status(ui);
             });
         ScrollArea::both()
             .id_salt("studio-workspace")

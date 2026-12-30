@@ -12,6 +12,17 @@ pub enum LightingRelease {
     Reset(u16, Unit),
 }
 
+#[derive(Default)]
+struct Verified {
+    safe: Vec<u16>,
+    failures: Vec<String>,
+}
+
+fn check_time(deadline: Instant) -> Result<()> {
+    anyhow::ensure!(Instant::now() < deadline, "Lighting recovery timed out");
+    Ok(())
+}
+
 impl LightingRelease {
     pub(super) fn unit(&self) -> Option<Unit> {
         match self {
@@ -86,24 +97,43 @@ impl Session {
                 && (self.live.has_sessions() || self.lighting.has_sessions()))
     }
 
-    pub(super) fn release_local_lighting(
-        &mut self,
-        action: &LightingRelease,
-        deadline: Instant,
-        hardware_blocked: bool,
-    ) -> Result<()> {
-        let expected = action.unit();
-        if self.lighting_disabled && !matches!(action, LightingRelease::Reset(..)) {
-            return Ok(());
+    pub(super) fn replace_lighting_permission(&mut self, next: Arc<AtomicBool>) {
+        // A pending enable cannot revive a worker after WM_ENDSESSION.
+        #[cfg(windows)]
+        if self.session_ended {
+            next.store(true, Ordering::Release);
         }
-        let ids: Vec<_> = self
-            .usb
+        self.lighting_revoked = next;
+        let enabled = !self.lighting_revoked.load(Ordering::Acquire);
+        if enabled && self.lighting_disabled {
+            self.reset_lighting.clear();
+        }
+        self.manage_lighting(enabled);
+    }
+
+    fn release_connections(&self) -> Vec<u16> {
+        self.usb
             .iter()
             .chain(self.radios.keys())
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect();
+            .collect()
+    }
+
+    fn verify_release(
+        &mut self,
+        action: &LightingRelease,
+        deadline: Instant,
+        hardware_blocked: bool,
+    ) -> Result<Verified> {
+        #[cfg(windows)]
+        let hardware_blocked = hardware_blocked || self.session_ended;
+        let expected = action.unit();
+        if self.lighting_disabled && !matches!(action, LightingRelease::Reset(..)) {
+            return Ok(Verified::default());
+        }
+        let ids = self.release_connections();
         if let Some(unit) = expected {
             anyhow::ensure!(
                 !unit.bluetooth && ids.iter().any(|&pid| self.arrival(pid) == Some(unit)),
@@ -128,7 +158,7 @@ impl Session {
                 !matches!(action, LightingRelease::Reset(..)),
                 "The device reconnected. Read the settings again."
             );
-            return Ok(());
+            return Ok(Verified::default());
         }
         // A pairing or suspend in progress forbids USB work. An idle worker
         // has nothing to restore and must not block exit on another device.
@@ -138,11 +168,7 @@ impl Session {
         );
         // An expired request must never start a late native reset, even if it
         // was queued behind a device read that outlived the confirmation dialog.
-        let check_time = || {
-            anyhow::ensure!(Instant::now() < deadline, "Lighting recovery timed out");
-            Ok::<(), anyhow::Error>(())
-        };
-        check_time()?;
+        check_time(deadline)?;
         // A cached PID is not permission to reopen a newly arrived device.
         let fresh = if unsynapsed_engine::TEST_SUPPORT {
             units::Discovery {
@@ -158,7 +184,7 @@ impl Session {
         #[cfg(windows)]
         let allowed = self.scan_lighting_owners(&fresh.usb, &ids);
         for pid in targets.iter().copied() {
-            check_time()?;
+            check_time(deadline)?;
             let Some(unit) = self.arrival(pid) else {
                 // Unverified endpoints never grant a restoration write.
                 failures.push("Refresh the lighting device.".to_owned());
@@ -191,9 +217,20 @@ impl Session {
             .filter(|pid| !targets.contains(pid) || safe.contains(pid))
             .collect::<Vec<_>>();
         self.retain_lighting(&keep);
+        Ok(Verified { safe, failures })
+    }
+
+    pub(super) fn release_local_lighting(
+        &mut self,
+        action: &LightingRelease,
+        deadline: Instant,
+        hardware_blocked: bool,
+    ) -> Result<()> {
+        let Verified { safe, mut failures } =
+            self.verify_release(action, deadline, hardware_blocked)?;
         if !self.lighting_disabled {
             for pid in safe.iter().copied() {
-                check_time()?;
+                check_time(deadline)?;
                 if !self.device_lighting_allowed(pid) {
                     continue;
                 }
@@ -229,7 +266,7 @@ impl Session {
                 !unsynapsed_engine::TEST_SUPPORT,
                 "Use a simulated lighting reset transport"
             );
-            check_time()?;
+            check_time(deadline)?;
             let fresh = units::discover()?;
             anyhow::ensure!(
                 fresh.arrivals.get(&unit.pid) == Some(&unit),
@@ -241,13 +278,14 @@ impl Session {
             );
             #[cfg(windows)]
             {
+                let ids = self.release_connections();
                 let allowed = self.scan_lighting_owners(&fresh.usb, &ids);
                 anyhow::ensure!(
                     allowed.contains(&pid) && allowed.contains(&unit.pid),
                     "Another lighting controller is active"
                 );
             }
-            check_time()?;
+            check_time(deadline)?;
             Scope::Device(unit).run(|| {
                 scenes::with_device_lighting(Default::default(), || {
                     scenes::with_device_target(pid, || scenes::reset_static(pid, &self.radios))
@@ -256,6 +294,74 @@ impl Session {
         }
         anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())
+    }
+
+    /// WM_ENDSESSION can be the final opportunity to release a Studio
+    /// stream. Use the existing exit checks but preserve opt-in shutdown
+    /// darkness. Neither a new controller nor a stale receipt grants a
+    /// native reset. Do not resume queued effects after the handoff.
+    #[cfg(windows)]
+    pub(super) fn end_session_lighting(
+        &mut self,
+        deadline: Instant,
+        hardware_blocked: bool,
+        send: &impl Fn(Reply),
+    ) -> Result<()> {
+        let result = scenes::with_recovery_deadline(deadline, || {
+            let Verified { safe, mut failures } =
+                self.verify_release(&LightingRelease::All, deadline, hardware_blocked)?;
+            self.retain_lighting(&safe);
+            if !safe.is_empty() {
+                check_time(deadline)?;
+                self.lighting_request(|s| {
+                    let mut observe = |result: Result<()>| {
+                        if let Err(e) = result {
+                            failures.push(format!("{e:#}"));
+                        }
+                    };
+                    // Keep the shutdown rule active until its dimmed player
+                    // has returned to its native effect at zero brightness.
+                    observe(s.adaptive.stop_on_shutdown(&mut s.panels));
+                    for &pid in &safe {
+                        check_time(deadline)?;
+                        if s.device_lighting_allowed(pid)
+                            && let Some(unit) = s.arrival(pid)
+                        {
+                            observe(Scope::Device(unit).run(|| {
+                                scenes::with_device_target(pid, || {
+                                    s.panels.stop(None, None, Some(pid))
+                                })
+                            }));
+                        }
+                    }
+                    if let Some(pid) = s.link.as_ref().map(|l| l.pid)
+                        && safe.contains(&route(pid).pid)
+                        && s.dedicated_lighting_source(pid, None).is_ok()
+                    {
+                        check_time(deadline)?;
+                        if s.lighting.needs_sleep() {
+                            let dock = s.arrival(DOCK);
+                            dedicated_lighting(
+                                &mut s.lighting,
+                                s.link.as_mut(),
+                                &mut s.live,
+                                &mut s.games,
+                                Some((PowerEvent::Sleep, dock)),
+                                send,
+                            );
+                        }
+                        observe(s.restore_live_lighting());
+                    }
+                    Ok(())
+                })?;
+            }
+            anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+            Ok(())
+        });
+        self.session_ended = true;
+        self.lighting_revoked.store(true, Ordering::Release);
+        self.manage_lighting(false);
+        result
     }
 
     fn release_radio_current(&self, pid: u16, unit: Unit) -> bool {
@@ -392,6 +498,16 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("Receiver pairings changed"));
         assert!(!state.games.owns_pid(0x02d5));
+
+        #[cfg(windows)]
+        {
+            assert!(state.games.begin(Output::Product(0x02d5), 0x02d5, 8));
+            let error = state
+                .end_session_lighting(deadline, false, &|_| ())
+                .unwrap_err();
+            assert!(error.to_string().contains("Receiver pairings changed"));
+            assert!(!state.games.active() && state.lighting_disabled);
+        }
     }
 
     #[test]
