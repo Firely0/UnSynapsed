@@ -262,9 +262,12 @@ impl App {
         if !self.online || profile.target != Target::Mouse {
             return None;
         }
-        let matches = |id: u8| self.library.onboard.get(&id) == Some(&profile.name);
-        let id = self
-            .current_mouse_slot()
+        self.mouse_slot_selection(self.mouse_profile_slot(&profile.name)?)
+    }
+    // The label and the action must agree when a profile has several copies.
+    pub(super) fn mouse_profile_slot(&self, name: &str) -> Option<u8> {
+        let matches = |id: u8| self.library.onboard.get(&id).is_some_and(|n| n == name);
+        self.current_mouse_slot()
             .filter(|s| {
                 matches(s.id)
                     && self
@@ -273,8 +276,7 @@ impl App {
                         .is_some_and(|saved| saved.matches(s))
             })
             .map(|s| s.id)
-            .or_else(|| self.library.onboard.keys().copied().find(|&id| matches(id)))?;
-        self.mouse_slot_selection(id)
+            .or_else(|| self.library.onboard.keys().copied().find(|&id| matches(id)))
     }
     pub(super) fn mouse_slot_selection(&self, id: u8) -> Option<Selection> {
         let name = self.library.onboard.get(&id)?;

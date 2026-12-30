@@ -8,11 +8,21 @@ use crate::worker::{Delivery, profiles::Active};
 #[derive(PartialEq, Eq)]
 struct Scope {
     unit: Unit,
+    source: games::Source,
     shared: bool,
     slot: Option<u8>,
     identity: Option<Slot>,
     profile: Option<String>,
     plate: Option<u8>,
+}
+
+impl Scope {
+    fn same_attachment(&self, other: &Self) -> bool {
+        self.unit == other.unit
+            && self.source == other.source
+            && self.shared == other.shared
+            && self.plate == other.plate
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -192,8 +202,14 @@ impl App {
                 ),
             ),
         };
+        let model = match device {
+            Device::Mouse(_) => WIRED,
+            Device::Catalog(DOCK) if slot.is_some() => WIRED,
+            Device::Catalog(_) => PRODUCTS.get(&pid)?.model,
+        };
         Some(Scope {
             unit,
+            source: games::Source::capture(self, model, pid),
             shared: unit.pid == DOCK && self.hardware.shared_dock,
             slot,
             identity,
@@ -226,9 +242,7 @@ impl App {
             .is_some_and(|r| r.inspecting && r.device == device)
             && let Some(now) = self.report_scope(device)
             && let Some(request) = self.report.pending.as_mut()
-            && now.unit == request.scope.unit
-            && now.shared == request.scope.shared
-            && now.plate == request.scope.plate
+            && now.same_attachment(&request.scope)
         {
             request.scope = now;
         }
@@ -238,6 +252,7 @@ impl App {
     // a cached arrival reappears. An already-open preview remains frozen.
     pub(in crate::ui) fn recheck_device_context(&mut self) {
         self.recheck_saves();
+        self.recheck_profile_readings();
         if self
             .report
             .pending
@@ -271,7 +286,7 @@ impl App {
             let Some(scope) = self.report_scope(request.device) else {
                 return;
             };
-            if scope.unit != request.scope.unit
+            if !scope.same_attachment(&request.scope)
                 || scope.slot != Some(slot)
                 || scope.identity != identity
             {

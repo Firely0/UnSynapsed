@@ -43,6 +43,44 @@ fn connected() -> App {
 }
 
 #[test]
+fn profile_options_follow_the_verified_copy_and_hide_stale_activity() {
+    let mut app = connected();
+    let p = Profile {
+        name: "Save".into(),
+        ..Default::default()
+    };
+    let index = app.library.profiles.len();
+    app.library.profiles.push(p.clone());
+    for id in [2, 3] {
+        app.library.onboard.insert(id, p.name.clone());
+        app.library.stored_slots.insert(
+            id,
+            Slot {
+                id,
+                label: p.name.clone(),
+                identity: Some([id; 16]),
+            },
+        );
+    }
+    app.snap.slot = 3;
+    app.snap.named_slot = app.library.mouse_slot(3);
+    assert_eq!(app.mouse_selection(index).unwrap().slot.id, 3);
+    assert_eq!(app.dedicated_profile_option(&p), "Save   • Active");
+    app.switching.local.insert(WIRED, "Other".into());
+    assert_eq!(app.dedicated_profile_option(&p), "Save   · Slot 3");
+    app.switching.local.clear();
+    app.snap.named_slot.as_mut().unwrap().identity = Some([77; 16]);
+    assert_eq!(app.mouse_selection(index).unwrap().slot.id, 2);
+    assert_eq!(app.dedicated_profile_option(&p), "Save   · Slot 2");
+    app.snap.named_slot = app.library.mouse_slot(3);
+    app.hardware.refresh(Err("Unavailable".into()), false);
+    assert!(!app.dedicated_profile_option(&p).contains("Active"));
+    app.library.onboard.clear();
+    app.switching.local.insert(WIRED, p.name.clone());
+    assert_eq!(app.dedicated_profile_option(&p), p.name);
+}
+
+#[test]
 fn selecting_dock_lighting_keeps_the_previous_editor_until_verified() {
     let mut app = connected();
     let previous = app.desk.dock.clone();

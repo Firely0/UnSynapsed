@@ -121,6 +121,13 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     app.pid = DOCK;
     app.hardware.paired_routes.insert(DOCK);
     app.page = Screen::Performance;
+    let directory = |slots| {
+        let mut dock = unsynapsed_engine::simulation::dock(slots);
+        crate::pairing::Inventory::read(&mut dock).unwrap()
+    };
+    app.hardware
+        .receiver_slots
+        .insert(DOCK, directory([2, 1, 0, DONGLE as u8, 0, 255, 255]));
     assert_eq!(app.report_device(None), Some(Device::Mouse(DOCK)));
     deliver(
         &mut app,
@@ -132,6 +139,12 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     assert!(mouse.contains("Radio 00E8 via Mouse Dock V2 Pro (USB 1532:00F1)"));
     assert!(mouse.contains("Active slot = 2\nOperation = read assignments"));
     assert!(mouse.ends_with("--check-device 00F1"));
+    app.hardware
+        .receiver_slots
+        .insert(DOCK, directory([2, 0, 255, 255, 1, 0, DONGLE as u8]));
+    app.recheck_device_context();
+    assert!(!report(&app, WIRED).contains("Operation = read assignments"));
+    app.hardware.receiver_slots.clear();
     app.page = Screen::DockLighting;
     assert_eq!(app.report_device(None), Some(Device::Catalog(DOCK)));
     let dock = report(&app, DOCK);

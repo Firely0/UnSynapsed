@@ -161,13 +161,27 @@ fn display(value: &Value) -> String {
             }
         }
         Idle(on, minutes) => format!("{} · {}", toggle(*on), trf!("{0} min", minutes)),
-        Dimming(on, v) => format!("{} · {v}%", toggle(*on)),
+        Dimming(on, v) => {
+            let level = ["0%", "25%", "50%"]
+                .get(*v)
+                .copied()
+                .unwrap_or_else(|| tr("Unavailable"));
+            format!("{} · {level}", toggle(*on))
+        }
     }
 }
 
 impl Row {
     fn observed(&mut self, app: &App, value: &Value, target: Target) {
         let s = &app.snap;
+        // A native dimmer excludes the host fallback from reconnect. Its
+        // addressed reading still belongs in the onboard comparison.
+        if let Dimming(..) = value
+            && let Some((on, level)) = s.native_dim
+        {
+            self.onboard = Some(display(&Dimming(on, level)));
+            return;
+        }
         if !value.readable(s, &s.profile, true) {
             if matches!(value, Stages(..)) && !s.dpi.contains(&0) {
                 self.device = Some(xy(s.dpi));
@@ -195,7 +209,6 @@ impl Row {
                     self.app = Some(display(value));
                 }
             }
-            Dimming(..) if s.native_dim.is_some() => self.onboard = Some(display(value)),
             Display(_) | SleepLighting(_) | Idle(..) | Dimming(..) => {
                 if s.rules.contains_key(&target) {
                     self.app = Some(display(value));
@@ -322,19 +335,18 @@ impl Report {
             .filter(|p| !p.maps.is_empty())
             .map(|p| p.maps.len().to_string());
         keys.reconnect = (buttons > 0).then(|| buttons.to_string());
-        if self.current && !app.p.maps.is_empty() {
-            let read = app
-                .p
-                .maps
-                .iter()
-                .filter(|(k, _)| app.snap.bindings.contains_key(k))
-                .count();
-            let matches = app
-                .p
-                .maps
-                .iter()
-                .filter(|(k, b)| app.matches_assignment(**k, b))
-                .count();
+        // The editor discards stale overrides after a slot scan. The
+        // saved profile still owns those assignments, including mismatches.
+        let profile = saved.unwrap_or(&app.p);
+        if self.current && !profile.maps.is_empty() {
+            let mut read = 0;
+            let mut matches = 0;
+            for &key in profile.maps.keys() {
+                if app.snap.bindings.contains_key(&key) {
+                    read += 1;
+                    matches += usize::from(app.matches_assignment(profile, key));
+                }
+            }
             keys.device =
                 (read > 0).then(|| trf!("{0} of {1} checked assignments match", matches, read));
             keys.different = read > matches;

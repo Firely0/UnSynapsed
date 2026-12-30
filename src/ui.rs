@@ -1333,6 +1333,7 @@ impl App {
                         && self.confirmation.is_none()
                         && self.current_button_upload(t, &edit)
                     {
+                        self.remember_button_review(t);
                         self.confirmation = Some(Job::Button(t, Some(*edit), None));
                         self.hardware.message =
                             "Saved locally. The device needs a new macro.".into();

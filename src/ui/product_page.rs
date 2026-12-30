@@ -687,6 +687,9 @@ impl App {
         review: Option<Box<buttons::SlotEdit>>,
     ) {
         let saved = write && result.is_ok();
+        if result.is_ok() && self.product.opened(target.pid) {
+            self.remember_button_review(target);
+        }
         self.hardware.message = self.product.received(target, result, write);
         if saved
             && let Some(plan) = review
@@ -4758,6 +4761,13 @@ mod tests {
         app.product.preview = true;
         app.resolve_confirmation(true);
         assert!(app.pending.is_none() && app.desk.message.is_some());
+        let (mut app, t, action, _, plan) = review();
+        app.receive_catalog_button(t, Ok(action), true, Some(plan));
+        assert!(app.confirmation.is_some());
+        app.hardware.plates.insert(t.pid, 6);
+        app.recheck_device_context();
+        assert!(app.confirmation.is_none() && app.pending.is_none());
+        assert!(app.product.live.is_none());
         let (mut app, t, action, mut other, plan) = review();
         app.receive_catalog_button(t, Ok(action), true, Some(plan));
         assert!(app.confirmation.is_some());

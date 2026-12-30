@@ -468,6 +468,33 @@ impl App {
 }
 
 impl App {
+    fn dedicated_profile_option(&self, p: &Profile) -> String {
+        let id = (p.target == Target::Mouse)
+            .then(|| self.mouse_profile_slot(&p.name))
+            .flatten();
+        let available = self.online && self.inventory_available();
+        let pid = if p.target == Target::Dock {
+            DOCK
+        } else {
+            WIRED
+        };
+        match id {
+            Some(slot)
+                if available
+                    && !self.switching.local.contains_key(&WIRED)
+                    && slot == self.snap.slot
+                    && self.stored_active() =>
+            {
+                trf!("{0}   • Active", p.name)
+            }
+            Some(slot) => trf!("{0}   · Slot {1}", p.name, slot),
+            None if available && self.switching.local.get(&pid) == Some(&p.name) => {
+                trf!("{0}   • Active", p.name)
+            }
+            None => p.name.clone(),
+        }
+    }
+
     pub(super) fn selector(&mut self, ui: &mut Ui, o: Pos2, target: Target) {
         let mut sub = child(ui, rect(o, 44., 87., 230., 30.), "profile");
         if self.rename_in_selector(
@@ -487,13 +514,15 @@ impl App {
         ComboBox::from_id_salt(("profiles", target as u8))
             .width(230.)
             .truncate()
-            .selected_text(if target == Target::Mouse && self.live_mouse() {
-                trf!("{0} · Local", label)
-            } else if target == Target::Mouse && self.online && self.mouse_preview() {
-                trf!("{0} · Preview", label)
-            } else {
-                label.to_owned()
-            })
+            .selected_text(
+                if target == Target::Mouse && self.inventory_available() && self.live_mouse() {
+                    trf!("{0} · Local", label)
+                } else if target == Target::Mouse && self.online && self.mouse_preview() {
+                    trf!("{0} · Preview", label)
+                } else {
+                    label.to_owned()
+                },
+            )
             .show_ui(&mut sub, |ui| {
                 ui.set_min_width(218.);
                 if ui
@@ -516,34 +545,7 @@ impl App {
                     .enumerate()
                     .filter(|(_, p)| p.target == target)
                 {
-                    let id = (target == Target::Mouse)
-                        .then(|| {
-                            self.library
-                                .onboard
-                                .iter()
-                                .find_map(|(&id, n)| (n == &p.name).then_some(id))
-                        })
-                        .flatten();
-                    let text = match id {
-                        Some(slot)
-                            if self.online
-                                && !self.switching.local.contains_key(&WIRED)
-                                && slot == self.snap.slot
-                                && self.stored_active() =>
-                        {
-                            trf!("{0}   • Active", p.name)
-                        }
-                        Some(slot) => trf!("{0}   · Slot {1}", p.name, slot),
-                        None if self.switching.local.get(&if target == Target::Dock {
-                            DOCK
-                        } else {
-                            WIRED
-                        }) == Some(&p.name) =>
-                        {
-                            trf!("{0}   • Active", p.name)
-                        }
-                        None => p.name.clone(),
-                    };
+                    let text = self.dedicated_profile_option(p);
                     if ui
                         .selectable_label(selected == Some(p.name.as_str()), text)
                         .clicked()

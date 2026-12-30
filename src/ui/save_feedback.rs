@@ -14,6 +14,8 @@ pub(super) struct State {
     // Once lost, the evidence for this request cannot become valid again.
     expired: bool,
     last: Option<Receipt>,
+    // The open button drawer or its follow-up review can outlive a request.
+    button: Option<(buttons::Target, Scope)>,
     // Different edits on the same control can have identical values and timestamps.
     revision: u64,
 }
@@ -34,6 +36,7 @@ enum Editor {
 
 struct Scope {
     editor: Editor,
+    source: games::Source,
     plate: Option<u8>,
 }
 
@@ -41,6 +44,7 @@ impl Scope {
     fn catalog(app: &App, pid: u16) -> Self {
         Self {
             editor: Editor::Catalog(app.control_target(pid)),
+            source: games::Source::capture(app, PRODUCTS[&pid].model, pid),
             plate: app.hardware.plates.get(&pid).copied(),
         }
     }
@@ -58,6 +62,7 @@ impl Scope {
                 slot: app.current_mouse_slot(),
                 local: target == Target::Mouse && app.live_mouse(),
             },
+            source: games::Source::capture(app, WIRED, app.pid),
             plate: app.hardware.plates.get(&app.pid).copied(),
         }
     }
@@ -71,7 +76,13 @@ impl Scope {
 
     fn connected_to_same_unit(&self, app: &App) -> bool {
         let pid = self.pid();
+        // A receiver can remain attached while the reviewed child changes.
+        let model = match self.editor {
+            Editor::Catalog(_) => PRODUCTS[&pid].model,
+            Editor::Dedicated { .. } => WIRED,
+        };
         !app.hardware.inventory_failed()
+            && games::Source::capture(app, model, pid) == self.source
             && app.hardware.plates.get(&pid).copied() == self.plate
             && match &self.editor {
                 Editor::Catalog(t) => {
@@ -128,6 +139,8 @@ impl Scope {
 // assignments, macro bytes, user text or complete profiles are kept here.
 enum Operation {
     Inspect,
+    ReadButton,
+    ProfileStore,
     #[cfg(windows)]
     LightingController,
     Switch,
@@ -238,7 +251,7 @@ impl State {
     pub(super) fn begin(&mut self, pending: Option<Request>) {
         if let Some(request) = &pending {
             let supersedes = match request.operation {
-                Operation::Restore => false,
+                Operation::Restore | Operation::ReadButton | Operation::ProfileStore => false,
                 #[cfg(windows)]
                 Operation::LightingController => false,
                 Operation::Inspect => self.last.as_ref().is_some_and(|last| {
@@ -464,6 +477,16 @@ impl App {
                 });
             }
             Job::Switch(ticket) => (ticket.pid, Switch),
+            Job::StoreOnboard(_) => {
+                return Some(Request {
+                    scope: Scope::dedicated(self, Target::Mouse),
+                    operation: ProfileStore,
+                    saved: false,
+                });
+            }
+            Job::Memory(crate::catalog::onboard::Request::Store(plan)) => {
+                (plan.source.pid, ProfileStore)
+            }
             Job::Edit(_, _, _, p, f) if f.restoring => {
                 return Some(Request {
                     scope: Scope::dedicated(self, p.target),
@@ -490,6 +513,9 @@ impl App {
                     None => Controls(plan.observed_edits().to_vec()),
                 },
             ),
+            // A single-button read is pinned to a profile, layer and slot.
+            // Unlike Inspect, it cannot discover a different active bank.
+            Job::Button(t, None, _) => (t.pid, ReadButton),
             Job::Button(t, Some(edit), _) => (
                 t.pid,
                 Button(
@@ -540,7 +566,24 @@ impl App {
         })
     }
 
+    pub(super) fn remember_button_review(&mut self, target: buttons::Target) {
+        self.saves.button = Some((target, Scope::catalog(self, target.pid)));
+    }
+
     pub(super) fn recheck_saves(&mut self) -> bool {
+        if let Some((target, scope)) = &self.saves.button
+            && !scope.current(self)
+        {
+            self.product.forget_button(*target);
+            if matches!(&self.confirmation, Some(Job::Button(t, Some(_), _)) if t == target)
+                || matches!(&self.confirmation, Some(Job::StoreButton(e)) if e.target() == *target)
+            {
+                self.confirmation = None;
+                self.resume.revision = None;
+                self.info("The device or profile changed. Read controls again.");
+            }
+            self.saves.button = None;
+        }
         if self
             .saves
             .last
@@ -594,6 +637,12 @@ impl App {
                 | UnconfirmedRate(..)
         );
         if !completed {
+            if matches!(
+                event.reply,
+                OnboardStored(..) | Memory(_, Ok(crate::catalog::onboard::Response::Stored(..)))
+            ) {
+                return Discard;
+            }
             return if event.completed.is_none()
                 || !(panel
                     || matches!(
@@ -621,6 +670,7 @@ impl App {
             && matches!(
                 self.msg.as_str(),
                 "Waiting for device…"
+                    | "Saving and verifying the onboard profile. Keep the mouse connected."
                     | "Checking onboard macros and button assignments. Scanning all profiles can take a minute."
                     | "Reading both layers. Close other Razer software if button reads stall."
             )
@@ -654,7 +704,8 @@ impl App {
             }
             // Keep the error path for a failed upload or stored assignment.
             // Never clear a panel which already belongs to the new unit.
-            if panel
+            let profile = matches!(operation, Operation::ProfileStore);
+            if (panel || profile || matches!(event.reply, Button(..)))
                 && self.hardware.selected == Some(pid)
                 && self.hardware.message == "Waiting for the device…"
             {
@@ -662,6 +713,7 @@ impl App {
                     "The device or profile changed. Read controls again.".into();
             }
             return if panel
+                || profile
                 || matches!(
                     &event.reply,
                     Button(..)
@@ -682,6 +734,11 @@ impl App {
             self.writes = Default::default();
             self.msg = "The device or profile changed. Read controls again.".into();
             return Discard;
+        }
+        if matches!(operation, Operation::ReadButton | Operation::ProfileStore) {
+            // The drawer owns its read errors. The transfer dialog records
+            // its own verified slot link only for a matching source.
+            return Ordinary;
         }
         let Some(mut outcome) = operation.result(pid, event) else {
             return Ordinary;

@@ -100,7 +100,9 @@ fn active_slot_and_reconnect_review_need_the_same_unit_and_profile() {
     assert!(!check(&app).current);
     assert_eq!(count(&check(&app), Filter::Onboard), 0);
     assert_eq!(count(&check(&app), Filter::Reconnect), 0);
+    app.recheck_device_context();
     app.switching.observe(pid, 2, Some(slot));
+    assert!(!check(&app).current);
     read(&mut app, pid, vec![(c, Ok(value))]);
     assert!(check(&app).current);
     assert_eq!(count(&check(&app), Filter::Changed), 0);
@@ -286,6 +288,142 @@ fn mouse(ctx: &Context) -> App {
     app.library.profiles.push(app.p.clone());
     app.library.selected.insert(Target::Mouse, name);
     app
+}
+
+fn mouse_report(app: &App) -> Report {
+    let owner = app
+        .menu_owner(Group::Dedicated(Target::Mouse), WIRED)
+        .unwrap();
+    Report::new(app, &owner)
+}
+
+#[test]
+fn mouse_status_compares_saved_keys_even_after_a_slot_scan_drops_stale_overrides() {
+    let mut app = mouse(&Context::default());
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let mut saved = app.p.clone();
+    let basic = Binding::default();
+    let mut other = basic.clone();
+    other.mods = 1;
+    saved.maps = [(64, basic.clone()), (65 + 256, other), (66, basic.clone())].into();
+    app.library.remember_slot(app.snap.slot, saved).unwrap();
+    let original = app.library.clone();
+    app.show_device_settings();
+    assert!(app.following_slot);
+    let mut scan = app.snap.clone();
+    scan.bindings = [
+        (64, basic.encode().unwrap()),
+        (65 + 256, basic.encode().unwrap()),
+    ]
+    .into();
+    app.refresh_settings(scan, crate::worker::KeyRead::Scanned(Default::default()));
+    assert_eq!(app.p.maps.len(), 1);
+    let report = mouse_report(&app);
+    let keys = report
+        .rows
+        .iter()
+        .find(|r| r.title == tr("Button assignments"))
+        .unwrap();
+    assert_eq!(keys.saved.as_deref(), Some("3"));
+    assert_eq!(
+        keys.device.as_deref(),
+        Some("1 of 2 checked assignments match")
+    );
+    assert!(keys.matches(Filter::Changed));
+    assert_eq!(app.library, original);
+    assert_eq!(app.p.maps.len(), 1);
+    assert!(script.next_request().is_none());
+}
+
+#[test]
+fn mouse_status_distinguishes_the_firmware_dimming_level_from_the_app_fallback() {
+    let mut app = mouse(&Context::default());
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let saved = app
+        .library
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == "Work")
+        .unwrap();
+    saved.options.dim = true;
+    saved.options.percent = 1;
+    let dimming = |app: &App| {
+        mouse_report(app)
+            .rows
+            .into_iter()
+            .find(|r| r.title == tr("Dimming"))
+            .unwrap()
+    };
+    app.snap.native_dim = Some((true, 2));
+    app.snap.rules.insert(
+        Target::Mouse,
+        LightOptions {
+            dim: true,
+            percent: 0,
+            ..Default::default()
+        },
+    );
+    let row = dimming(&app);
+    assert_eq!(row.saved.as_deref(), Some("On · 25%"));
+    assert_eq!(row.onboard.as_deref(), Some("On · 50%"));
+    assert!(row.app.is_none() && row.different);
+    app.snap.native_dim = None;
+    let row = dimming(&app);
+    assert_eq!(row.app.as_deref(), Some("On · 0%"));
+    assert!(row.onboard.is_none() && row.different);
+    app.snap.rules.clear();
+    let row = dimming(&app);
+    assert!(row.app.is_none() && row.onboard.is_none() && !row.different);
+    assert!(script.next_request().is_none());
+}
+
+#[test]
+fn mouse_status_rejects_readings_after_replacing_the_attached_plate_on_each_route() {
+    for pid in [WIRED, DONGLE, DOCK] {
+        let mut app = mouse(&Context::default());
+        app.pid = pid;
+        app.hardware.connected = vec![pid];
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"mouse", 1));
+        if pid == DOCK {
+            let mut dock =
+                unsynapsed_engine::simulation::dock([2, 1, 0, DONGLE as u8, 0, 255, 255]);
+            app.hardware
+                .receiver_slots
+                .insert(pid, crate::pairing::Inventory::read(&mut dock).unwrap());
+        }
+        app.hardware.plates.insert(pid, 12);
+        app.snap
+            .bindings
+            .insert(64, Binding::default().encode().unwrap());
+        app.desk.scanned = true;
+        app.remember_mouse_read();
+        assert!(mouse_report(&app).current, "{pid:04X}");
+        let owner = app
+            .menu_owner(Group::Dedicated(Target::Mouse), WIRED)
+            .unwrap();
+        app.profile_menu.status = Some(Panel::new(&app, owner));
+        app.hardware.plates.insert(pid, 6);
+        app.profile_status(&Context::default());
+        assert!(app.profile_menu.status.is_none());
+        let report = mouse_report(&app);
+        assert!(!report.current, "{pid:04X}");
+        assert_eq!(count(&report, Filter::Device), 0);
+        assert_eq!(count(&report, Filter::Onboard), 0);
+        let mut partial = app.snap.clone();
+        partial.bindings.clear();
+        app.refresh_settings(partial, crate::worker::KeyRead::Unchanged);
+        assert!(mouse_report(&app).current);
+        assert!(!app.desk.scanned);
+        assert!(app.snap.bindings.is_empty());
+        app.hardware.plates.insert(pid, 12);
+        app.recheck_device_context();
+        app.hardware.plates.insert(pid, 6);
+        assert!(!mouse_report(&app).current);
+    }
 }
 
 #[test]

@@ -35,6 +35,7 @@ pub(super) struct MouseRead {
     source: Source,
     slot: Option<Slot>,
     id: u8,
+    plate: Option<u8>,
 }
 
 impl MouseRead {
@@ -43,6 +44,7 @@ impl MouseRead {
             source: Source::capture(app, WIRED, app.pid),
             slot: app.current_mouse_slot(),
             id: app.snap.slot,
+            plate: app.hardware.plates.get(&app.pid).copied(),
         }
     }
 }
@@ -54,9 +56,18 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    fn plate(app: &App, owner: &Owner) -> Option<u8> {
+        // A dedicated selector uses the cable model ID on every route.
+        let pid = match owner.group {
+            Group::Dedicated(_) => app.pid,
+            Group::Catalog(_) => owner.pid,
+        };
+        app.hardware.plates.get(&pid).copied()
+    }
+
     pub(super) fn new(app: &App, owner: Owner) -> Self {
         Self {
-            plate: app.hardware.plates.get(&owner.pid).copied(),
+            plate: Self::plate(app, &owner),
             owner,
             filter: Filter::All,
         }
@@ -206,9 +217,11 @@ impl Report {
             }
             Group::Dedicated(target) => {
                 report.readable = true;
+                let read = MouseRead::current(app);
                 report.current = attached
                     && app.online
-                    && app.profile_menu.dedicated == Some(MouseRead::current(app))
+                    && read.source.confirmed_usb()
+                    && app.profile_menu.dedicated.as_ref() == Some(&read)
                     && (target == Target::Dock || owner.slot.is_some());
                 report.dedicated(app, target);
                 (
@@ -307,12 +320,37 @@ impl App {
         self.profile_menu.dedicated = Some(MouseRead::current(self));
     }
 
+    // Returning to a previous slot or plate cannot make an old read current.
+    // A partial settings update would otherwise copy those assignments into
+    // the next snapshot and associate them with the new source.
+    pub(in crate::ui) fn recheck_profile_readings(&mut self) {
+        if self
+            .profile_menu
+            .controls
+            .as_ref()
+            .is_some_and(|read| Observation::current(self, read.target.pid).as_ref() != Some(read))
+        {
+            self.profile_menu.controls = None;
+        }
+        if self
+            .profile_menu
+            .dedicated
+            .as_ref()
+            .is_some_and(|read| *read != MouseRead::current(self))
+        {
+            self.profile_menu.dedicated = None;
+            self.snap.bindings.clear();
+            self.verified_keys = Default::default();
+            self.desk.scanned = false;
+        }
+    }
+
     pub(in crate::ui) fn profile_status(&mut self, ctx: &Context) {
         let Some(mut panel) = self.profile_menu.status.take() else {
             return;
         };
         let owner = &panel.owner;
-        if !owner.current(self) || panel.plate != self.hardware.plates.get(&owner.pid).copied() {
+        if !owner.current(self) || panel.plate != Panel::plate(self, owner) {
             self.info("The device or profile changed. Open the menu again.");
             return;
         }
