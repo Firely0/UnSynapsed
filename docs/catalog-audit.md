@@ -25,6 +25,8 @@ The [catalog](../devices/catalog.tsv) has a further 178 entries, including four 
 
 `writable` counts setting writes and pairing. `read_only` lists individual readings and may coexist with writes. `separate_actions` lists other operations, including mode changes and fan sessions. `acknowledgment_only` flags writes without a value readback. `models_with_commands_including_sessions` also counts models whose only commands are separate actions. `shared_ids` lists ambiguous identifiers. Check live availability before editing.
 
+On [controller connections](controller-input.md#check-the-controller-connection), `unavailable_fields` lists model settings excluded from this connection. For example, the Raiju receiver omits the sleep timer. A console ID can offer an `input_test` while all the PC fields stay unavailable.
+
 `chroma_game_candidate` identifies a direct [game lighting](guide.md#game-lighting) route. The device must still expose usable lighting zones. `chroma_link_stream` identifies a separate option on Aether lights and the Seiren Emote display. The user has to start a stream and enable Chroma Link for that session.
 
 On Linux, `pipewire_app_audio` lists the [temporary playback and microphone routes](controls.md#linux-audio-for-other-apps) offered on that connection. Windows and macOS list candidates for [installed stereo cables](controls.md#app-audio-and-voice-calls) in `installed_cable_app_audio`. Both fields are arrays on dashboard and historical connections. Availability depends on the local audio devices. The inventory never looks for cables, checks active clients or starts a session.

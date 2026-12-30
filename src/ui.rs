@@ -414,6 +414,16 @@ impl App {
             }
             return;
         }
+        if let Job::ControllerLed(request) = &mut job
+            && !self.approve_controller_led(request)
+        {
+            return;
+        }
+        if let Job::ReturnXbox(request) = &mut job
+            && !self.approve_xbox_return(request)
+        {
+            return;
+        }
         if let Job::StoreButton(plan) = &mut job {
             plan.approve(&self.library);
         }
@@ -445,6 +455,11 @@ impl App {
         self.worker.submit_on(job, arrival)
     }
     fn send(&mut self, job: Job) {
+        if !matches!(job, Job::ControllerPulse(_))
+            && job.arrival_pid() == Some(crate::catalog::gamepad::lighting::PID)
+        {
+            self.stop_controller_pulse();
+        }
         // A new UI operation invalidates a held wheel gesture. Its own
         // request temporarily takes the gesture out of Shortcuts.
         self.stop_fly();
@@ -565,6 +580,9 @@ impl App {
                 | Job::Change(_)
                 | Job::ManualRate(..)
                 | Job::Controller(..)
+                | Job::ReturnXbox(_)
+                | Job::ControllerLed(_)
+                | Job::ControllerPulse(_)
                 | Job::Oled(_)
                 | Job::Emote(_)
                 | Job::Switchblade(..)
@@ -966,6 +984,8 @@ impl App {
             Some(Job::Polling(r, _)) => Some(r.pid),
             Some(Job::Memory(r)) => Some(r.pid()),
             Some(Job::Wheel(id, ..)) => Some(*id),
+            Some(Job::ControllerLed(r)) => Some(r.unit().pid),
+            Some(Job::ReturnXbox(r)) => Some(r.unit().pid),
             Some(Job::QuickLighting(v)) => Some(v.pid),
             _ => None,
         };
@@ -985,6 +1005,7 @@ impl App {
         self.studio.refresh_panel(pid);
         let review = match self.confirmation.as_ref() {
             Some(Job::Change(c)) if c.control.device_lighting() => Some(c.pid),
+            Some(Job::ControllerLed(r)) => Some(r.unit().pid),
             Some(Job::QuickLighting(plan)) => Some(plan.pid),
             Some(Job::PowerLight(request)) => Some(request.pid),
             _ => None,
@@ -1601,6 +1622,7 @@ impl App {
                 Reply::GamePresets(changes) => self.game_preset_results(changes),
                 Reply::OledStatus(screens) => self.hardware.displays = screens,
                 Reply::Oled(pid, writing, result) => self.oled_received(pid, writing, result),
+                Reply::ControllerPulse(tag, result) => self.controller_pulse_received(tag, result),
                 Reply::Freyja(result) => {
                     self.hardware.message = result.map(String::from).unwrap_or_else(|e| e);
                 }
@@ -1694,6 +1716,10 @@ impl App {
                         self.remember_physical(pid);
                         self.polling_profile_selected(pid);
                     }
+                }
+                Reply::XboxReturn(unit, result) => self.xbox_return_received(unit, result),
+                Reply::ControllerLed(unit, writing, result) => {
+                    self.controller_led_received(unit, writing, result)
                 }
                 Reply::UsbMode(pid, mode) => {
                     self.hardware.received(pid, Ok(vec![]));
@@ -2413,6 +2439,7 @@ fn macro_menu(
 impl App {
     fn tick(&mut self, ctx: &Context) {
         self.guard_pad_input(ctx);
+        self.guard_controller_pulse(ctx);
         if self.closing {
             return;
         }
@@ -2848,6 +2875,8 @@ impl App {
                     use crate::catalog::levels::rates::label;
                     r.edit.as_deref().map_or_else(String::new,|e|trf!("Set {0} from {1} to {2}? Active audio apps may briefly lose sound while this device restarts. The new rate is also saved in this profile.", e.before.name, label(e.before.hz), label(e.next)))
                 }
+                Job::ReturnXbox(request) => Self::xbox_return_confirmation(request),
+                Job::ControllerLed(request) => Self::controller_led_confirmation(request),
                 Job::Indicators(command) => Self::indicator_confirmation(*command),
                 Job::PowerLight(r) => trf!(
                     "Use the saved lighting for “{0}” on {1}? The current power source will apply now. Changes to power and idle state will adjust lighting while UnSynapsed runs. Keyboard and lid settings can persist after exit.",
@@ -3111,6 +3140,8 @@ impl App {
                             self.current_button_store(plan)
                         } else if matches!(job, Job::ActivateButtons(_)) {
                             activation_current
+                        } else if matches!(job, Job::ReturnXbox(_) | Job::ControllerLed(_)) {
+                            self.controller_confirmation_ready(job)
                         } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Indicators(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(..) | Job::StopRate(..) | Job::Wheel(..)) {
                             self.pending.is_none()
                         } else {

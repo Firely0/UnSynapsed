@@ -10,17 +10,19 @@ use std::{
 };
 
 #[cfg(windows)]
-mod windows;
+pub(super) mod windows;
 #[cfg(windows)]
 use windows::Controller;
 #[cfg(target_os = "linux")]
-mod linux;
+pub(super) mod linux;
 #[cfg(target_os = "macos")]
 use crate::mac::gamepad::Controller;
 #[cfg(target_os = "linux")]
 use linux::Controller;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod hid;
+#[cfg(any(test, target_os = "linux"))]
+mod xpad;
 
 /// Class drivers can own every interface. A USB arrival still identifies the controller.
 pub(in crate::catalog) fn usb_candidate(pid: u16) -> bool {
@@ -44,6 +46,18 @@ pub enum Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
+/// Only from the selected controller's semantic driver API or an exact
+/// driver layout. Missing elements keep their original numbered readout.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mapped {
+    /// Left, right in -1..=1 with positive X to the right and positive Y up.
+    pub sticks: Option<[[f32; 2]; 2]>,
+    /// Left, right from released (0) to fully depressed (1).
+    pub triggers: Option<[f32; 2]>,
+    /// Up, down, left, right. Keep opposing button presses independent.
+    pub dpad: Option<[bool; 4]>,
+}
+
 /// OS indices, independent of button legends and hardware assignment IDs.
 /// Axes are normalized to 0..=1. Hats use 0 for center and 1..=8 clockwise
 /// from up (Windows.Gaming.Input.GameControllerSwitchPosition).
@@ -52,6 +66,7 @@ pub struct Reading {
     pub buttons: Vec<bool>,
     pub axes: Vec<f32>,
     pub hats: Vec<u8>,
+    pub mapped: Mapped,
 }
 
 impl Reading {
@@ -63,10 +78,21 @@ impl Reading {
             buttons: vec![false; buttons],
             axes: vec![0.; axes],
             hats: vec![0; hats],
+            mapped: Mapped::default(),
         })
     }
     fn checked(self) -> Result<Self> {
-        if self.axes.iter().any(|x| !(0.0..=1.0).contains(x)) || self.hats.iter().any(|&h| h > 8) {
+        if self.axes.iter().any(|x| !(0.0..=1.0).contains(x))
+            || self.hats.iter().any(|&h| h > 8)
+            || self
+                .mapped
+                .triggers
+                .is_some_and(|v| v.iter().any(|x| !(0.0..=1.0).contains(x)))
+            || self
+                .mapped
+                .sticks
+                .is_some_and(|v| v.iter().flatten().any(|x| !(-1.0..=1.0).contains(x)))
+        {
             return Err(Failure::Unavailable);
         }
         Ok(self)
@@ -255,6 +281,14 @@ mod tests {
         let mut reading = Reading::empty(8, 1, 1).unwrap();
         reading.axes[0] = f32::NAN;
         assert!(reading.checked().is_err());
+        let mut reading = Reading::empty(8, 6, 1).unwrap();
+        reading.mapped.triggers = Some([0., f32::NAN]);
+        assert!(reading.clone().checked().is_err());
+        reading.mapped.triggers = Some([0., 1.]);
+        reading.mapped.sticks = Some([[-1., 1.], [0., -1.1]]);
+        assert!(reading.clone().checked().is_err());
+        reading.mapped.sticks = Some([[-1., 1.], [0., -1.]]);
+        assert!(reading.checked().is_ok());
         assert_eq!(normalize(0, -127, 127), Ok(0.5));
         assert_eq!(normalize(255, 0, 255), Ok(1.0));
         assert!(normalize(2, 2, 2).is_err());

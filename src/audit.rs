@@ -37,13 +37,26 @@ fn connection(p: &Product) -> Value {
     let mut empty = vec![];
     let fast = p.switching();
     let mut unreachable = vec![];
+    let mut unavailable = vec![];
     let tabs = p.tabs();
-    for tab in &p.layout().tabs {
+    // Keep the captured field total even when a connection has no
+    // editor. Its PC-only fields are neither controls nor preferences.
+    let source = LAYOUTS.get(&p.model).unwrap_or_else(|| p.layout());
+    for tab in &source.tabs {
         let list = panels::for_tab(p.model, tab);
         if !tabs.contains(&tab.as_str()) && !matches!(tab.as_str(), "Help" | "Overview") {
             unreachable.push(tab);
         }
         for panel in list {
+            if p.controller_panel_unavailable(&panel.title) {
+                unavailable.extend(
+                    panel
+                        .fields
+                        .iter()
+                        .map(|f| format!("{tab} / {} / {}", panel.title, f.label)),
+                );
+                continue;
+            }
             if panel.fields.is_empty() {
                 empty.push(format!("{tab} / {}", panel.title));
             }
@@ -200,6 +213,7 @@ fn connection(p: &Product) -> Value {
         "polling_rates": rates,
         "dpi_limit": limit
     });
+    result["unavailable_fields"] = json!(unavailable);
     result["snap_tap"] = json!(if catalog::onboard::actuation::priority::Feature::Tap
         .available(p.pid)
     {
@@ -251,6 +265,9 @@ fn connection(p: &Product) -> Value {
     result["profile_restore"] = json!(profile.into_iter().map(|c| c.label()).collect::<Vec<_>>());
     result["device_restore"] = json!(device.into_iter().map(|c| c.label()).collect::<Vec<_>>());
     result["device_sleep_timer"] = catalog::power::device_sleep_timer(p.model).into();
+    if p.controller_mode_only() {
+        result["input_test"] = catalog::gamepad::input::supported(p.pid).into();
+    }
     add_media_features(p, &mut result);
     result
 }
@@ -937,6 +954,38 @@ mod tests {
         assert!(!models.contains("00E7") && !models.contains("00F1"));
     }
     #[test]
+    fn controller_modes_account_for_unavailable_fields_without_publishing_pc_settings() {
+        for p in PRODUCTS.values().filter(|p| p.controller_mode_only()) {
+            let row = connection(p);
+            for field in [
+                "registered_fields",
+                "profile_fields",
+                "polling_rates",
+                "separate_actions",
+            ] {
+                assert_eq!(row[field], json!([]));
+            }
+            assert_eq!(row["input_test"], !p.bluetooth);
+            assert_eq!(row["profile_route"], "none");
+            assert_eq!(row["editable_inputs"], 0);
+            assert_eq!(row["import"], false);
+            assert!(!row["unavailable_fields"].as_array().unwrap().is_empty());
+        }
+        for pid in [0xa59, 0xa78, 0xa79, 0x1027, 0x1032] {
+            let row = connection(&PRODUCTS[&pid]);
+            assert_eq!(
+                row["unavailable_fields"].as_array().unwrap().len(),
+                if matches!(pid, 0xa78 | 0xa79) { 2 } else { 1 }
+            );
+            assert!(
+                !row["profile_fields"]
+                    .to_string()
+                    .contains("Wireless Power Saving")
+            );
+        }
+    }
+
+    #[test]
     fn audit_covers_every_model_and_distinguishes_connections() {
         let v = report();
         let rows = v["models"].as_array().unwrap();
@@ -978,7 +1027,8 @@ mod tests {
                 if c["dedicated"] == false {
                     assert_eq!(
                         c["registered_fields"].as_array().unwrap().len()
-                            + c["profile_fields"].as_array().unwrap().len(),
+                            + c["profile_fields"].as_array().unwrap().len()
+                            + c["unavailable_fields"].as_array().unwrap().len(),
                         x["captured_fields"].as_u64().unwrap() as usize
                     );
                 }

@@ -61,6 +61,7 @@ impl Job {
             | Self::StoreOnboard(_)
             | Self::Edit(_, _, Area::Lights | Area::All, ..)
             | Self::Apply(Area::Lights | Area::All, ..) => true,
+            Self::ControllerLed(request) => request.writing(),
             Self::Indicators(command) => command.lights(),
             Self::Change(c) => c.control.device_lighting(),
             Self::LightingRule(r) => r.target.is_some(),

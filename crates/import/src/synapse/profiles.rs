@@ -114,7 +114,7 @@ pub fn import(dir: &Path, lib: &Library) -> Result<(Library, String)> {
 /// Only offer profile migration for a registered editor or a captured
 /// settings schema. An empty Synapse profile stub is not a device editor.
 pub fn can_import(p: &Product) -> bool {
-    !p.dedicated() && (p.can_assign() || settings::supported(p))
+    !p.dedicated() && !p.controller_mode_only() && (p.can_assign() || settings::supported(p))
 }
 
 /// Import assignments and recognized settings into the local library. Transport
@@ -1167,6 +1167,19 @@ mod tests {
     use super::fixtures::{convert, doc, mouse_records};
     use super::*;
     use serde_json::json;
+    #[test]
+    fn controller_modes_do_not_offer_the_pc_profile_editor() {
+        for p in crate::catalog::PRODUCTS
+            .values()
+            .filter(|p| p.controller_mode_only())
+        {
+            assert!(!can_import(p));
+        }
+        for pid in [0xa4c, 0xa78, 0x1025, 0x1032] {
+            assert!(can_import(&crate::catalog::PRODUCTS[&pid]));
+        }
+    }
+
     #[test]
     fn legacy_mouse_pad_ids_are_scoped_to_their_model_and_usage() {
         for (id, prefix, n) in [(0x50, "HPAD", 7), (0x53, "SPAD", 12)] {

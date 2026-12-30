@@ -231,6 +231,9 @@ fn argb_port_editor(p: &Product) -> bool {
 }
 
 fn custom_panel(p: &Product, name: &str) -> bool {
+    if p.controller_panel_unavailable(name) {
+        return true;
+    }
     // The shared port editor owns the geometry and count fields. The old
     // model-level LEDs per Fan choice is not a separate working control.
     if name == "ARGB Port" && crate::catalog::strips::spec(p.model).is_some() {
@@ -1041,6 +1044,12 @@ impl App {
         };
         let limit = self.hardware.rate_limit(p.pid);
         let active = self.active_rate(p.pid);
+        if active.is_none()
+            && self.hardware.connected.contains(&p.pid)
+            && !self.controller_cable_ready(p.pid)
+        {
+            return;
+        }
         let preview = self.polling_preview(p.pid);
         if !c.switchable_polling(p.pid) && active.is_none() {
             return;
@@ -1888,7 +1897,11 @@ impl App {
                 loading_row(ui, tr("Loading polling settings…"));
                 return;
             }
+            self.controller_meter(ui, p, group);
             self.product_controls_with_header(ui, p.pid, Some((section, group)), native_header);
+            if section == "Thumbsticks" && group == "Sensitivity Clutch" {
+                self.controller_clutch_menu(ui, p);
+            }
             if section == "Camera" && group == "Pan & Tilt" {
                 self.camera_view_shortcuts(ui, p.pid);
             }
@@ -2081,6 +2094,14 @@ impl App {
         }
         if section == "OLED" && matches!(p.pid, 0x567 | 0x572) && self.hub_link(ui) {
             return;
+        }
+        self.controller_tuning_test(ui, p, section);
+        if section == "Customize" {
+            self.v3_controller_modes(ui, p, true);
+            self.controller_pulse_card(ui, p);
+        }
+        if section == "Lighting" && p.pid == crate::catalog::gamepad::lighting::PID {
+            self.controller_led_card(ui);
         }
         if crate::catalog::camera::known(p.pid) {
             #[cfg(any(windows, target_os = "linux"))]
@@ -2845,6 +2866,25 @@ mod tests {
         }
         assert!(app.pending.is_none());
         assert!(app.confirmation.is_none());
+    }
+
+    #[test]
+    fn controller_receivers_keep_battery_without_unavailable_local_cards() {
+        let app = App::workspace(&Context::default());
+        for pid in [0xa59, 0xa78, 0xa79, 0x1027, 0x1032] {
+            let p = &PRODUCTS[&pid];
+            let power = groups(&app, p, "Power");
+            assert_eq!(power.len(), 1, "{pid:04X}");
+            assert_eq!(power[0].hardware, Some("Battery"));
+            let custom = groups(&app, p, "Customize");
+            assert!(!custom.iter().any(|g| g.name == "Controller Modes"));
+            assert!(custom.iter().any(|g| g.hardware == Some("Polling Rate")));
+            assert!(
+                groups(&app, &PRODUCTS[&p.model], "Power")
+                    .iter()
+                    .any(|g| g.hardware == Some("Wireless Power Saving"))
+            );
+        }
     }
 
     #[test]

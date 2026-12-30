@@ -267,7 +267,9 @@ A failed read after submission can still mean a change took effect. Check the de
 
 In **Devices & Modules**, select a gamepad or arcade controller and choose **Test inputs**. On a model with settings, you can also open **?** for the Overview page. Select **Start test**, then press buttons and move the sticks, triggers or directional switches. Highlighted numbers show pressed buttons. Axis percentages run from the minimum to the maximum reported by the system. The numbers follow the system's input order and may differ from the printed labels. A driver can combine controls or omit extra buttons.
 
-Choose **Stop test** to finish. Leaving Overview, switching apps or disconnecting the device also ends the test. The test keeps no input history and sends no calibration, mapping or vibration commands.
+On supported PC connections, **Customize**, **Triggers** and **Thumbsticks** also have a [focused test next to the relevant settings](controller-input.md#test-while-adjusting-a-controller). If the driver supplies only numbered controls, you can identify them for the current test. **Sensitivity Clutch → Assign a control…** opens the regular button assignment review.
+
+Choose **Stop test** to finish. Changing tabs, switching apps or disconnecting the device also ends the test. The test discards its temporary labels and readings and sends no calibration, mapping or vibration commands.
 
 A [USB ID](controller-input.md) can identify a controller even when the system provides no readable controller input. This includes older models such as the Serval, Raiju, Panthera and Wolverine Tournament Edition. Connect one controller of that model, check that your system recognizes it as a game controller, then choose **Rescan USB**. Windows requires a matching Windows.Gaming.Input controller. Linux requires read access to a separate gamepad input node. On macOS the test uses an existing Input Monitoring grant and a matching USB gamepad or joystick interface. It never requests permission. The test is unavailable over Bluetooth and on the Wolverine V2 Pro in PC mode (1010 and 1011).
 

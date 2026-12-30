@@ -86,7 +86,9 @@ fn candidate(path: &Path, unit: Unit) -> bool {
     .is_ok()
 }
 
-fn event(unit: Unit) -> Result<File> {
+// Input tests always pass false. The separate timed rumble preview
+// uses the same USB ancestry and device-number checks before any write.
+fn event(unit: Unit, feedback: bool) -> Result<(File, bool)> {
     let mut selected = None;
     for entry in fs::read_dir("/sys/class/input")
         .map_err(|_| Failure::Unavailable)?
@@ -110,6 +112,7 @@ fn event(unit: Unit) -> Result<File> {
     let (name, expected) = selected.ok_or(Failure::Unavailable)?;
     let file = File::options()
         .read(true)
+        .write(feedback)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(Path::new("/dev/input").join(name))
         .map_err(|e| match e.kind() {
@@ -138,13 +141,36 @@ fn event(unit: Unit) -> Result<File> {
             return Err(Failure::Changed);
         }
     }
+    // Require the actual bound driver below this USB parent. Its name
+    // string or the VID/PID alone cannot establish axis semantics.
+    let xpad = !feedback
+        && expected
+            .ancestors()
+            .take_while(|p| !p.join("idVendor").is_file())
+            .find_map(|p| p.join("driver").canonicalize().ok())
+            .is_some_and(|path| path == Path::new("/sys/bus/usb/drivers/xpad"));
+    Ok((file, xpad))
+}
+
+pub(in crate::catalog::gamepad) const EV_FF: u16 = 0x15;
+pub(in crate::catalog::gamepad) const FF_RUMBLE: u16 = 0x50;
+pub(in crate::catalog::gamepad) fn rumble(unit: Unit) -> Result<File> {
+    let (file, _) = event(unit, true)?;
+    if !has(
+        &bitmap(&file, 0x20 + u32::from(EV_FF))?,
+        usize::from(FF_RUMBLE),
+    ) {
+        return Err(Failure::Unavailable);
+    }
     Ok(file)
 }
 
 pub(super) struct Controller {
     file: File,
+    pid: u16,
+    xpad: bool,
     buttons: Vec<usize>,
-    axes: Vec<u8>,
+    axes: Vec<(u8, i32, i32)>,
     hats: Vec<u8>,
 }
 
@@ -165,7 +191,7 @@ fn direction(x: i32, y: i32) -> Result<u8> {
 
 impl Controller {
     pub(super) fn open(unit: Unit) -> Result<Self> {
-        let file = event(unit)?;
+        let (file, xpad) = event(unit, false)?;
         let keys = bitmap(&file, 0x21)?; // EV_KEY
         let buttons = buttons(|k| has(&keys, k))?;
         let abs = bitmap(&file, 0x23)?; // EV_ABS
@@ -195,10 +221,12 @@ impl Controller {
                     continue;
                 }
             }
-            axes.push(code);
+            axes.push((code, info.minimum, info.maximum));
         }
         Ok(Self {
             file,
+            pid: unit.pid,
+            xpad,
             buttons,
             axes,
             hats,
@@ -211,8 +239,11 @@ impl Controller {
         for (value, &code) in result.buttons.iter_mut().zip(&self.buttons) {
             *value = has(&state, code);
         }
-        for (value, &code) in result.axes.iter_mut().zip(&self.axes) {
+        for (value, &(code, min, max)) in result.axes.iter_mut().zip(&self.axes) {
             let a = axis(&self.file, code)?;
+            if (a.minimum, a.maximum) != (min, max) {
+                return Err(Failure::Changed);
+            }
             *value = normalize(a.value.into(), a.minimum.into(), a.maximum.into())?;
         }
         for (value, &code) in result.hats.iter_mut().zip(&self.hats) {
@@ -221,6 +252,14 @@ impl Controller {
                 axis(&self.file, code + 1)?.value,
             )?;
         }
+        result.mapped = super::xpad::mapped(
+            self.pid,
+            self.xpad,
+            &self.axes,
+            &self.hats,
+            &self.buttons,
+            &result,
+        );
         Ok(result)
     }
 }

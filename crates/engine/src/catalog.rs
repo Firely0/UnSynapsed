@@ -672,6 +672,24 @@ impl Product {
                 && self.can_assign())
     }
 
+    /// These console and Bluetooth IDs name a PC model for identification
+    /// only. Its PC layout, editable profiles and inputs do not transfer.
+    pub fn controller_mode_only(&self) -> bool {
+        matches!(self.family, "Gamepad" | "Arcade controller")
+            && matches!(self.variant, "Xbox" | "PS" | "BLE")
+            && self.interface.is_none()
+            && self.controls.is_empty()
+    }
+
+    /// The shared model registry also describes commands absent on its
+    /// receiver. A missing command must not become a local preference.
+    pub fn controller_panel_unavailable(&self, title: &str) -> bool {
+        self.controller_mode_only()
+            || self.family == "Gamepad"
+                && self.variant == "Receiver"
+                && matches!(title, "Wireless Power Saving" | "Controller Modes")
+    }
+
     /// Older controllers offer an optional driver readout, never a
     /// settings editor or assignments inferred from a newer controller.
     pub fn controller_test_only(&self) -> bool {
@@ -700,6 +718,15 @@ impl Product {
             &["Show key icons", "Show trackpad image"]
         } else if speakers::v2::lighting(self.pid) {
             &["Stream left and right speaker lighting (no color readback)"]
+        } else if self.pid == gamepad::lighting::PID {
+            &[
+                "Switch to Xbox mode (wired)",
+                "Active profile lighting",
+                #[cfg(any(windows, target_os = "linux"))]
+                "Audio-reactive pulses (wired)",
+            ]
+        } else if gamepad::xbox::route(self.pid).is_some_and(|pair| pair.pc == self.pid) {
+            &["Switch to Xbox mode (wired)"]
         } else if freyja::supported(self.pid) {
             &["Test haptic zones", "Audio-reactive pulses"]
         } else if self.controls.contains(&Control::PodBattery) {
@@ -768,7 +795,9 @@ impl Product {
         }
         if self.controls.is_empty() {
             let inputs = self.assignment_support();
-            return if self.controller_test_only() {
+            return if self.controller_test_only()
+                || self.controller_mode_only() && gamepad::input::supported(self.pid)
+            {
                 "USB ID · Optional input test"
             } else if inputs.local > 0 {
                 "Local assignments only"

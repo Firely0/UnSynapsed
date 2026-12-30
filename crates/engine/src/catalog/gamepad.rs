@@ -6,10 +6,13 @@ use anyhow::{Context, Result, bail, ensure};
 
 pub mod calibration;
 pub mod input;
+pub mod lighting;
 mod motors;
+pub mod pulse;
 mod sticks;
 mod triggers;
 mod wire;
+pub mod xbox;
 use sticks::Side;
 pub use sticks::{CLUTCH, DEADZONES};
 pub use triggers::Trigger;

@@ -1,9 +1,12 @@
 //! Read Windows.Gaming.Input snapshots without guessing an XInput slot.
 //! <https://learn.microsoft.com/windows/uwp/gaming/raw-game-controller>
-use super::{Failure, Reading, Result, Unit};
+use super::{Failure, Mapped, Reading, Result, Unit};
 use crate::catalog::winrt::Runtime;
 use ::windows::{
-    Gaming::Input::{GameControllerSwitchPosition, RawGameController},
+    Gaming::Input::{
+        ArcadeStick, ArcadeStickButtons, GameControllerSwitchPosition, Gamepad, GamepadButtons,
+        GamepadReading, RawGameController,
+    },
     core::{Error, HSTRING},
 };
 
@@ -17,7 +20,7 @@ fn unavailable(e: Error) -> Failure {
 
 // NonRoamableId pins the WGI controller after the initial unique match.
 // It isn't a USB path. Never select an arbitrary entry when two match.
-fn find(unit: Unit) -> Result<RawGameController> {
+pub(in crate::catalog::gamepad) fn find(unit: Unit) -> Result<RawGameController> {
     let list = RawGameController::RawGameControllers().map_err(unavailable)?;
     let mut selected = None;
     for i in 0..list.Size().map_err(unavailable)? {
@@ -80,6 +83,110 @@ impl Controller {
         for (dest, raw) in result.hats.iter_mut().zip(hats) {
             *dest = u8::try_from(raw.0).map_err(|_| Failure::Unavailable)?;
         }
+        result.mapped = mapped(self.unit.pid, &device, &self.id)?;
         Ok(result)
+    }
+}
+
+// WGI provides its own normalized fields. Never associate them with
+// RawGameController axis numbers, a controller list index or an XInput slot.
+// <https://learn.microsoft.com/windows/uwp/gaming/gamepad-and-vibration>
+// <https://learn.microsoft.com/uwp/api/windows.gaming.input.arcadestickbuttons>
+fn mapped(pid: u16, raw: &RawGameController, id: &HSTRING) -> Result<Mapped> {
+    let Some(layout) = super::super::layout(pid) else {
+        return Ok(Mapped::default());
+    };
+    let check = |back: RawGameController| {
+        if back.NonRoamableId().map_err(unavailable)? == *id
+            && back.HardwareVendorId().map_err(unavailable)? == 0x1532
+            && back.HardwareProductId().map_err(unavailable)? == pid
+        {
+            Ok(())
+        } else {
+            Err(Failure::Changed)
+        }
+    };
+    if layout.model == 0x1013
+        && let Ok(stick) = ArcadeStick::FromGameController(raw)
+    {
+        check(RawGameController::FromGameController(&stick).map_err(unavailable)?)?;
+        let state = stick.GetCurrentReading().map_err(unavailable)?;
+        return Ok(Mapped {
+            dpad: Some(arcade(state.Buttons)),
+            ..Default::default()
+        });
+    }
+    let Ok(pad) = Gamepad::FromGameController(raw) else {
+        return Ok(Mapped::default());
+    };
+    check(RawGameController::FromGameController(&pad).map_err(unavailable)?)?;
+    Ok(standard(
+        layout,
+        pad.GetCurrentReading().map_err(unavailable)?,
+    ))
+}
+
+fn arcade(buttons: ArcadeStickButtons) -> [bool; 4] {
+    use ArcadeStickButtons as B;
+    [B::StickUp, B::StickDown, B::StickLeft, B::StickRight].map(|b| buttons.contains(b))
+}
+
+fn standard(layout: super::super::Layout, reading: GamepadReading) -> Mapped {
+    use GamepadButtons as B;
+    let dpad = [B::DPadUp, B::DPadDown, B::DPadLeft, B::DPadRight]
+        .map(|key| reading.Buttons.contains(key));
+    Mapped {
+        sticks: (layout.model != 0x1013).then_some([
+            [
+                reading.LeftThumbstickX as f32,
+                reading.LeftThumbstickY as f32,
+            ],
+            [
+                reading.RightThumbstickX as f32,
+                reading.RightThumbstickY as f32,
+            ],
+        ]),
+        triggers: layout
+            .has_triggers()
+            .then_some([reading.LeftTrigger as f32, reading.RightTrigger as f32]),
+        dpad: Some(dpad),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::gamepad::layout;
+    #[test]
+    fn wgi_uses_named_controls_and_preserves_simultaneous_directions() {
+        let reading = GamepadReading {
+            LeftTrigger: 0.5,
+            RightTrigger: 1.,
+            LeftThumbstickX: -0.5,
+            LeftThumbstickY: 0.25,
+            RightThumbstickX: 0.75,
+            RightThumbstickY: -1.,
+            Buttons: GamepadButtons::DPadLeft
+                | GamepadButtons::DPadDown
+                | GamepadButtons::DPadRight
+                | GamepadButtons::X,
+            ..Default::default()
+        };
+        for pid in [
+            0xa45, 0xa4c, 0xa57, 0xa59, 0xa5a, 0xa74, 0xa75, 0xa78, 0xa79, 0xa7c, 0xa7d, 0x1025,
+            0x1027, 0x1030, 0x1032,
+        ] {
+            let sample = standard(layout(pid).unwrap(), reading);
+            // The V3 Tournament Edition 8K exposes stick settings only.
+            assert_eq!(sample.triggers, (pid != 0xa5a).then_some([0.5, 1.]));
+            assert_eq!(sample.sticks, Some([[-0.5, 0.25], [0.75, -1.]]));
+            assert_eq!(sample.dpad, Some([false, true, true, true]));
+        }
+        let kitsune = standard(layout(0x1013).unwrap(), reading);
+        assert!(kitsune.dpad.is_some() && kitsune.sticks.is_none() && kitsune.triggers.is_none());
+        assert_eq!(
+            arcade(ArcadeStickButtons::StickRight | ArcadeStickButtons::StickUp),
+            [true, false, false, true]
+        );
     }
 }

@@ -96,6 +96,7 @@ impl Input {
 
     pub fn editable(&self, product: &Product) -> bool {
         self.enabled
+            && !product.controller_mode_only()
             && !(product.family == "Mouse" && self.input == "LeftClick")
             && (legacy_keyboard_layout(product.model).is_none()
                 || crate::game_keys::assignments::keyboard_input(product.model, &self.id).is_some())
@@ -176,6 +177,31 @@ impl Product {
                             names.push(title);
                         }
                         for panel in crate::panels::for_tab(p.model, tab) {
+                            if p.controller_panel_unavailable(&panel.title) {
+                                continue;
+                            }
+                            if p.family == "Gamepad"
+                                && p.variant == "Receiver"
+                                && panel.title == "Wired Polling Rate"
+                            {
+                                names.push("Polling Rate");
+                                for field in &panel.fields {
+                                    names.extend(
+                                        field
+                                            .options
+                                            .iter()
+                                            .filter(|value| {
+                                                value.parse().is_ok_and(|hz| {
+                                                    p.controls
+                                                        .iter()
+                                                        .any(|c| c.rates_for(p.pid).contains(&hz))
+                                                })
+                                            })
+                                            .map(String::as_str),
+                                    );
+                                }
+                                continue;
+                            }
                             if panel.fields.is_empty()
                                 && !crate::catalog::system::screen::handles(p.pid, &panel.title)
                             {
@@ -195,6 +221,9 @@ impl Product {
         INDEX.get(&self.pid).is_some_and(|s| s.contains(query))
     }
     pub fn layout(&self) -> &'static Layout {
+        if self.controller_mode_only() {
+            return &EMPTY;
+        }
         if crate::catalog::switchblade::supported(self.model) {
             return &crate::catalog::switchblade::LAYOUT;
         }

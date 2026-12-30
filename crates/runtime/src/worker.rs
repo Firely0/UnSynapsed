@@ -120,6 +120,8 @@ pub enum Job {
     SampleRate(crate::catalog::levels::rates::Request, Option<String>),
     Mic(crate::catalog::levels::MicAction),
     SpeakerPreset(crate::catalog::speakers::presets::Action),
+    ReturnXbox(crate::catalog::gamepad::xbox::Request),
+    ControllerLed(crate::catalog::gamepad::lighting::Request),
     CameraDefaults(crate::catalog::units::Unit),
     CameraView {
         action: crate::catalog::camera::shortcut::Request,
@@ -141,6 +143,7 @@ pub enum Job {
         crate::catalog::units::Unit,
         Box<crate::catalog::switchblade::Screens>,
     ),
+    ControllerPulse(crate::catalog::gamepad::pulse::Request),
     Freyja(crate::catalog::freyja::Request),
     Controller(u16, crate::catalog::gamepad::calibration::Action),
     SampleSurface(crate::catalog::calibration::surfaces::Request),
@@ -399,12 +402,25 @@ pub enum Reply {
     Memory(u16, Result<crate::catalog::onboard::Response, String>),
     MapStatus(u16, u8, bool),
     CatalogSlot(u16, u8, Option<Slot>),
+    ControllerLed(
+        crate::catalog::units::Unit,
+        bool,
+        Result<crate::catalog::gamepad::lighting::View, String>,
+    ),
+    XboxReturn(
+        crate::catalog::units::Unit,
+        Result<crate::catalog::gamepad::xbox::Status, String>,
+    ),
     UsbMode(u16, crate::catalog::gamepad::UsbMode),
     StreamLevel(u16, u8, Result<crate::catalog::Readings, String>),
     Oled(u16, bool, Result<crate::catalog::oled::View, String>),
     OledStatus(Vec<u16>),
     Emote(Result<std::sync::Weak<crate::chroma::GameLink>, String>),
     Switchblade(crate::catalog::units::Unit, Result<usize, String>),
+    ControllerPulse(
+        crate::catalog::gamepad::pulse::Tag,
+        Result<crate::catalog::gamepad::pulse::Status, String>,
+    ),
     Freyja(Result<&'static str, String>),
     Controller(
         u16,
@@ -526,6 +542,9 @@ impl Job {
             Self::PowerLight(r) => Some(r.pid),
             Self::MicSource(r) => Some(r.pid),
             Self::SpeakerPreset(a) => Some(a.target.pid),
+            Self::ReturnXbox(action) => Some(action.unit().pid),
+            Self::ControllerLed(action) => Some(action.unit().pid),
+            Self::ControllerPulse(action) => Some(action.unit().pid),
             Self::CameraDefaults(unit) => Some(unit.pid),
             Self::CameraView { action, .. } => Some(action.unit().pid),
             Self::Pod(..) => Some(crate::catalog::onboard::pod::PID),
@@ -1155,6 +1174,17 @@ impl Worker {
                 if scenes::device_lighting_pending().is_some() {
                     state.reconcile_device_lighting();
                 }
+                // This observer reads USB inventory only. Keep processing
+                // other requests while the controller leaves its PC route.
+                if let Some(watch) = &mut state.xbox_return
+                    && let Some(result) = watch.tick()
+                {
+                    send(Reply::XboxReturn(watch.unit(), Ok(result)));
+                    state.xbox_return = None;
+                }
+                if let Some(reply) = state.tick_controller_pulse(pairing.is_some()) {
+                    send(reply);
+                }
                 let game_haptics = state.freyja.playing_game();
                 if let Err(e) = state
                     .freyja
@@ -1277,6 +1307,10 @@ impl Worker {
                     wake_at
                 };
                 let wake_at = state.freyja.deadline().map_or(wake_at, |t| wake_at.min(t));
+                let wake_at = state
+                    .controller_pulse
+                    .deadline()
+                    .map_or(wake_at, |t| wake_at.min(t));
                 // Merely enabling the listener doesn't start any USB polling.
                 let watching = pairing.is_none()
                     && !state.lighting_disabled
@@ -2370,6 +2404,8 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Inspect(pid) => Reply::Controls(pid, Err(reason)),
         Job::Mic(_) => Reply::Mic(Err(reason)),
         Job::SpeakerPreset(a) => Reply::SpeakerPreset(a.target.pid, Err(reason)),
+        Job::ReturnXbox(r) => Reply::XboxReturn(r.unit(), Err(reason)),
+        Job::ControllerLed(r) => Reply::ControllerLed(r.unit(), r.writing(), Err(reason)),
         Job::CameraDefaults(unit) => Reply::CameraDefaults(unit, Err(reason)),
         Job::CameraView { action, .. } => Reply::CameraView(action.unit(), Err(reason)),
         Job::Speakers(a) => Reply::Speakers(a.is_some(), Err(reason)),
@@ -2381,6 +2417,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Oled(r) => Reply::Oled(r.pid, r.edit.is_some(), Err(reason)),
         Job::Emote(_) => Reply::Emote(Err(reason)),
         Job::Switchblade(unit, _) => Reply::Switchblade(unit, Err(reason)),
+        Job::ControllerPulse(request) => Reply::ControllerPulse(request.tag(), Err(reason)),
         Job::Freyja(_) => Reply::Freyja(Err(reason)),
         Job::Controller(pid, _) => Reply::Controller(pid, Err(reason)),
         Job::SampleSurface(r) => Reply::Surface(r.pid, Err(reason)),
@@ -2462,8 +2499,10 @@ struct Session {
     shared_dock: bool,
     shows: crate::catalog::oled::Shows,
     emote: crate::catalog::emote::Display,
+    controller_pulse: crate::catalog::gamepad::pulse::Player,
     freyja: crate::catalog::freyja::Player,
     blade: Option<blade::Monitor>,
+    xbox_return: Option<crate::catalog::gamepad::xbox::Watch>,
     extra: catalog_state::Devices,
     link: Option<Link>,
     // The dock's polling selector stays at zero across physical switches.
@@ -2491,6 +2530,22 @@ impl Session {
         self.arrivals
             .get(self.radios.get(&pid).unwrap_or(&pid))
             .copied()
+    }
+    fn tick_controller_pulse(&mut self, pairing: bool) -> Option<Reply> {
+        let tag = self.controller_pulse.tag()?;
+        let unit = tag.unit();
+        let current = !pairing
+            && self.xbox_return.is_none()
+            && self.usb.contains(&unit.pid)
+            && !self.radios.contains_key(&unit.pid)
+            && self.arrival(unit.pid) == Some(unit);
+        let outcome = on_unit(Some(unit), || {
+            self.controller_pulse
+                .tick(self.extra.get(unit.pid), current)
+        });
+        outcome
+            .transpose()
+            .map(|result| Reply::ControllerPulse(tag, result.map_err(|e| format!("{e:#}"))))
     }
     fn on_arrival(&self, job: &Job, unit: crate::catalog::units::Unit) -> bool {
         let mouse = match job {
@@ -2566,6 +2621,9 @@ impl Session {
 
     fn current_request(&self, request: &Request) -> bool {
         if let Some(unit) = match &request.job {
+            Job::ReturnXbox(action) => Some(action.unit()),
+            Job::ControllerLed(action) => Some(action.unit()),
+            Job::ControllerPulse(action) => Some(action.unit()),
             Job::CameraDefaults(u) => Some(*u),
             Job::CameraView { action, .. } => Some(action.unit()),
             _ => None,
@@ -3397,6 +3455,32 @@ impl Session {
                     result.map_err(|e| device_error(e, status)),
                 ));
             }
+            Job::ControllerLed(action) => {
+                let unit = action.unit();
+                let writing = action.writing();
+                let result = action
+                    .run(self.extra.get(unit.pid))
+                    .map_err(|e| device_error(e, status));
+                return Ok(Reply::ControllerLed(unit, writing, result));
+            }
+            Job::ReturnXbox(action) => {
+                let unit = action.unit();
+                let result = if self.xbox_return.is_some() {
+                    Err(
+                        "Another device operation is in progress. Try again after it finishes."
+                            .into(),
+                    )
+                } else {
+                    action
+                        .run(self.extra.get(unit.pid))
+                        .map(|watch| {
+                            self.xbox_return = Some(watch);
+                            crate::catalog::gamepad::xbox::Status::Checking
+                        })
+                        .map_err(|e| device_error(e, status))
+                };
+                return Ok(Reply::XboxReturn(unit, result));
+            }
             Job::CameraDefaults(unit) => {
                 let result = crate::catalog::camera::defaults::read(self.extra.get(unit.pid), unit)
                     .map_err(|e| device_error(e, status));
@@ -3754,6 +3838,20 @@ impl Session {
                     Err("The display is disconnected.".into())
                 };
                 return Ok(Reply::Oled(pid, writing, result));
+            }
+            Job::ControllerPulse(request) => {
+                let tag = request.tag();
+                let result = if self.xbox_return.is_some() {
+                    Err(
+                        "Another device operation is in progress. Try again after it finishes."
+                            .into(),
+                    )
+                } else {
+                    self.controller_pulse
+                        .start(request, self.extra.get(tag.unit().pid))
+                        .map_err(|e| device_error(e, status))
+                };
+                return Ok(Reply::ControllerPulse(tag, result));
             }
             Job::Freyja(request) => {
                 return Ok(Reply::Freyja(
@@ -4589,6 +4687,98 @@ mod delivery_tests {
                 assert!(!units::accepts(pid, || Some(replacement)));
             })
         });
+    }
+
+    #[test]
+    fn xbox_return_must_not_follow_a_lost_or_replaced_usb_attachment() {
+        use crate::catalog::{gamepad::xbox, units::Unit};
+        let pid = 0xa4c;
+        let unit = Unit::new(pid, b"pad", 1);
+        let (control, value) = xbox::sample_polling(pid);
+        let mut action = xbox::Request::review(unit, control, value).unwrap();
+        action.approve();
+        let mut request = Request {
+            id: RequestId(1),
+            job: Job::ReturnXbox(action),
+            arrival: Some(unit),
+        };
+        let mut state = Session::default();
+        state.usb.push(pid);
+        state.arrivals.insert(pid, unit);
+        assert_eq!(request.job.arrival_pid(), Some(pid));
+        assert!(state.current_request(&request));
+        request.arrival = None;
+        assert!(!state.current_request(&request));
+        let replacement = Unit::new(pid, b"pad", 2);
+        request.arrival = Some(replacement);
+        state.arrivals.insert(pid, replacement);
+        assert!(!state.current_request(&request));
+        assert!(
+            matches!(aborted(request.job,"gone".into()),Reply::XboxReturn(u,Err(_)) if u==unit)
+        );
+    }
+
+    #[test]
+    fn controller_pulse_requires_the_same_attachment_and_returns_pairing_cancellation() {
+        use crate::catalog::{
+            gamepad::{lighting::PID, pulse},
+            units::Unit,
+        };
+        let unit = Unit::new(PID, b"controller", 1);
+        let source = pulse::Source::from_readings(unit, pulse::sample()).unwrap();
+        let (lease, action) = pulse::Lease::begin(source, pulse::Strength::Low);
+        let tag = action.tag();
+        let request = Request {
+            id: RequestId(1),
+            job: Job::ControllerPulse(action),
+            arrival: Some(unit),
+        };
+        let mut state = Session::default();
+        state.usb.push(PID);
+        state.arrivals.insert(PID, unit);
+        assert_eq!(request.job.arrival_pid(), Some(PID));
+        assert!(state.current_request(&request));
+        state.arrivals.insert(PID, Unit::new(PID, b"controller", 2));
+        assert!(!state.current_request(&request));
+        assert!(
+            matches!(reject_for_pairing(request.job),Reply::ControllerPulse(id,Err(_)) if id==tag)
+        );
+        drop(lease);
+    }
+
+    #[test]
+    fn controller_led_scope_survives_cancellation_without_retargeting() {
+        use crate::catalog::{
+            gamepad::lighting::{self, PID},
+            units::Unit,
+        };
+        let unit = Unit::new(PID, b"controller", 1);
+        let (_, _, view) = lighting::sample(unit);
+        let mut edit = view.brightness(75).unwrap().unwrap();
+        assert!(edit.approve(view));
+        let write = Job::ControllerLed(edit);
+        assert!(write.writes_lighting());
+        assert_eq!(write.lighting_pid(None), Some(PID));
+        assert!(!Job::ControllerLed(lighting::Request::read(view.source())).writes_lighting());
+        let mut request = Request {
+            id: RequestId(1),
+            job: Job::ControllerLed(lighting::Request::read(view.source())),
+            arrival: Some(unit),
+        };
+        let mut state = Session::default();
+        state.usb.push(PID);
+        state.arrivals.insert(PID, unit);
+        assert_eq!(request.job.arrival_pid(), Some(PID));
+        assert!(state.current_request(&request));
+        request.arrival = None;
+        assert!(!state.current_request(&request));
+        let other = Unit::new(PID, b"controller", 2);
+        request.arrival = Some(other);
+        state.arrivals.insert(PID, other);
+        assert!(!state.current_request(&request));
+        assert!(
+            matches!(aborted(request.job,"gone".into()), Reply::ControllerLed(u,false,Err(_)) if u==unit)
+        );
     }
 
     #[test]

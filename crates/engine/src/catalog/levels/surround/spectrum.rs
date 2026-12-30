@@ -15,7 +15,7 @@ impl Levels {
 }
 #[derive(Default)]
 struct State {
-    levels: Option<Levels>,
+    levels: Option<(Instant, Levels)>,
     failure: Option<String>,
 }
 struct Channel {
@@ -33,6 +33,15 @@ impl Meter {
     /// Explicit start only. Changes to the default output reopen a verified
     /// playback monitor. There is no fallback to a recording endpoint.
     pub fn start() -> Result<Self> {
+        Self::open(None)
+    }
+    /// A focused haptic preview must not reopen on a different output or
+    /// outlive its permission if the device worker is busy.
+    pub(crate) fn bounded(allowed: impl Fn() -> bool + Send + 'static) -> Result<Self> {
+        ensure!(!crate::TEST_SUPPORT && allowed(), "Audio meter stopped");
+        Self::open(Some(Box::new(allowed)))
+    }
+    fn open(allowed: Option<Box<dyn Fn() -> bool + Send>>) -> Result<Self> {
         let ch = Arc::new(Channel {
             bus: Shared::new(Mix::default()),
             state: Arc::default(),
@@ -42,6 +51,7 @@ impl Meter {
             state: ch.state.clone(),
             source: String::new(),
             fft: Transform::new(),
+            allowed,
         };
         thread::Builder::new()
             .name("output-spectrum".to_owned())
@@ -56,6 +66,9 @@ impl Meter {
         Ok(Self(ch))
     }
     pub fn levels(&self) -> Result<Option<Levels>> {
+        Ok(self.sample()?.map(|(_, levels)| levels))
+    }
+    pub(crate) fn sample(&self) -> Result<Option<(Instant, Levels)>> {
         let state = self
             .0
             .state
@@ -73,17 +86,21 @@ pub(super) struct Worker {
     state: Arc<Mutex<State>>,
     source: String,
     fft: Transform,
+    allowed: Option<Box<dyn Fn() -> bool + Send>>,
 }
 impl Worker {
+    fn live(&self) -> bool {
+        !self.bus.stopped() && self.allowed.as_ref().is_none_or(|check| check())
+    }
     fn default_output() -> Result<String> {
         let endpoints = backend::endpoints(super::super::Flow::Playback)?;
         outputs::describe(&endpoints)?;
         Ok(endpoints.0)
     }
     fn listen(&mut self) -> Result<()> {
-        while !self.bus.stopped() {
+        while self.live() {
             self.source = Self::default_output()?;
-            if self.bus.stopped() {
+            if !self.live() {
                 break;
             }
             self.bus.opened.store(false, Ordering::Release);
@@ -99,6 +116,10 @@ impl Worker {
                 !self.bus.failed.load(Ordering::Acquire),
                 "The playback device stopped sending audio."
             );
+            ensure!(
+                self.allowed.is_none() || !self.live(),
+                "The default audio device changed. Refresh the device list."
+            );
         }
         Ok(())
     }
@@ -109,9 +130,9 @@ impl Worker {
     ) -> Result<()> {
         let mut last_check = Instant::now();
         self.bus.opened.store(true, Ordering::Release);
-        while !self.bus.stopped() {
+        while self.live() {
             thread::park_timeout(PERIOD);
-            if self.bus.stopped() {
+            if !self.live() {
                 break;
             }
             if last_check.elapsed() >= Duration::from_secs(2) {
@@ -123,7 +144,7 @@ impl Worker {
             }
             let levels = self.fft.sample(tap);
             if let Ok(mut state) = self.state.lock() {
-                state.levels = Some(levels);
+                state.levels = Some((Instant::now(), levels));
             }
         }
         Ok(())

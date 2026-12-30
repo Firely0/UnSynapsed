@@ -4,6 +4,8 @@ pub(super) mod actuation;
 mod analog;
 mod camera_defaults;
 mod controller;
+mod controller_modes;
+mod controller_pulse;
 mod emote;
 mod gamepad_input;
 mod hand;
@@ -204,6 +206,8 @@ pub(super) struct Page {
     button_read: ButtonRead,
     local: settings::Drafts,
     camera_defaults: camera_defaults::State,
+    controller_led: Option<crate::catalog::gamepad::lighting::View>,
+    controller_pulse: controller_pulse::Panel,
     wheels: wheel::Editor,
     #[cfg(any(windows, target_os = "linux"))]
     video: video::Video,
@@ -428,6 +432,8 @@ impl Page {
     }
     pub(super) fn stop_previews(&mut self) {
         self.camera_defaults = Default::default();
+        self.controller_led = None;
+        self.controller_pulse = Default::default();
         self.mic_check = None;
         #[cfg(windows)]
         {
@@ -475,7 +481,10 @@ impl Page {
         self.profile_selected();
     }
     fn profile_selected(&mut self) {
+        self.input_test = Default::default();
         self.camera_defaults = Default::default();
+        self.controller_led = None;
+        self.controller_pulse = Default::default();
         self.mic_check = None;
         #[cfg(windows)]
         {
@@ -502,6 +511,8 @@ impl Page {
     fn switch(&mut self, i: usize) {
         self.reveal_setting = None;
         if self.section != i {
+            self.controller_led = None;
+            self.controller_pulse = Default::default();
             self.mic_check = None;
             #[cfg(windows)]
             {
@@ -721,7 +732,11 @@ impl App {
             }
             switched = true;
         }
-        self.open_product(p.pid);
+        // The stick settings shortcut uses this same dialog on the
+        // current device. Preserve an existing local preview in that case.
+        if self.page != Screen::Product || !self.product.opened(p.pid) || switched {
+            self.open_product(p.pid);
+        }
         if switched {
             self.product.preview = true;
             self.product.profile_selected();
@@ -1191,6 +1206,7 @@ impl App {
     }
 
     fn product_support(&mut self, ui: &mut Ui, p: &Product) {
+        self.v3_controller_modes(ui, p, false);
         if p.controller_test_only() {
             heading(ui, tr("Test inputs"));
             self.controller_input_test(ui, p);
@@ -1207,7 +1223,10 @@ impl App {
         }
         let tabs = p.tabs();
         crate::ui::hardware::connection_guide(ui, p);
-        self.restore_overview(ui, p.pid);
+        self.controller_connection(ui, p);
+        if !p.controller_mode_only() {
+            self.restore_overview(ui, p.pid);
+        }
         if memory::available(p) {
             let spec = crate::catalog::onboard::MODELS[&p.model];
             let action = if spec.controller() {

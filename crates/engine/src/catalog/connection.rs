@@ -120,9 +120,16 @@ mod tests {
             }
         }
         assert!(console >= 14);
-        let gamepad = PRODUCTS[&0xa72].assignment_support();
-        assert_eq!(gamepad.inputs, gamepad.offline);
-        assert!(gamepad.inputs > 0 && PRODUCTS[&0xa74].assignment_support().device > 0);
+        // The Xbox alias can show the PC routes, but it can't edit a copy
+        // of the PC button map or report it as available offline.
+        let gamepad = &PRODUCTS[&0xa72];
+        assert!(gamepad.controller_mode_only());
+        assert_eq!(gamepad.assignment_support(), AssignmentSupport::default());
+        assert!(
+            gamepad
+                .pc_routes()
+                .any(|p| p.pid == 0xa74 && p.assignment_support().device > 0)
+        );
         assert!(PRODUCTS[&0x272].assignment_support().linked > 0);
         assert_eq!(
             PRODUCTS[&0x575].assignment_support(),

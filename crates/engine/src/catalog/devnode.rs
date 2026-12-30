@@ -160,6 +160,14 @@ impl Node {
         );
         Ok(result)
     }
+    /// A USB controller can change PID and container when its input mode
+    /// changes. Use only a transient digest of its PnP location paths.
+    pub(super) fn usb_location(&self) -> Result<[u8; 16]> {
+        use windows_sys::Win32::Devices::Properties::DEVPKEY_Device_LocationPaths;
+        let (buf, n) =
+            self.property::<8192>(&DEVPKEY_Device_LocationPaths, DEVPROP_TYPE_STRING_LIST)?;
+        location_key(&buf[..n])
+    }
     pub(super) fn arrival(&self) -> Result<u64> {
         use windows_sys::Win32::Devices::Properties::{
             DEVPKEY_Device_LastArrivalDate, DEVPROP_TYPE_FILETIME,
@@ -185,6 +193,24 @@ impl Node {
     }
 }
 
+fn location_key(bytes: &[u8]) -> Result<[u8; 16]> {
+    const INVALID: &str = "Invalid device property";
+    ensure!(bytes.len() >= 6 && bytes.len().is_multiple_of(2), INVALID);
+    let words: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .collect();
+    let paths = String::from_utf16(&words).map_err(|_| anyhow::anyhow!(INVALID))?;
+    ensure!(
+        paths.strip_suffix("\0\0").is_some_and(|s| s
+            .split('\0')
+            .all(|p| !p.trim().is_empty() && !p.chars().any(char::is_control))),
+        INVALID
+    );
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    Ok(digest.as_ref()[..16].try_into()?)
+}
+
 fn device_container(id: [u8; 16], n: usize) -> Result<Option<[u8; 16]>> {
     const SYSTEM: [u8; 16] = [
         0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,
@@ -199,6 +225,29 @@ fn device_container(id: [u8; 16], n: usize) -> Result<Option<[u8; 16]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xbox_usb_location_must_be_a_nonempty_multistring() {
+        let encode = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let a = encode("PCI(1)#USB(3)\0USBROOT(0)#USB(3)\0\0");
+        let b = encode("PCI(1)#USB(4)\0USBROOT(0)#USB(4)\0\0");
+        assert_ne!(location_key(&a).unwrap(), location_key(&b).unwrap());
+        assert!(location_key(&a[1..]).is_err());
+        for bad in [
+            "",
+            "\0\0",
+            " \0\0",
+            "USB(3)\0",
+            "USB(3)\0\0USB(4)\0\0",
+            "USB\n\0\0",
+        ] {
+            assert!(location_key(&encode(bad)).is_err());
+        }
+    }
 
     #[test]
     fn only_the_actual_system_container_can_request_parent_resolution() {

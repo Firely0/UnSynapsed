@@ -534,3 +534,97 @@ fn lighting_handoff_survives_a_keyboard_reconnect_and_restart() {
     );
     assert!(script.next_request().is_none());
 }
+
+#[test]
+fn controller_led_only_applies_after_reviewing_the_same_saved_value_and_attachment() {
+    use crate::catalog::gamepad::lighting::{PID, sample};
+    let ctx = Context::default();
+    let mut app = Box::new(App::workspace(&ctx));
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let unit = Unit::new(PID, b"controller", 1);
+    let (control, value, view) = sample(unit);
+    app.page = Screen::Product;
+    let product = &PRODUCTS[&PID];
+    app.product.select(product);
+    app.product.switch(
+        product
+            .tabs()
+            .iter()
+            .position(|s| *s == "Lighting")
+            .unwrap(),
+    );
+    app.hardware.connected = vec![PID];
+    app.hardware.arrivals.insert(PID, unit);
+    app.hardware.selected = Some(PID);
+    app.hardware.readings = vec![(control, Ok(value), Some(value))];
+    let prefs = |app: &mut App, rgb| {
+        let set = app.library.products.entry(PID).or_default();
+        let fields = set.preferences.entry(set.selected.clone()).or_default();
+        fields.insert(effects("Quick Effect"), Preference::Choice("Static".into()));
+        fields.insert(effects("Color"), Preference::Color(rgb));
+        fields.insert(brightness("Enabled"), Preference::Toggle(true));
+        fields.insert(brightness("Brightness"), Preference::Number(75));
+    };
+    prefs(&mut app, [1, 2, 3]);
+    let click = |app: &mut App, label: &str| {
+        let pos = lighting(&ctx, app, PID, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        click_lighting(&ctx, app, PID, pos);
+    };
+    let before = app.library.clone();
+    lighting(&ctx, &mut app, PID, vec![]);
+    assert!(script.next_request().is_none());
+    click(&mut app, tr("Read controller lighting"));
+    let Some((id, Job::ControllerLed(request), arrival)) = script.next_request() else {
+        panic!("missing lighting read")
+    };
+    assert!(!request.writing());
+    assert_eq!((request.unit(), arrival), (unit, Some(unit)));
+    script.deliver(Some(id), Reply::ControllerLed(unit, false, Ok(view)));
+    app.replies();
+    assert!(app.product.controller_led.is_some());
+    let label = trf!("Apply saved {0}", format!("{} #010203", tr("Static")));
+    click(&mut app, &label);
+    let Some(Job::ControllerLed(request)) = &app.confirmation else {
+        panic!("missing slot review")
+    };
+    assert!(!app.online);
+    assert!(app.controller_confirmation_ready(app.confirmation.as_ref().unwrap()));
+    app.hardware.lighting_disabled = true;
+    assert!(!app.controller_confirmation_ready(app.confirmation.as_ref().unwrap()));
+    app.hardware.lighting_disabled = false;
+    let summary = App::controller_led_confirmation(request);
+    assert!(summary.contains("#44D7B6") && summary.contains("#010203") && summary.contains('2'));
+    app.resolve_confirmation(false);
+    assert!(script.next_request().is_none());
+    click(&mut app, &label);
+    prefs(&mut app, [4, 5, 6]);
+    app.resolve_confirmation(true);
+    assert!(script.next_request().is_none());
+    prefs(&mut app, [1, 2, 3]);
+    click(&mut app, &trf!("Apply saved {0}", "75%"));
+    app.hardware
+        .arrivals
+        .insert(PID, Unit::new(PID, b"controller", 2));
+    app.resolve_confirmation(true);
+    assert!(script.next_request().is_none());
+    app.hardware.arrivals.insert(PID, unit);
+    app.product.controller_led = Some(view);
+    click(&mut app, &label);
+    app.resolve_confirmation(true);
+    let Some((_, Job::ControllerLed(request), arrival)) = script.next_request() else {
+        panic!("missing reviewed setting")
+    };
+    assert_eq!((request.unit(), arrival), (unit, Some(unit)));
+    assert!(request.writing() && app.product.controller_led.is_none());
+    assert_eq!(app.library, before);
+}

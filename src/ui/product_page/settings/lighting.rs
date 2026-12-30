@@ -9,6 +9,7 @@ use crate::catalog::{
 };
 use crate::studio::Output;
 use crate::ui::preset::Editor;
+mod controller_led;
 
 mod still;
 pub(in crate::ui) use still::draw_still;

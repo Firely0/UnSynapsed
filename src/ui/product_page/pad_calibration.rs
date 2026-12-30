@@ -100,6 +100,7 @@ impl App {
             && self.product.pid.is_some_and(|id| {
                 self.hardware.connected.contains(&id)
                     && !self.catalog_preview(id)
+                    && self.controller_cable_ready(id)
                     && crate::catalog::gamepad::calibration::spec(id).is_some()
                     && PRODUCTS[&id].tabs().get(self.product.section) == Some(&"Calibration")
             })

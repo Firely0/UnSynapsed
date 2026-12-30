@@ -453,6 +453,15 @@ impl Request {
             Job::StopRate(pid, _) => (Catalog(*pid), "stop smart polling"),
             Job::CalibrateKeys(r) => (Catalog(r.pid), "calibrate keys"),
             Job::Actuation(r) => (Catalog(r.pid), "key actuation"),
+            Job::ReturnXbox(r) => (Catalog(r.unit().pid), "controller mode"),
+            Job::ControllerLed(r) => (
+                Catalog(r.unit().pid),
+                if r.writing() {
+                    "change lighting"
+                } else {
+                    "read lighting"
+                },
+            ),
             Job::Controller(pid, _) => (Catalog(*pid), "controller calibration"),
             Job::SampleSurface(r) => (Catalog(r.pid), "surface calibration"),
             Job::Screen(r) => (Catalog(r.before.pid), "display settings"),
@@ -464,6 +473,7 @@ impl Request {
                     "read display"
                 },
             ),
+            Job::ControllerPulse(r) => (Catalog(r.unit().pid), "haptics"),
             Job::Freyja(r) => (Catalog(r.pid), "haptics"),
             Job::Switchblade(unit, _) => (Catalog(unit.pid), "update Switchblade"),
             Job::Panel(pid) => (Catalog(*pid), "read lighting"),
@@ -738,6 +748,21 @@ impl Completed {
             Reply::LightingOwner(id, result) if *id == pid => completed.check(result),
             Reply::StaticColorReview(id, result) if *id == pid => completed.check(result),
             Reply::Backlight(id, result) if *id == pid => completed.check(result),
+            Reply::ControllerLed(unit, _, result) if unit.pid == pid => completed.check(result),
+            Reply::ControllerPulse(tag, result) if tag.unit().pid == pid => {
+                if result.is_ok() {
+                    completed.result = Outcome::Requested;
+                } else {
+                    completed.check(result);
+                }
+            }
+            Reply::XboxReturn(unit, result) if unit.pid == pid => {
+                if result.is_ok() {
+                    completed.result = Outcome::Requested;
+                } else {
+                    completed.check(result);
+                }
+            }
             Reply::UsbMode(id, _) if *id == pid => completed.result = Outcome::Requested,
             Reply::Tracking(_) | Reply::OnboardReview(_) | Reply::OnboardStored(_) => {}
             Reply::Activated(request, snap, _) if request.pid == pid => completed.snapshot(snap),

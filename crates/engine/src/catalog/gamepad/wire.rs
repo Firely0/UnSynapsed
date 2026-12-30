@@ -63,6 +63,11 @@ pub(super) fn encode(route: Layout, tx: u8, packet: &[u8; 90]) -> Result<[u8; 91
                 && packet[8] <= u8::from(op == 0x10)
                 && packet[9..88].iter().all(|&b| b == 0)
         }
+        [_, 15, 0x80 | 0x82 | 2 | 0x84 | 4] | [1, 0, 0xd6]
+            if route.model == super::lighting::PID =>
+        {
+            route.variant == "Main" && route.report == 4 && super::lighting::allowed(packet, slot)
+        }
         [80, 15, 0x80] | [3, 15, 0x84 | 4] => {
             route.model == 0x1013
                 && packet[..5] == [0; 5]
@@ -94,6 +99,11 @@ pub(super) fn encode(route: Layout, tx: u8, packet: &[u8; 90]) -> Result<[u8; 91
         [2, 7, 0x80 | 0x84] | [22, 0, 0x82] => route.has_battery(),
         [10, 2, 0x8c | 0x0c] => {
             route.model != 0x1013 && slot && matches!(packet[9], 16..=21 | 61) && packet[10] == 0
+        }
+        // Both original Sage handlers offer only "Switch to Xbox".
+        // No V4 mode getter, alternative modes or trailing payload here.
+        [1, 0, 0x53] if matches!(route.model, 0xa45 | 0xa4c) => {
+            route.variant == "Main" && route.report == 4 && *packet == super::xbox::RETURN
         }
         [1, 0, op @ (0x53 | 0xd3)] => {
             route.variant != "Receiver"
@@ -272,8 +282,19 @@ mod tests {
         let mut packet = [0; 90];
         let accepted = |mut p: [u8; 90]| {
             p[88] = p[2..88].iter().fold(0, |a, b| a ^ b);
-            for pid in [0xa45, 0xa4c, 0xa57, 0xa74, 0x1025, 0x1032] {
-                assert!(encode(layout(pid).unwrap(), 7, &p).is_err());
+            for pid in [
+                0xa45, 0xa4c, 0xa57, 0xa59, 0xa5a, 0xa74, 0xa75, 0xa78, 0xa79, 0xa7c, 0xa7d,
+                0x1025, 0x1027, 0x1030, 0x1032,
+            ] {
+                // One negative Kitsune case below selects a stored profile.
+                // Only the Wolverine V3 Pro accepts that exact Spectrum edit.
+                let stored = pid == 0xa4c && p[5..14] == [6, 15, 2, 1, 0, 3, 0, 0, 0];
+                assert_eq!(
+                    encode(layout(pid).unwrap(), 7, &p).is_ok(),
+                    stored,
+                    "{pid:04X} {:02X?}",
+                    &p[..14]
+                );
             }
             encode(layout(0x1013).unwrap(), 7, &p).is_ok()
         };
