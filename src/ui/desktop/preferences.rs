@@ -1,10 +1,12 @@
 //! User-controlled desktop settings. No listeners or services outside the app.
 use super::*;
 use crate::catalog::levels::surround::broadcast::Bank as MixerBank;
+use crate::ui::games::ImportedLink;
 use crate::ui::studio::{RoomEffects, Startup};
 use crate::ui::units::{LightingPreference, WindowOptions};
 mod backup;
 mod lighting;
+mod migration;
 mod scene_options;
 mod timeline;
 mod workspace;
@@ -166,6 +168,9 @@ struct Preferences {
     scenes: BTreeMap<String, Light>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     games: crate::games::Games,
+    // These drafts must never enter the process watcher before review.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    imported_games: Vec<ImportedLink>,
     pause_linked_inputs: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     global: Vec<shortcuts::Link>,
@@ -248,6 +253,7 @@ impl Default for Preferences {
             mouse_settings: Default::default(),
             scenes: BTreeMap::new(),
             games: Default::default(),
+            imported_games: Default::default(),
             pause_linked_inputs: false,
             global: Vec::new(),
             mixer: MixerBank::default(),
@@ -279,6 +285,13 @@ impl Preferences {
         self.scenes.contains_key(name)
             || self.timelines.contains_key(name)
             || self.scene_linked(name)
+            || self.suggested_scene(name)
+    }
+
+    fn suggested_scene(&self, name: &str) -> bool {
+        self.imported_games
+            .iter()
+            .any(|g| g.scenes.iter().any(|n| n == name))
     }
 
     fn scene_linked(&self, name: &str) -> bool {
@@ -378,6 +391,10 @@ impl Preferences {
             "Invalid game selection"
         );
         ensure!(
+            ImportedLink::valid_all(&value.imported_games),
+            "Invalid game selection"
+        );
+        ensure!(
             value.color_swatches.len() <= timeline::MAX_SWATCHES,
             "Too many color swatches"
         );
@@ -439,6 +456,7 @@ enum RoomTab {
 #[derive(Default)]
 pub(super) struct State {
     backup: backup::Panel,
+    migration: migration::Panel,
     interrupted: bool,
     room_tab: RoomTab,
     quick_light: Light,
@@ -1307,11 +1325,33 @@ impl App {
         }
         self.store_preferences(next)
     }
-    pub(in crate::ui) fn save_game_links(&mut self, mut games: crate::games::Games) -> bool {
+    pub(in crate::ui) fn imported_game_links(&self) -> &[ImportedLink] {
+        &self.desk.prefs.data.imported_games
+    }
+    pub(in crate::ui) fn dismiss_imported_link(&mut self, link: &ImportedLink) {
+        let mut next = self.desk.prefs.data.clone();
+        next.imported_games.retain(|l| l != link);
+        self.store_preferences(next);
+    }
+    pub(in crate::ui) fn save_game_links(&mut self, games: crate::games::Games) -> bool {
+        self.commit_game_links(games, None)
+    }
+    pub(in crate::ui) fn commit_game_links(
+        &mut self,
+        mut games: crate::games::Games,
+        consumed: Option<&ImportedLink>,
+    ) -> bool {
         for (id, game) in &mut games {
             game.retain_approval(self.game_links().get(id));
         }
         let mut next = self.desk.prefs.data.clone();
+        if let Some(link) = consumed {
+            let Some(index) = next.imported_games.iter().position(|l| l == link) else {
+                self.info("This suggestion changed. Open it again.");
+                return false;
+            };
+            next.imported_games.remove(index);
+        }
         next.games = games;
         let saved = self.store_preferences(next);
         if saved {
@@ -2187,6 +2227,7 @@ impl App {
                 }
             });
         });
+        self.migration_settings(right);
         self.backup_settings(right);
         self.local_storage_settings(right);
     }

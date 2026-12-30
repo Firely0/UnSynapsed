@@ -170,6 +170,7 @@ impl App {
     pub(in crate::ui) fn games(&mut self, ui: &mut Ui) {
         self.game_key_status(ui);
         self.linked_key_panel(ui);
+        self.imported_game_choices(ui);
         let names = self
             .games
             .tiles(self.game_links(), &self.p.games, &self.desk.game_filter);

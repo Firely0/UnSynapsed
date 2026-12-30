@@ -18,7 +18,7 @@ pub(super) struct Record {
     // Reserve a failed member's name and identifier until every call has
     // been resolved. Dropping it here could turn a duplicate into a match.
     error: Option<String>,
-    guid: Option<String>,
+    pub(super) guid: Option<String>,
     pub(super) is_folder: bool,
     parent: Option<String>,
     store: Option<Arc<Path>>,

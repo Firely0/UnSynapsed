@@ -21,6 +21,8 @@ impl Preferences {
     fn remove_timeline(&mut self, name: &str) {
         self.timelines.remove(name);
         self.hue.retarget(name, None);
+        self.imported_games
+            .retain_mut(|g| g.follow_scene(name, None));
         self.startup_lighting.retain(|_, s| s.name != name);
         self.global.retain(|link| !link.uses_scene(name));
         for game in self.games.values_mut() {
@@ -44,6 +46,8 @@ impl Preferences {
                 "The original timeline has changed."
             );
             self.hue.retarget(old, Some(name));
+            self.imported_games
+                .retain_mut(|g| g.follow_scene(old, Some(name)));
             for scene in self.startup_lighting.values_mut().filter(|s| s.name == old) {
                 scene.name = name.into();
             }

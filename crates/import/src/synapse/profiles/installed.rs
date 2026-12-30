@@ -4,15 +4,19 @@
 
 use super::*;
 use crate::profile_file::Choice;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub struct ProfileChoice {
     pub choice: Choice,
     pub active: bool,
+    /// Anonymous, one-based and valid only for this snapshot.
+    pub account: usize,
 }
 
 #[derive(Default)]
 pub struct Installed {
     models: BTreeMap<u16, Vec<ProfileChoice>>,
+    accounts: BTreeMap<Arc<str>, usize>,
 }
 
 impl Installed {
@@ -30,6 +34,42 @@ impl Installed {
 
     pub fn is_empty(&self) -> bool {
         self.models.is_empty()
+    }
+
+    pub fn accounts(&self) -> usize {
+        self.accounts.len()
+    }
+
+    /// Preserve explicit assignment omissions across account changes.
+    pub fn select_account(&mut self, account: usize) -> bool {
+        if !(1..=self.accounts()).contains(&account) {
+            return false;
+        }
+        let mut changed = false;
+        for row in self.models.values_mut().flatten() {
+            let enabled = row.account == account;
+            changed |= row.choice.enabled != enabled;
+            row.choice.enabled = enabled;
+        }
+        changed
+    }
+
+    /// Restrict the next preview before resolving active profiles, switches,
+    /// and editor folder names. Macros are in a separate shared GUID cache.
+    pub(super) fn scopes(&self) -> Option<BTreeSet<Arc<str>>> {
+        let selected = self
+            .rows()
+            .filter_map(|(_, _, row)| row.choice.enabled.then_some(row.account))
+            .collect::<BTreeSet<_>>();
+        if selected.is_empty() || selected.len() == self.accounts() {
+            return None;
+        }
+        Some(
+            self.accounts
+                .iter()
+                .filter_map(|(scope, id)| selected.contains(id).then_some(scope.clone()))
+                .collect(),
+        )
     }
 
     /// The first read discovers all references. A later review can remove
@@ -67,6 +107,8 @@ impl Installed {
             records
                 .iter_mut()
                 .map(|record| {
+                    let next = self.accounts.len() + 1;
+                    let account = *self.accounts.entry(record.scope.clone()).or_insert(next);
                     let mut choice = Choice::new(record.data["name"].as_str().unwrap());
                     for id in package::references(&mut record.data, pid) {
                         choice.add(
@@ -81,15 +123,25 @@ impl Installed {
                     ProfileChoice {
                         choice,
                         active: record.active,
+                        account,
                     }
                 })
                 .collect()
         });
-        let mut rows = rows.iter();
+        // Records stay in stable root and profile order, but an entire
+        // account may have been removed from this preview.
+        let mut rows = rows.iter_mut();
         records.retain_mut(|record| {
-            let Some(row) = rows.next().filter(|r| r.choice.enabled) else {
+            let Some(account) = self.accounts.get(&record.scope) else {
                 return false;
             };
+            let Some(row) = rows.find(|r| r.account == *account) else {
+                return false;
+            };
+            row.active = record.active;
+            if !row.choice.enabled {
+                return false;
+            }
             package::apply_assignments(&mut record.data, pid, &row.choice);
             true
         });
@@ -134,6 +186,66 @@ mod tests {
         for assignment in &mut choice.assignments {
             assignment.enabled = assignment.name != omit;
         }
+    }
+
+    #[test]
+    fn account_review_keeps_same_named_profiles_active_ids_and_folders_in_scope() -> Result<()> {
+        let mut docs = Vec::new();
+        let mut folders = Vec::new();
+        for (root, folder) in [("private-b", "Books"), ("private-a", "Art")] {
+            for pid in [WIRED, MODEL] {
+                docs.extend(records(root, pid, "other", "child"));
+                docs.push(doc(
+                    &format!("/{root}/devices/{pid}/deviceMetadatas/private-unit"),
+                    json!({"activeProfileGuid":"id"}),
+                ));
+            }
+            folders.push(doc(
+                &format!("/{root}/macro/editorProfiles/id"),
+                json!({"type":"folder","name":folder,"childs":[
+                    {"type":"file","guid":"other"},{"type":"file","guid":"child"}
+                ]}),
+            ));
+        }
+        let mut snapshot = fixtures::installed(docs.clone(), macros(), folders);
+        let run = |s: &mut Snapshot| {
+            s.preview(
+                None,
+                &Library::default(),
+                None,
+                true,
+                false,
+                &Default::default(),
+            )
+        };
+        let (_, report) = run(&mut snapshot)?;
+        assert!(report.contains("Active profile unclear"));
+        assert_eq!(snapshot.installed.accounts(), 2);
+        assert!(!snapshot.installed.select_account(0));
+        assert!(!snapshot.installed.select_account(3));
+        for pid in [WIRED, MODEL] {
+            assert_eq!(snapshot.installed.row_mut(pid, 0).unwrap().account, 1);
+            assert_eq!(snapshot.installed.row_mut(pid, 1).unwrap().account, 2);
+            configure(&mut snapshot, pid, 1, true, "Leaf");
+        }
+        for (account, folder, count) in [(2, "Books", 1), (1, "Art", 2), (2, "Books", 1)] {
+            assert!(snapshot.installed.select_account(account));
+            assert!(!snapshot.installed.select_account(account));
+            let (result, report) = run(&mut snapshot)?;
+            assert!(!report.contains("Active profile unclear"));
+            assert!(!report.contains("private-"));
+            assert!(!serde_json::to_string(&result)?.contains("private-"));
+            assert_eq!(result.macros.len(), count);
+            assert_eq!(result.folders.entries["Parent"], [folder]);
+            assert_eq!(result.profiles.len(), 1);
+            assert_eq!(result.products[&MODEL].selected, "First");
+            assert!(snapshot.installed.rows().all(|(_, _, row)| {
+                row.choice.enabled == (row.account == account)
+                    && (!row.choice.enabled || row.active)
+            }));
+        }
+        assert_eq!(snapshot.stores["nodes"].rows.as_ref().unwrap(), &docs);
+        Ok(())
     }
 
     #[test]

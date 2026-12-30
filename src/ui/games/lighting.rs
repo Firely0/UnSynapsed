@@ -4,10 +4,10 @@ use super::*;
 use crate::{games::LocalKeys, studio::Output};
 
 pub(super) struct Choices {
-    target: Output,
-    label: &'static str,
-    profiles: Vec<String>,
-    scenes: Vec<String>,
+    pub(super) target: Output,
+    pub(super) label: &'static str,
+    pub(super) profiles: Vec<String>,
+    pub(super) scenes: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]

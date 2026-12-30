@@ -9,7 +9,7 @@ mod selection;
 use crate::{model::recovery::Recovery, synapse};
 use anyhow::{Context as _, Result, anyhow};
 pub(super) use libraries::Libraries;
-pub(super) use review::{Change, Data};
+pub(super) use review::{Change, Data, Fields};
 use std::{
     path::PathBuf,
     sync::{
@@ -145,7 +145,7 @@ impl Input {
 }
 
 enum Transfer {
-    Folder(Option<u16>),
+    Folder(Option<u16>, Option<PathBuf>),
     File(Box<files::Picker>),
     MacroOptions(Box<macro_files::Picker>),
     Checked(Box<Change>),
@@ -172,6 +172,7 @@ enum Dialog {
     Written(PathBuf),
     Folder {
         product: Option<u16>,
+        detected: Option<PathBuf>,
         path: String,
         selected: Option<PathBuf>,
         browser: file_browser::Browser,
@@ -302,6 +303,7 @@ impl Dialog {
             }
             Dialog::Folder {
                 product,
+                detected,
                 path,
                 selected,
                 browser,
@@ -311,6 +313,15 @@ impl Dialog {
                     .and_then(|id| crate::catalog::PRODUCTS.get(&id))
                     .map_or(tr("all supported devices"), |p| p.name);
                 ui.label(trf!("Import profiles and their referenced macros for {0} into your local library. Your device settings stay unchanged.", name));
+                if let Some(dir) = detected {
+                    ui.separator();
+                    ui.strong(synapse::app_engine_label(dir));
+                    if command(ui, tr("Use detected database")).clicked() {
+                        return Action::Import(dir.clone());
+                    }
+                    ui.separator();
+                    ui.strong(tr("Use a backup"));
+                }
                 caption(
                     ui,
                     tr(
@@ -401,7 +412,7 @@ impl Dialog {
 }
 
 fn database_folder(dir: &std::path::Path) -> bool {
-    dir.is_absolute() && dir.join("CURRENT").is_file()
+    dir.is_absolute() && synapse::sources::database_folder(dir)
 }
 
 #[derive(Default)]
@@ -481,8 +492,9 @@ impl App {
             let model = route(self.pid).model;
             self.imports.dialog = Some(reading(move |cancel| {
                 match source.resolve(|| synapse::default_store().ok()) {
+                    Ok(Input::Database(dir, product)) => Ok(Transfer::Folder(product, Some(dir))),
                     Ok(input) => input.read_cancellable(before, model, cancel),
-                    Err(product) => Ok(Transfer::Folder(product)),
+                    Err(product) => Ok(Transfer::Folder(product, None)),
                 }
             }));
         }
@@ -517,8 +529,9 @@ impl App {
                     "Could not complete the operation. {error:#}"
                 ))),
             },
-            Transfer::Folder(product) => Some(Dialog::Folder {
+            Transfer::Folder(product, detected) => Some(Dialog::Folder {
                 product,
+                detected,
                 path: String::new(),
                 selected: None,
                 browser: Default::default(),
@@ -847,6 +860,71 @@ mod tests {
         assert_eq!(std::fs::read(path)?, bytes);
         assert!(app.start_desktop() && app.welcome.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn a_detected_store_and_a_backup_remain_separate_until_the_user_chooses() {
+        use eframe::egui::Event;
+        let detected = PathBuf::from("private-home/https_apps-mac.razer.com_0.indexeddb.leveldb");
+        let copy = PathBuf::from("Copy");
+        for (button, expected) in [("Use detected database", &detected), ("Import", &copy)] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let mut dialog = app
+                .accept_step(Transfer::Folder(Some(0xa7), Some(detected.clone())))
+                .unwrap();
+            let Dialog::Folder {
+                product: Some(0xa7),
+                path,
+                selected,
+                ..
+            } = &mut dialog
+            else {
+                panic!("wrong product or source choice skipped");
+            };
+            *path = copy.display().to_string();
+            *selected = Some(copy.clone());
+            let mut frame = |events| {
+                let mut action = Action::Wait;
+                let out = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 520., 640.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| action = dialog.body(ui),
+                );
+                (out, action)
+            };
+            let (_, first) = frame(vec![]);
+            assert!(first == Action::Wait);
+            let (out, waiting) = frame(vec![]);
+            assert!(waiting == Action::Wait);
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == "Synapse 4 · macOS")));
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text().contains("private-home"))));
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == button => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            frame(vec![Event::PointerMoved(pos)]);
+            let press = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(frame(vec![press(true)]).1 == Action::Wait);
+            assert!(frame(vec![press(false)]).1 == Action::Import(expected.clone()));
+        }
     }
 
     #[test]

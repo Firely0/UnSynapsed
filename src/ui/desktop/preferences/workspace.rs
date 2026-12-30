@@ -6,7 +6,9 @@ use crate::storage::{lock, pending_workspace, persist_checked, read_optional};
 use crate::ui::{game_keys, profiles::Group, reconnect};
 use anyhow::Context as _;
 use std::{fs, path::PathBuf};
+mod migration;
 mod repair;
+pub(super) use migration::Migration;
 mod restore;
 pub(super) use restore::{Merge, restore_folder};
 mod switches;
@@ -279,6 +281,8 @@ impl Preferences {
         let target = crate::studio::Output::model(model);
         self.startup_lighting
             .retain(|output, approval| *output != target || approval.follow(old, new));
+        self.imported_games
+            .retain_mut(|g| g.follow_profile(model, old, new));
         for (id, game) in &mut self.games {
             game_keys::follow_profile(game, model, old, new);
             if new.is_none()

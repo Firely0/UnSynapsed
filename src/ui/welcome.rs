@@ -71,7 +71,7 @@ fn stage(
 ) -> Result<Review> {
     ensure!(!cancelled(), "Import cancelled");
     ensure!(profiles || macros, "Select profiles, macros or both.");
-    if path.join("CURRENT").is_file() {
+    if synapse::sources::database_folder(path) {
         Review::database(before, model, path, None, profiles, macros)
     } else {
         let folder = path.is_dir();
@@ -197,7 +197,8 @@ impl Welcome {
         if self.manual || self.detected.is_some() || self.lookup.is_some() {
             return;
         }
-        match Pending::spawn(move || Ok(locate().filter(|p| p.join("CURRENT").is_file()))) {
+        match Pending::spawn(move || Ok(locate().filter(|p| synapse::sources::database_folder(p))))
+        {
             Ok(task) => self.lookup = Some(task),
             Err(e) => {
                 self.manual = true;

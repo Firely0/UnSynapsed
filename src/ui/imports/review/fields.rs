@@ -6,7 +6,7 @@ use crate::ui::games::device_name;
 use synapse::profiles::{FieldReview, ProfileReview};
 
 #[derive(Default)]
-pub(super) struct Panel {
+pub(in crate::ui) struct Panel {
     pub review: FieldReview,
     search: String,
     omissions: bool,
@@ -99,7 +99,7 @@ impl Panel {
             .collect()
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    pub(in crate::ui) fn show(&mut self, ui: &mut Ui) {
         let count = self.review.profiles.len();
         if count == 0 {
             return;

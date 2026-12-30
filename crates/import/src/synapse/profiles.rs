@@ -16,6 +16,7 @@ mod fields;
 mod installed;
 mod keymaps;
 mod links;
+pub mod migration;
 pub mod package;
 mod records;
 mod settings;
@@ -42,11 +43,11 @@ struct Store {
 }
 
 impl Store {
-    fn read(dir: Option<&Path>, name: &str) -> Self {
+    fn read(reader: Option<&mut store::Reader<'_>>, name: &str) -> Self {
         let mut warnings = vec![];
-        let rows = dir
+        let rows = reader
             .context("Store was not in the original preview")
-            .and_then(|path| store::read_store(path, name, &mut warnings))
+            .and_then(|r| r.read(name, &mut warnings))
             .map_err(|e| format!("{e:#}"));
         Self { rows, warnings }
     }
@@ -62,13 +63,57 @@ impl Snapshot {
         macros: bool,
         choices: &reuse::Choices,
     ) -> Result<(Library, String)> {
+        if self.stores.is_empty()
+            && let Some(dir) = dir
+        {
+            // Retry into a new candidate. Never keep checkboxes, warnings
+            // or profile assignments from an interrupted source generation.
+            let (snapshot, result) = store::capture(dir, |reader| {
+                let mut snapshot = Self::default();
+                let result =
+                    snapshot.evaluate(Some(reader), lib, product, profiles, macros, choices);
+                Ok((snapshot, result))
+            })?;
+            *self = snapshot;
+            result
+        } else {
+            self.evaluate(None, lib, product, profiles, macros, choices)
+        }
+    }
+
+    fn evaluate(
+        &mut self,
+        mut reader: Option<&mut store::Reader<'_>>,
+        lib: &Library,
+        product: Option<u16>,
+        profiles: bool,
+        macros: bool,
+        choices: &reuse::Choices,
+    ) -> Result<(Library, String)> {
+        let scopes = self.installed.scopes();
         let read = |name: &str, notes: &mut Vec<String>| {
             let store = self
                 .stores
                 .entry(name.into())
-                .or_insert_with(|| Store::read(dir, name));
+                .or_insert_with(|| Store::read(reader.as_deref_mut(), name));
             notes.extend(store.warnings.iter().cloned());
-            store.rows.clone().map_err(anyhow::Error::msg)
+            let mut rows = store.rows.clone().map_err(anyhow::Error::msg)?;
+            if let Some(scopes) = &scopes {
+                rows.retain(|row| {
+                    let Some(path) = row["path"].as_str() else {
+                        return true;
+                    };
+                    let root = match name {
+                        "nodes" => path.rsplit_once("/devices/"),
+                        "editorProfiles" => path
+                            .rsplit_once("/macro/editorProfiles")
+                            .filter(|(root, _)| !root.is_empty()),
+                        _ => None,
+                    };
+                    root.is_none_or(|(root, _)| scopes.contains(root))
+                });
+            }
+            Ok(rows)
         };
         self.fields = FieldReview::default();
         let review = (&mut self.installed, &mut self.fields);
@@ -91,7 +136,7 @@ impl Snapshot {
         // omitting just one assignment. Its remaining macros still need
         // folder metadata from the same read, never a later database.
         if result.is_ok()
-            && dir.is_some()
+            && reader.is_some()
             && !self.installed.is_empty()
             && self
                 .stores
@@ -100,7 +145,7 @@ impl Snapshot {
         {
             self.stores
                 .entry("editorProfiles".into())
-                .or_insert_with(|| Store::read(dir, "editorProfiles"));
+                .or_insert_with(|| Store::read(reader, "editorProfiles"));
         }
         result
     }
@@ -121,8 +166,11 @@ pub fn can_import(p: &Product) -> bool {
 /// Import assignments and recognized settings into the local library. Transport
 /// aliases share the primary PID, even when their HID capabilities differ.
 pub fn import_buttons(dir: &Path, p: &Product, lib: &Library) -> Result<(Library, String)> {
-    selected_buttons(p, lib, &Default::default(), None, |key, notes| {
-        store::read_store(dir, key, notes)
+    ensure!(can_import(p), "No supported profile fields for this device");
+    store::capture(dir, |reader| {
+        selected_buttons(p, lib, &Default::default(), None, |key, notes| {
+            reader.read(key, notes)
+        })
     })
 }
 

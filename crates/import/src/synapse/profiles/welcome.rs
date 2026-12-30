@@ -10,8 +10,11 @@ pub fn welcome(
     profiles: bool,
     macros: bool,
 ) -> Result<(Library, String)> {
-    stage(lib, profiles, macros, |name, warnings| {
-        store::read_store(dir, name, warnings)
+    ensure!(profiles || macros, "Select profiles or macros to import");
+    store::capture(dir, |reader| {
+        stage(lib, profiles, macros, |name, warnings| {
+            reader.read(name, warnings)
+        })
     })
 }
 

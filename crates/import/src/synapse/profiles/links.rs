@@ -129,6 +129,16 @@ impl Index {
         }
     }
 
+    /// Single-account XML migration uses an empty scope and keeps game
+    /// references outside the library until workspace names are final.
+    pub fn staged(&self, model: u16, id: &str) -> Option<Local> {
+        let key = (Arc::from(""), model, id.to_owned());
+        if self.ambiguous.contains(&key) {
+            return None;
+        }
+        self.targets.get(&key)?.clone()
+    }
+
     /// An otherwise empty button table is not equivalent to a profile
     /// containing only unresolved references. Keep existing edits intact.
     pub fn compatible(&self, model: u16, name: &str, draft: &Draft) -> bool {

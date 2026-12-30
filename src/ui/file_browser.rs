@@ -21,6 +21,7 @@ pub(super) enum Kind {
     Lighting,
     Animation,
     Backup,
+    Synapse3,
     Macros,
     Folder,
 }
@@ -35,6 +36,7 @@ impl Kind {
             Self::Animation => tr("Open a Chroma animation"),
             Self::Lighting => tr("Open lighting effects"),
             Self::Backup => tr("Preview restore"),
+            Self::Synapse3 => tr("Open a Synapse 3 archive"),
             Self::Macros => tr("Open a macro file"),
             Self::Folder => tr("Choose a folder"),
             Self::Running => tr("Running programs"),
@@ -57,6 +59,7 @@ impl Kind {
             Self::Animation => &["chroma"],
             Self::Lighting => &["ChromaEffects", "unsynapsed-lighting"],
             Self::Backup => &[crate::profile_file::backup::EXTENSION],
+            Self::Synapse3 => &["synapse3"],
             Self::Macros => crate::synapse::sources::EXTENSIONS,
             Self::Folder | Self::Running => &[],
         }

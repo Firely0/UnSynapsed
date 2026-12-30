@@ -2,6 +2,7 @@
 //! extraction or fallback to the other importers. SHA-256 detects accidental
 //! damage only. Every field is still treated as untrusted after that check.
 use super::*;
+use crate::local::existing as local;
 use ring::digest::{SHA256, digest};
 use serde_json::value::RawValue;
 use std::io::{Seek, Write};
@@ -112,31 +113,6 @@ pub(super) fn decode_with(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<
     serde_json::to_writer(&mut check, &bundle)?;
     ensure!(check.0.is_empty(), "Noncanonical backup");
     Ok(bundle)
-}
-
-fn local(path: &Path) -> bool {
-    if !unsynapsed_base::storage::local(path) {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        // Walk from the drive root to avoid following a junction before
-        // checking it. The native picker can also supply a pasted path.
-        let mut current = PathBuf::new();
-        for component in path.components() {
-            current.push(component);
-            if matches!(component, std::path::Component::Normal(_))
-                && !current
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-            {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn read(file: &fs::File) -> Result<Vec<u8>> {

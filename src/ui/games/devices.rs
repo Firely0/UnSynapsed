@@ -91,7 +91,7 @@ pub(in crate::ui) fn profile_linked(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Part {
+pub(super) enum Part {
     Input(LocalKeys, bool),
     Slot(u16, Slot),
     Lighting(Output, String),
@@ -168,7 +168,7 @@ impl Part {
         }
     }
 
-    fn can_add(&self, game: &Game) -> bool {
+    pub(super) fn can_add(&self, game: &Game) -> bool {
         !game.removed
             && match self {
                 Self::Input(key, mouse) => {
@@ -188,7 +188,7 @@ impl Part {
     }
 
     // This is only a draft. Never add a second field by implication.
-    fn add(&self, game: &mut Game) -> bool {
+    pub(super) fn add(&self, game: &mut Game) -> bool {
         if !self.can_add(game) {
             return false;
         }

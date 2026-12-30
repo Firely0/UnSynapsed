@@ -183,6 +183,7 @@ The controller editor also handles per-side deadzone, clutch, circularity and tr
 
 ## What was checked
 
+- The [Mac dashboard index](https://apps-mac.razer.com/synapse/dashboard/AvailableDevices.json) lists 33 primary product IDs, all present in the catalog. The [Synapse for Mac installer](https://www.razer.com/synapse-4-mac) 4.4.25, SHA-256 `51f6f67e88698c7852196f2e5840a4e0c0284df17e935f60bb7d6a24728085cd`, contains AppEngine 4.4.25.194. Its macOS configuration sets the [Electron data directory](https://www.electronjs.org/docs/latest/api/app#appgetpathname) under the current user's Application Support folder and loads the `apps-mac.razer.com` origin. The [dashboard](https://apps-mac.razer.com/synapse/dashboard/static/js/4127.8aa6713a.chunk.js) uses a GUID-keyed macro store and the [macro editor](https://apps-mac.razer.com/synapse/macro/static/js/main.34c8ed06.js) reads account-specific nodes. Static inspection and synthetic database tests cover this layout. A live Mac installation and physical controls remain separate checks.
 - Checked the USB routing keys in all 335 available middleware modules. They combine vendor, product and device container. The desktop app groups physical interfaces using Windows containers, Linux USB parents or macOS USB registry entries. Tests cover repeated interface records, two devices with a common ID, disconnects and stale requests. These checks do not establish physical compatibility for every model.
 - Ornata Chroma (021E), BlackWidow Lite (0235), BlackWidow Essential (0237) and Cynosa V2 (025E) use interface 2 on Windows and retain interface 1 on Linux and macOS. Each Synapse device manifest specifies `claimInterface: 2` for `rzDevice25`. The Ornata and Cynosa lighting manifests independently specify the same interface.
 - Compared all 485 dashboard connection IDs to the catalog. Cross-checked the 335 available device pages and middleware manifests against local input layouts, panel fields, controls and art. Product 02A8 lacks source metadata, a usable page, a protocol and artwork. It stays identification-only.
@@ -273,6 +274,14 @@ The lighting page offers a [single picture](guide.md#send-one-picture-from-studi
 - For `0239`, one shared visual color uses the existing whole-backlight Static command with no row transfers.
 - [The still table](../devices/led-stills.tsv) covers 101 edition and layout combinations across 56 diagrams. Gaps are black. The checker compares the exact wire order and dimensions for each edition. `0211` layout 1 has conflicting edition records, `0216` layout 12 addresses column 22 beyond the row, `0221` layout 9 has hidden cells and layout 12 shares one address between keys. All four are excluded.
 - A unit change, receiver, opt-out or missing, dark or changed brightness rejects the picture. A lost row, a lost activation response or a lighting handoff stops the operation. A partial picture can remain. Tests cover simulated reports and manual recovery instructions. No color readback or automatic retry is assumed.
+
+### Synapse 3 records
+
+The [profile archive reader](https://apps.razer.com/synapse/profiles/static/js/6360.49064bb7.chunk.js) identifies the source device by decimal product ID. It groups XML profiles with the feature directory named for each profile ID. The [migration tool](https://apps.razer.com/profile-migration/static/js/main.8393ff51.js) also identifies macros, lighting packs and game entries. Its mapping records distinguish the physical input, layer, output group, keymap and analog action level.
+
+The [local importer](../crates/import/src/synapse/profiles/migration.rs) reads one chosen directory or archive. It converts recognized XML fields into drafts for the existing per-model readers. The [synthetic tests](../crates/import/src/synapse/profiles/migration/tests.rs) cover account boundaries, malformed and duplicate IDs, skipped actions, macro dependencies, transport-specific rates, keypad slots, lighting projects and both kinds of game associations. Repeat imports compare the rewritten drafts with the saved copies.
+
+Only an executable filename can reach link review. Unknown record layouts, ambiguous IDs, missing destinations and unsupported device editors stay unresolved. In particular, a dedicated mouse profile requires additional data that these XML fixtures do not establish. The tests use no customer data or physical devices. They do not establish that every version of the Windows account store uses the same directory names.
 
 ### Imported profile switches
 

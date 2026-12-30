@@ -5,6 +5,7 @@ use crate::model::reuse::{self, Choices, Match};
 use anyhow::ensure;
 use std::collections::{BTreeMap, BTreeSet};
 mod fields;
+pub(in crate::ui) use fields::Panel as Fields;
 mod installed;
 mod stick;
 
@@ -271,7 +272,7 @@ impl Change {
                     ..
                 }
         );
-        let picker = installed::Picker::new(&data);
+        let picker = installed::Picker::new(&data, dir);
         let original =
             (!rows.is_empty() || picker.available).then(|| Box::new(Original::new(data, &after)));
         Ok(Self {
@@ -406,6 +407,9 @@ impl Change {
     }
 
     pub(in crate::ui) fn show(&mut self, ui: &mut Ui) {
+        if let Some(source) = self.picker.source {
+            caption(ui, source);
+        }
         if let Some(original) = &mut self.original
             && self.picker.show(ui, &mut original.data)
         {

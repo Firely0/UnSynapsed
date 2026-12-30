@@ -5,6 +5,8 @@ mod covers;
 mod devices;
 pub(super) use devices::{Browse, Source, profile_linked};
 mod gallery;
+mod imported;
+pub(super) use imported::ImportedLink;
 mod inputs;
 mod lighting;
 mod scan;
@@ -36,6 +38,7 @@ fn wayland_hint(ui: &mut Ui) {
 struct Draft {
     name: String,
     original: Option<String>,
+    imported: Option<ImportedLink>,
     rule: Game,
     error: String,
     files: Browser,
@@ -640,6 +643,10 @@ impl App {
                         caption(ui, tr("Removed games keep their links paused until you restore them."));
                     }
                     ui.separator();
+                    if let Some(suggestion)=&d.imported {
+                        suggestion.options(ui,&mut d.rule,&keyboard_profiles,&mouse_profiles,&lighting);
+                        ui.separator();
+                    }
                     overline(ui, tr("LOCAL PROFILES"));
                     caption(ui, tr("Switch supported inputs when this program has focus. No onboard slot required."));
                     let changed = inputs::show(ui, &mut d.rule, &keyboard_profiles, &mouse_profiles, &lighting);
@@ -734,6 +741,12 @@ impl App {
                         "This installation changed. Scan again or choose a program file.".into();
                     return;
                 }
+                if let Some(pending) = &d.imported
+                    && let Err(e) = pending.reviewed(&item)
+                {
+                    d.error = e.to_string();
+                    return;
+                }
                 if item.local_inputs().next().is_some() && item.program.is_none() {
                     d.error =
                         "Choose the program file before linking a local input profile.".into();
@@ -762,7 +775,8 @@ impl App {
                 }
                 games.insert(name, item);
             }
-            if self.save_game_links(games) {
+            let consumed = d.imported.as_ref().filter(|_| save).cloned();
+            if self.commit_game_links(games, consumed.as_ref()) {
                 self.desk.games_open = false;
                 self.games.draft = Draft::default();
             }

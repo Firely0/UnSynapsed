@@ -75,6 +75,11 @@ impl Preferences {
                 .startup_lighting
                 .get(&output)
                 .is_some_and(|s| s.scope.profile.as_deref() == Some(name))
+            || self.imported_games.iter().any(|g| {
+                g.profiles
+                    .iter()
+                    .any(|p| p.model == model && p.profile == name)
+            })
             || self.games.values().any(|game| {
                 game.local_inputs()
                     .any(|k| k.model == model && k.profile == name)
@@ -92,6 +97,30 @@ pub(in crate::ui::desktop::preferences) struct Merge {
     pub save: Option<WorkspaceSave>,
 }
 
+impl Contents {
+    pub(super) fn with_destination<T>(
+        &self,
+        stage: impl FnOnce(backup::Destination<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let prefs = &self.desktop;
+        let destination = backup::Destination {
+            library: &self.library,
+            scenes: &prefs.scenes,
+            studio: &prefs.timelines,
+            macro_links: prefs
+                .global
+                .iter()
+                .filter_map(|link| link.macro_name())
+                .chain(prefs.stand.macro_names())
+                .map(str::to_owned)
+                .collect(),
+            profile_linked: &|id, name| prefs.profile_linked(id, name),
+            scene_linked: &|name| prefs.scene_linked(name) || prefs.suggested_scene(name),
+        };
+        stage(destination)
+    }
+}
+
 impl App {
     pub(in crate::ui::desktop::preferences) fn review_merge(
         &self,
@@ -105,28 +134,16 @@ impl App {
         });
         Pending::spawn_cancellable(move |flag| {
             let prefs = &before.desktop;
-            let destination = backup::Destination {
-                library: &before.library,
-                scenes: &prefs.scenes,
-                studio: &prefs.timelines,
-                macro_links: prefs
-                    .global
-                    .iter()
-                    .filter_map(|link| link.macro_name())
-                    .chain(prefs.stand.macro_names())
-                    .map(str::to_owned)
-                    .collect(),
-                profile_linked: &|id, name| prefs.profile_linked(id, name),
-                scene_linked: &|name| prefs.scene_linked(name),
-            };
             let backup::Merged {
                 library,
                 new_scenes,
                 new_studio,
                 report,
                 banks,
-            } = review.merge(destination, || {
-                flag.load(std::sync::atomic::Ordering::Relaxed)
+            } = before.with_destination(|destination| {
+                review.merge(destination, || {
+                    flag.load(std::sync::atomic::Ordering::Relaxed)
+                })
             })?;
             let save =
                 if new_scenes.is_empty() && new_studio.is_empty() && library == before.library {

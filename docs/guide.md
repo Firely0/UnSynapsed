@@ -4,7 +4,7 @@
 
 - **Setup** · [Build and permissions](#building) · [First launch](#first-launch) · [System tray](#opening-the-app-and-using-the-tray)
 - **Devices** · [Support](#device-support) · [Pairing](#pairing-a-mouse-or-keyboard) · [Wi-Fi](#add-wifi-device) · [Catalog controls](#editing-a-catalog-device) · [Dedicated controls](#dedicated-mouse-and-dock-controls)
-- **Profiles and macros** · [Linked Games](#linked-games) · [Import profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
+- **Profiles and macros** · [Linked Games](#linked-games) · [Synapse 3 migration](#migrating-from-synapse-3) · [Synapse 4 profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
 - **App** · [Privacy and storage](#privacy-and-files) · [Verify a download](#verify-a-download) · [Firmware](#device-firmware) · [Updates](#manual-updates) · [Diagnostics](#diagnostics)
 - **Development** · [Testing and limitations](#validation-and-limits) · [Contributing](../CONTRIBUTING.md) · [Translations](../locales/README.md) · [References](#references)
 
@@ -292,13 +292,17 @@ Start on **Connected hardware**. Choose **Continue to Dashboard** to start fresh
 
 To bring over existing settings, choose **Import profiles and macros…**. Select **Device profiles**, **Macros**, both, or **Skip for now**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
 
-On Windows, opening the import step starts a search for a local Synapse 4 database. The importer reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into the import step or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
+On Windows and macOS, opening the import step checks the current user’s AppEngine database location. The importer reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into the import step or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
 
 Choose **Review import**. Setup can skip unsupported records or offer one category when it cannot read the other. Check the counts, warnings and renamed entries, then choose **Import** to save locally. Your source files and devices stay unchanged. Keep Synapse and a backup until you have verified your assignments and playback.
 
-For an installed or copied database, select individual profiles by device in the preview. Larger lists support search by profile, device, model ID or macro. The row number distinguishes profiles with the same name. Unchecking an assigned macro drops those assignments in that profile. Macros called by another selected macro still come along. If you selected both categories, changing the profiles or their assignments also clears **Include all named macros**. Turn it back on to include standalone macros.
+For an installed or copied database, select individual profiles by device in the preview. If several accounts have profiles, **Select one account** narrows the selection across devices. Each account has an anonymous number for this preview. The app keeps account IDs out of your library. Larger lists support search by profile, account label, device, model ID or macro. The row number distinguishes profiles with the same name.
+
+Synapse stores named macros in a shared cache. If you selected both categories, changing the profiles or their assignments clears **Include all named macros**. Turn it back on to include standalone macros from the whole cache. Unchecking an assigned macro drops those assignments in that profile. Macros called by another selected macro still come along.
 
 Choose **Update preview** after changing a selection. The app uses the same snapshot, recalculates name conflicts and checks for macros with matching actions again. A previous match may now refer to another source, so make your reuse choices after choosing the profiles. An unchanged local profile stays selected.
+
+Profiles, assigned macros and macro folders are read together. If a log or a linked file changes during the read, UnSynapsed retries the full snapshot up to twice. If the database keeps changing, quit Synapse and restart the import.
 
 ### Copy a Synapse 4 database from Windows
 
@@ -310,9 +314,21 @@ Exit Synapse and copy this entire folder, including `CURRENT`, to the destinatio
 
 If you see `https_apps.razer.com_0.indexeddb.blob` beside the database, copy that folder too. Keep the two folders together so setup can read large records.
 
+### Copy a Synapse 4 database from a Mac
+
+Quit Synapse. In Finder, choose **Go > Go to Folder** and paste this path.
+
+```text
+~/Library/Application Support/Razer/RazerAppEngine/User Data/Default/IndexedDB/https_apps-mac.razer.com_0.indexeddb.leveldb
+```
+
+Copy the entire folder containing `CURRENT` and the adjacent `https_apps-mac.razer.com_0.indexeddb.blob` folder if present. Keep both original names. This location follows the [Mac preview](https://www.razer.com/synapse-4-mac) with AppEngine 4.4.25.194. Other builds may use another location. If setup finds no compatible store, choose a private copy or an exported profile or macro file.
+
+### Review the copy on any platform
+
 On the destination computer, open **Settings → Profiles → Open setup** and choose **Import profiles and macros…**. If a database is already detected, select **Use a backup**. Drop the `.leveldb` folder or paste its path, then choose **Review import**.
 
-The **Import Razer profiles** buttons in Settings and on device pages use a detected database for the preview. If none is available, drop the copied folder or paste its full path and select **Import** to read it. A catalog device page imports only the selected model. The dedicated mouse and dock profile menus use the same all-device import as Settings. Review the changes and choose **Import** to save them locally.
+The **Import Razer profiles** buttons in Settings and on device pages also let you choose the source before reading profiles. Choose **Use detected database** if available, or drop the copied folder or paste its full path and select **Import** to read it. A catalog device page imports only the selected model. The dedicated mouse and dock profile menus use the same all-device import as Settings. Review the changes and choose **Import** to save them locally.
 
 ## First run on a Naga V3 Pro
 
@@ -780,6 +796,18 @@ For a Tartarus keypad, choose **Include entire bank** to keep all local keymap s
 
 If **Perfect 180** uses a game file, the exact path stays private unless you select **Include Perfect 180 game paths**. Review the paths before sharing or importing. The direction and report count travel with the assignment. Choose a game on the new computer and confirm the assignment before enabling it. Reimporting matching settings preserves any approval you already granted on that computer.
 
+## Migrating from Synapse 3
+
+1. Open **Settings > Profiles > Migrate Synapse 3**. Choose a local `.synapse3` ZIP archive or one account’s `Emily3` folder and select **Preview**. Leave the archive intact. You can use a private copy on another computer.
+2. Pick supported profiles, macros and Studio scenes. The initial selection is empty. A profile brings along the macros its assignments need. **Select all** covers the matching items in the current tab, including other pages.
+3. Choose **Review import** and check the final names, skipped fields, animations and keymaps. **Change selection** uses the same copy of the source data. Cancel and start over to read more recent changes.
+4. To review a game association later, use **Choose an application** for that title and select the matching local executable. You can leave every game blank. The preview uses only filenames from Synapse. It ignores old paths and launch commands.
+5. Choose **Add to this workspace**. UnSynapsed keeps your existing settings, reuses identical drafts and renames conflicting additions. It saves the original local files together in a private [recovery folder](#portable-backup-beta) first. Keep this folder private.
+
+Saved suggestions appear under **Linked Games > Synapse 3 links awaiting review**. They stay off and do not start monitoring a program. Choose **Review**, select the actions you want, then save the link. [Approve local input](#linked-games) separately. **Dismiss** forgets the suggestion without removing a saved game or profile.
+
+Some models, XML versions and assignments have no supported conversion. UnSynapsed skips ambiguous links and macros that require launch commands. Check [Studio lighting](#import-studio-lighting) for effects that need adjustment. The source is read-only. Migration never writes a profile to hardware.
+
 ## Moving device profiles from Synapse 4
 
 Choose **Settings → Profiles → Import Razer profiles** to import supported models and the macros their assignments use. If Synapse is unavailable, use a [copied database](#copy-a-synapse-4-database-from-windows). To include standalone macros, use **Open setup** or **Macro → … → Import**.
@@ -834,7 +862,7 @@ In the V3 editor, local macro bindings follow the saved name. When you save a bu
 
 | Source | Installed library | Files you can open |
 | --- | --- | --- |
-| Synapse 4 | Windows AppEngine database | Copied database folder containing `CURRENT`, `.synapse4` packages with macros, XML or JSON |
+| Synapse 4 | Windows and Mac AppEngine databases | Copied database folder containing `CURRENT`, `.synapse4` packages with macros, XML or JSON |
 | Synapse 2 and 3 | Windows account macro folders, Synapse 3 migration backups, Synapse 2 for Mac with the verified v1.87 storage models | XML, `.RazerSynapse`, `.synapse3`, or a ZIP with `Macros/*.xml` |
 | Logitech G HUB and Gaming Software | G HUB settings, Gaming Software profiles and onboard backups | `settings.db`, `settings.json`, macro card JSON, profile XML, `.lgp`, supported `.dat` backups |
 | Corsair CUE and iCUE | Saved profiles and action libraries | `.cueprofile`, `.cueprofiledata`, `.cuelibrary`, older `.act` and `.prf` files |

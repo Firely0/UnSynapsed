@@ -409,7 +409,7 @@ impl Panel {
     }
 }
 
-fn summary(ui: &mut Ui, report: &Report, page: &mut usize) {
+pub(super) fn summary(ui: &mut Ui, report: &Report, page: &mut usize) {
     let included = report.included;
     ui.separator();
     let groups = |counts: backup::Counts| {

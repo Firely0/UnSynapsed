@@ -29,8 +29,28 @@ use std::{
 pub use xml::export::{standalone as standalone_xml, write as export_xml};
 const STORE_PATH: &str =
     "Razer/RazerAppEngine/User Data/Default/IndexedDB/https_apps.razer.com_0.indexeddb.leveldb";
+// AppEngine 4.4.25.194 uses a separate production origin on macOS.
+// Only the exact per-user store is eligible for automatic discovery.
+const MAC_STORE_PATH: &str = "Library/Application Support/Razer/RazerAppEngine/User Data/Default/IndexedDB/https_apps-mac.razer.com_0.indexeddb.leveldb";
+
+/// A display hint for the original or copied store. Never use it to
+/// authorize reads or decide whether a database is valid.
+pub fn app_engine_label(path: &Path) -> &'static str {
+    if path.file_name() == Path::new(MAC_STORE_PATH).file_name() {
+        "Synapse 4 · macOS"
+    } else if path.file_name() == Path::new(STORE_PATH).file_name() {
+        "Synapse 4 · Windows"
+    } else {
+        "Synapse 4"
+    }
+}
 
 pub fn default_store() -> Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("HOME")
+            .and_then(|home| sources::app_engine(Path::new(&home), true))
+            .context("Choose a macro file or a copied Synapse database directory");
+    }
     Ok(PathBuf::from(
         std::env::var_os("LOCALAPPDATA")
             .context("Choose a macro file or a copied Synapse database directory")?,
@@ -155,12 +175,18 @@ fn read_one(
 ) -> Result<Vec<Sequence>> {
     if path.is_dir() {
         ensure!(
-            sources::directory(path) && vendors::regular(&path.join("CURRENT")),
+            sources::database_folder(path),
             "Choose a Synapse database or a regular macro folder"
         );
-        let records = store::read_store(path, "macros", warnings)?;
+        let (records, groups, notes) = store::capture(path, |reader| {
+            let mut notes = vec![];
+            let records = reader.read("macros", &mut notes)?;
+            let groups = reader.read("editorProfiles", &mut notes);
+            Ok((records, groups, notes))
+        })?;
+        warnings.extend(notes);
         let drafts = review_records(batch, &records, folders, warnings)?;
-        match store::read_store(path, "editorProfiles", warnings) {
+        match groups {
             Ok(rows) => folders.import(&folders::from_records(&rows, &records), &drafts, None),
             Err(e) => warnings.push(format!("Could not load macro folders · {e:#}")),
         }

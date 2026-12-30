@@ -79,7 +79,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn catalog(model: u16) -> Self {
+    pub(crate) fn catalog(model: u16) -> Self {
         Self::Profile(policy::product(model).map_or(model, |p| p.pid))
     }
 

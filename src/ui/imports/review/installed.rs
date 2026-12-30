@@ -11,6 +11,7 @@ const PAGE: usize = 8;
 pub(super) struct Picker {
     pub available: bool,
     pub pending: bool,
+    pub source: Option<&'static str>,
     offer_named: bool,
     empty: bool,
     search: String,
@@ -18,7 +19,7 @@ pub(super) struct Picker {
 }
 
 impl Picker {
-    pub fn new(data: &Data) -> Self {
+    pub fn new(data: &Data, dir: Option<&std::path::Path>) -> Self {
         match data {
             Data::Database {
                 snapshot,
@@ -28,6 +29,7 @@ impl Picker {
             } => Self {
                 available: !snapshot.installed.is_empty(),
                 offer_named: product.is_none() && *macros,
+                source: dir.map(synapse::app_engine_label),
                 ..Self::default()
             },
             _ => Self::default(),
@@ -47,6 +49,10 @@ impl Picker {
                     || p.name.to_lowercase().contains(&search)
                     || device_name(pid).to_lowercase().contains(&search)
                     || format!("{pid:04x}").contains(&search)
+                    || (list.accounts() > 1
+                        && trf!("Account {0}", row.account)
+                            .to_lowercase()
+                            .contains(&search))
                     || p.assignments
                         .iter()
                         .any(|a| a.name.to_lowercase().contains(&search)))
@@ -90,6 +96,7 @@ impl Picker {
             return false;
         }
         let list = &mut snapshot.installed;
+        let accounts = list.accounts();
         let mut changed = false;
         let total = list.rows().count();
         let n = list.rows().filter(|(_, _, row)| row.choice.enabled).count();
@@ -106,8 +113,35 @@ impl Picker {
                     }
                 }
             }
+            if accounts > 1 {
+                ui.menu_button(tr("Select one account"), |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("profile-accounts")
+                        .max_height(180.)
+                        .show(ui, |ui| {
+                            for account in 1..=accounts {
+                                if ui.button(trf!("Account {0}", account)).clicked() {
+                                    changed |= list.select_account(account) || *macros;
+                                    self.search.clear();
+                                    self.page = list
+                                        .rows()
+                                        .position(|(_, _, row)| row.choice.enabled)
+                                        .unwrap_or_default()
+                                        / PAGE;
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+            }
         });
-        if (total > 6 || !self.search.is_empty())
+        if accounts > 1 {
+            caption(
+                ui,
+                tr("Profiles are grouped by account. The macro cache is shared."),
+            );
+        }
+        if (total > 6 || accounts > 1 || !self.search.is_empty())
             && ui
                 .add(
                     TextEdit::singleline(&mut self.search)
@@ -133,7 +167,11 @@ impl Picker {
                     changed = true;
                 }
                 let mut label = format!("{} · {pid:04X} · #{}", device_name(pid), i + 1);
-                if row.active {
+                if accounts > 1 {
+                    label.push_str(" · ");
+                    label.push_str(&trf!("Account {0}", row.account));
+                }
+                if row.active && p.enabled {
                     label.push_str(" · ");
                     label.push_str(tr("Active profile"));
                 }
@@ -240,10 +278,13 @@ mod tests {
     }
 
     fn click(change: &mut Change, text: &str) {
-        let ctx = Context::default();
+        click_in(&Context::default(), change, text);
+    }
+
+    fn click_in(ctx: &Context, change: &mut Change, text: &str) {
         let mut frame = |events| {
             crate::ui::offscreen_frame(
-                &ctx,
+                ctx,
                 RawInput {
                     screen_rect: Some(rect(Pos2::ZERO, 0., 0., 650., 1050.)),
                     events,
@@ -254,6 +295,8 @@ mod tests {
         };
         frame(vec![]);
         let out = frame(vec![]);
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.text().contains("private-"))));
         let pos = out
             .shapes
             .iter()
@@ -273,6 +316,52 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }]);
         }
+    }
+
+    #[test]
+    fn account_menu_limits_the_preview_and_resets_the_named_macro_option() -> Result<()> {
+        let mut docs = vec![];
+        for (account, guid) in [("private-two", "b"), ("private-one", "a")] {
+            let path = format!("/{account}/devices/167/profiles/");
+            docs.push(json!({"path":path,"common":{"itemsMap":{"id":true}}}));
+            let mut profile = example();
+            profile["sidePanelMappings"]["12ButtonSide"][0]["macroGroup"]["guid"] = json!(guid);
+            docs.push(doc(&format!("{path}id"), profile));
+        }
+        let macros = vec![
+            json!({"name":"Copy","guid":"a","appEngine":{"events":[{"type":"delay","ms":7}]}}),
+            json!({"name":"Copy","guid":"b","appEngine":{"events":[{"type":"delay","ms":9}]}}),
+            json!({"name":"Unrelated","guid":"c","appEngine":{"events":[{"type":"delay","ms":17}]}}),
+        ];
+        let mut change = Change::read(
+            Library::default(),
+            route(WIRED).model,
+            Data::Database {
+                snapshot: installed(docs, macros, vec![]),
+                product: None,
+                profiles: true,
+                macros: true,
+            },
+            Some(std::path::Path::new(
+                "private-folder/https_apps-mac.razer.com_0.indexeddb.leveldb",
+            )),
+        )?;
+        assert_eq!(change.picker.source, Some("Synapse 4 · macOS"));
+        assert_eq!(change.after.macros.len(), 3);
+        let ctx = Context::default();
+        click_in(&ctx, &mut change, "Select one account");
+        click_in(&ctx, &mut change, "Account 2");
+        assert!(change.pending() && change.can_refresh() && !change.can_save());
+        let mut change = change.refresh_dialog()?;
+        assert_eq!(change.after.macros.len(), 1);
+        assert_eq!(change.after.macros[0].steps, [Delay(9)]);
+        assert!(change.can_save());
+        let Data::Database { snapshot, .. } = &change.original.as_ref().unwrap().data else {
+            unreachable!();
+        };
+        change.picker.search = "account 2".into();
+        assert_eq!(change.picker.matches(&snapshot.installed), [(PID, 1)]);
+        Ok(())
     }
 
     #[test]
