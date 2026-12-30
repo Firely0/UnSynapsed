@@ -374,6 +374,21 @@ pub fn game_dock(mut before: impl FnMut(&[u8; 90]) -> ([u8; 7], Slot) + 'static)
 }
 
 pub fn receiver(pid: u16, slots: [u8; 7]) -> Link {
+    if crate::pairing::original::host(pid) {
+        let class = if crate::pairing::keyboard(pid) { 2 } else { 1 };
+        let [hi, lo] = pid.to_be_bytes();
+        let mut link = intercept(move |endpoint, d| {
+            assert_eq!(d[1] & 0xe0, if class == 2 { 0x80 } else { 0 });
+            endpoint.reply = match (d[6], d[7]) {
+                (0, 0xbf) => response(d, &slots),
+                (0, 0xc5) => response(d, &[class, hi, lo]),
+                _ => panic!("Unexpected bundled receiver command"),
+            };
+            Ok(())
+        });
+        link.pid = pid;
+        return link;
+    }
     if pid != crate::pairing::HYPERPOLLING {
         return Link { pid, ..dock(slots) };
     }

@@ -71,6 +71,18 @@ fn shortcut_model(id: usize) -> Option<u16> {
     }
 }
 
+fn unavailable_destination(id: usize) -> String {
+    let name = shortcut_model(id)
+        .and_then(|model| PRODUCTS.get(&model).map(|p| p.name))
+        .or_else(|| {
+            DESTINATIONS
+                .iter()
+                .find_map(|&(page, name)| (page as usize == id).then(|| tr(name)))
+        })
+        .unwrap_or(tr("Choose device"));
+    trf!("{0} · Unavailable", name)
+}
+
 const KEYS: [Key; 9] = [
     Key::Num1,
     Key::Num2,
@@ -113,6 +125,8 @@ struct Preferences {
     system_audio: Option<crate::ui::audio_route::Preferences>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     closed_tabs: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "tabs::Layout::is_empty")]
+    tab_layout: tabs::Layout,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
     record: macros::RecordSettings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -210,6 +224,7 @@ impl Default for Preferences {
             game_lighting_rules: Default::default(),
             system_audio: None,
             closed_tabs: Default::default(),
+            tab_layout: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
@@ -649,10 +664,12 @@ enum TargetPage {
     Previous,
     Next,
     Page(usize),
+    Tab(tabs::Command),
 }
 
 fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
     if !prefs.shortcuts
+        || keyboard::listening(ui.ctx())
         || Popup::is_any_open(ui.ctx())
         || ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
     {
@@ -673,9 +690,30 @@ fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
             else {
                 return None;
             };
-            let action = if modifiers.matches_exact(Modifiers::COMMAND) {
-                let n = KEYS.iter().position(|k| k == key)?;
-                TargetPage::Page(prefs.pages[n])
+            let action = if *key == Key::Tab
+                && (modifiers.matches_exact(Modifiers::CTRL)
+                    || modifiers.matches_exact(Modifiers::CTRL | Modifiers::SHIFT))
+            {
+                TargetPage::Tab(tabs::Command::Select(!modifiers.shift))
+            } else if modifiers.matches_exact(Modifiers::COMMAND) {
+                match key {
+                    Key::W => TargetPage::Tab(tabs::Command::Close),
+                    Key::PageUp | Key::PageDown => {
+                        TargetPage::Tab(tabs::Command::Select(*key == Key::PageDown))
+                    }
+                    _ => {
+                        let n = KEYS.iter().position(|k| k == key)?;
+                        TargetPage::Page(prefs.pages[n])
+                    }
+                }
+            } else if modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT) {
+                match key {
+                    Key::T => TargetPage::Tab(tabs::Command::Reopen),
+                    Key::PageUp | Key::PageDown => {
+                        TargetPage::Tab(tabs::Command::Move(*key == Key::PageDown))
+                    }
+                    _ => return None,
+                }
             } else if modifiers.matches_exact(Modifiers::ALT) {
                 match key {
                     Key::ArrowLeft => TargetPage::Previous,
@@ -722,6 +760,7 @@ impl App {
                     self.set_lighting_management(data.manage_lighting);
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
+                    self.desk.tabs.layout.clone_from(&data.tab_layout);
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -781,12 +820,10 @@ impl App {
         saved
     }
 
-    pub(in crate::ui) fn save_tab_visibility(
-        &mut self,
-        closed: std::collections::BTreeSet<String>,
-    ) -> bool {
+    pub(in crate::ui) fn save_tab_visibility(&mut self, tabs: tabs::Visibility) -> bool {
         let mut next = self.desk.prefs.data.clone();
-        next.closed_tabs = closed;
+        next.closed_tabs = tabs.closed;
+        next.tab_layout = tabs.layout;
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
@@ -891,6 +928,9 @@ impl App {
         if self.confirmation.is_some()
             || self.profile_removal.is_some()
             || self.recorder.is_some()
+            || self.editor.game_take.is_some()
+            || self.editor.armed.is_some()
+            || self.editor.record_at.is_some()
             || self.editor.loading
             || self.desk.games_open
             || self.desk.more
@@ -902,6 +942,7 @@ impl App {
         match navigation(ui, &self.desk.prefs.data) {
             Some(TargetPage::Previous) => self.jump(false),
             Some(TargetPage::Next) => self.jump(true),
+            Some(TargetPage::Tab(command)) => self.tab_command(command),
             Some(TargetPage::Page(id)) => match self.shortcut_page(id) {
                 Some(Screen::Product) => {
                     if let Some(pid) =
@@ -913,7 +954,10 @@ impl App {
                     }
                 }
                 Some(page) => self.go(page),
-                None => self.go(Screen::Devices),
+                None => {
+                    self.msg = unavailable_destination(id);
+                    self.go(Screen::Devices);
+                }
             },
             None => (),
         }
@@ -931,6 +975,10 @@ impl App {
     }
     pub(in crate::ui) fn notice_preferences(&self) -> notifications::Options {
         self.desk.prefs.data.desktop_notices
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_notice_preferences(&mut self, value: notifications::Options) {
+        self.desk.prefs.data.desktop_notices = value;
     }
     pub(in crate::ui) fn authorized_speakers(
         &self,
@@ -1775,6 +1823,14 @@ impl App {
                 next.desktop_notices = options;
                 self.store_preferences(next);
             }
+            if self.devices.current.is_some() || !self.devices.cards.is_empty() {
+                caption(
+                    ui,
+                    tr(
+                        "Each numbered device uses its own notification settings, even when another editor is open.",
+                    ),
+                );
+            }
             caption(
                 ui,
                 tr("Progress indicators and hardware confirmations always appear."),
@@ -1847,8 +1903,14 @@ impl App {
                 if ui.add(Raised(Button::new(tr("Chroma Studio")).min_size(vec2(ui.available_width(), 28.)), false)).clicked() {
                     self.go(Screen::GamerRoom);
                 }
+                if self.can_reopen() && command(ui,tr("Reopen last closed tab")).clicked() {
+                    self.tab_command(tabs::Command::Reopen);
+                }
                 if !self.desk.tabs.closed.is_empty() && ui.add(Raised(Button::new(tr("Restore closed tabs")).min_size(vec2(ui.available_width(), 28.)), false)).clicked() {
                     self.desk.tabs.restore_all();
+                }
+                if self.desk.tabs.custom_order() && command(ui,tr("Reset tab order")).clicked() {
+                    self.desk.tabs.reset_order();
                 }
             });
             if self.has_profile_target(Target::Mouse)
@@ -2125,7 +2187,29 @@ impl App {
             caption(
                 ui,
                 tr(
-                    "These keys work in the focused window outside text fields, menus and recordings. Alt + Left and Alt + Right move through page history.",
+                    "In the active window, navigation shortcuts pause while a control has focus, a menu or dialog is open, or you are recording.",
+                ),
+            );
+            caption(
+                ui,
+                tr(
+                    "Alt + Left and Alt + Right move through page history, including numbered devices.",
+                ),
+            );
+            caption(
+                ui,
+                trf!(
+                    "{0}+W closes the tab. {1}+Shift+T reopens the last available tab.",
+                    CMD,
+                    CMD
+                ),
+            );
+            caption(
+                ui,
+                trf!(
+                    "Use {0}+Page Up or {1}+Page Down to switch tabs. Add Shift to move the tab. Ctrl+Tab and Ctrl+Shift+Tab also switch tabs.",
+                    CMD,
+                    CMD
                 ),
             );
             for (n, page) in next.pages.iter_mut().enumerate() {
@@ -2137,12 +2221,10 @@ impl App {
                     ComboBox::from_id_salt(("navigation", n))
                         .width((ui.available_width() - 2. * ui.spacing().button_padding.x).max(1.))
                         .truncate()
-                        .selected_text(
-                            destinations
-                                .iter()
-                                .find(|(id, _)| id == page)
-                                .map_or(tr("Choose device"), |(_, name)| *name),
-                        )
+                        .selected_text(destinations.iter().find(|(id, _)| id == page).map_or_else(
+                            || unavailable_destination(*page),
+                            |(_, name)| (*name).to_owned(),
+                        ))
                         .show_ui(ui, |ui| {
                             for &(id, name) in &destinations {
                                 ui.selectable_value(page, id, name);
@@ -3894,6 +3976,8 @@ mod tests {
         crate::ui::offscreen_frame(&ctx, input, |ui| app.desktop_input(ui));
         assert_eq!(app.page, Screen::Devices);
         assert_eq!(app.desk.prefs.data.pages[0], shortcut);
+        assert!(app.msg.contains(PRODUCTS[&NAGA_V2].name));
+        assert!(app.msg.contains(tr("Unavailable")));
         app.hardware.discovered(Ok(vec![NAGA_V2]));
         assert_eq!(app.shortcut_page(shortcut), Some(Screen::Product));
 
@@ -4109,6 +4193,66 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), "other");
     }
+    #[test]
+    fn tab_shortcuts_respect_text_focus_recording_and_disabled_navigation() {
+        let mut app = App::workspace(&Context::default());
+        let invoke = |app: &mut App, key: Key, modifiers: Modifiers, editing: bool| {
+            let ctx = Context::default();
+            let input = RawInput {
+                focused: true,
+                events: vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                }],
+                ..Default::default()
+            };
+            let mut consumed = false;
+            crate::ui::offscreen_frame(&ctx, input, |ui| {
+                if editing {
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
+                }
+                app.desktop_input(ui);
+                consumed = ui.input(|i| {
+                    !i.events
+                        .iter()
+                        .any(|e| matches!(e,Event::Key {key:k,..} if *k==key))
+                });
+            });
+            consumed
+        };
+        let c = Modifiers::COMMAND;
+        let shifted = c | Modifiers::SHIFT;
+        app.go(Screen::Macro);
+        assert!(!invoke(&mut app, Key::W, c, true));
+        app.recorder = Some(Recorder::new(0));
+        assert!(!invoke(&mut app, Key::W, c, false));
+        app.recorder = None;
+        app.desk.prefs.data.shortcuts = false;
+        assert!(!invoke(&mut app, Key::W, c, false));
+        assert_eq!(app.page, Screen::Macro);
+        app.desk.prefs.data.shortcuts = true;
+        assert!(invoke(&mut app, Key::W, c, false));
+        assert_eq!(app.page, Screen::Dashboard);
+        assert!(invoke(&mut app, Key::T, shifted, false));
+        assert_eq!(app.page, Screen::Macro);
+        assert!(invoke(&mut app, Key::PageDown, shifted, false));
+        assert!(invoke(&mut app, Key::PageUp, c, false));
+        assert_eq!(app.page, Screen::Games);
+        assert!(invoke(&mut app, Key::Tab, Modifiers::CTRL, false));
+        assert_eq!(app.page, Screen::Macro);
+        assert!(invoke(
+            &mut app,
+            Key::Tab,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            false
+        ));
+        assert_eq!(app.page, Screen::Games);
+        assert_eq!(app.pending, None);
+    }
+
     #[test]
     fn keyboard_navigation_requires_focus_and_consumes_the_shortcut() {
         let prefs = Preferences::default();

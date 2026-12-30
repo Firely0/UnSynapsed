@@ -24,7 +24,7 @@ pub(super) struct Filter {
 
 /// A menu click and the resulting view use one snapshot. Two devices with
 /// the same model may have different libraries; a receiver can outlive a child.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(in crate::ui) struct Source {
     endpoint: u16,
     unit: Option<Unit>,
@@ -33,8 +33,11 @@ pub(in crate::ui) struct Source {
 }
 
 impl Source {
+    pub(in crate::ui) fn confirmed(self) -> bool {
+        self.unit.is_some() && !matches!(self.child, Some((_, None)))
+    }
     pub(in crate::ui) fn confirmed_usb(self) -> bool {
-        self.unit.is_some_and(|u| !u.bluetooth) && !matches!(self.child, Some((_, None)))
+        self.confirmed() && self.unit.is_some_and(|u| !u.bluetooth)
     }
 
     pub(in crate::ui) fn capture(app: &App, model: u16, endpoint: u16) -> Self {

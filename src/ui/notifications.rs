@@ -4,6 +4,8 @@ use super::*;
 use crate::catalog::PRODUCTS;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Instant};
+mod queue;
+pub(super) use queue::Queue;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(default)]
@@ -67,7 +69,7 @@ pub(super) struct State {
     slots: BTreeMap<u16, u8>,
     sensitivity: BTreeMap<u16, (u8, [u16; 2])>,
     pending: BTreeMap<(Option<u16>, Kind), (Instant, String)>,
-    shown: Option<Instant>,
+    sources: BTreeMap<u16, games::Source>,
 }
 const DELAY: Duration = Duration::from_millis(180);
 impl State {
@@ -113,6 +115,7 @@ impl State {
         }
     }
     pub(super) fn disconnected(&mut self, pid: u16) {
+        self.sources.remove(&pid);
         self.power.remove(&pid);
         self.slots.remove(&pid);
         self.sensitivity.remove(&pid);
@@ -124,23 +127,19 @@ impl State {
             (Instant::now(), trf!("Lighting · {0}", title)),
         );
     }
-    fn ready(&mut self, now: Instant) -> Option<(Option<u16>, String)> {
+    fn next(&mut self, now: Instant) -> Option<(Instant, Option<u16>, Kind)> {
         self.pending
             .retain(|_, (since, _)| now.saturating_duration_since(*since) < Duration::from_secs(3));
-        if self
-            .shown
-            .is_some_and(|s| now.saturating_duration_since(s) < Duration::from_millis(700))
-        {
-            return None;
-        }
-        let ((pid, kind), _) = self
-            .pending
+        self.pending
             .iter()
-            .find(|(_, (start, _))| now.saturating_duration_since(*start) >= DELAY)?;
-        let key = (*pid, *kind);
-        let (_, text) = self.pending.remove(&key)?;
-        self.shown = Some(now);
-        Some((key.0, text))
+            .filter(|(_, (start, _))| now.saturating_duration_since(*start) >= DELAY)
+            .map(|(&(pid, kind), (since, _))| (*since, pid, kind))
+            .min()
+    }
+    fn ready(&mut self, now: Instant) -> Option<(Option<u16>, String)> {
+        let (_, pid, kind) = self.next(now)?;
+        let (_, text) = self.pending.remove(&(pid, kind))?;
+        Some((pid, text))
     }
 }
 
@@ -179,24 +178,20 @@ impl App {
             self.notices.dpi(pid, slot, dpi);
         }
     }
-    pub(super) fn poll_notices(&mut self, ctx: &Context) {
+    fn collect_notices(&mut self, tray: bool, background: bool) -> Option<&'static str> {
         let options = self.notice_preferences();
-        let enabled = options.enabled && self.tray.is_some() && !self.stopped && !self.closing;
-        let background = enabled && !ctx.input(|i| i.focused) && self.recorder.is_none();
+        let enabled = options.enabled && tray && !self.stopped && !self.closing;
+        let background = enabled && background;
         // Discard a suppressed event now so enabling desktop notices later
         // cannot announce an old failure. The recovery dialog stays pending.
         let audio_recovery = self.audio_route.take_recovery_notice(background);
-        self.worker.monitor_dpi(enabled && options.dpi);
-        if !enabled {
-            if self.notices.shown.is_some() {
-                #[cfg(target_os = "macos")]
-                if let Some(tray) = &self.tray {
-                    tray.clear_notice();
-                }
-            }
+        let available = enabled && self.inventory_available();
+        self.worker.monitor_dpi(available && options.dpi);
+        if !available {
             self.notices = State::default();
-            return;
+            return audio_recovery;
         }
+        self.update_notice_sources();
         self.notices.pending.retain(|(_, kind), _| match kind {
             Kind::Laptop => self.hardware.indicators.is_some(),
             Kind::Dpi => options.dpi,
@@ -213,7 +208,7 @@ impl App {
         if !options.battery {
             self.notices.power.clear();
         }
-        if self.online {
+        if self.online && self.notices.sources.contains_key(&self.pid) {
             if options.profiles
                 && let Some(key) = self.snap.active_key()
             {
@@ -235,6 +230,9 @@ impl App {
             let Some(p) = PRODUCTS.get(&pid).filter(|p| !p.dedicated()) else {
                 continue;
             };
+            if !self.notices.sources.contains_key(&pid) {
+                continue;
+            }
             if options.profiles
                 && let Some(&slot) = self.switching.observed.get(&pid)
             {
@@ -255,38 +253,7 @@ impl App {
         if !background {
             self.notices.pending.clear();
         }
-        let now = Instant::now();
-        if let Some(message) = audio_recovery
-            && let Some(tray) = &self.tray
-        {
-            // Use a fixed localized message, never worker or endpoint data.
-            tray.notify(tr("System audio"), tr(message));
-            self.notices.shown = Some(now);
-        } else if let Some((pid, text)) = self.notices.ready(now)
-            && let Some(tray) = &self.tray
-        {
-            let title = match pid {
-                Some(id) if id == self.pid => route(id).model.name,
-                Some(id) => PRODUCTS.get(&id).map_or("UnSynapsed", |p| p.name),
-                None => "UnSynapsed",
-            };
-            tray.notify(title, &text);
-        }
-        if !self.notices.pending.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        if let Some(t) = self.notices.shown {
-            let left = Duration::from_millis(2600).saturating_sub(t.elapsed());
-            if left.is_zero() {
-                #[cfg(target_os = "macos")]
-                if let Some(tray) = &self.tray {
-                    tray.clear_notice();
-                }
-                self.notices.shown = None;
-            } else {
-                ctx.request_repaint_after(left);
-            }
-        }
+        audio_recovery
     }
 }
 #[cfg(test)]

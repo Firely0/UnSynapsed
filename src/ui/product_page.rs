@@ -176,6 +176,7 @@ pub(super) struct Position {
 pub(super) struct Page {
     pid: Option<u16>,
     section: usize,
+    reveal_setting: Option<(&'static str, &'static str)>,
     view: usize,
     layer: usize,
     editing: Option<usize>,
@@ -481,6 +482,7 @@ impl Page {
         self.wheels.prefer_saved = true;
     }
     fn switch(&mut self, i: usize) {
+        self.reveal_setting = None;
         if self.section != i {
             self.oled.leave();
             self.input_test = Default::default();
@@ -1149,6 +1151,9 @@ impl App {
                 });
             });
         });
+        // A conditional card can disappear while opening the page. Never
+        // scroll the user later in response to a stale catalog search.
+        self.product.reveal_setting = None;
         if self.product.pid == Some(p.pid) && self.page == Screen::Product {
             if self.product.memory.open {
                 self.show_catalog_memory(ui.ctx(), p);

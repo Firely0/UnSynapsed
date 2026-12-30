@@ -78,6 +78,18 @@ impl Language {
     pub(crate) fn activate(self) {
         CURRENT.set(self);
     }
+    /// Format an alternate set of labels on this thread only. The selected
+    /// language, settings and menus stay unchanged when the operation ends.
+    pub(crate) fn labels<T>(self, render: impl FnOnce() -> T) -> T {
+        struct Restore(Language);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.0.activate();
+            }
+        }
+        let _restore = Restore(CURRENT.replace(self));
+        render()
+    }
     pub(crate) fn from_code(code: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|l| l.code() == code)
     }
@@ -139,6 +151,18 @@ impl Language {
 
 pub(crate) fn tr(source: &str) -> &str {
     Language::current().text(source)
+}
+
+/// Normalize the search key only. Keep numbers, punctuation, product names
+/// and non-Latin writing intact, including symbols such as + and /.
+pub(crate) fn search_key(text: &str) -> String {
+    let key = text.trim().to_lowercase();
+    if key.is_ascii() {
+        return key;
+    }
+    key.replace("i\u{307}", "i")
+        .replace(['\u{a0}', '\u{202f}'], " ")
+        .replace(['\u{2010}', '\u{2011}', '\u{2013}'], "-")
 }
 
 pub(crate) fn uppercase(text: &str) -> String {

@@ -113,39 +113,19 @@ pub(super) fn unofficial_matcher(p: &Product) -> bool {
         && !extras(p.model, "Performance").any(|name| name == MATCHER)
 }
 
-// Device search includes the local tools and instructions that aren't
-// ordinary firmware fields. Use the same registration as the visible cards.
-pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
-    static INDEX: std::sync::LazyLock<BTreeMap<u16, String>> = std::sync::LazyLock::new(|| {
-        PRODUCTS
-            .values()
-            .map(|p| {
-                let mut words = p
-                    .tabs()
-                    .into_iter()
-                    .flat_map(|tab| extras(p.model, tab))
-                    .collect::<Vec<_>>();
-                if crate::catalog::system::indicators::supported(p.pid) {
-                    words.push(crate::catalog::system::indicators::TITLE);
-                }
-                if pairing_card(p, "Customize") {
-                    words.push(PAIRING);
-                }
-                if crate::game_keys::software_snap_tap(p) {
-                    words.push(crate::game_keys::PANEL);
-                }
-                if crate::catalog::gaming::software(p) {
-                    words.push(crate::catalog::gaming::TITLE);
-                }
-                (p.pid, words.join("\n").to_lowercase())
-            })
-            .collect()
-    });
-    INDEX.get(&p.pid).is_some_and(|s| s.contains(query))
-        || (unofficial_matcher(p) && "sensitivity matcher".contains(query))
-}
+mod search;
+pub(in crate::ui) use search::{Hit, matches_extra};
 
 pub(super) const PAIRING: &str = "HyperSpeed Multi-Device Pairing";
+pub(super) const PRODUCTIVITY: &str = "Multi-Device Pairing";
+
+pub(super) fn pairing_name(p: &Product) -> &'static str {
+    if matches!(p.model, 0x009a | 0x0277) {
+        PRODUCTIVITY
+    } else {
+        PAIRING
+    }
+}
 
 // The layout determines placement. Availability comes from the radio
 // compatibility registry, independently of the presence of a scroll wheel.
@@ -153,7 +133,8 @@ pub(super) fn pairing_card(p: &Product, section: &str) -> bool {
     section == "Customize"
         && !p.bluetooth
         && p.has_hardware()
-        && plan(p.model, section).is_some_and(|layout| layout.names().any(|name| name == PAIRING))
+        && plan(p.model, section)
+            .is_some_and(|layout| layout.names().any(|name| name == pairing_name(p)))
         && crate::pairing::MICE
             .iter()
             .chain(crate::pairing::KEYBOARDS)
@@ -168,9 +149,9 @@ pub(super) fn pairing_card(p: &Product, section: &str) -> bool {
 }
 
 pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
-    if pairing_card(p, section) && !groups.iter().any(|g| g.name == PAIRING) {
+    if pairing_card(p, section) && !groups.iter().any(|g| g.name == pairing_name(p)) {
         groups.push(Group {
-            name: PAIRING,
+            name: pairing_name(p),
             hardware: None,
             fields: vec![],
             model_fields: vec![],
@@ -262,6 +243,10 @@ impl App {
         form: &mut Form,
         live: bool,
     ) {
+        if self.product.reveal_setting == Some((section, g.name)) {
+            ui.scroll_to_cursor(Some(Align::Min));
+            self.product.reveal_setting = None;
+        }
         if section == "Customize"
             && g.name == "Switch Dead-Zone"
             && self.inline_controller_switches(p)
@@ -288,7 +273,9 @@ impl App {
             ("Customize", "Scroll Wheel") => Some(tr(
                 "Adjust scrolling mode, Smart-Reel and scroll acceleration.",
             )),
-            ("Customize", PAIRING) => Some(tr("Open the pairing utility for compatible devices.")),
+            ("Customize", PAIRING | PRODUCTIVITY) => {
+                Some(tr("Open the pairing utility for compatible devices."))
+            }
             ("Performance", "Sensitivity") if p.family == "Mouse" => Some(tr(
                 "Select a DPI stage. Hover over a row for axis settings where available.",
             )),

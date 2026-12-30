@@ -22,6 +22,46 @@ enum Child {
 }
 
 impl hardware::Browser {
+    // A keyboard paired through a mouse is a logical child. Never offer
+    // that keyboard's own dongle unless the physical receiver is present.
+    pub(super) fn pairing_receiver(&self, pid: u16) -> Option<u16> {
+        let physical = |id| self.connected.contains(&id) && !self.radios.contains_key(&id);
+        let host = self.radios.get(&pid).copied().unwrap_or(pid);
+        if physical(host) && crate::pairing::is_receiver(host) {
+            return Some(host);
+        }
+        let radio = radio_for(pid);
+        let mut candidates = receivers()
+            .map(|&(id, _)| id)
+            .filter(|&id| physical(id) && radio.is_none_or(|r| r == id || supports(id, r)));
+        let first = candidates.next()?;
+        if candidates.next().is_none() {
+            return Some(first);
+        }
+        // Multiple compatible receivers can remember the same radio.
+        // Require an explicit choice unless there is exactly one match.
+        let radio = radio?;
+        let mut paired = receivers().map(|&(id, _)| id).filter(|&id| {
+            physical(id)
+                && self
+                    .slots(id)
+                    .is_some_and(|list| list.known() && list.devices().any(|d| d.pid == radio))
+        });
+        let paired_id = paired.next()?;
+        paired.next().is_none().then_some(paired_id)
+    }
+
+    fn paired_peer(&self, pid: u16) -> Option<(u16, u16, bool)> {
+        let radio = radio_for(pid)?;
+        let rx = self.pairing_receiver(pid)?;
+        let slots = self.slots(rx)?;
+        if !slots.known() || self.inventory_failed() || !slots.devices().any(|d| d.pid == radio) {
+            return None;
+        }
+        let peer = slots.devices().find(|d| d.pid != radio)?;
+        Some((rx, peer.pid, peer.awake))
+    }
+
     fn slots(&self, receiver: u16) -> Option<Radios> {
         let unit = self.arrivals.get(&receiver)?;
         self.receiver_slots.get(&receiver).copied().filter(|s| {
@@ -47,6 +87,76 @@ impl hardware::Browser {
                         slots.known() && slots.devices().any(|d| d.awake && same(d.pid))
                     }))
         })
+    }
+}
+
+fn radio_for(pid: u16) -> Option<u16> {
+    let devices = &crate::catalog::PRODUCTS;
+    let model = devices.get(&pid)?.model;
+    MICE.iter()
+        .chain(KEYBOARDS)
+        .map(|r| r.0)
+        .find(|id| devices.get(id).is_some_and(|p| p.model == model))
+}
+
+const PRODUCTIVITY: &str =
+    "Pro Click Mini and Pro Type Ultra can share either device’s original USB receiver.";
+const RECLUSA: &str = "Use the keyboard’s original USB receiver to add a compatible mouse.";
+
+impl App {
+    pub(in crate::ui) fn pairing_details(&mut self, ui: &mut Ui, p: &crate::catalog::Product) {
+        let Some((rx, other, awake)) = self.hardware.paired_peer(p.pid) else {
+            match p.model {
+                0x02cd => caption(
+                    ui,
+                    trf!(
+                        "Connect a compatible mouse receiver. Choose “{0}”, then “{1}” to add Joro.",
+                        tr("Check receiver"),
+                        tr("Scan for keyboard")
+                    ),
+                ),
+                0x0277 | 0x009a => caption(ui, tr(PRODUCTIVITY)),
+                0x02f4 => caption(ui, tr(RECLUSA)),
+                _ => {}
+            }
+            return;
+        };
+        let active = awake
+            && self.hardware.competing_connection(rx, other).is_none()
+            && (rx == other
+                || self.hardware.radios.get(&other) == Some(&rx)
+                || crate::routes::paired_route(rx, other)
+                    .is_some_and(|r| self.hardware.paired_routes.contains(&r.id)));
+        let available = active
+            && self.pending.is_none()
+            && self.scan.is_none()
+            && !self.pair.busy()
+            && (Screen::dedicated(other).is_none()
+                || self.online
+                    && (self.pid == other
+                        || crate::routes::paired_route(rx, other)
+                            .is_some_and(|r| self.pid == r.id)));
+        ui.horizontal_wrapped(|ui| {
+            paired_device_thumbnail(ui, &mut self.photos, &self.artwork, other);
+            let name = radio_name(other);
+            if available {
+                if link(ui, name) {
+                    self.open_product(other);
+                }
+            } else {
+                ui.label(name);
+            }
+            caption(
+                ui,
+                tr(if active {
+                    "Connected"
+                } else if awake {
+                    "Awake"
+                } else {
+                    "Asleep"
+                }),
+            );
+        });
     }
 }
 
@@ -424,6 +534,67 @@ mod tests {
         app.pair.open_for_connected(&app.hardware, guest);
         assert_eq!(app.pair.receiver, host);
     }
+    #[test]
+    fn wired_pairing_utility_uses_only_compatible_physical_receivers() {
+        let mut app = App::workspace(&Context::default());
+        // Pro Type Ultra is cabled. A Mouse Dock cannot be its host.
+        app.hardware.connected = vec![0x277, DOCK];
+        assert_eq!(app.hardware.pairing_receiver(0x277), None);
+        app.hardware.connected.push(0x9a);
+        assert_eq!(app.hardware.pairing_receiver(0x277), Some(0x9a));
+        assert_eq!(app.hardware.pairing_receiver(0x009a), Some(0x9a));
+        // Joro may be registered with two different physical receivers.
+        // With no live route, use the only known binding or leave it open.
+        let other = 0x00a6;
+        app.hardware.connected = vec![0x2cd, other, DOCK];
+        assert_eq!(app.hardware.pairing_receiver(0x2cd), None);
+        for id in [other, DOCK] {
+            let data = receiver(id, [2, 1, 0, 0xa6, 0, 2, 0xda]);
+            app.hardware.receiver_slots.extend(data.receiver_slots);
+            app.hardware.arrivals.extend(data.arrivals);
+            assert_eq!(
+                app.hardware.pairing_receiver(0x2cd),
+                (id == other).then_some(other)
+            );
+        }
+        app.hardware.radios.insert(0x02da, other);
+        assert_eq!(app.hardware.pairing_receiver(0x02da), Some(other));
+    }
+
+    #[test]
+    fn joro_and_productivity_cards_show_only_confirmed_peers_without_scanning() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for (rx, radio) in [
+            (0xa6_u16, 0x02da_u16),
+            (0x9a, 0x27b),
+            (0x27b, 0x9a),
+            (0x2f5, 0xa6),
+        ] {
+            let [a, b] = rx.to_be_bytes();
+            let [x, y] = radio.to_be_bytes();
+            let p = &crate::catalog::PRODUCTS[&radio];
+            for awake in [true, false] {
+                let mut scan = receiver(rx, [2, u8::from(awake), a, b, 1, x, y]);
+                scan.radios.insert(radio, rx);
+                app.hardware.refresh(Ok(scan), false);
+                let text = labels(&ctx, |ui| app.pairing_details(ui, p));
+                assert!(
+                    text.contains(radio_name(rx)),
+                    "{rx:04X}/{radio:04X}: {text}"
+                );
+                assert!(
+                    text.contains(if awake { "Connected" } else { "Asleep" }),
+                    "{text}"
+                );
+                app.hardware.receiver_slots.clear();
+                let text = labels(&ctx, |ui| app.pairing_details(ui, p));
+                assert!(!text.contains("Asleep") && !text.contains("Connected"));
+                assert!(!app.pair.open && app.pending.is_none() && app.scan.is_none());
+            }
+        }
+    }
+
     #[test]
     fn paired_device_photos_use_catalog_models_for_every_supported_radio() {
         let ctx = Context::default();

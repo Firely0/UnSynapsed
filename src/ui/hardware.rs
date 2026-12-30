@@ -744,6 +744,26 @@ impl Browser {
         )
     }
 
+    fn matches_catalog(&self, p: &crate::catalog::Product, term: &str) -> bool {
+        use crate::i18n::search_key;
+        term.is_empty()
+            || search_key(&format!(
+                "razer {} {} {:04x} {:04x} {} {} {}",
+                p.name,
+                p.connection_id(),
+                p.pid,
+                p.model,
+                p.family,
+                self.connection_label(p),
+                p.support()
+            ))
+            .contains(term)
+            || (Language::current() != Language::English
+                && search_key(&self.summary(p)).contains(term))
+            || p.matches_setting(term)
+            || product_page::settings::matches_extra(p, term)
+    }
+
     fn list(&mut self, ui: &mut Ui, height: f32, photos: &mut photos::Photos) {
         heading(ui, tr("Device catalog"));
         ui.horizontal(|ui| {
@@ -774,7 +794,7 @@ impl Browser {
             ui.checkbox(&mut self.connected_only, tr("Connected"));
             ui.checkbox(&mut self.configurable, tr("With controls"));
         });
-        let term = self.query.trim().to_lowercase();
+        let term = crate::i18n::search_key(&self.query);
         let term = term.strip_prefix("0x").unwrap_or(&term);
         let component = crate::catalog::components::search(term);
         let mut rows = vec![];
@@ -795,24 +815,7 @@ impl Browser {
                 if p.pid != pid {
                     continue;
                 }
-            } else if !term.is_empty()
-                && !format!(
-                    "razer {} {} {:04x} {:04x} {} {} {}",
-                    p.name,
-                    p.connection_id(),
-                    p.pid,
-                    p.model,
-                    p.family,
-                    self.connection_label(p),
-                    p.support()
-                )
-                .to_lowercase()
-                .contains(term)
-                && (Language::current() == Language::English
-                    || !self.summary(p).to_lowercase().contains(term))
-                && !p.matches_setting(term)
-                && !product_page::settings::matches_extra(p, term)
-            {
+            } else if !self.matches_catalog(p, term) {
                 continue;
             }
             rows.push((!connected, p.name, p.pid));
@@ -1177,15 +1180,22 @@ impl App {
                 .device_symbol(ui, p.family, photo.center(), 54.);
         }
         product_heading(ui, p.name);
+        let target = product_page::settings::Hit::find(p, &self.hardware.query);
+        if let Some(hit) = target {
+            hit.caption(ui);
+        }
         if self.devices.current.is_none() && self.devices.cards.iter().any(|c| c.pid == pid) {
-            let mut target = None;
+            let mut chosen = None;
             for card in self.devices.cards.iter().filter(|c| c.pid == pid) {
                 if command(ui, card.title()).clicked() {
-                    target = Some(card.unit);
+                    chosen = Some(card.unit);
                 }
             }
-            if let Some(unit) = target {
-                self.change_device(units::Destination::Device(unit, pid));
+            if let Some(unit) = chosen {
+                self.change_device(match target {
+                    Some(hit) => units::Destination::Setting(unit, pid, hit),
+                    None => units::Destination::Device(unit, pid),
+                });
             }
             return;
         }
@@ -1300,19 +1310,19 @@ impl App {
             return;
         }
         ui.separator();
-        if let Some(screen) = Screen::dedicated(pid) {
+        if Screen::dedicated(pid).is_some() {
             if command(ui, tr("Open device editor")).clicked() {
                 if let Some(r) = paired
                     && (!self.online || self.pid != r.id)
                 {
                     self.send(Job::Open(r.id));
                 }
-                self.go(screen);
+                self.open_catalog_target(pid, target);
             }
             return;
         }
         if primary(ui, tr("Open device page"), true) {
-            self.open_product(pid);
+            self.open_catalog_target(pid, target);
         }
         if crate::catalog::gamepad::input::supported(pid) && ui.link(tr("Test inputs")).clicked() {
             self.open_product(pid);
@@ -5987,6 +5997,28 @@ mod tests {
             browser.display_profile(pid, "C", true, &Default::default());
             assert_eq!(browser.readings[0].2, Some(actual));
         }
+    }
+
+    #[test]
+    fn localized_catalog_terms_follow_the_current_language_without_replacing_product_names() {
+        let p = &PRODUCTS[&0x0046];
+        let name = p.name;
+        let browser = Browser::default();
+        for &lang in Language::ALL {
+            lang.labels(|| {
+                assert!(
+                    browser.matches_catalog(p, &crate::i18n::search_key(tr("Sensitivity Matcher")))
+                );
+                for key in ["sensitivity matcher", "0046", "mamba"] {
+                    assert!(browser.matches_catalog(p, key));
+                }
+                assert_eq!(p.name, name);
+            });
+        }
+        Language::German
+            .labels(|| assert!(browser.matches_catalog(p, "empfindlichkeit abgleichen")));
+        Language::English
+            .labels(|| assert!(!browser.matches_catalog(p, "empfindlichkeit abgleichen")));
     }
 
     #[test]

@@ -17,6 +17,8 @@ use std::{collections::BTreeMap, time::Duration};
 pub(super) enum Destination {
     Primary(Option<u16>),
     Device(Unit, u16),
+    Setting(Unit, u16, product_page::settings::Hit),
+    History(Option<Unit>, bool),
 }
 
 #[derive(Clone)]
@@ -269,6 +271,7 @@ impl App {
         std::mem::swap(&mut self.temperatures, &mut other.temperatures);
         std::mem::swap(&mut self.updates, &mut other.updates);
         std::mem::swap(&mut self.desk.tabs, &mut other.desk.tabs);
+        self.desk.exchange_history(&mut other.desk);
     }
 }
 
@@ -308,6 +311,7 @@ impl App {
 
 pub(crate) struct Window {
     exit: Exit,
+    notices: notifications::Queue,
     lighting_transition: Option<lighting::LightingTransition>,
     lighting_confirmation: Option<(u16, Unit, super::control_target::Target)>,
     lighting_exit: Option<lighting::LightingTransition>,
@@ -338,6 +342,7 @@ impl Window {
         let _ = main.worker.chroma.set(chroma.feed());
         Self {
             exit: Exit::Open,
+            notices: Default::default(),
             lighting_transition: None,
             lighting_confirmation: None,
             lighting_exit: None,
@@ -624,24 +629,69 @@ impl Window {
             return;
         }
         let (next, pid) = match dest {
-            Destination::Device(unit, pid) => {
-                if self.main.devices.card(unit, pid).is_none() {
+            Destination::History(next, forward) => {
+                self.navigate_history(next, forward);
+                return;
+            }
+            Destination::Device(unit, pid) | Destination::Setting(unit, pid, _) => {
+                // Arrival can change between painting the card and processing
+                // its click. Never redirect into a replacement or stale editor.
+                if self.main.devices.card(unit, pid).is_none()
+                    || !self.main.hardware.units.contains(&unit)
+                    || !self.peers.contains_key(&unit)
+                {
                     return;
                 }
                 (Some(unit), Some(pid))
             }
             Destination::Primary(pid) => (None, pid),
         };
+        let origin = (next != self.active).then(|| self.foreground(App::keep_position));
         if !self.focus_workspace(next) {
             return;
         }
         self.foreground(|app| {
-            if let Some(pid) = pid {
-                app.open_product(pid)
-            } else {
-                app.go(Screen::Dashboard)
-            }
+            app.enter_workspace(origin, |app| {
+                if let Destination::Setting(_, pid, hit) = dest {
+                    app.open_catalog_target(pid, Some(hit))
+                } else if let Some(pid) = pid {
+                    app.open_product(pid)
+                } else {
+                    app.go(Screen::Dashboard)
+                }
+            })
         });
+    }
+    fn navigate_history(&mut self, next: Option<Unit>, forward: bool) {
+        let current = self
+            .active
+            .and_then(|unit| self.peers.get(&unit))
+            .unwrap_or(&self.main);
+        let Some(target) = current
+            .desk
+            .destination(forward)
+            .filter(|l| l.workspace == next)
+        else {
+            return;
+        };
+        let editor = match next {
+            None => Some(&self.main),
+            Some(unit) => self
+                .peers
+                .get(&unit)
+                .filter(|_| self.main.hardware.units.contains(&unit)),
+        };
+        if !editor.is_some_and(|app| target.available(app)) {
+            self.foreground(|app| {
+                app.desk.discard_destination(forward);
+                app.info("Device changed");
+            });
+            return;
+        }
+        let origin = self.foreground(App::keep_position);
+        if self.focus_workspace(next) {
+            self.foreground(|app| app.jump_here(forward, Some(origin)));
+        }
     }
     fn sync_desktop_access(&mut self) -> bool {
         self.sync_desktop_access_with(App::set_desktop_access)
@@ -763,6 +813,7 @@ impl Window {
             self.foreground(|a| a.info("This device disconnected. Reopen the tray menu."));
             return;
         }
+        let mut origin = None;
         if item.unit != self.active {
             // Reject a stale menu before abandoning any draft, changing
             // desktop input ownership or selecting a different editor.
@@ -786,11 +837,12 @@ impl Window {
             }) {
                 return;
             }
+            origin = Some(self.foreground(App::keep_position));
             if !self.focus_workspace(item.unit) {
                 return;
             }
         }
-        self.foreground(|app| app.choose_tray_item(item));
+        self.foreground(|app| app.enter_workspace(origin, |app| app.choose_tray_item(item)));
     }
     fn tray_choices(&mut self) {
         if let Some(item) =
@@ -868,6 +920,21 @@ impl Window {
             self.foreground(|app| app.audio_route.saved(saved));
         }
     }
+    fn poll_notices(&mut self, ctx: &Context) {
+        let tray = self.foreground(|app| app.tray.is_some());
+        let editors =
+            std::iter::once(self.main.as_mut()).chain(self.peers.values_mut().map(Box::as_mut));
+        if let Some(delivery) = self
+            .notices
+            .poll(ctx, tray, editors, std::time::Instant::now())
+        {
+            self.foreground(|app| {
+                if let Some(tray) = &app.tray {
+                    delivery.send(tray);
+                }
+            });
+        }
+    }
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
         if self.poll_lighting_transition(ctx) {
             return false;
@@ -911,6 +978,7 @@ impl Window {
                 return false;
             }
             self.synchronize(ctx, allow_startup);
+            self.poll_notices(ctx);
             self.configure_chroma();
             let enabled = self.main.game_lighting_enabled();
             // Publish saved permissions and custom event names before the
@@ -1651,6 +1719,105 @@ mod tests {
         assert_eq!(features[0].pid, 0xaa);
         assert_eq!(features[0].number, None);
         assert!(app.pending.is_none() && window.main.pending.is_none());
+    }
+
+    #[test]
+    fn window_history_returns_to_the_same_workspace_and_never_redirects_a_replug() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let pid = 0x00c4;
+        let first = Unit::new(pid, b"left", 1);
+        let second = Unit::new(pid, b"right", 1);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, i + 1));
+            app.hardware.discovered(Ok(vec![pid]));
+            app.hardware.arrivals.insert(pid, unit);
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.units = vec![first, second];
+        window.synchronize(&ctx, true);
+        window.main.go(Screen::Macro);
+        window.main.editor.view = 1;
+        window.navigate(Destination::Device(first, pid));
+        let position = window.foreground(|app| {
+            app.open_performance(&PRODUCTS[&pid]);
+            app.product.position().unwrap()
+        });
+        window.navigate(Destination::Device(second, pid));
+        let jump = |w: &mut Window, forward| {
+            let target = w.foreground(|app| {
+                app.jump(forward);
+                app.devices.next.take()
+            });
+            if let Some(target) = target {
+                w.navigate(target);
+            }
+        };
+        window.foreground(|a| a.seq.steps.push(Step::Delay(7)));
+        jump(&mut window, false);
+        assert_eq!(window.active, Some(second));
+        window.foreground(|a| {
+            assert!(a.desk.message.take().unwrap().contains("Save or discard"));
+            a.seq.steps.clear();
+        });
+        jump(&mut window, false);
+        assert_eq!(window.active, Some(first));
+        assert_eq!(window.foreground(|a| a.product.position()), Some(position));
+        jump(&mut window, false);
+        assert_eq!(window.active, None);
+        assert_eq!(window.main.page, Screen::Macro);
+        assert_eq!(window.main.editor.view, 1);
+        jump(&mut window, true);
+        assert_eq!(window.active, Some(first));
+        assert_eq!(window.foreground(|a| a.product.position()), Some(position));
+        jump(&mut window, true);
+        assert_eq!(window.active, Some(second));
+        let target = window.foreground(|a| {
+            a.jump(false);
+            a.devices.next.take().unwrap()
+        });
+        window.main.hardware.units[0] = Unit::new(pid, b"left", 2);
+        window.navigate(target);
+        assert_eq!(window.active, Some(second));
+        assert_eq!(
+            window.foreground(|a| a.desk.message.take()).as_deref(),
+            Some("Device changed")
+        );
+        jump(&mut window, false);
+        assert_eq!(window.active, None);
+        assert_eq!(window.main.page, Screen::Macro);
+    }
+
+    #[test]
+    fn a_catalog_setting_opens_only_on_the_chosen_numbered_device_and_arrival() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let pid = 0x0046;
+        let first = Unit::new(pid, b"left", 1);
+        let second = Unit::new(pid, b"right", 1);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, i + 1));
+            app.hardware.discovered(Ok(vec![pid]));
+            app.hardware.arrivals.insert(pid, unit);
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.units = vec![first, second];
+        window.synchronize(&ctx, true);
+        let hit =
+            product_page::settings::Hit::find(&PRODUCTS[&pid], "Sensitivity Matcher").unwrap();
+        window.navigate(Destination::Setting(second, pid, hit));
+        assert_eq!(window.active, Some(second));
+        window.foreground(|app| {
+            let expected = app.product.position().unwrap();
+            app.open_performance(&PRODUCTS[&pid]);
+            assert_eq!(app.product.position(), Some(expected));
+        });
+        window.main.hardware.units[0] = Unit::new(pid, b"left", 2);
+        window.navigate(Destination::Setting(first, pid, hit));
+        assert_eq!(window.active, Some(second));
+        assert!(!window.peers[&first].product.opened(pid));
     }
 
     #[test]

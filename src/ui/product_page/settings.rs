@@ -28,7 +28,7 @@ mod port_effects;
 mod power_sources;
 mod rates;
 pub(super) mod report;
-pub(in crate::ui) use layout::matches_extra;
+pub(in crate::ui) use layout::{Hit, matches_extra};
 mod speakers;
 mod surround;
 mod voice;
@@ -502,15 +502,25 @@ fn matrix_editor(pid: u16, section: &str, name: &str) -> bool {
 }
 
 fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
+    registered(Some(app), p, section)
+}
+
+/// The catalog uses the same editors and supplements as a device page,
+/// before any live readings or temporary editor visibility apply.
+fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
     use crate::catalog::{Control, Value, system::panel};
     // Defensive guard for stale navigation or a direct settings-card call.
     if p.bluetooth && crate::catalog::strips::spec(p.model).is_some() && p.controls.is_empty() {
         return Vec::new();
     }
     let mut groups = Vec::<Group>::new();
-    let local_dim = section == "Lighting" && app.prefer_local_dimming(p);
+    let local_dim = section == "Lighting" && app.is_some_and(|a| a.prefer_local_dimming(p));
+    let readings = app
+        .filter(|a| a.hardware.selected == Some(p.pid))
+        .map_or(&[][..], |a| a.hardware.readings.as_slice());
     let mut include = |c: crate::catalog::Control| {
-        if c.original_receiver_only() && app.hardware.radios.contains_key(&p.pid) {
+        if c.original_receiver_only() && app.is_some_and(|a| a.hardware.radios.contains_key(&p.pid))
+        {
             return;
         }
         if c.tab_for(p.pid) != section || (local_dim && c == crate::catalog::Control::SmartDimming)
@@ -521,8 +531,7 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
         // establish this conditional Lighting card.
         if c == Control::Laptop(panel::Field::Startup)
             && (!p.controls.contains(&c)
-                || app.hardware.selected != Some(p.pid)
-                || !app.hardware.readings.iter().any(|(field, value, _)| {
+                || !readings.iter().any(|(field, value, _)| {
                     *field == c
                         && matches!(value, Ok(Value::Laptop(panel::Setting::Startup { .. })))
                 }))
@@ -540,12 +549,12 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
         }
     };
     let mut battery_error = false;
-    if app.hardware.selected != Some(p.pid) || app.hardware.readings.is_empty() {
+    if readings.is_empty() {
         for &c in &p.controls {
             include(c);
         }
     } else {
-        for (c, value, _) in &app.hardware.readings {
+        for (c, value, _) in readings {
             battery_error |= matches!(c, crate::catalog::Control::Battery(_)) && value.is_err();
             include(*c);
         }
@@ -643,8 +652,7 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
             // A live control can replace the widget without representing
             // every saved value (e.g. global vs per-zone brightness).
             let individual_effects = g.name == "Effects"
-                && app.hardware.selected == Some(p.pid)
-                && app.hardware.readings.iter().any(|(c, v, _)| {
+                && readings.iter().any(|(c, v, _)| {
                     matches!(c, crate::catalog::Control::Effect { .. })
                         && c.live_only_for(p.pid)
                         && v.is_ok()
@@ -718,6 +726,7 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
         });
     }
     if section == "Power"
+        && let Some(app) = app
         && !app.stopped
         && !battery_error
         && !crate::catalog::room_lights::supported(p.pid)
@@ -729,11 +738,16 @@ fn groups(app: &App, p: &Product, section: &str) -> Vec<Group> {
         });
     }
     if section == "Customize" {
-        let mut names = app.controller_card_names(p);
+        let show = app.is_none_or(|a| a.product.shows_controller(p.pid));
+        let mut names = if show {
+            controller::card_names(p)
+        } else {
+            Vec::new()
+        };
         if crate::catalog::system::indicators::supported(p.pid) {
             names.push(crate::catalog::system::indicators::TITLE);
         }
-        if app.inline_controller_switches(p) {
+        if show && controller::inline_switches(p) {
             names.push("Switch Dead-Zone");
         }
         for name in names {
@@ -1318,8 +1332,9 @@ impl App {
             self.indicator_card(ui, p);
             return;
         }
-        if g.name == layout::PAIRING {
+        if g.name == layout::pairing_name(p) && layout::pairing_card(p, section) {
             heading(ui, tr(g.name));
+            self.pairing_details(ui, p);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(40.), Sense::hover());
                 self.artwork.symbol(ui, "pair", r.center(), 36.);
@@ -2664,21 +2679,27 @@ mod tests {
             );
             assert!(cards.iter().any(|g| g.hardware == Some("Scroll Wheel")));
         }
-        for pid in [0x9c, 0xb4, 0xb8, 0x2d5, 0x2d7, 0x2f5] {
+        for pid in [
+            0x9c, 0xb4, 0xb8, 0x2d5, 0x2d7, 0x2f5, 0x2f4, 0x277, 0x27b, 0x9a, 0x2cd, 0x2da,
+        ] {
             let p = &PRODUCTS[&pid];
             let cards = groups(&app, p, "Customize");
             assert_eq!(
-                cards.iter().filter(|g| g.name == layout::PAIRING).count(),
-                1
+                cards
+                    .iter()
+                    .filter(|g| g.name == layout::pairing_name(p))
+                    .count(),
+                1,
+                "{pid:04X}"
             );
             assert!(layout::matches_extra(p, "multi-device pairing"));
             assert!(!layout::pairing_card(p, "Power"));
         }
-        for pid in [0xce, 0xd8, 0xb00c, 0x2d6, 203] {
+        for pid in [0xce, 0xd8, 0xb00c, 0x2d6, 203, 0x278, 0x2ce, 0x2f6] {
             assert!(
                 !groups(&app, &PRODUCTS[&pid], "Customize")
                     .iter()
-                    .any(|g| g.name == layout::PAIRING)
+                    .any(|g| g.name == layout::pairing_name(&PRODUCTS[&pid]))
             );
         }
         assert!(app.pending.is_none());
@@ -3475,7 +3496,8 @@ mod tests {
                                 && crate::game_keys::section(p) == Some(section))
                             || matrix_editor(p.pid, section, card.name)
                             || layout::has_pane(p.model, section, card.name)
-                            || (card.name == layout::PAIRING && layout::pairing_card(p, section))
+                            || (card.name == layout::pairing_name(p)
+                                && layout::pairing_card(p, section))
                             || (section == "Customize"
                                 && card.name == crate::catalog::system::indicators::TITLE
                                 && crate::catalog::system::indicators::supported(p.pid))

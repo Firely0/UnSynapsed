@@ -10,7 +10,7 @@
 
 ## Device support
 
-Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays open. Closing a tab keeps the device connected and the app remembers your choice. Reopen a device or module from the dashboard, use the gear for Settings, or choose **Settings > Devices > Device controls > Restore closed tabs**.
+Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays first and always open. Closing a tab keeps the device connected. Under **Settings > Devices > Device controls**, reopen the last available closed tab, restore all closed tabs or reset the tab order. Older settings files record which tabs were closed without their order. You can also reopen a device or module from the dashboard.
 
 Open **UnSynapsed → Devices & Modules**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
 
@@ -23,6 +23,8 @@ USB presence is checked about every 2 seconds. A full inventory refresh runs abo
 The [catalog](../devices/catalog.tsv) lists **667 connection IDs**. One product can have several IDs for different connections, functions or editions. The December 2026 Synapse dashboard accounts for 336 models. The catalog also includes older products, separate USB functions and display inputs. Four shared or generic IDs do not identify a unique model. Product 02A8 has no confirmed name or layout. See [device compatibility](catalog-audit.md) for the breakdown.
 
 For older hardware, check [local assignments](legacy-usb.md), [USB audio](usb-audio.md), [controller tests](controller-input.md) or [case lighting](case-lighting.md). **Identification only** means you can look up the ID but the app cannot change its settings.
+
+In **Device catalog**, search for a setting in English or your current app language. For example, both **Sensitivity Matcher** and **Empfindlichkeit abgleichen** work in German. Select a result to see the matching section and card. Open the device page to jump there. If you have two copies, pick the numbered one you want. The page can read device settings as usual. Search and navigation do not apply changes. Some controls depend on the connection or a successful read.
 
 For a Raptor 27, search for the display ID to identify the video input. Use the main entry for controls. Choose **0F12** for RZR1400–RZR1402 or **0F28** for RZR1405–RZR1407 (165 Hz). The USB stand handles lighting separately.
 
@@ -60,6 +62,8 @@ The HyperPolling Wireless Dongle (`00B3`) pairs with **one device at a time**. C
 **Using a bundled dongle** · Open **Customize > HyperSpeed Multi-Device Pairing** on the original mouse or keyboard. The selector also lists original receivers connected over USB. Choose **Check receiver**. The original device keeps its slot. You can add one compatible device of the other kind. For example, a Viper V2 Pro and BlackWidow V3 Pro can share a receiver. Pro Click Mini and Pro Type Ultra use a separate pairing list.
 
 The choice of dongle matters. For example, when pairing a Naga V2 HyperSpeed and a BlackWidow V3 Pro, use the mouse dongle. A [Joro](https://www.razer.com/eu-en/gaming-keyboards/razer-joro) can join a compatible mouse dongle. If a device appears in Razer’s compatibility list only under an old or Bluetooth ID, UnSynapsed needs a matching radio ID before it can offer pairing.
+
+In **Customize**, the pairing card shows the other device when the receiver confirms the pair. Select a connected device’s name to open its settings. For **Joro**, connect the compatible mouse receiver and choose **Open Pairing Utility > Check receiver > Scan for keyboard**. For **Reclusa Mini 65%**, use the keyboard receiver and scan for a mouse. If more than one receiver could hold the pair, check the selection before you scan.
 
 The [compatibility table](../crates/engine/src/pairing/original.rs) includes 166 candidate combinations across 32 original receivers. The app requires a match in both directions, a matching primary device and a two-slot report from the receiver. Hardware combinations are experimental. If the check fails, check for a firmware update for the specific model. A mouse that can pair with a dock may still come with a single-device dongle. See [Razer’s pairing guide](https://mysupport.razer.com/app/answers/detail/a_id/6188).
 
@@ -1063,6 +1067,10 @@ On supported devices, [Ambient in Chroma Studio](#ambient-in-chroma-studio) can 
 
 ### Desktop preferences
 
+In **Settings > General > Notifications**, turn on **Show desktop notifications** and choose the events you want. Each numbered device saves its own choices. Confirmed profile, lighting scene, DPI and battery changes can appear while another editor is open or the window is hidden. A numbered device includes its number in the title. Rapid changes from the same control are grouped. Low battery alerts use a 10% threshold. The first reading after a connection establishes the starting level.
+
+Notifications require a system tray. Windows and Linux use system notices. macOS displays a short menu bar message. While recording or using the focused window, ordinary notices are discarded. Audio recovery remains available in the app. **Show status messages in UnSynapsed** controls the in-app status area separately.
+
 In **Settings > Lighting**, choose which connections UnSynapsed can control.
 
 - To give one device to another RGB app, clear **Manage device lighting** on its row under **Devices**. Devices sharing a receiver share this choice. Two units with the same name on separate USB connections have separate choices.
@@ -1081,7 +1089,21 @@ Use **Settings > General** for sign-in launch, tray startup, language and notice
 
 **Devices** includes connection diagnostics, device permissions and manual firmware checks. **Audio** opens [system audio and virtual 7.1](system-audio.md). **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API. **About** includes the license, credits, app updates and changelog.
 
-**App Shortcuts** assigns Ctrl+1 through Ctrl+9 (Command on macOS) to pages. These shortcuts work in the focused window outside menus, text fields and recordings. Alt+Left and Alt+Right navigate history. Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
+**App Shortcuts** assigns Ctrl+1 through Ctrl+9 (Command on macOS) to pages. If a favorite is unavailable, its name stays assigned. These shortcuts work in the active window. They pause while a control has focus, a menu or dialog is open or you are recording. Click an empty area to release keyboard focus.
+
+| Action | Windows and Linux | macOS |
+| --- | --- | --- |
+| Previous or next tab | Ctrl+Page Up / Page Down | Command+Page Up / Page Down |
+| Move tab left or right | Ctrl+Shift+Page Up / Page Down | Command+Shift+Page Up / Page Down |
+| Close tab | Ctrl+W | Command+W |
+| Reopen most recently closed available tab | Ctrl+Shift+T | Command+Shift+T |
+| Back or forward in page history | Alt+Left / Right | Option+Left / Right |
+
+Ctrl+Tab and Ctrl+Shift+Tab also cycle through tabs. The window remembers tab order and closures between launches. Back and forward history stays in this session. It follows the exact numbered editor, device connection and subpage you used, so reconnecting a device can make an old entry unavailable.
+
+Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
+
+In the global shortcut editor, open the action list and type part of a device, profile or action name. Built-in action labels also match in English. Filtering keeps the current assignment until you choose another action and save.
 
 To switch a profile or lighting from a laptop keyboard or a Stream Deck, open **App Shortcuts → Global shortcuts → Add shortcut**. Choose an unused combination such as Ctrl+Shift+F10 and select an available onboard profile, lighting scene or brightness action. For a profile, **Switch lighting** lets the same shortcut change the scene too. Save it, then set a Stream Deck **Hotkey** to that same combination. Keep UnSynapsed running.
 
@@ -1400,7 +1422,7 @@ If the first Standard reply after HyperShift repeats the HyperShift action, or o
 
 If you still see **Unstable layer replies**, exit from the tray and run `UnSynapsed --read-controls 00A7` over USB or `UnSynapsed --read-controls 00A8` with the original receiver. For the original Mouse Dock Pro, use `UnSynapsed --read-controls 00A8 --via 00A4`. The diagnostic checks selected inputs on the live mapping (slot 0), the built-in profile (slot 1) and the active saved profile. If the affected input and slot appear, the two `02/8C` lines show which replies changed without revealing your keys.
 
-The V3 and dock share a connection. A dash means the battery level is unknown. When the charge report fails, a valid percentage stays visible without the charging icon. Battery notifications warn at 10%. A temporary loss of charging status leaves an existing low-battery polling cap unchanged until the next confirmed reading. The dock Pairing tab checks existing pairing and opens the pairing utility. Cloud modules, system notifications and account services are unavailable.
+The V3 and dock share a connection. A dash means the battery level is unknown. When the charge report fails, a valid percentage stays visible without the charging icon. A temporary loss of charging status leaves an existing low-battery polling cap unchanged until the next confirmed reading. The dock Pairing tab checks existing pairing and opens the pairing utility. Cloud modules and account services are unavailable.
 
 The Windows hardware pass used a Naga V3 Pro connected through a Mouse Dock V2 Pro. A read-only scan covered all 33 switches across both layers on the live mapping and five saved profiles. Some reports echoed a stale layer or payload length. The allocation scan reserves every macro ID it sees across repeated reads. Automatic cleanup requires exact assignment reports and stops if they are ambiguous.
 

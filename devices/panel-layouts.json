@@ -41,7 +41,7 @@
   {"models":[688],"left":["Gaming Mode","Input Settings"],"right":["Dual-Purpose Modifier Keys","Quick Remapping","Keyboard Analog Options"],"switches":["Gaming Mode","Dual-Purpose Modifier Keys"],"tab":"Customize"},
   {"models":[708],"left":["Gaming Mode","Function Key Primary","Keyboard Properties"],"switches":["Gaming Mode"],"tab":"Customize"},
   {"models":[716],"left":["Gaming Mode","Polling Rate","Snap Tap"],"right":["HyperSpeed Multi-Device Pairing","Keyswitch Optimization","Keyboard Properties"],"switches":["Gaming Mode","Snap Tap"],"tab":"Customize"},
-  {"models":[717],"left":["Gaming Mode","Snap Tap"],"right":["Function Key Primary","Keyboard Properties"],"switches":["Gaming Mode","Snap Tap"],"tab":"Customize"},
+  {"models":[717],"left":["Gaming Mode","Snap Tap"],"right":["Function Key Primary","HyperSpeed Multi-Device Pairing","Keyboard Properties"],"switches":["Gaming Mode","Snap Tap"],"tab":"Customize"},
   {"models":[719,720,728,740,741,742,746],"left":["Gaming Mode","Input Settings","Gamepad Input Customization","Macro & Keystroke Interruption"],"right":["Polling Rate","Switch Dead-Zone","Gamepad Settings"],"switches":["Gaming Mode","Macro & Keystroke Interruption"],"tab":"Customize"},
   {"models":[721],"left":["Gaming Mode","Input Settings","Gamepad Input Customization","Macro & Keystroke Interruption"],"right":["Polling Rate","Dual-Purpose Modifier Keys","Switch Dead-Zone","Gamepad Settings"],"switches":["Gaming Mode","Dual-Purpose Modifier Keys","Macro & Keystroke Interruption"],"tab":"Customize"},
   {"models":[724,727],"left":["Gaming Mode","Snap Tap"],"right":["HyperSpeed Multi-Device Pairing","Polling Rate","Keyswitch Optimization","Keyboard Properties"],"switches":["Gaming Mode","Snap Tap"],"tab":"Customize"},

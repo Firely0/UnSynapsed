@@ -87,18 +87,7 @@ impl PairDialog {
         self.open || self.pairing.is_some() || self.checking || self.removing
     }
     pub fn open_for_connected(&mut self, browser: &hardware::Browser, pid: u16) {
-        let physical = |id| browser.connected.contains(&id) && !browser.radios.contains_key(&id);
-        let host = browser.radios.get(&pid).copied().unwrap_or(pid);
-        if physical(host) && crate::pairing::is_receiver(host) {
-            self.receiver_for(host);
-            return;
-        }
-        let mut receivers = receivers().filter(|r| physical(r.0));
-        let selected = match (receivers.next(), receivers.next()) {
-            (Some(&(id, _)), None) => id,
-            _ => 0,
-        };
-        self.receiver_for(selected);
+        self.receiver_for(browser.pairing_receiver(pid).unwrap_or(0));
     }
     pub fn receiver_for(&mut self, receiver: u16) {
         *self = Self {

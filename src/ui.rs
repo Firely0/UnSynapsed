@@ -2434,7 +2434,6 @@ impl App {
         self.guard_mat(ctx);
         self.guard_controller(ctx);
         self.guard_switch_calibration(ctx);
-        self.poll_notices(ctx);
         self.poll_shortcuts(ctx);
         self.run_devices(ctx, !self.confirming_exit());
         self.poll_update(ctx);

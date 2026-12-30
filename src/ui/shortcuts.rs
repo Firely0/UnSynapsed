@@ -20,6 +20,7 @@ mod play;
 use crate::bindings::playback::Playback;
 mod on_the_fly;
 mod presets;
+mod search;
 pub(super) mod sensitivity;
 mod sound;
 pub(super) mod stand;
@@ -435,6 +436,7 @@ struct Draft {
     key: Chord,
     action: Option<Destination>,
     picker: Option<launch::Picker>,
+    query: String,
 }
 #[derive(Clone)]
 pub(super) struct OptionRow {
@@ -1466,20 +1468,28 @@ impl App {
         let mut next = self.global_links().to_vec();
         let record = self.editor.record.shortcut;
         let reserved = self.record_reservations();
-        let actions = self.destinations();
         #[cfg(target_os = "linux")]
         let portal = crate::hotkeys::wayland::session();
         #[cfg(not(target_os = "linux"))]
         let portal = false;
-        #[cfg(target_os = "linux")]
-        let actions = if portal {
-            actions
-                .into_iter()
-                .filter(|(a, _)| a.portal_kind().is_some())
-                .collect()
-        } else {
+        let choices = || {
+            let actions = self.destinations();
+            #[cfg(target_os = "linux")]
+            if portal {
+                return actions
+                    .into_iter()
+                    .filter(|(a, _)| a.portal_kind().is_some())
+                    .collect();
+            }
             actions
         };
+        let actions = choices();
+        let aliases =
+            if Language::current() != Language::English && self.shortcuts.editing.is_some() {
+                Language::English.labels(choices)
+            } else {
+                Vec::new()
+            };
         let mixer = self.mixer_presets().clone();
         let available = |a: &Destination| {
             actions
@@ -1620,6 +1630,7 @@ impl App {
                                 key: l.chord,
                                 action: Some(l.action.clone()),
                                 picker: None,
+                                query: String::new(),
                             });
                         }
                         if small(ui, tr("Remove")).clicked() {
@@ -1686,21 +1697,13 @@ impl App {
                     ComboBox::from_id_salt("global-action")
                         .width(ui.available_width().clamp(1., 330.))
                         .truncate()
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                         .selected_text(
                             d.action
                                 .as_ref()
                                 .map_or_else(|| tr("Choose a device action").into(), &available),
                         )
-                        .show_ui(ui, |ui| {
-                            if ui.button(tr("Text Function")).clicked() {
-                                d.action = Some(Destination::Text(Default::default()));
-                                d.picker = None;
-                                ui.close();
-                            }
-                            for (a, n) in &actions {
-                                ui.selectable_value(&mut d.action, Some(a.clone()), n);
-                            }
-                        });
+                        .show_ui(ui, |ui| search::choose(ui, d, &actions, &aliases));
                 });
                 if let Some(Destination::Profile { scene, .. }) = &mut d.action {
                     assignments::with_lighting(ui, scene, &actions);
@@ -1927,6 +1930,7 @@ impl App {
                     key,
                     action: None,
                     picker: None,
+                    query: String::new(),
                 });
             }
         });

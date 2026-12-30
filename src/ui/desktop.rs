@@ -20,9 +20,12 @@ pub(super) struct Desktop {
     #[cfg(target_os = "linux")]
     pub(super) raptor_jump: Option<bool>,
     #[cfg(target_os = "linux")]
+    raptor_origin: Option<Location>,
+    #[cfg(target_os = "linux")]
     wayland_setup: wayland::Setup,
     back: Vec<Location>,
     forward: Vec<Location>,
+    arriving: bool,
     pub(super) positions: std::collections::BTreeMap<u16, product_page::Position>,
     collapsed: [bool; 2],
     // A saved shortcut may point to a card inside a longer, scrollable page.
@@ -191,7 +194,9 @@ fn device_tiles(browser: &hardware::Browser) -> Vec<Tile> {
 }
 
 #[derive(PartialEq, Eq)]
-struct Location {
+pub(super) struct Location {
+    pub(super) workspace: Option<crate::catalog::units::Unit>,
+    source: Option<(u16, u16, games::Source)>,
     #[cfg(target_os = "linux")]
     raptor: Option<crate::catalog::display::Target>,
     page: Screen,
@@ -200,7 +205,46 @@ struct Location {
     games: Option<games::Browse>,
 }
 
+impl Location {
+    pub(super) fn available(&self, app: &App) -> bool {
+        if self.workspace != app.devices.current.map(|(unit, _)| unit) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(target) = &self.raptor {
+            return app.hardware.raptors.usb.contains(target);
+        }
+        self.source.is_none_or(|(model, pid, source)| {
+            app.inventory_available()
+                && source.confirmed()
+                && (self.page.group() != Workspace::Mouse || (app.online && app.pid == pid))
+                && app
+                    .hardware
+                    .connected
+                    .iter()
+                    .filter(|&&id| id == pid)
+                    .count()
+                    == 1
+                && source == games::Source::capture(app, model, pid)
+        })
+    }
+}
+
 impl Desktop {
+    pub(super) fn exchange_history(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.back, &mut other.back);
+        std::mem::swap(&mut self.forward, &mut other.forward);
+    }
+    pub(super) fn destination(&self, forward: bool) -> Option<&Location> {
+        if forward {
+            self.forward.last()
+        } else {
+            self.back.last()
+        }
+    }
+    pub(super) fn discard_destination(&mut self, forward: bool) {
+        self.history(forward).0.pop();
+    }
     fn history(&mut self, forward: bool) -> (&mut Vec<Location>, &mut Vec<Location>) {
         if forward {
             (&mut self.forward, &mut self.back)
@@ -215,7 +259,20 @@ impl App {
         let device = (self.page == Screen::Product)
             .then(|| self.product.position())
             .flatten();
+        let endpoint = device
+            .and_then(|d| PRODUCTS.get(&d.pid).map(|p| (p.model, d.pid)))
+            .or_else(|| match self.page.group() {
+                Workspace::Mouse if self.online => Some((WIRED, self.pid)),
+                Workspace::Dock => Some((DOCK, DOCK)),
+                _ => None,
+            });
         Location {
+            workspace: self.devices.current.map(|(unit, _)| unit),
+            source: endpoint.and_then(|(model, pid)| {
+                self.hardware.arrival(pid)?;
+                let source = games::Source::capture(self, model, pid);
+                Some((model, pid, source))
+            }),
             page: self.page,
             games: self.game_location(),
             #[cfg(target_os = "linux")]
@@ -230,7 +287,7 @@ impl App {
             },
         }
     }
-    fn keep_position(&mut self) -> Location {
+    pub(super) fn keep_position(&mut self) -> Location {
         let current = self.location();
         if let Some(pos) = current.device {
             self.desk.positions.insert(pos.pid, pos);
@@ -239,6 +296,11 @@ impl App {
     }
     pub(super) fn remember_location(&mut self) {
         let current = self.keep_position();
+        if !self.desk.arriving {
+            self.remember(current);
+        }
+    }
+    fn remember(&mut self, current: Location) {
         if self.desk.back.last() != Some(&current) {
             if self.desk.back.len() == 256 {
                 self.desk.back.remove(0);
@@ -246,6 +308,20 @@ impl App {
             self.desk.back.push(current);
         }
         self.desk.forward.clear();
+    }
+    // The destination editor has its own last page. Opening it should add
+    // only the page we just left to the shared window history.
+    pub(super) fn enter_workspace(
+        &mut self,
+        origin: Option<Location>,
+        open: impl FnOnce(&mut Self),
+    ) {
+        if let Some(origin) = origin {
+            self.remember(origin);
+            self.desk.arriving = true;
+        }
+        open(self);
+        self.desk.arriving = false;
     }
     pub(super) fn go(&mut self, page: Screen) {
         if page == Screen::Dashboard && self.devices.current.is_some() {
@@ -357,37 +433,35 @@ impl App {
         if self.recorder.is_some() || self.editor.game_take.is_some() {
             return;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let (history, _) = self.desk.history(forward);
-            while let Some(target) = history.last().and_then(|l| l.raptor.as_ref()) {
-                if !self.hardware.raptors.usb.contains(target) {
-                    history.pop();
-                    continue;
-                }
-                if self.hardware.raptor.as_ref() != Some(target) {
-                    let target = target.clone();
-                    self.switch_raptor(target, Some(forward));
-                    return;
-                }
-                break;
+        while let Some(target) = self.desk.destination(forward) {
+            if target.workspace != self.devices.current.map(|(unit, _)| unit) {
+                self.change_device(units::Destination::History(target.workspace, forward));
+                return;
             }
+            if target.available(self) {
+                self.jump_here(forward, None);
+                return;
+            }
+            self.desk.discard_destination(forward);
         }
-        if self.devices.current.is_some()
-            && self
-                .desk
-                .history(forward)
-                .0
-                .last()
-                .is_some_and(|l| l.page == Screen::Dashboard)
+    }
+    pub(super) fn jump_here(&mut self, forward: bool, origin: Option<Location>) {
+        #[cfg(target_os = "linux")]
+        if let Some(target) = self
+            .desk
+            .destination(forward)
+            .and_then(|l| l.raptor.as_ref())
+            && self.hardware.raptor.as_ref() != Some(target)
         {
-            self.change_device(units::Destination::Primary(None));
+            let target = target.clone();
+            self.desk.raptor_origin = origin;
+            self.switch_raptor(target, Some(forward));
             return;
         }
-        self.finish_jump(forward);
+        self.finish_jump(forward, origin);
     }
-    fn finish_jump(&mut self, forward: bool) {
-        let current = self.keep_position();
+    fn finish_jump(&mut self, forward: bool, origin: Option<Location>) {
+        let current = origin.unwrap_or_else(|| self.keep_position());
         let (history, opposite) = self.desk.history(forward);
         if let Some(location) = history.pop() {
             opposite.push(current);
@@ -426,7 +500,8 @@ impl App {
         if history.last().and_then(|l| l.raptor.as_ref()) != Some(target) {
             return false;
         }
-        self.finish_jump(forward);
+        let origin = self.desk.raptor_origin.take();
+        self.finish_jump(forward, origin);
         true
     }
     pub(super) fn header(&mut self, ui: &mut Ui) {

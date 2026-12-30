@@ -194,6 +194,39 @@ pub(super) fn available(p: &Product) -> bool {
         .any(|b| Port::Controller.available(p, b))
 }
 
+fn has_cards(p: &Product) -> bool {
+    p.pid == p.model
+        && !p.bluetooth
+        && p.layout()
+            .buttons
+            .iter()
+            .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b))
+}
+
+pub(super) fn card_names(p: &Product) -> Vec<&'static str> {
+    if !has_cards(p) {
+        return vec![];
+    }
+    let mut names = vec![];
+    if Quick::ALL.iter().any(|q| q.available(p)) {
+        names.push("Quick Remapping");
+    }
+    names.extend(["Gamepad Tester", "Gamepad Input Customization"]);
+    names
+}
+
+// Layout only. The switch panel still owns its reads, profile and writes.
+pub(super) fn inline_switches(p: &Product) -> bool {
+    use crate::catalog::onboard::actuation as table;
+    has_cards(p)
+        && table::behavior::zones(p.pid)
+        && !table::behavior::interrupts(p.pid)
+        && !crate::game_keys::interrupt::supported(p.pid)
+        && !table::gaming::available(p.pid)
+        && !table::modtap::available(p.pid)
+        && !table::priority_on_customize(p.pid)
+}
+
 fn assigned(profile: Option<&Profiles>) -> BTreeMap<Control, String> {
     profile
         .and_then(Mappings::from_set)
@@ -342,17 +375,6 @@ impl App {
         }
     }
 
-    pub(super) fn controller_cards_visible(&self, p: &Product) -> bool {
-        self.product.shows_controller(p.pid)
-            && available(p)
-            && p.pid == p.model
-            && !p.bluetooth
-            && p.layout()
-                .buttons
-                .iter()
-                .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b))
-    }
-
     pub(super) fn controller_connection_hint(&self, ui: &mut Ui, p: &Product) {
         if self.product.shows_controller(p.pid)
             && available(p)
@@ -369,33 +391,12 @@ impl App {
         }
     }
 
-    pub(super) fn controller_card_names(&self, p: &Product) -> Vec<&'static str> {
-        if !self.controller_cards_visible(p) {
-            return vec![];
-        }
-        let mut names = vec![];
-        if Quick::ALL.iter().any(|q| q.available(p)) {
-            names.push("Quick Remapping");
-        }
-        names.extend(["Gamepad Tester", "Gamepad Input Customization"]);
-        names
-    }
-
-    // This is layout-only: the existing switch panel keeps ownership of its reads,
-    // local profile and verified writes.
     pub(super) fn inline_controller_switches(&self, p: &Product) -> bool {
-        use crate::catalog::onboard::actuation as table;
-        self.controller_cards_visible(p)
-            && table::behavior::zones(p.pid)
-            && !table::behavior::interrupts(p.pid)
-            && !crate::game_keys::interrupt::supported(p.pid)
-            && !table::gaming::available(p.pid)
-            && !table::modtap::available(p.pid)
-            && !table::priority_on_customize(p.pid)
+        self.product.shows_controller(p.pid) && inline_switches(p)
     }
 
     pub(super) fn controller_card(&mut self, ui: &mut Ui, p: &Product, name: &str) -> bool {
-        if !self.controller_card_names(p).contains(&name) {
+        if !self.product.shows_controller(p.pid) || !card_names(p).contains(&name) {
             return false;
         }
         let mut edit = None;
