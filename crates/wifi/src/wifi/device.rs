@@ -136,12 +136,13 @@ impl<T: Read + Write> Session<T> {
         Ok(mac)
     }
     pub(super) fn release(&mut self, light: Light) -> Result<()> {
-        self.end_override(light, || false)
+        self.end_override(light, None, || false)
     }
 
     pub(super) fn end_override(
         &mut self,
         light: Light,
+        suspended: Option<u8>,
         power_off: impl FnOnce() -> bool,
     ) -> Result<()> {
         self.verify(light)?;
@@ -155,7 +156,18 @@ impl<T: Read + Write> Session<T> {
             state.owner == Some(owner),
             "Control changed hands. No release command was sent."
         );
-        if light.pid == 0x316 && state.power && matches!(state.kind, 1 | 2) && power_off() {
+        let bar = light.pid == 0x316 && matches!(state.kind, 1 | 2);
+        let shutdown = bar && power_off();
+        if bar && !shutdown && !state.power && suspended == Some(state.kind) {
+            // Stop can withdraw shutdown permission during the final reads.
+            // Undo only our own idle/display suspension, then check the owner
+            // again before ordinary handback. Do not retry an uncertain SET.
+            let resumed = self.change_mode(state.owner, Some(true), Some(state.kind));
+            if !self.interrupted() {
+                self.release(light)?;
+            }
+            resumed?;
+        } else if shutdown && state.power {
             // 0316 explicitly combines release with power off at shutdown.
             // Both selectors are left alone (FF). This is distinct from an
             // ordinary power edit and from handing back an override on quit.

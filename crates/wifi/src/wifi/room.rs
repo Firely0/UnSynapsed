@@ -284,9 +284,11 @@ impl Output {
         let resumed = if shutdown { Ok(()) } else { self.resume() };
         // Keep ordinary handback available after revocation. A shutdown
         // action needs separate consent after the final ownership read.
-        let result = self.channel.end_override(self.light, || {
-            shutdown && self.lease.power_off(self.light.pid, self.options)
-        });
+        let result = self
+            .channel
+            .end_override(self.light, self.suspended.take(), || {
+                shutdown && self.lease.power_off(self.light.pid, self.options)
+            });
         if result.is_err() && self.channel.interrupted() {
             // A timed-out SET may have succeeded. Check identity and ownership
             // on a fresh channel before deciding if a release is still needed.

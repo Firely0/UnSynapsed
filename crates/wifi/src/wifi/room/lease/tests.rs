@@ -233,6 +233,75 @@ enum Pending {
     Stopped,
 }
 
+#[test]
+fn cancelling_shutdown_restores_only_the_bar_we_temporarily_switched_off() {
+    let options = Options {
+        shutdown: true,
+        display: true,
+        ..Default::default()
+    };
+    for (suspended, kind, restore) in [(Some(1), 1, true), (Some(1), 2, false), (None, 1, false)] {
+        for stop in [false, true] {
+            let lease = Lease::simulated(options);
+            lease.interrupt(End::Shutdown);
+            let approval = lease.consent.clone();
+            let owner = [10, 11, 12, 13, 14, 15];
+            exchange(
+                false,
+                move |mut socket| {
+                    let mut mode = [3, 0, 0, kind, 10, 11, 12, 13, 14, 15];
+                    let mut reply = |class, op, expected: &[u8], value: &[u8], revoke: bool| {
+                        let packet = frame(&socket);
+                        assert_eq!(packet[6..8], [class, op]);
+                        assert_eq!(&packet[8..packet.len() - 2], expected);
+                        if revoke {
+                            if stop {
+                                approval.stop();
+                            } else {
+                                approval.set_shutdown(false);
+                            }
+                        }
+                        socket.write_all(&variable(class, op, value)).unwrap();
+                    };
+                    reply(18, 0x8d, &[], &[3, 22], false);
+                    reply(18, 0x89, &[], &MAC, false);
+                    reply(0, 0x84, &[], &mode, true);
+                    if restore {
+                        mode[2] = 1;
+                        reply(0, 4, &mode, &[], false);
+                        reply(0, 0x84, &[], &mode, false);
+                        reply(18, 0x8d, &[], &[3, 22], false);
+                        reply(18, 0x89, &[], &MAC, false);
+                        reply(0, 0x84, &[], &mode, false);
+                    }
+                    reply(0, 4, &[0, 255, 255, 255, 0, 0, 0, 0, 0, 0], &[], false);
+                    reply(0, 0x84, &[], &[0, 0, mode[2], kind], false);
+                    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+                },
+                move |mut channel| {
+                    channel.owner = Some(owner);
+                    let mut out = Output {
+                        light: Light {
+                            pid: 0x316,
+                            ip: Ipv4Addr::LOCALHOST,
+                            mac: MAC,
+                        },
+                        lease,
+                        channel,
+                        socket: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+                        options,
+                        link: Arc::default(),
+                        suspended,
+                    };
+                    assert!(out.lease.power_off(0x316, options));
+                    out.release(true).unwrap();
+                    assert_eq!(out.channel.owner, None);
+                },
+            );
+        }
+    }
+}
+
 // Pause the last mode reply until the UI has withdrawn its grant. A status
 // check made only at the start of a request misses this ordering.
 fn withdraw(mut socket: TcpStream, pending: Pending, pid: u16, approval: Consent) {
