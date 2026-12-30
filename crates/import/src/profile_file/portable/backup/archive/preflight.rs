@@ -103,9 +103,10 @@ fn compact_untrusted_actions_never_reach_the_native_action_decoder() {
 #[test]
 fn unsupported_formats_and_overlong_inventories_are_distinct() -> Result<()> {
     check(br#"{"manifest":{"version":1},"studio":{"version":3}}"#)?;
+    check(br#"{"manifest":{"version":1},"studio":{"version":4}}"#)?;
     for value in [
         serde_json::json!({"manifest":{"version":300}, "future":[]}),
-        serde_json::json!({"manifest":{"version":1}, "studio":{"version":4}}),
+        serde_json::json!({"manifest":{"version":1}, "studio":{"version":5}}),
     ] {
         let err = decode(&encode(&value)?).err().expect("unsupported format");
         assert_eq!(problem(&err), Problem::Version);

@@ -18,6 +18,30 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Rgb = [u8; 3];
+
+/// Audio Meter gain in percent. A peak of 1/8 reaches full scale at 800%.
+pub const MAX_AUDIO_GAIN: u16 = 800;
+// Older builds reject all desktop settings if a saved layer or preset exceeds
+// 200%. Leave that field readable and only store the excess on boosted scenes.
+const LEGACY_AUDIO_GAIN: u16 = 200;
+
+fn split_audio_gain(percent: u16) -> (u16, Option<u16>) {
+    if percent > LEGACY_AUDIO_GAIN {
+        (LEGACY_AUDIO_GAIN, Some(percent - LEGACY_AUDIO_GAIN))
+    } else {
+        (percent, None)
+    }
+}
+
+fn valid_audio_gain(base: u16, extra: Option<u16>) -> bool {
+    match extra {
+        None => (1..=LEGACY_AUDIO_GAIN).contains(&base),
+        Some(n) => {
+            base == LEGACY_AUDIO_GAIN && (1..=MAX_AUDIO_GAIN - LEGACY_AUDIO_GAIN).contains(&n)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Blend {
     #[default]
@@ -926,6 +950,59 @@ mod tests {
             layouts += 1;
         }
         assert!(layouts > 0);
+    }
+
+    #[test]
+    fn audio_meter_quiet_playback_reaches_the_top_of_each_blackwidow_v4_pro_layout() -> Result<()> {
+        use crate::product::Preference;
+
+        let effect = Preference::Choice("Audio Meter".into());
+        let boost = Preference::Number(i32::from(MAX_AUDIO_GAIN));
+        for (id, map) in layout::variants(0x028d) {
+            let Program::Layers(t) = quick::make_frame(0x028d, id, map, |name| match name {
+                "Quick Effect" => Some(&effect),
+                "Color boost" => Some(&boost),
+                _ => None,
+            })?
+            else {
+                panic!("expected a live frame");
+            };
+            // Synthetic signed PCM peaks. The live meter supplies only a normalized level.
+            let lit = |sample: i16| {
+                let peak = f32::from(sample.unsigned_abs()) / 32768.;
+                map.visible()
+                    .filter(|c| t.pixel(0, c.region, map, c, peak).unwrap() != [0; 3])
+                    .count()
+            };
+            assert_eq!(lit(0), 0);
+            let quiet = lit(-256);
+            let medium = lit(1024);
+            let loud = lit(-2048);
+            assert!(0 < quiet && quiet < medium && medium < loud, "layout {id}");
+            assert!(loud < lit(4096));
+            assert_eq!(lit(4096), map.visible().count());
+            assert_eq!(lit(i16::MIN), map.visible().count());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn audio_meter_sensitivity_also_drives_whole_zone_preset_colors() -> Result<()> {
+        let mut light = Light {
+            effect: 10,
+            rgb: [255; 3],
+            alt: [255; 3],
+            ..Default::default()
+        };
+        light.playback.set_audio_gain(MAX_AUDIO_GAIN);
+        let t = light.preset_timeline().unwrap();
+        for zone in [1, crate::model::DOCK_ZONE] {
+            assert_eq!(t.sample(0, zone, 0, None, 0.)?, [0; 3]);
+            assert_eq!(t.sample(0, zone, 0, None, 0.03125)?, [128; 3]);
+            assert_eq!(t.sample(0, zone, 0, None, 0.125)?, [255; 3]);
+        }
+        Ok(())
     }
 
     #[test]

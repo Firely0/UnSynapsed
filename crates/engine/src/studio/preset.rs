@@ -12,6 +12,8 @@ pub struct Playback {
     /// Zero keeps automatic selection, including firmware on native effects.
     pub fps: u8,
     pub sensitivity: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_gain: Option<u16>,
 }
 
 impl Default for Playback {
@@ -20,6 +22,7 @@ impl Default for Playback {
             speed: 0,
             fps: 0,
             sensitivity: 100,
+            extra_gain: None,
         }
     }
 }
@@ -29,6 +32,15 @@ impl Playback {
 
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub fn audio_gain(&self) -> u16 {
+        self.sensitivity
+            .saturating_add(self.extra_gain.unwrap_or_default())
+    }
+
+    pub fn set_audio_gain(&mut self, percent: u16) {
+        (self.sensitivity, self.extra_gain) = super::split_audio_gain(percent);
     }
 
     pub fn available(effect: u8) -> bool {
@@ -41,9 +53,9 @@ impl Playback {
         }
         Self::RATES.contains(&self.fps)
             && if effect == 10 {
-                self.speed == 0 && (1..=200).contains(&self.sensitivity)
+                self.speed == 0 && super::valid_audio_gain(self.sensitivity, self.extra_gain)
             } else {
-                self.speed <= 3 && self.sensitivity == 100
+                self.speed <= 3 && self.sensitivity == 100 && self.extra_gain.is_none()
             }
     }
 
@@ -91,7 +103,7 @@ impl Light {
         if Playback::available(self.effect) {
             layer.preset_rate = Some(ambient::Rate::new(self.playback.fps()));
         }
-        layer.motion.gain = self.playback.sensitivity;
+        layer.motion.set_audio_gain(self.playback.audio_gain());
         layer.reverse = kind == Kind::Wave && self.reverse;
         if matches!(
             kind,
@@ -118,6 +130,33 @@ mod tests {
     use super::*;
     use crate::model::{DOCK, DOCK_ZONE, Profile, route};
     use crate::studio::{Output, Program};
+
+    #[test]
+    fn audio_meter_retains_legacy_percentages_and_rejects_invalid_boosts() -> anyhow::Result<()> {
+        let old = r#"{"speed":0,"fps":30,"sensitivity":200}"#;
+        let mut p: Playback = serde_json::from_str(old)?;
+        assert_eq!(p.audio_gain(), 200);
+        assert_eq!(serde_json::to_string(&p)?, old);
+        for gain in [201, 400, 800] {
+            p.set_audio_gain(gain);
+            assert!(p.valid(10));
+            assert_eq!(p.audio_gain(), gain);
+            assert_eq!(p.sensitivity, 200);
+            assert_eq!(
+                serde_json::from_str::<Playback>(&serde_json::to_string(&p)?)?,
+                p
+            );
+        }
+        p.set_audio_gain(200);
+        assert_eq!(serde_json::to_string(&p)?, old);
+        for (base, extra) in [(100, 1), (200, 0), (200, 601), (200, u16::MAX)] {
+            p.sensitivity = base;
+            p.extra_gain = Some(extra);
+            assert!(!p.valid(10));
+            assert!(!p.valid(6));
+        }
+        Ok(())
+    }
 
     #[test]
     fn old_scene_bytes_stay_stable_and_only_studio_accepts_tuning() -> anyhow::Result<()> {
@@ -152,6 +191,7 @@ mod tests {
                     speed,
                     fps,
                     sensitivity,
+                    ..Default::default()
                 },
                 ..scene
             };

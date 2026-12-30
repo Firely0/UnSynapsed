@@ -44,7 +44,7 @@ pub(super) fn apply(l: &mut Layer, r: Xml<'_>, notes: &mut Notes) -> Result<()> 
         Kind::Audio => {
             let boost = field::<f64>(r, "BoostLevel")?.unwrap_or(1.);
             ensure!(boost.is_finite() && boost >= 0., BAD_REGION);
-            l.motion.gain = (boost * 100.).round().clamp(1., 200.) as u16;
+            l.motion.set_audio_gain(audio_gain(boost));
             notes.insert("Audio Meter uses local playback levels and fixed decay.".into());
         }
         Kind::Reactive | Kind::Spectrum | Kind::Breathing | Kind::Starlight => {

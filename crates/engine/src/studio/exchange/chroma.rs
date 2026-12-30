@@ -7,6 +7,10 @@ use serde_json::Value;
 
 pub(super) mod legacy;
 
+fn audio_gain(boost: f64) -> u16 {
+    (boost * 100.).round().clamp(1., f64::from(MAX_AUDIO_GAIN)) as u16
+}
+
 fn number(v: &Value) -> Option<u32> {
     if let Some(x) = v.as_u64() {
         return u32::try_from(x).ok();
@@ -115,7 +119,7 @@ fn params(l: &mut Layer, p: &Value, parent: &Value, notes: &mut BTreeSet<String>
     }
     if l.kind == Kind::Audio {
         if let Some(n) = p["boost"].as_f64() {
-            l.motion.gain = (n * 100.).round().clamp(1., 200.) as u16;
+            l.motion.set_audio_gain(audio_gain(n));
         }
         if p["autoBoost"] == true || !p["decay"].is_null() {
             notes.insert("Audio Meter uses local playback levels and fixed decay.".into());
@@ -487,6 +491,28 @@ mod tests {
         assert_eq!(l.gradient(0), [0, 255, 0]);
         assert_eq!(l.folder.as_ref().unwrap().name, "Keys");
         assert_eq!(l.pixels.as_ref().unwrap().cells, BTreeSet::from([ix]));
+    }
+    #[test]
+    fn audio_meter_import_keeps_boost_and_warns_about_automatic_adjustments() -> Result<()> {
+        for (boost, gain) in [(1.25, 125), (4., 400), (8., 800), (9., MAX_AUDIO_GAIN)] {
+            let mut file = fixture();
+            let id = layout::find(619, 1).unwrap().visible().next().unwrap().id;
+            let layer = &mut file["profiles"][0]["layers"][0]["layers"][0];
+            layer["name"] = json!("audiometer");
+            layer["regions"][0]["devices"][0]["leds"][0] = json!({"row":id/256,"col":id%256});
+            layer["regions"][0]["params"] =
+                json!({"color":0x112233,"boost":boost,"autoBoost":true,"decay":3});
+            let entries = parse(file.to_string().as_bytes())?;
+            let layer = &entries[0].data.as_ref().unwrap().layers[0];
+            assert_eq!(layer.kind, Kind::Audio);
+            assert_eq!(layer.motion.audio_gain(), gain);
+            assert!(
+                entries[0]
+                    .notes
+                    .contains("Audio Meter uses local playback levels and fixed decay.")
+            );
+        }
+        Ok(())
     }
     #[test]
     fn studio_json_still_imports_tidal_with_its_two_colors() {

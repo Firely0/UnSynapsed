@@ -16,6 +16,8 @@ use crate::{
 };
 use unsynapsed_engine::studio::quick;
 
+const MAX_AUDIO_GAIN: i32 = unsynapsed_engine::studio::MAX_AUDIO_GAIN as i32;
+
 // Shared preferences belong to a model, even when only a receiver or a
 // cable connection offers the corresponding editor.
 fn routes(model: u16) -> impl Iterator<Item = &'static catalog::Product> {
@@ -205,7 +207,7 @@ fn frame_field(model: u16, label: &str, value: &Preference) -> bool {
         ("Quick Effect", Preference::Choice(s)) => quick::FRAME_EFFECTS.contains(&s.as_str()),
         (quick::ARGB_FPS_KEY, Preference::Number(0 | 10 | 15 | 20 | 30))
         | (quick::FIRE_SPEED_KEY, Preference::Number(0..=3))
-        | ("Color boost", Preference::Number(1..=200)) => true,
+        | ("Color boost", Preference::Number(1..=MAX_AUDIO_GAIN)) => true,
         _ => false,
     };
     valid
@@ -274,7 +276,7 @@ fn port_field(model: u16, label: &str, value: &Preference) -> bool {
         (quick::FPS_KEY, Preference::Number(n)) => {
             unsynapsed_engine::studio::ambient::Rate::from_fps(*n).is_ok()
         }
-        ("Color boost", Preference::Number(1..=200)) => true,
+        ("Color boost", Preference::Number(1..=MAX_AUDIO_GAIN)) => true,
         (name, Preference::Number(0..=100)) if quick::SIZE_KEYS.contains(&name) => true,
         _ => quick_field(label, value),
     }

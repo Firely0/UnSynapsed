@@ -189,7 +189,7 @@ fn software_lighting_timing_and_meter_preferences_survive_backup() -> Result<()>
         ("Quick Effect", Preference::Choice("Fire".into())),
         (quick::FIRE_SPEED_KEY, Preference::Number(1)),
         (quick::ARGB_FPS_KEY, Preference::Number(20)),
-        ("Color boost", Preference::Number(133)),
+        ("Color boost", Preference::Number(800)),
     ] {
         prefs.insert(preference_key("Lighting", "Effects", label), value);
     }
@@ -201,7 +201,30 @@ fn software_lighting_timing_and_meter_preferences_survive_backup() -> Result<()>
         .entry("Default".into())
         .or_default();
     port.insert(port_key(None, quick::ARGB_FPS_KEY), Preference::Number(45));
+    port.insert(port_key(Some(26), "Color boost"), Preference::Number(800));
+    port.insert(port_key(None, "Color boost"), Preference::Number(133));
     round_trip(&library)?;
+    Ok(())
+}
+
+#[test]
+fn audio_meter_boost_survives_portable_presets_and_timelines() -> Result<()> {
+    let mut light = Light {
+        effect: 10,
+        ..Default::default()
+    };
+    light.playback.set_audio_gain(800);
+    let mut timeline = Timeline::default();
+    timeline.layers[0].change(unsynapsed_engine::studio::Kind::Audio);
+    timeline.layers[0].motion.set_audio_gain(475);
+    let export = prepare(
+        Library::default(),
+        [("Quiet".into(), light)].into(),
+        [("Meter".into(), timeline.clone())].into(),
+    )?;
+    let restored = archive::decode(&export.bytes)?.stage(&Names::default())?;
+    assert_eq!(restored.scenes["Quiet"], light);
+    assert_eq!(restored.studio["Meter"], timeline);
     Ok(())
 }
 

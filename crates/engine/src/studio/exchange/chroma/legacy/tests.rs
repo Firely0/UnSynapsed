@@ -551,7 +551,11 @@ fn blank_random_reactive_colors_and_named_presets_follow_the_studio_migration() 
     let e = single(KEYBOARD, &layers);
     let t = e.data.unwrap();
     assert_eq!(t.layers[0].kind, Kind::Audio);
-    assert_eq!(t.layers[0].motion.gain, 200);
+    assert_eq!(t.layers[0].motion.audio_gain(), 400);
+    assert!(
+        e.notes
+            .contains("Audio Meter uses local playback levels and fixed decay.")
+    );
     assert_eq!(
         e.notes
             .contains("Audio Meter requires Windows audio output metering"),

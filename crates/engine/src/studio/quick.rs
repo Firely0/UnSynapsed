@@ -154,7 +154,9 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
     if kind == Kind::Audio {
         let a = rgb("Color").unwrap_or([0, 255, 0]);
         layer.stops = BTreeMap::from([(0, a), (1000, a)]);
-        layer.motion.gain = number("Color boost", 100).clamp(1, 200) as u16;
+        layer
+            .motion
+            .set_audio_gain(number("Color boost", 100).clamp(1, i32::from(MAX_AUDIO_GAIN)) as u16);
     }
     if kind == Kind::Tidal {
         let a = rgb("Color").unwrap_or([0, 255, 255]);

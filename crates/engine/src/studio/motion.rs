@@ -21,6 +21,8 @@ pub struct Motion {
     pub toggle_on_keys: bool,
     pub density: u8,
     pub gain: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_gain: Option<u16>,
 }
 impl Default for Motion {
     fn default() -> Self {
@@ -37,10 +39,18 @@ impl Default for Motion {
             toggle_on_keys: false,
             density: 1,
             gain: 100,
+            extra_gain: None,
         }
     }
 }
 impl Motion {
+    pub fn audio_gain(&self) -> u16 {
+        self.gain
+            .saturating_add(self.extra_gain.unwrap_or_default())
+    }
+    pub fn set_audio_gain(&mut self, percent: u16) {
+        (self.gain, self.extra_gain) = split_audio_gain(percent);
+    }
     pub(super) fn plain(&self) -> bool {
         self == &Self::default()
     }
@@ -62,7 +72,8 @@ impl Motion {
                 && self.center.iter().all(|&n| n <= 1000)
                 && (10..=400).contains(&self.width)
                 && (1..=10).contains(&self.density)
-                && (1..=200).contains(&self.gain),
+                && valid_audio_gain(self.gain, self.extra_gain)
+                && (k == Kind::Audio || self.extra_gain.is_none()),
             "Check the effect speed, timing, width, gain and center point."
         );
         Ok(())
@@ -155,13 +166,42 @@ impl Layer {
             / f32::from(self.motion.width)
     }
     pub(super) fn audio_level(&self, level: f32) -> f32 {
-        (level * self.motion.gain as f32 * 0.01).clamp(0., 1.)
+        (level * f32::from(self.motion.audio_gain()) * 0.01).clamp(0., 1.)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_meter_extends_the_linear_gain_range_only_for_audio_layers() {
+        let mut layer = Layer::new(Kind::Audio, 4000);
+        for (gain, level) in [(100, 0.125), (200, 0.25), (400, 0.5), (800, 1.)] {
+            layer.motion.set_audio_gain(gain);
+            assert_eq!(layer.motion.gain, gain.min(200));
+            assert!(layer.motion.validate(Kind::Audio).is_ok());
+            assert_eq!(layer.motion.validate(Kind::Static).is_ok(), gain <= 200);
+            assert_eq!(layer.audio_level(0.), 0.);
+            assert_eq!(layer.audio_level(0.125), level);
+            assert_eq!(layer.audio_level(1.), 1.);
+        }
+        for gain in [0, MAX_AUDIO_GAIN + 1] {
+            layer.motion.set_audio_gain(gain);
+            assert!(layer.motion.validate(Kind::Audio).is_err());
+        }
+        for (base, extra) in [
+            (201, None),
+            (100, Some(1)),
+            (200, Some(0)),
+            (200, Some(u16::MAX)),
+        ] {
+            layer.motion.gain = base;
+            layer.motion.extra_gain = extra;
+            assert!(layer.motion.validate(Kind::Audio).is_err());
+        }
+    }
+
     #[test]
     fn speed_pause_and_finite_cycles_are_independent_per_layer() {
         let mut l = Layer::new(Kind::Wheel, 15000);

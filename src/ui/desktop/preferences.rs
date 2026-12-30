@@ -2655,11 +2655,17 @@ fn room_effect_controls(ui: &mut Ui, l: &mut Light, caps: RoomEffects) {
 fn studio_playback_controls(ui: &mut Ui, light: &mut Light) {
     let playback = &mut light.playback;
     if light.effect == 10 {
-        ui.add(
-            Slider::new(&mut playback.sensitivity, 1..=200)
-                .suffix("%")
-                .text(tr("Sensitivity")),
-        );
+        let mut gain = playback.audio_gain();
+        if ui
+            .add(
+                Slider::new(&mut gain, 1..=crate::studio::MAX_AUDIO_GAIN)
+                    .suffix("%")
+                    .text(tr("Sensitivity")),
+            )
+            .changed()
+        {
+            playback.set_audio_gain(gain);
+        }
     } else {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Speed"));
@@ -3554,6 +3560,43 @@ mod tests {
     }
 
     #[test]
+    fn audio_meter_gain_round_trips_with_a_readable_legacy_fallback() -> Result<()> {
+        let mut prefs = Preferences::default();
+        let mut preset = Light {
+            effect: 10,
+            ..Default::default()
+        };
+        preset.playback.set_audio_gain(800);
+        prefs.scenes.insert("Quiet".into(), preset);
+        let mut timeline = crate::studio::Timeline::default();
+        timeline.layers[0].change(crate::studio::Kind::Audio);
+        timeline.layers[0].motion.set_audio_gain(475);
+        prefs.timelines.insert("Meter".into(), timeline);
+        let bytes = serde_json::to_vec(&prefs.portable_preferences()?)?;
+        let restored = Preferences::decode(Some(&bytes))?;
+        assert_eq!(restored.scenes, prefs.scenes);
+        assert_eq!(restored.timelines, prefs.timelines);
+
+        // The previous reader ignores the new field and validates both percentages.
+        let mut old: serde_json::Value = serde_json::from_slice(&bytes)?;
+        old["scenes"]["Quiet"]["playback"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extra_gain");
+        old["timelines"]["Meter"]["layers"][0]["motion"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extra_gain");
+        let fallback = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert_eq!(fallback.scenes["Quiet"].playback.audio_gain(), 200);
+        assert_eq!(
+            fallback.timelines["Meter"].layers[0].motion.audio_gain(),
+            200
+        );
+        Ok(())
+    }
+
+    #[test]
     fn room_effect_controls_fit_in_each_language() {
         let ctx = Context::default();
         configure(&ctx);
@@ -3578,6 +3621,9 @@ mod tests {
                 if crate::studio::Playback::available(effect) {
                     light.playback.fps = 20;
                 }
+                if effect == 10 {
+                    light.playback.set_audio_gain(crate::studio::MAX_AUDIO_GAIN);
+                }
                 let frame = offscreen_frame(&ctx, input, |ui| {
                     room_effect_controls(ui, &mut light, RoomEffects::OFFLINE);
                     assert!(
@@ -3595,6 +3641,11 @@ mod tests {
                 };
                 if effect != 0 {
                     check("Brightness");
+                }
+                if effect == 10 {
+                    check("800");
+                    assert_eq!(text_rects(&frame, "%").len(), 2);
+                    assert_eq!(light.playback.audio_gain(), crate::studio::MAX_AUDIO_GAIN);
                 }
                 if crate::studio::Playback::available(effect) {
                     for label in [

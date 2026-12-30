@@ -559,9 +559,12 @@ impl Editor {
                         let mut gain = self.number_value("Color boost", 100);
                         if ui
                             .add(
-                                Slider::new(&mut gain, 1..=200)
-                                    .text(tr("Color boost"))
-                                    .suffix("%"),
+                                Slider::new(
+                                    &mut gain,
+                                    1..=i32::from(crate::studio::MAX_AUDIO_GAIN),
+                                )
+                                .text(tr("Color boost"))
+                                .suffix("%"),
                             )
                             .changed()
                         {

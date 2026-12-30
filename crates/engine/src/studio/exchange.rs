@@ -28,7 +28,12 @@ pub struct Backup {
 }
 impl Backup {
     pub fn supports_version(version: u64) -> bool {
-        matches!(version, 1..=3)
+        matches!(version, 1..=4)
+    }
+    fn has_extra_gain(timelines: &BTreeMap<String, Timeline>) -> bool {
+        timelines
+            .values()
+            .any(|t| t.layers.iter().any(|l| l.motion.extra_gain.is_some()))
     }
     fn has_key_toggles(timelines: &BTreeMap<String, Timeline>) -> bool {
         timelines
@@ -46,7 +51,9 @@ impl Backup {
         }
         // Older readers ignore unknown timeline fields. Only require the new
         // format when importing as v1 would silently lose part of the scene.
-        let version = if Self::has_key_toggles(&timelines) {
+        let version = if Self::has_extra_gain(&timelines) {
+            4
+        } else if Self::has_key_toggles(&timelines) {
             3
         } else if timelines.values().any(Timeline::has_ambient_settings) {
             2
@@ -59,6 +66,7 @@ impl Backup {
     pub fn into_timelines(self) -> Result<BTreeMap<String, Timeline>> {
         ensure!(
             Self::supports_version(self.version.into())
+                && (self.version >= 4 || !Self::has_extra_gain(&self.timelines))
                 && (self.version >= 3 || !Self::has_key_toggles(&self.timelines)),
             "Unsupported lighting backup version."
         );
@@ -309,7 +317,30 @@ mod tests {
         assert_eq!(entries[0].data.as_ref(), Some(&t));
         assert!(entries[0].selected);
         let mut remaining = LIMIT;
-        assert!(parse(br#"{"version":4,"timelines":{}}"#, true, &mut remaining).is_err());
+        assert!(parse(br#"{"version":5,"timelines":{}}"#, true, &mut remaining).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_audio_meter_gains_above_200_require_the_new_lighting_reader() -> Result<()> {
+        let mut t = Timeline::default();
+        t.layers[0].change(Kind::Audio);
+        for (gain, version) in [(100, 1), (200, 1), (201, 4), (800, 4)] {
+            t.layers[0].motion.set_audio_gain(gain);
+            let scenes = BTreeMap::from([("Meter".into(), t.clone())]);
+            let saved = Backup::new(scenes.clone())?;
+            assert_eq!(saved.version, version);
+            let bytes = serde_json::to_vec(&saved)?;
+            assert_eq!(
+                serde_json::from_slice::<Backup>(&bytes)?.into_timelines()?,
+                scenes
+            );
+            for old in 1..=3 {
+                let mut old_view = serde_json::from_slice::<Backup>(&bytes)?;
+                old_view.version = old;
+                assert_eq!(old_view.into_timelines().is_ok(), gain <= 200);
+            }
+        }
         Ok(())
     }
 

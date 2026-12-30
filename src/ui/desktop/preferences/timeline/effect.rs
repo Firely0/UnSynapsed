@@ -69,11 +69,16 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
         });
     }
     if k == Kind::Audio {
-        labeled_slider(
+        let mut gain = l.motion.audio_gain();
+        if labeled_slider(
             ui,
-            Slider::new(&mut l.motion.gain, 1..=200).suffix("%"),
+            Slider::new(&mut gain, 1..=crate::studio::MAX_AUDIO_GAIN).suffix("%"),
             tr("Gain"),
-        );
+        )
+        .changed()
+        {
+            l.motion.set_audio_gain(gain);
+        }
     }
     if k == Kind::Starlight {
         labeled_slider(
