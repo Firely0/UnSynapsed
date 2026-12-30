@@ -757,15 +757,35 @@ impl Session {
                 crate::foreground::polling_active().is_some_and(|(full, _)| full)
             };
         let active = self.config.activation(gaming_active, fullscreen);
+        self.poll_target(active, expected, crate::foreground::target, |t, path| {
+            t.focused() && t.matches_program(path)
+        })
+    }
+
+    fn poll_target(
+        &mut self,
+        active: Activation,
+        expected: Option<&Target>,
+        foreground: impl FnOnce() -> Option<Target>,
+        current: impl Fn(&Target, &std::path::Path) -> bool,
+    ) -> Result<()> {
         let gate_changed = self.activation != active;
         let previous_target = if gate_changed {
             // A gate change must not hide a failed release or a worker
             // error by dropping the guard before its normal health check.
-            let previous = self
-                .finish_filter()?
-                .filter(|target| target.focused() && target.matches_program(&self.path));
+            let had_target = self.active.is_some();
+            let running = match &mut self.active {
+                Some((_, Some(guard))) => guard_running(guard)?,
+                _ => true,
+            };
+            let previous = self.finish_filter()?.filter(|target| {
+                running && expected.is_none_or(|t| t == target) && current(target, &self.path)
+            });
             if previous.is_none() {
                 self.release_live_leases();
+                if had_target && expected.is_some() {
+                    return Ok(());
+                }
             }
             self.activation = active;
             previous
@@ -784,8 +804,7 @@ impl Session {
         }
         if let Some((target, guard)) = &mut self.active {
             if expected.is_none_or(|t| t == target)
-                && target.focused()
-                && target.matches_program(&self.path)
+                && current(target, &self.path)
                 && guard.as_mut().map_or(Ok(true), guard_running)?
             {
                 if let Some(keys) = &self.legacy {
@@ -800,9 +819,15 @@ impl Session {
                 s.poll(None, true)?;
             }
             self.release_focus()?;
+            // The worker can observe a brief focus change between UI polls.
+            // A window-bound shortcut needs another press even when the
+            // original window is already in front again.
+            if expected.is_some() {
+                return Ok(());
+            }
         }
-        let Some(target) = crate::foreground::target()
-            .filter(|t| expected.is_none_or(|v| t == v) && t.matches_program(&self.path))
+        let Some(target) =
+            foreground().filter(|t| expected.is_none_or(|v| t == v) && current(t, &self.path))
         else {
             self.release_focus()?;
             if let Some(stream) = &mut self.stream {
@@ -940,6 +965,40 @@ mod tests {
             assert_eq!(Session::select_link(&mut links, None).unwrap(), None);
         }
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_window_shortcut_cannot_reopen_a_finished_filter_after_brief_focus_loss() -> Result<()> {
+        let target = Target {
+            app: "Example".into(),
+            window: 1,
+        };
+        for gate in [false, true] {
+            for one_shot in [false, true] {
+                for ended in [false, true] {
+                    let mut session = leased_session();
+                    let mut next = session.activation;
+                    next.pairs ^= gate;
+                    session.active = Some((target.clone(), ended.then(platform::finished_guard)));
+                    session.poll_target(
+                        next,
+                        one_shot.then_some(&target),
+                        || Some(target.clone()),
+                        |t, _| t == &target,
+                    )?;
+                    assert_eq!(
+                        session.active(),
+                        !(one_shot && ended),
+                        "gate={gate}, one shot={one_shot}, filter ended={ended}"
+                    );
+                    assert_eq!(session.dpi_lease.is_none(), ended);
+                    assert_eq!(session.button_lease.is_none(), ended);
+                    session.stop()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn release_failure_reaches_typing_gate_and_stop_callers_without_a_live_lease() {

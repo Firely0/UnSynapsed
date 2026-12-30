@@ -408,6 +408,15 @@ pub(super) struct Guard {
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 #[cfg(test)]
+pub(super) fn finished_guard() -> Guard {
+    Guard {
+        driver_enabled: false,
+        filter: None,
+        ping: None,
+        thread: None,
+    }
+}
+#[cfg(test)]
 pub(super) fn declining_guard() -> Guard {
     // Exercise the real release and join path without an X11 connection.
     let (tx, rx) = mpsc::sync_channel(1);

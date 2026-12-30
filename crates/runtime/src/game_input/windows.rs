@@ -286,6 +286,13 @@ fn uninstall(hooks: Vec<HHOOK>) -> Result<()> {
     Ok(())
 }
 #[cfg(test)]
+pub(super) fn finished_guard() -> Guard {
+    Guard {
+        ping: None,
+        join: None,
+    }
+}
+#[cfg(test)]
 pub(super) fn declining_guard() -> Guard {
     let (tx, rx) = mpsc::sync_channel(1);
     Guard {
