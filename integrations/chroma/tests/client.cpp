@@ -747,7 +747,22 @@ void labels(Module library) {
     EXPECT(player.start(true, app, {USC_TEXT("")}), USC_INVALID_PARAMETER);
     const USC_Char invalid[] = {static_cast<USC_Char>(0xd800), 0};
     EXPECT(player.start(true, app, {invalid}), USC_INVALID_PARAMETER);
-    OK(player.start(true, app, {USC_TEXT("@Idle_Red")}));
+    EXPECT(player.start(true, app, {USC_TEXT("Turn;fallback=Other")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT("Turn=Other")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT(" Turn")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT("Turn\u3000")}), USC_INVALID_PARAMETER);
+    for (const auto c : {0x1f, 0x7f, 0x9f, 0x202a, 0x202e, 0x2066, 0x2069}) {
+        const USC_Char bad[] = {'A', static_cast<USC_Char>(c), 'B', 0};
+        EXPECT(player.start(true, app, {USC_TEXT("@Idle_Red"), bad}), USC_INVALID_PARAMETER);
+    }
+    const std::basic_string<USC_Char> too_long(129, 'x');
+    EXPECT(player.start(true, app, {too_long}), USC_INVALID_PARAMETER);
+    std::basic_string<USC_Char> limit;
+    for (int i = 0; i < 128; ++i) {
+        limit.push_back(static_cast<USC_Char>(0xd83c));
+        limit.push_back(static_cast<USC_Char>(0xdf08));
+    }
+    OK(player.start(true, app, {USC_TEXT("@Idle_Red"), limit}));
     EXPECT(player.start(true, app), USC_ALREADY_INITIALIZED);
     {
         LabelSession second(api);

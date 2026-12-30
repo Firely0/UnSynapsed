@@ -63,7 +63,7 @@ The loader resolves pointers and reports availability. It makes no registration 
 
 ### Start a client that mixes names and files
 
-[LabelSession](UnSynapsedChromaLoader.h) is an optional startup adapter. Keep it on one lighting thread, with the module loaded throughout its lifetime. Supply a user-controlled switch and a list of reviewed public labels. The list defaults to empty. Each entry must be an exact event name of 1–128 Unicode characters. Paths and filenames are refused. The adapter accepts up to 256 entries.
+[LabelSession](UnSynapsedChromaLoader.h) is an optional startup adapter. Keep it on one lighting thread, with the module loaded throughout its lifetime. Supply a user-controlled switch and a list of reviewed public labels. The list defaults to empty. Each entry must be an exact event name of 1–128 Unicode characters. The adapter refuses paths, filenames, event options, control characters and leading or trailing whitespace. Use a separate explicit `SetEventName` call for options. The adapter checks all entries before registering and accepts up to 256.
 
 ```cpp
 using namespace unsynapsed::chroma;

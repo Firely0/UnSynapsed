@@ -153,13 +153,22 @@ class LabelSession {
     std::vector<Text> approved;
     bool active = false;
 
+    // Mirror the host's Unicode trim rule without changing the caller's
+    // locale. The remaining whitespace controls are rejected below.
+    static bool edge_space(USC_Char c) noexcept {
+        return c == ' ' || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+            || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
+    }
+
     static bool public_name(View name) noexcept {
-        if (name.empty() || name.size() > 256 || name.find_first_of(USC_TEXT("./\\:")) != View::npos)
+        if (name.empty() || name.size() > 256 || edge_space(name.front()) || edge_space(name.back())
+            || name.find_first_of(USC_TEXT("./\\:;=")) != View::npos)
             return false;
         size_t count = 0;
         for (size_t i = 0; i < name.size(); ++i) {
             const auto c = name[i];
-            if (c < 32 || ++count > 128) return false;
+            if (c < 32 || (c >= 0x7f && c <= 0x9f) || (c >= 0x202a && c <= 0x202e)
+                || (c >= 0x2066 && c <= 0x2069) || ++count > 128) return false;
             if (c >= 0xd800 && c <= 0xdfff) {
                 if (c >= 0xdc00 || ++i == name.size() || name[i] < 0xdc00 || name[i] > 0xdfff)
                     return false;
