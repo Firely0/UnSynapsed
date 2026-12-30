@@ -24,7 +24,9 @@ fn bank(pid: u16) -> Result<Library> {
         )?;
     }
     let first = &mut set.entries.get_mut("Default").unwrap()[0];
-    let [hold, step, select] = if pid == 0x2eb {
+    let [hold, step, select] = if maps::desktop(pid) {
+        ["KEY_Q", "KEY_W", "KEY_E"]
+    } else if pid == 0x2eb {
         ["KEY_UP_DPAD", "KEY_LEFT_DPAD", "KEY_RIGHT_DPAD"]
     } else {
         ["KEY_1", "ScrollUp", "KEY_2"]
@@ -40,7 +42,7 @@ fn bank(pid: u16) -> Result<Library> {
 
 #[test]
 fn complete_numbered_banks_preserve_cycles_and_never_claim_a_local_bank() -> Result<()> {
-    for pid in [0x22b, 0x244, 0x2eb] {
+    for pid in [0x111, 0x113, 0x201, 0x207, 0x208, 0x22b, 0x244, 0x2eb] {
         let dir = tempfile::tempdir()?;
         let source = bank(pid)?;
         let mut share = File::library(&source, pid)?;

@@ -5,6 +5,8 @@ use crate::{
     bindings::switch::Local, foreground::Target as Window, hotkeys::Chord, ui::shortcuts::Initiator,
 };
 use std::path::PathBuf;
+#[cfg(test)]
+mod keypads;
 mod picker;
 #[cfg(test)]
 mod tests;

@@ -209,7 +209,7 @@ impl Link {
                         }
                         Destination::Hypershift { pid } => e.chord.mods == 0 && keypad_target(*pid),
                         Destination::LocalKeymap { pid, action } => {
-                            crate::product::keymaps::supported(*pid)
+                            crate::product::keymaps::isolated(*pid)
                                 && MapAction::STEPS.contains(action)
                         }
                         Destination::Keymap { pid, slot, action } => {
@@ -677,7 +677,7 @@ impl App {
             .collect()
     }
     pub(super) fn keypad_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
-        if !crate::product::keymaps::supported(pid)
+        if !crate::product::keymaps::isolated(pid)
             || self.hardware.inventory_failed()
             || self
                 .hardware

@@ -115,46 +115,56 @@ impl Config {
     fn append_sources(&mut self, mut other: Self) {
         self.owners.append(&mut other.owners);
         self.connections.append(&mut other.connections);
-        let mut table = other.assignments;
-        let target = &mut self.assignments;
-        target.legacy_macros = target.legacy_macros.or(table.legacy_macros);
-        let offset = target.actions.append(table.actions);
+        self.assignments.append(other.assignments);
+    }
+
+    pub(super) fn layered_sources(&self) -> BTreeMap<usize, u16> {
+        let mut sources = BTreeMap::new();
+        for rows in self.assignments.routes() {
+            for (key, outputs) in rows {
+                for target in outputs.iter().flatten() {
+                    if let Output::Program(i) = target
+                        && self.assignments.layered_actions.contains(i)
+                    {
+                        sources.insert(*i, self.owners.get(key).copied().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        sources
+    }
+}
+
+impl Table {
+    // Rebase every program before merging another device or another map.
+    pub(super) fn append(&mut self, mut table: Self) {
+        self.legacy_macros = self.legacy_macros.or(table.legacy_macros);
+        let offset = self.actions.append(std::mem::take(&mut table.actions));
+        for rows in table.routes_mut() {
+            for v in rows.values_mut().flatten().flatten() {
+                if let Output::Program(index) = v {
+                    *index += offset;
+                }
+            }
+        }
         for (key, mut indices) in table.interrupts {
             for i in &mut indices {
                 *i += offset;
             }
-            target.interrupts.insert(key, indices);
+            self.interrupts.insert(key, indices);
         }
-        for v in table.routing.values_mut().flatten().flatten() {
-            if let Output::Program(index) = v {
-                *index += offset;
-            }
-        }
-        target.layered_actions.extend(
+        self.layered_actions.extend(
             table
                 .layered_actions
                 .into_iter()
                 .map(|index| index + offset),
         );
-        target.profiles.append(&mut table.profiles);
-        target.routing.append(&mut table.routing);
-        target.labels.append(&mut table.labels);
-        target.label_models.append(&mut table.label_models);
-        target.skipped.append(&mut table.skipped);
-        target.skipped_devices.append(&mut table.skipped_devices);
-    }
-
-    pub(super) fn layered_sources(&self) -> BTreeMap<usize, u16> {
-        let mut sources = BTreeMap::new();
-        for (key, outputs) in &self.assignments.routing {
-            for target in outputs.iter().flatten() {
-                if let Output::Program(i) = target
-                    && self.assignments.layered_actions.contains(i)
-                {
-                    sources.insert(*i, self.owners.get(key).copied().unwrap_or_default());
-                }
-            }
-        }
-        sources
+        self.profiles.append(&mut table.profiles);
+        self.routing.append(&mut table.routing);
+        self.banks.append(&mut table.banks);
+        self.labels.append(&mut table.labels);
+        self.label_models.append(&mut table.label_models);
+        self.skipped.append(&mut table.skipped);
+        self.skipped_devices.append(&mut table.skipped_devices);
     }
 }

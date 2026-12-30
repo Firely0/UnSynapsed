@@ -193,7 +193,12 @@ fn local_switches_require_a_surviving_target_in_the_same_keypad_bank() -> Result
         binding: action.binding(),
         name: None,
     };
-    for pid in [0x022b, 0x0244] {
+    for pid in [0x0111, 0x0113, 0x0201, 0x0207, 0x0208, 0x022b, 0x0244] {
+        let [hold, step, back, invalid] = if keymaps::desktop(pid) {
+            ["KEY_Q", "KEY_W", "KEY_E", "KEY_R"]
+        } else {
+            ["KEY_1", "ScrollUp", "KEY_2", "KEY_3"]
+        };
         let mut source = Library::default();
         let set = source.products.entry(pid).or_default();
         for (id, name) in [(1, "Default"), (4, "Other")] {
@@ -208,9 +213,9 @@ fn local_switches_require_a_surviving_target_in_the_same_keypad_bank() -> Result
             )?;
         }
         let layers = set.entries.get_mut("Default").unwrap();
-        layers[0].insert("KEY_1".into(), switch(Action::Hold(4)));
-        layers[0].insert("ScrollUp".into(), switch(Action::Next));
-        set.entries.get_mut("Other").unwrap()[0].insert("KEY_2".into(), switch(Action::Select(1)));
+        layers[0].insert(hold.into(), switch(Action::Hold(4)));
+        layers[0].insert(step.into(), switch(Action::Next));
+        set.entries.get_mut("Other").unwrap()[0].insert(back.into(), switch(Action::Select(1)));
         source.validate(default_route().model)?;
         let export = prepare(source.clone(), BTreeMap::new(), BTreeMap::new())?;
         let mut bundle = archive::decode(&export.bytes)?;
@@ -255,9 +260,9 @@ fn local_switches_require_a_surviving_target_in_the_same_keypad_bank() -> Result
             .entries
             .get_mut("Default")
             .unwrap();
-        layers[1].insert("KEY_1".into(), switch(Action::Next));
+        layers[1].insert(hold.into(), switch(Action::Next));
         layers[0].insert("ScrollDown".into(), switch(Action::Hold(4)));
-        layers[0].insert("KEY_3".into(), switch(Action::Select(2)));
+        layers[0].insert(invalid.into(), switch(Action::Select(2)));
         let export = prepare(source, BTreeMap::new(), BTreeMap::new())?;
         assert_eq!(export.report.omitted.assignments, 3);
         assert_eq!(

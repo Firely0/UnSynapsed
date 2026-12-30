@@ -26,6 +26,47 @@ fn profile_names(game: &Game) -> String {
         .join(" + ")
 }
 
+// A link may start on a different profile from the one open in the editor.
+// Retain the numbering of its bank (at most eight maps) so Next and Hold
+// have the same destinations as manual playback. The compiler follows only
+// reachable switches when constructing the actions and approval.
+fn playback_profiles(model: u16, profile: &str, set: &Profiles) -> Result<Profiles> {
+    use crate::{bindings::ActionKind, product::keymaps};
+    let layers = set
+        .entries
+        .get(profile)
+        .context("Choose a local input profile")?;
+    let mut selected = Profiles {
+        selected: profile.into(),
+        entries: Default::default(),
+        ..Profiles::default()
+    };
+    let mut include = |name: &str| {
+        selected
+            .entries
+            .insert(name.into(), set.entries[name].clone());
+        if let Some(prefs) = set.preferences.get(name) {
+            selected.preferences.insert(name.into(), prefs.clone());
+        }
+        if let Some(values) = set.settings.get(name) {
+            selected.settings.insert(name.into(), values.clone());
+        }
+    };
+    if keymaps::desktop(model)
+        && layers[0]
+            .values()
+            .any(|a| a.binding.kind == ActionKind::LocalKeymap)
+        && let Some(member) = keymaps::member(set, profile)
+    {
+        for name in keymaps::members(set, &member.bank)?.values() {
+            include(name);
+        }
+    } else {
+        include(profile);
+    }
+    Ok(selected)
+}
+
 fn plan(
     p: &Product,
     profile: &str,
@@ -35,22 +76,7 @@ fn plan(
     scope: Scope,
     dpi: Option<(u16, [u16; 2])>,
 ) -> Result<Config> {
-    ensure!(
-        set.entries.contains_key(profile),
-        "Choose a local input profile"
-    );
-    // Avoid cloning every other profile when checking a running link.
-    let mut selected = Profiles {
-        selected: profile.into(),
-        entries: std::collections::BTreeMap::from([(profile.into(), set.entries[profile].clone())]),
-        ..Profiles::default()
-    };
-    if let Some(prefs) = set.preferences.get(profile) {
-        selected.preferences.insert(profile.into(), prefs.clone());
-    }
-    if let Some(values) = set.settings.get(profile) {
-        selected.settings.insert(profile.into(), values.clone());
-    }
+    let selected = playback_profiles(p.model, profile, set)?;
     let mut c = match scope {
         Scope::Linked | Scope::LinkedDpi => Config::linked(p, &selected, macros, sources)?,
         Scope::Shortcut => Config::shortcut(p, &selected, macros, sources)?,

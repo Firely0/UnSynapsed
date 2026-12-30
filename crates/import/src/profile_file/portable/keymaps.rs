@@ -28,18 +28,22 @@ impl Controls {
         let Some(action) = Action::from_binding(&a.binding) else {
             return Self::check_assignment(p, profile, shift, key, a);
         };
-        let route = p
+        let button = p
             .layout()
             .buttons
             .iter()
-            .find(|b| b.id == key && b.editable(p))
-            .and_then(|b| crate::catalog::onboard::inputs::route(p, b));
+            .find(|b| b.id == key && b.editable(p));
         ensure!(
             maps::supported(p.model)
                 && !shift
                 && a.name.is_none()
-                && route.is_some_and(|r| {
-                    r.local_layers(p.model) && !(r.pulse() && matches!(action, Action::Hold(_)))
+                && button.is_some_and(|b| {
+                    if maps::desktop(p.model) {
+                        return crate::game_keys::assignments::available(p, b);
+                    }
+                    crate::catalog::onboard::inputs::route(p, b).is_some_and(|r| {
+                        r.local_layers(p.model) && !(r.pulse() && matches!(action, Action::Hold(_)))
+                    })
                 }),
             "Unsupported keymap switch"
         );

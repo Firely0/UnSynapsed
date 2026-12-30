@@ -234,7 +234,7 @@ struct Table<'a> {
 }
 impl<'a> Table<'a> {
     fn parse(product: &Product, data: &'a Value) -> Option<Self> {
-        if !crate::product::keymaps::supported(product.model) {
+        if !crate::product::keymaps::isolated(product.model) {
             return None;
         }
         let maps = data["keymaps"]

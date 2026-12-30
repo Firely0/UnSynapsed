@@ -52,6 +52,7 @@ impl Actions {
 enum Event {
     Edge(usize, bool),
     LayerChanged(u16),
+    MapChanged(Arc<[usize]>),
     Interrupt(Arc<[usize]>),
 }
 
@@ -207,6 +208,9 @@ impl OutputBank {
                             Ok(Event::LayerChanged(source)) => {
                                 player.cancel_switched(|i| layered.get(&i) == Some(&source))?;
                             }
+                            Ok(Event::MapChanged(programs)) => {
+                                player.cancel_switched(|i| programs.contains(&i))?;
+                            }
                             Ok(Event::Edge(i, down)) => {
                                 let program = table.0.get(i).context("Unknown assignment")?;
                                 if breaks.accept(i, down) {
@@ -256,6 +260,9 @@ impl OutputBank {
     }
     pub fn layer_changed_on(&mut self, source: u16) {
         self.enqueue(Event::LayerChanged(source));
+    }
+    pub fn map_changed(&mut self, programs: Arc<[usize]>) {
+        self.enqueue(Event::MapChanged(programs));
     }
     fn enqueue(&mut self, event: Event) -> bool {
         if self.done.load(Ordering::Acquire) {

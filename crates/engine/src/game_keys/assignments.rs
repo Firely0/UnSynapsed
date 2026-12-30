@@ -237,5 +237,15 @@ pub fn validate(p: &Product, b: &Input, a: &Assignment, library: &[Sequence]) ->
     if a.binding.kind == ActionKind::HyperShift {
         return Ok(());
     }
+    if a.binding.kind == ActionKind::LocalKeymap {
+        ensure!(
+            crate::product::keymaps::desktop(p.model)
+                && available(p, b)
+                && a.name.is_none()
+                && crate::bindings::keymaps::Action::from_binding(&a.binding).is_some(),
+            "Unsupported keymap switch"
+        );
+        return Ok(());
+    }
     Actions::default().insert(a, library, pulse).map(drop)
 }

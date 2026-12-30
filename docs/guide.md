@@ -411,6 +411,10 @@ On keyboards with **Command dial**, choose either direction in **Customize**, pi
 
 A keymap is a set of assignments inside a keypad profile. Import keeps the active keymap under the profile name. Other keymaps with supported custom assignments or stick options appear as separate local profiles with the keymap name appended. Empty factory maps are skipped.
 
+**Orbweaver, Orbweaver Chroma, Tartarus, Tartarus Chroma and Nostromo** can group up to eight local maps. In **Customize**, find **Keymap** below the diagram. Open **•••**, enter a name and choose **Add keymap** or **Duplicate keymap**. Select a map, edit its keys and save locally. To change maps from the keypad, select a **Standard** key and choose **Switch Keymap**. Pick a number and enable **Switch back on release** for a temporary map. **Next** and **Previous** stop at the ends. Cycling wraps around.
+
+Under **Local key playback**, choose a program and **Enable for this session**, or review the profile in **Linked Games**. The program must have focus. The review includes assignments from every map that a switch can reach. On Windows, macOS and X11, matching keys on other keyboards can also trigger them. Wayland uses the selected inputs. These [classic keypads](legacy-usb.md#laptops-keyboard-docks-and-keypads) keep the maps in UnSynapsed. Switching leaves the device indicators and stored settings alone.
+
 When **Read keymaps** appears next to the active slot, use it to list existing maps. **Switch keymap** changes the active map in standalone mode. A confirmed profile save links the local profile to that slot and map. Switching back selects the linked local profile. A map without a link leaves your editor selection unchanged. Review the map number and assignments before saving. Importing alone never creates or switches maps on the device.
 
 ### Sensitivity shortcuts
@@ -848,7 +852,7 @@ Review the assignment totals for the standard and Hypershift layers on either si
 
 Application lists and audio devices are off by default on export and import. Check the options again after changing the profile selection.
 
-For a Tartarus keypad, choose **Include entire bank** to keep all local keymap switches. To share fewer profiles, include the target of each numbered switch and uncheck switches you want to leave out. Next, Previous and cycling depend on the order of the entire bank. When a different local bank uses the same name, the incoming bank gets a numbered copy. These mappings remain local.
+For a keypad with local maps, choose **Include entire bank** to keep all local keymap switches. To share fewer profiles, include the target of each numbered switch and uncheck switches you want to leave out. Next, Previous and cycling depend on the order of the entire bank. When a different local bank uses the same name, the incoming bank gets a numbered copy. These mappings remain local.
 
 If **Perfect 180** uses a game file, the exact path stays private unless you select **Include Perfect 180 game paths**. Review the paths before sharing or importing. The direction and report count travel with the assignment. Choose a game on the new computer and confirm the assignment before enabling it. Reimporting matching settings preserves any approval you already granted on that computer.
 

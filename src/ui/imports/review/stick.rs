@@ -31,7 +31,7 @@ fn mappings(set: &Profiles, name: &str) -> Mappings {
 pub(super) fn reviews(before: &Library, after: &Library) -> Vec<Review> {
     let mut out = Vec::new();
     for (&model, set) in &after.products {
-        let Some(device) = PRODUCTS.get(&model).filter(|p| keymaps::supported(p.model)) else {
+        let Some(device) = PRODUCTS.get(&model).filter(|p| keymaps::isolated(p.model)) else {
             continue;
         };
         for (profile, layers) in &set.entries {

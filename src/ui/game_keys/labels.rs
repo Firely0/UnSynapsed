@@ -15,6 +15,15 @@ fn input(name: &str) -> String {
     }
 }
 
+fn map_prefix(text: &str) -> (&str, &str) {
+    if let Some((id, rest)) = text.split_once(" · ")
+        && matches!(id.as_bytes(), [b'1'..=b'8'])
+    {
+        return (&text[..text.len() - rest.len()], rest);
+    }
+    ("", text)
+}
+
 pub(in crate::ui) fn assignment(label: &AssignmentLabel) -> String {
     let Some((source, action)) = label.text.split_once(" → ") else {
         return label.text.clone();
@@ -23,6 +32,7 @@ pub(in crate::ui) fn assignment(label: &AssignmentLabel) -> String {
         (Some(s), Some(a)) => (s, "   →   ", a),
         _ => (source, " → ", action),
     };
+    let (prefix, source) = map_prefix(source);
     let source = match source.split_once(" · keyboard ") {
         Some((button, key)) => trf!("{0} · keyboard {1}", input(button), key),
         None => input(source),
@@ -32,10 +42,15 @@ pub(in crate::ui) fn assignment(label: &AssignmentLabel) -> String {
     } else {
         notice(action)
     };
-    format!("{source}{arrow}{action}")
+    format!("{prefix}{source}{arrow}{action}")
 }
 
 pub(super) fn skipped(line: &str) -> String {
+    let (prefix, line) = map_prefix(line);
+    format!("{prefix}{}", skipped_reason(line))
+}
+
+fn skipped_reason(line: &str) -> String {
     if let Some(key) = line.strip_suffix(" is already used by a keyboard rule") {
         return trf!("{0} is already used by a keyboard rule", input(key));
     }
@@ -121,6 +136,15 @@ mod tests {
         assert_eq!(
             assignment(&row),
             format!("Hypershift + Delete   →   {}", tr("Disabled"))
+        );
+        row.text = "4 · Hypershift + Delete   →   Disabled".into();
+        assert_eq!(
+            assignment(&row),
+            format!("4 · Hypershift + Delete   →   {}", tr("Disabled"))
+        );
+        assert_eq!(
+            skipped("8 · Q · Keymap is missing."),
+            format!("8 · {}", skipped("Q · Keymap is missing."))
         );
         let live = AssignmentLabel {
             text: "Volume up → Save · Delete   →   Settings".into(),

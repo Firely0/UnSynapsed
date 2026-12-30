@@ -157,7 +157,7 @@ fn compile_layer(
     ensure!(
         (!shift || route.local_layers(model))
             && (a.binding.kind != ActionKind::LocalKeymap
-                || !shift && crate::product::keymaps::supported(model)),
+                || !shift && crate::product::keymaps::isolated(model)),
         "Choose an action supported by local playback"
     );
     compile(route, a, macros)
@@ -372,7 +372,7 @@ fn selected_rules(
     {
         return Default::default();
     }
-    if crate::product::keymaps::supported(p.model)
+    if crate::product::keymaps::isolated(p.model)
         && let Some(set) = lib.products.get(&p.model)
         && crate::product::keymaps::member(set, playback_profile(set, auto)).is_some()
     {
@@ -561,7 +561,7 @@ impl Session {
             return Ok(None);
         }
         let name = playback_profile(set, auto);
-        let bank = if crate::product::keymaps::supported(p.model)
+        let bank = if crate::product::keymaps::isolated(p.model)
             && crate::product::keymaps::member(set, name).is_some()
         {
             Some(Box::new(set.clone()))
@@ -671,7 +671,7 @@ impl Session {
             let name = playback_profile(p, self.approval.as_ref());
             name == self.name
                 && p.entries.contains_key(name)
-                && (!crate::product::keymaps::supported(self.model)
+                && (!crate::product::keymaps::isolated(self.model)
                     || self.bank.as_deref() == crate::product::keymaps::member(p, name).map(|_| p))
                 && p.entries[name][0] == self.assignments[0]
                 && (!inputs::layer_target(self.model) || p.entries[name][1] == self.assignments[1])

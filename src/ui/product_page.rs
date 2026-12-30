@@ -2451,7 +2451,7 @@ impl App {
                 return false;
             }
             if local || host {
-                return kind == LocalKeymap && local && crate::product::keymaps::supported(p.model)
+                return kind == LocalKeymap && crate::product::keymaps::supported(p.model)
                     || !pulse
                         && kind == HyperShift
                         && (host || route.is_some_and(|r| r.local_modifier(p.model)))
@@ -3128,7 +3128,7 @@ impl App {
         if reserved {
             kinds.clear();
         }
-        if layer == 1 && route.is_some() {
+        if layer == 1 && (route.is_some() || crate::product::keymaps::desktop(p.model)) {
             kinds.retain(|k| !matches!(k, ActionKind::HyperShift | ActionKind::LocalKeymap));
         }
         let mut cancel = false;

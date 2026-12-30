@@ -70,6 +70,8 @@ The diagrams show the factory keyboard events you can use in a local profile. In
 
 Modifiers and lock keys are shown for orientation. On the keypads with arrow events, pressing two directions produces the pair of keys when the firmware sends both. These profiles cannot distinguish a diagonal as an extra independent button.
 
+**Customize → Keymap** groups up to eight maps, matching the limits in the [Nostromo](https://dl.razerzone.com/master-guides/Nostromo/NostromoOMG-ENG.pdf#page=9), [Orbweaver](https://dl.razerzone.com/master-guides/Orbweaver/OrbweaverOMG-ENG.pdf#page=13), [Orbweaver Chroma](https://dl.razerzone.com/master-guides/OrbweaverChroma/OrbweaverChromaOMG-ENG.pdf#page=13), [Tartarus](https://dl.razerzone.com/master-guides/Tartarus/TartarusOMG-ENG.pdf#page=11) and [Tartarus Chroma](https://dl.razerzone.com/master-guides/TartarusChroma/TartarusChromaOMG-ENG.pdf#page=11) guides. Assign **Switch Keymap** on Standard and [review the local profile](guide.md#keypad-keymaps) for the program where you want it to work. A held key releases the action it started, even if you change maps in between.
+
 ## Identifying a device
 
 Four older Bluetooth IDs are recognized when the OS exposes them through HID. These IDs identify the device without enabling the wired model’s assignments, lighting or profile writes. The Turret keyboard can still show the standard local Snap Tap panel.

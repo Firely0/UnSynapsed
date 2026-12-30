@@ -12,20 +12,25 @@ use crate::{
 };
 use anyhow::Context;
 mod combine;
+mod maps;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 enum Output {
     Original,
     Shift,
     Program(usize),
+    Navigate { id: u8, hold: bool },
 }
+type Rows = BTreeMap<u8, [Option<Output>; 2]>;
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) struct Table {
     actions: Actions,
     profiles: Vec<(u16, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_macros: Option<(u16, u8)>,
-    routing: BTreeMap<u8, [Option<Output>; 2]>,
+    routing: Rows,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    banks: BTreeMap<u16, maps::Bank>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     interrupts: BTreeMap<u8, Vec<usize>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -84,7 +89,7 @@ impl Table {
         label: &str,
         a: &Assignment,
         library: &[Sequence],
-        original: bool,
+        special: Option<Output>,
     ) -> Result<()> {
         let pulse = pointer::Button::pulse(key);
         check_source(pulse, a.binding.kind)?;
@@ -93,8 +98,8 @@ impl Table {
             self.routing.get(&key).is_none_or(|r| r[layer].is_none()),
             "Two actions share the same source key"
         );
-        let out = if original {
-            Output::Original
+        let out = if let Some(out) = special {
+            out
         } else if a.binding.kind == ActionKind::HyperShift {
             ensure!(!shift, "Use Standard for the Hypershift key");
             Output::Shift
@@ -171,24 +176,51 @@ impl Config {
         let Some(set) = store.filter(|_| sources.is_some() || supported(p)) else {
             return Ok(config);
         };
-        let row = FunctionRow::for_profile(p, Some((set, &set.selected)), None);
-        let physical_row = p
-            .controls
-            .iter()
-            .any(|c| matches!(c, crate::catalog::Control::FunctionRow { .. }));
         let layers = set.entries.get(&set.selected).context("Select a profile")?;
         if let Some(s) = sources
             && !software_only
         {
             config.live_buttons = ButtonPlan::for_profile(p, layers, s.plate)?;
         }
-        let mut table = Table::default();
-        let mut details = BTreeMap::new();
         // A mouse accessed through a receiver uses the wired layout but the
         // session still belongs to the actual connection, including in a pair.
         let pid = sources.and_then(|s| s.live).map_or(p.pid, |(pid, _)| pid);
+        let mut table = maps::compile(p, set, |profile| {
+            config.profile_table(p, set, macros, sources, software_only, profile)
+        })?;
         table.profiles.push((pid, set.selected.clone()));
-        let keypad = crate::catalog::onboard::keypad::supported(p.model);
+        for &key in table.sources() {
+            config.owners.insert(key, pid);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if p.family != "Mouse" && !config.empty() {
+                config.keyboard = Some(pid);
+            }
+        }
+        config.assignments = table;
+        Ok(config)
+    }
+
+    fn profile_table(
+        &self,
+        p: &Product,
+        set: &Profiles,
+        macros: &[Sequence],
+        sources: Option<Sources<'_>>,
+        software_only: bool,
+        profile: maps::Profile<'_>,
+    ) -> Result<Table> {
+        let layers = set.entries.get(profile.name).context("Select a profile")?;
+        let row = FunctionRow::for_profile(p, Some((set, profile.name)), None);
+        let physical_row = p
+            .controls
+            .iter()
+            .any(|c| matches!(c, crate::catalog::Control::FunctionRow { .. }));
+        let mut table = Table::default();
+        let mut details = BTreeMap::new();
+        let keypad = crate::catalog::onboard::keypad::supported(p.model)
+            || crate::product::keymaps::desktop(p.model);
         let pad_switch = |key| {
             keypad
                 && (!crate::catalog::onboard::keypad::side(p.model)
@@ -210,7 +242,7 @@ impl Config {
                             "Hypershift + {} · Only Standard is available for temporary side buttons",
                             b.label
                         ));
-                    } else if !config
+                    } else if !self
                         .live_buttons
                         .as_ref()
                         .is_some_and(|plan| plan.handles(b))
@@ -260,7 +292,7 @@ impl Config {
                 }
                 continue;
             }
-            if config.sources().any(|&s| s == key) {
+            if self.sources().any(|&s| s == key) {
                 if layers.iter().any(|m| m.contains_key(&b.id)) {
                     table
                         .skipped
@@ -277,7 +309,7 @@ impl Config {
                         name: None,
                     })
                     .filter(|a| matches!(a.binding.kind, ActionKind::Shortcut | ActionKind::Media))
-                    .is_some_and(|a| table.add(key, false, &b.label, &a, macros, false).is_ok());
+                    .is_some_and(|a| table.add(key, false, &b.label, &a, macros, None).is_ok());
                 if !result {
                     table
                         .skipped
@@ -317,7 +349,18 @@ impl Config {
                 // bank without requiring a second modifier. Never promote a Hypershift key.
                 let firmware_fn =
                     physical_row && media.is_some() && a.binding.kind != ActionKind::HyperShift;
-                if let Err(e) = table.add(key, shift && !firmware_fn, &label, a, macros, pass) {
+                let target = if a.binding.kind == ActionKind::LocalKeymap {
+                    match profile.navigation(shift, a) {
+                        Ok(target) => Some(target),
+                        Err(e) => {
+                            table.skipped.push(format!("{} · {e}", b.label));
+                            continue;
+                        }
+                    }
+                } else {
+                    pass.then_some(Output::Original)
+                };
+                if let Err(e) = table.add(key, shift && !firmware_fn, &label, a, macros, target) {
                     table.skipped.push(format!("{} · {e}", b.label));
                 } else if a.binding.kind == ActionKind::HyperShift {
                     modifiers.push((key, table.labels.len() - 1));
@@ -370,7 +413,7 @@ impl Config {
                 }
             }
         }
-        if let Some(buttons) = &config.live_buttons {
+        if let Some(buttons) = &self.live_buttons {
             table.labels.extend(buttons.review_labels());
         }
         // Record ownership before combining profiles. A mouse emitting an
@@ -381,22 +424,12 @@ impl Config {
                 .fold(0u8, |bits, key| bits | (1 << (key - 104)));
             table.legacy_macros = (mask != 0).then_some((p.pid, mask));
         }
-        table.interruptible(p, set, &config)?;
+        table.interruptible(p, set, self)?;
         table.skipped_devices = (0..table.skipped.len())
             .map(|index| (p.model, details.remove(&index)))
             .collect();
         table.label_models = vec![p.model; table.labels.len()];
-        for &key in table.sources() {
-            config.owners.insert(key, pid);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            if p.family != "Mouse" && !config.empty() {
-                config.keyboard = Some(pid);
-            }
-        }
-        config.assignments = table;
-        Ok(config)
+        Ok(table)
     }
     pub fn legacy_macros(&self) -> Option<(u16, u8)> {
         self.assignments.legacy_macros
@@ -462,7 +495,8 @@ impl Config {
 pub(super) struct Routing {
     interrupts: BTreeMap<u8, std::sync::Arc<[usize]>>,
     observed: BTreeSet<u8>,
-    outputs: BTreeMap<u8, [Option<Output>; 2]>,
+    outputs: Rows,
+    maps: BTreeMap<u16, maps::Cursor>,
     held: BTreeMap<u8, Option<Output>>,
     owners: BTreeMap<u8, u16>,
     shifts: BTreeMap<u16, u16>,
@@ -470,10 +504,15 @@ pub(super) struct Routing {
     playback: Option<OutputBank>,
 }
 impl Routing {
-    pub(super) fn begin(target: &Target, c: &Config) -> Result<Self> {
+    fn configured(c: &Config) -> Self {
         let table = &c.assignments;
-        Ok(Self {
+        Self {
             outputs: table.routing.clone(),
+            maps: table
+                .banks
+                .iter()
+                .map(|(&pid, bank)| (pid, maps::Cursor::new(bank)))
+                .collect(),
             interrupts: table
                 .interrupts
                 .iter()
@@ -481,6 +520,12 @@ impl Routing {
                 .collect(),
             owners: c.owners.clone(),
             layered: !table.layered_actions.is_empty(),
+            ..Default::default()
+        }
+    }
+    pub(super) fn begin(target: &Target, c: &Config) -> Result<Self> {
+        let table = &c.assignments;
+        Ok(Self {
             playback: if !table.actions.is_empty() && !table.is_empty() {
                 Some(OutputBank::start_with_sources(
                     table.actions.clone(),
@@ -491,7 +536,7 @@ impl Routing {
             } else {
                 None
             },
-            ..Default::default()
+            ..Self::configured(c)
         })
     }
     fn owner(&self, key: u8) -> u16 {
@@ -500,13 +545,28 @@ impl Routing {
     fn shifted(&self, key: u8) -> bool {
         self.shifts.contains_key(&self.owner(key))
     }
+    fn outputs(&self, key: u8) -> Option<[Option<Output>; 2]> {
+        let row = self.outputs.get(&key)?;
+        Some(
+            self.maps
+                .get(&self.owner(key))
+                .map_or(*row, |bank| bank.outputs(key)),
+        )
+    }
     pub(super) fn applies(&self, u: u8) -> bool {
-        self.outputs
-            .get(&u)
+        // A repeated key on Wayland still belongs to the page where it
+        // went down. Changing maps cannot seize or expose that key.
+        if !self.maps.is_empty()
+            && self.maps.contains_key(&self.owner(u))
+            && let Some(held) = self.held.get(&u)
+        {
+            return held.is_some();
+        }
+        self.outputs(u)
             .is_some_and(|r| r[0].is_some() || self.shifted(u) && r[1].is_some())
     }
     fn route(&mut self, usage: u8, down: bool) -> Option<(Change, Option<usize>)> {
-        let outputs = self.outputs.get(&usage)?;
+        let outputs = self.outputs(usage)?;
         let target = if down {
             if let Some(last) = self.held.get(&usage) {
                 return Some((
@@ -544,6 +604,13 @@ impl Routing {
                 Some((Change::Consume, None))
             }
             Some(Output::Program(index)) => Some((Change::Consume, Some(index))),
+            Some(Output::Navigate { id, hold }) => {
+                let owner = self.owner(usage);
+                self.maps
+                    .get_mut(&owner)?
+                    .navigate(usage, down, id, hold, self.playback.as_mut());
+                Some((Change::Consume, None))
+            }
         }
     }
     pub(super) fn change(&mut self, key: u8, down: bool) -> Option<Change> {
@@ -691,7 +758,7 @@ mod tests {
             "Other device",
             &assigned(ActionKind::Shortcut, 28),
             &[],
-            false,
+            None,
         )?;
         let scoped = Config {
             assignments: together,
@@ -1597,7 +1664,7 @@ mod wheels {
         let mut table = Table::default();
         assert!(
             table
-                .add(Button::Up as u8, false, "Up", &macro_action, &[held], false)
+                .add(Button::Up as u8, false, "Up", &macro_action, &[held], None)
                 .is_err()
         );
         assert!(table.is_empty() && table.actions.is_empty());

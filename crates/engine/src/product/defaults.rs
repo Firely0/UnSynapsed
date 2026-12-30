@@ -204,7 +204,11 @@ pub fn menu(model: u16, id: &str) -> Option<Menu> {
     if let Some(locked) = locked {
         // Only offer actions the local player can execute.
         return Some(Menu {
-            names: "DEFAULT,KEYBOARD_FUNCTION,MOUSE_FUNCTION,MACRO,RAZER_HYPERSHIFT,MULTIMEDIA,DISABLE",
+            names: if super::keymaps::desktop(model) {
+                "DEFAULT,KEYBOARD_FUNCTION,MOUSE_FUNCTION,SWITCH_KEYMAP,MACRO,RAZER_HYPERSHIFT,MULTIMEDIA,DISABLE"
+            } else {
+                "DEFAULT,KEYBOARD_FUNCTION,MOUSE_FUNCTION,MACRO,RAZER_HYPERSHIFT,MULTIMEDIA,DISABLE"
+            },
             locked,
         });
     }
