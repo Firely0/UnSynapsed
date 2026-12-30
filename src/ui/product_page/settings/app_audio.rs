@@ -5,7 +5,7 @@ use crate::catalog::{
     Control, game_audio,
     levels::{
         Flow, outputs,
-        surround::{Mix, Mode, Route, Session, clients, spatial, voice as input},
+        surround::{Mix, Mode, Route, Session, blade, clients, spatial, voice as input},
     },
 };
 use eframe::egui;
@@ -14,6 +14,12 @@ use eframe::egui;
 pub(in crate::ui) mod picker;
 
 fn offered(p: &Product, tab: &str) -> Option<Flow> {
+    if blade::supported(p.pid) {
+        return (cfg!(any(windows, target_os = "linux"))
+            && headphones::local_eq(p)
+            && game_audio::equalizer(p.model).is_some_and(|(section, _)| section == tab))
+        .then_some(Flow::Playback);
+    }
     if p.bluetooth
         || !(matches!(p.family, "Audio" | "Earbuds" | "Audio earphones")
             || (tab == "Mic" && input::seiren_v2(p.pid)))
@@ -57,13 +63,29 @@ pub(crate) fn app_audio_routes(p: &Product, tabs: &[&str]) -> Vec<&'static str> 
         .collect()
 }
 
-fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<(Route, String)> {
-    let id = egui::Id::new(("app-output", pid));
-    let mut choices = list.available.iter().filter(|o| o.pid == Some(pid));
+fn choose_output(
+    ui: &mut Ui,
+    list: &outputs::List,
+    pid: u16,
+    blade: Option<blade::Port>,
+) -> Option<(Route, String)> {
+    let template = Route {
+        pid,
+        blade,
+        ..Default::default()
+    };
+    let id = egui::Id::new(("app-output", pid, blade));
+    let mut choices = list.available.iter().filter(|o| template.render_output(o));
     let Some(first) = choices.next() else {
         caption(
             ui,
-            tr("Connect the headset by USB or its receiver to select a playback device."),
+            if blade::supported(pid) {
+                tr(
+                    "This Blade’s audio port could not be verified. Check the output and refresh devices.",
+                )
+            } else {
+                tr("Connect the headset by USB or its receiver to select a playback device.")
+            },
         );
         return None;
     };
@@ -74,14 +96,14 @@ fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<(Route, 
         let mut selected = ui.data(|d| d.get_temp::<outputs::Key>(id)).filter(|key| {
             list.available
                 .iter()
-                .any(|o| o.pid == Some(pid) && o.key == *key)
+                .any(|o| template.render_output(o) && o.key == *key)
         });
         egui::ComboBox::from_id_salt(id)
             .width(ui.available_width().min(350.))
             .truncate()
             .selected_text(selected.map_or(tr("Choose output"), |key| list.label(key)))
             .show_ui(ui, |ui| {
-                for device in list.available.iter().filter(|o| o.pid == Some(pid)) {
+                for device in list.available.iter().filter(|o| template.render_output(o)) {
                     ui.selectable_value(&mut selected, Some(device.key), &device.label);
                 }
             });
@@ -93,9 +115,8 @@ fn choose_output(ui: &mut Ui, list: &outputs::List, pid: u16) -> Option<(Route, 
     rear.map(|key| {
         (
             Route {
-                pid,
                 rear: Some(key),
-                ..Default::default()
+                ..template
             },
             list.label(key).to_owned(),
         )
@@ -350,7 +371,14 @@ impl App {
                     self.refresh_speakers();
                 }
                 match self.output_list() {
-                    Some(Ok(list)) => choose_output(ui, list, p.pid),
+                    Some(Ok(list)) => {
+                        let port = if blade::supported(p.pid) {
+                            self.app_mix(p, form, mode).blade
+                        } else {
+                            None
+                        };
+                        choose_output(ui, list, p.pid, port)
+                    }
                     Some(Err(e)) => {
                         caption(ui, notice(e));
                         None
@@ -530,6 +558,35 @@ mod tests {
         for pid in [0x56a, 0x56f, 0x58e, 0x5a6] {
             assert_eq!(offered(&PRODUCTS[&pid], "Mic"), None);
         }
+    }
+
+    #[test]
+    fn only_the_eight_verified_blades_offer_app_output_on_their_eq_page() {
+        let app = App::workspace(&Context::default());
+        let mut offered_pids = vec![];
+        for p in PRODUCTS.values().filter(|p| p.family == "Laptop") {
+            let tabs = p.tabs();
+            if app_audio_routes(p, &tabs).is_empty() {
+                continue;
+            }
+            offered_pids.push(p.pid);
+            let (tab, _) = game_audio::equalizer(p.model).unwrap();
+            assert_eq!(offered(p, tab), Some(Flow::Playback));
+            assert_eq!(app_audio_routes(p, &tabs), ["playback"]);
+            let mix = app.app_mix(p, &Form::default(), Mode::Live);
+            assert!(mix.valid() && mix.blade.is_some());
+            assert!(!mix.headphones.unwrap().enabled);
+        }
+        offered_pids.sort_unstable();
+        if cfg!(any(windows, target_os = "linux")) {
+            assert_eq!(
+                offered_pids,
+                [0x2b6, 0x2b7, 0x2b8, 0x2c5, 0x2c6, 0x2c7, 0x2e0, 0x2e1]
+            );
+        } else {
+            assert!(offered_pids.is_empty());
+        }
+        assert!(app.app_audio.is_empty());
     }
 
     #[test]

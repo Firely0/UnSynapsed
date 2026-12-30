@@ -241,7 +241,7 @@ pub(in crate::catalog::levels::surround) fn system(
         while !bus.stopped() {
             #[cfg(windows)]
             if let Some(guard) = bus.blade
-                && port_check.elapsed() >= Duration::from_millis(250)
+                && port_check.elapsed() >= super::super::blade::CHECK_INTERVAL
             {
                 guard.check(&backend::blade_ports()?)?;
                 port_check = Instant::now();

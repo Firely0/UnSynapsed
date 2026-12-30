@@ -45,6 +45,40 @@ pub enum Port {
     Headphones,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn app_output(
+    route: super::Route,
+    devices: &super::outputs::Endpoints,
+) -> Result<String> {
+    use crate::catalog::levels::Flow;
+    use anyhow::Context;
+    let ports = playback_ports(route.pid, Flow::Playback)?.context(super::PREVIEW_FAILED)?;
+    resolve(route, devices, &ports)
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn resolve(
+    route: super::Route,
+    devices: &super::outputs::Endpoints,
+    ports: &[(Key, Port)],
+) -> Result<String> {
+    use anyhow::Context;
+    let mut list = super::outputs::describe(devices)?;
+    mark(&mut list, route.pid, ports);
+    list.available
+        .iter()
+        .zip(&devices.1)
+        .find_map(|(output, (name, ..))| {
+            (Some(output.key) == route.rear && route.render_output(output)).then(|| name.clone())
+        })
+        .context(
+            "This Blade’s audio port could not be verified. Check the output and refresh devices.",
+        )
+}
+
 #[cfg(target_os = "linux")]
 impl Port {
     pub(in crate::catalog::levels) fn pulse_name(self, name: &[u8]) -> bool {
@@ -200,6 +234,79 @@ mod tests {
             assert!(!route.ready(&list));
         }
     }
+    #[test]
+    fn app_streams_require_the_matching_blade_curve_and_current_physical_port() {
+        use super::super::{Mix, Mode, Route, spatial};
+        use Port::*;
+        let [a, b] = ["a", "b"].map(outputs::key);
+        let mut devices = (
+            "a".into(),
+            vec![
+                ("a".into(), "Speakers".into(), None),
+                ("b".into(), "Jack".into(), None),
+            ],
+        );
+        for (_, pid) in MODELS {
+            for (port, other, key, name) in [
+                (Speakers, Headphones, a, "a"),
+                (Headphones, Speakers, b, "b"),
+            ] {
+                let route = Route {
+                    pid,
+                    blade: Some(port),
+                    rear: Some(key),
+                    ..Default::default()
+                };
+                let mix = Mix {
+                    headphones: Some(spatial::Plan {
+                        enabled: false,
+                        ..Default::default()
+                    }),
+                    blade: Some(port),
+                    ..Default::default()
+                };
+                if cfg!(any(windows, target_os = "linux")) {
+                    assert_eq!(route.processed_mode(mix).unwrap(), Mode::Live);
+                } else {
+                    assert!(route.processed_mode(mix).is_err());
+                }
+                for bad in [
+                    Route {
+                        blade: None,
+                        ..route
+                    },
+                    Route {
+                        blade: Some(other),
+                        ..route
+                    },
+                    Route {
+                        pid: 0x555,
+                        ..route
+                    },
+                    Route {
+                        source: Some(a),
+                        ..route
+                    },
+                    Route {
+                        front: Some(b),
+                        ..route
+                    },
+                ] {
+                    assert!(bad.processed_mode(mix).is_err());
+                }
+                assert_eq!(
+                    resolve(route, &devices, &[(a, Speakers), (b, Headphones)]).unwrap(),
+                    name
+                );
+                assert!(resolve(route, &devices, &[(key, other)]).is_err());
+                assert!(resolve(route, &devices, &[(a, port), (b, port)]).is_err());
+                devices.1.iter_mut().find(|d| d.0 == name).unwrap().2 = Some(0x555);
+                assert!(resolve(route, &devices, &[(key, port)]).is_err());
+                devices.1.iter_mut().find(|d| d.0 == name).unwrap().2 = None;
+            }
+        }
+    }
+
     #[test]
     fn ambiguous_ports_unplug_and_headphone_replacement_invalidate_speakers() {
         use Port::*;

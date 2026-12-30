@@ -3,7 +3,7 @@
 //! https://vb-audio.com/Cable/
 //! https://github.com/ExistentialAudio/BlackHole
 use super::*;
-use crate::catalog::levels::{Channel, Flow, PRODUCTS};
+use crate::catalog::levels::{Channel, Flow};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::catalog) struct Port {
@@ -150,25 +150,13 @@ fn playback(route: Route, channels: &[Channel]) -> Result<String> {
 
 impl Guard {
     fn new(route: Route, mix: Mix, cable: Cable) -> Result<Self> {
-        let flow = match (mix.mic, mix.headphones, route.source, route.rear) {
-            (Some(_), None, Some(_), None) if voice::supported(route.pid) => Flow::Capture,
-            (None, Some(_), None, Some(_))
-                if PRODUCTS.get(&route.pid).is_some_and(|p| {
-                    !p.bluetooth && matches!(p.family, "Audio" | "Audio earphones" | "Earbuds")
-                }) =>
-            {
-                Flow::Playback
-            }
-            _ => bail!("Choose a connected headset input or output."),
+        let flow = if route.processed_mode(mix)? == Mode::Mic {
+            Flow::Capture
+        } else {
+            Flow::Playback
         };
         ensure!(
-            route.front.is_none()
-                && route.blade.is_none()
-                && mix.blade.is_none()
-                && mix.valid_for(route.pid)
-                && !mix.mute
-                && mix.delay == 0
-                && cable.available(flow),
+            cable.available(flow),
             "Check the selected audio device and levels."
         );
         Ok(Self {
@@ -217,8 +205,18 @@ impl Guard {
                 self.cable.render.id.clone(),
             ),
             Flow::Playback => {
-                let channels = backend::list(self.route.pid, Flow::Playback)?;
-                let output = playback(self.route, &channels)?;
+                #[cfg(windows)]
+                let verified = self
+                    .route
+                    .blade
+                    .map(|_| blade::app_output(self.route, &backend::endpoints(Flow::Playback)?))
+                    .transpose()?;
+                #[cfg(target_os = "macos")]
+                let verified = None;
+                let output = match verified {
+                    Some(output) => output,
+                    None => playback(self.route, &backend::list(self.route.pid, Flow::Playback)?)?,
+                };
                 ensure!(output != self.cable.render.id, CHANGED);
                 (Source::SelectedInput(self.cable.capture.id.clone()), output)
             }

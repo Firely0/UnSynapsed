@@ -219,6 +219,8 @@ Use **Export** under **Import / Export · JSON** to fill the text box, then **Co
 
 On supported USB and receiver connections, choose **Mic processing for apps** to share your processed microphone with voice apps or **Audio processing for apps** to hear playback effects. Stop the preview or mixer first. Saving or importing a profile never starts a route.
 
+On a Blade with speaker and headphone EQ, open the equalizer and choose **Standard** for the built-in speakers or **Headphones** for the analog jack. **Audio processing for apps** checks that the selected port is active. Choose the virtual output in your player to hear one processed stream. If you plug in headphones or change output presets, check the port and restart the route. **Start local monitoring** is a separate option that leaves a second source audible.
+
 **Windows and macOS** can use one already installed stereo virtual cable. Select **Find installed cables** and choose the pair. Windows checks for the standard [VB-CABLE](https://vb-audio.com/Cable/) device. macOS checks for [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole). UnSynapsed does not install drivers or change system defaults for this route. Use one direction at a time and keep the cable separate from other audio, including system and communications outputs.
 
 | What you want | In UnSynapsed | In your game or voice app |

@@ -560,7 +560,7 @@ async fn run(client: &Client, streams: Streams, bus: Shared, mode: Mode) -> Resu
     let mut port_check = start;
     while !bus.stopped() && bus.duration(mode).is_none_or(|end| start.elapsed() < end) {
         if let Some(guard) = bus.blade
-            && port_check.elapsed() >= Duration::from_millis(250)
+            && port_check.elapsed() >= blade::CHECK_INTERVAL
         {
             guard.check(&scan_ports(client).await?)?;
             port_check = Instant::now();

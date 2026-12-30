@@ -181,6 +181,34 @@ struct Endpoints {
     source: Option<Source>,
 }
 impl Route {
+    // An app route supplies exactly one end of the stream. The other end
+    // belongs to the chosen virtual cable or our own PipeWire node.
+    fn processed_mode(self, mix: Mix) -> Result<Mode> {
+        let internal = blade::supported(self.pid);
+        let mode = match (mix.mic, mix.headphones, self.source, self.rear) {
+            (Some(_), None, Some(_), None) if voice::supported(self.pid) => Mode::Mic,
+            (None, Some(_), None, Some(_))
+                if (internal && cfg!(any(windows, target_os = "linux")))
+                    || super::PRODUCTS.get(&self.pid).is_some_and(|p| {
+                        !p.bluetooth && matches!(p.family, "Audio" | "Audio earphones" | "Earbuds")
+                    }) =>
+            {
+                Mode::Live
+            }
+            _ => bail!("Choose a connected headset input or output."),
+        };
+        ensure!(
+            self.front.is_none()
+                && self.blade == mix.blade
+                && internal == self.blade.is_some()
+                && mix.valid_for(self.pid)
+                && !mix.mute
+                && mix.delay == 0,
+            "Check the selected audio device and levels."
+        );
+        Ok(mode)
+    }
+
     pub fn render_output(&self, output: &outputs::Output) -> bool {
         if blade::supported(self.pid) {
             output.pid.is_none()
@@ -358,8 +386,21 @@ impl Shared {
         }
         let start = Instant::now();
         let mut last_check = start;
+        #[cfg(windows)]
+        let mut port_check = start;
+        #[cfg(windows)]
+        if let Some(guard) = self.blade {
+            guard.check(&backend::blade_ports()?)?;
+        }
         self.opened.store(true, Ordering::Release);
         while !self.stopped() && self.duration(mode).is_none_or(|end| start.elapsed() < end) {
+            #[cfg(windows)]
+            if let Some(guard) = self.blade
+                && port_check.elapsed() >= blade::CHECK_INTERVAL
+            {
+                guard.check(&backend::blade_ports()?)?;
+                port_check = Instant::now();
+            }
             if let Some(cable) = &self.cable {
                 if last_check.elapsed() >= Duration::from_secs(1) {
                     check()?;
@@ -533,14 +574,6 @@ impl Session {
         );
         Self::spawn(route, profile, mix, mode, move |bus| {
             let devices = route.resolve(&backend::endpoints(super::Flow::Playback)?, mode)?;
-            #[cfg(any(windows, target_os = "linux"))]
-            let bus = Shared {
-                blade: route.blade.map(|port| blade::Guard {
-                    key: outputs::key(&devices.rear),
-                    port,
-                }),
-                ..bus
-            };
             if bus.stopped() {
                 return Ok(());
             }
@@ -555,6 +588,13 @@ impl Session {
         run: impl FnOnce(Shared) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let mut shared = Shared::new(mix);
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(port) = route.blade {
+            shared.blade = Some(blade::Guard {
+                key: route.rear.context(PREVIEW_FAILED)?,
+                port,
+            });
+        }
         // The V2 monitoring jack might be connected to speakers. Apply
         // the sidetone guard only for listening, never to the app input.
         if mode == Mode::Sidetone
