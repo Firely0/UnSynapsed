@@ -77,11 +77,23 @@ impl Status {
 
 struct Current {
     heartbeat: Instant,
+    /// A recovered window may keep its color session, but cannot revive
+    /// seat approval granted before the most recent missed haptic renewal.
+    impacts_from: Instant,
     published: Instant,
     network: bool,
     status: Status,
 }
 impl Current {
+    fn renew(&mut self, now: Instant) {
+        if self.check(now).ended() {
+            return;
+        }
+        if now.saturating_duration_since(self.heartbeat) >= energy::UI_LIMIT {
+            self.impacts_from = now;
+        }
+        self.heartbeat = now;
+    }
     fn check(&mut self, now: Instant) -> Status {
         let stale = if self.status == Status::Opening {
             OPENING
@@ -229,6 +241,7 @@ impl Session {
     fn new(now: Instant, network: bool) -> Self {
         Self(Arc::new(Mutex::new(Current {
             heartbeat: now,
+            impacts_from: now,
             published: now,
             network,
             status: Status::Opening,
@@ -272,9 +285,7 @@ impl Session {
         if !visible {
             current.status = Status::Ended(STOPPED)
         }
-        if !current.check(now).ended() {
-            current.heartbeat = now;
-        }
+        current.renew(now);
         current.status
     }
 

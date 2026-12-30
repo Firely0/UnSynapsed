@@ -59,7 +59,8 @@ impl Player {
         let pid = out.light.pid;
         let current = out.channel.effects(pid)?;
         if let Some(effect) = current.current {
-            out.channel.set_effect(pid, current, effect)?;
+            out.channel
+                .set_effect(pid, current, effect, || out.lease.check())?;
         } else {
             anyhow::bail!(
                 "This lighting effect belongs to another controller. Returning to normal mode."
@@ -77,10 +78,15 @@ impl Player {
                 "Read from the light."
             }
             Action::Set(setting) => {
-                if matches!(setting, Setting::Power(_)) {
-                    out.suspended = None;
-                }
-                out.channel.apply(pid, setting)?;
+                out.channel.apply_aether(pid, setting, || {
+                    out.lease.check()?;
+                    // A canceled preflight leaves the idle rule responsible
+                    // for returning the light to its original power state.
+                    if matches!(setting, Setting::Power(_)) {
+                        out.suspended = None;
+                    }
+                    Ok(())
+                })?;
                 if matches!(setting, Setting::Effect(..) | Setting::ColorMode(0)) {
                     *self = Self::default();
                 }
@@ -95,6 +101,7 @@ impl Player {
                 "Layout and lighting rules saved on this computer."
             }
             Action::Identify => {
+                out.lease.check()?;
                 out.channel.identify()?;
                 "Identify sent to the light."
             }

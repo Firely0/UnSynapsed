@@ -110,7 +110,11 @@ impl<T: Read + Write> Session<T> {
         );
         Ok(status)
     }
-    pub(super) fn acquire(&mut self, light: Light) -> Result<[u8; 6]> {
+    pub(super) fn acquire(
+        &mut self,
+        light: Light,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<[u8; 6]> {
         ensure!(
             self.is_aether() && room_lights::supports_stream(light.pid) && self.owner.is_none(),
             "This light does not support an Aether session"
@@ -126,15 +130,20 @@ impl<T: Read + Write> Session<T> {
         );
         let before = self.checked_mode(light.pid)?;
         // Keep the device's current power and white / RGB selection.
+        authorize()?;
         self.owner = Some(mac);
         self.change_mode(Some(mac), None, Some(before.kind))?;
         Ok(mac)
     }
     pub(super) fn release(&mut self, light: Light) -> Result<()> {
-        self.end_override(light, false)
+        self.end_override(light, || false)
     }
 
-    pub(super) fn end_override(&mut self, light: Light, shutdown: bool) -> Result<()> {
+    pub(super) fn end_override(
+        &mut self,
+        light: Light,
+        power_off: impl FnOnce() -> bool,
+    ) -> Result<()> {
         self.verify(light)?;
         let owner = self.owner.context("No light override is active")?;
         let state = Status::read(&self.command(0, 0x84, &[])?)?;
@@ -146,7 +155,7 @@ impl<T: Read + Write> Session<T> {
             state.owner == Some(owner),
             "Control changed hands. No release command was sent."
         );
-        if shutdown && light.pid == 0x316 && state.power && matches!(state.kind, 1 | 2) {
+        if light.pid == 0x316 && state.power && matches!(state.kind, 1 | 2) && power_off() {
             // 0316 explicitly combines release with power off at shutdown.
             // Both selectors are left alone (FF). This is distinct from an
             // ordinary power edit and from handing back an override on quit.

@@ -75,11 +75,19 @@ impl Lease {
         !self.consent.stop.load(Ordering::Acquire) && self.end().is_none()
     }
 
+    /// The owner and mode queries can block. Check the grant again on the
+    /// worker just before a command that would change the light.
+    pub(super) fn check(&self) -> Result<()> {
+        ensure!(self.active(), "Desktop control of this light ended.");
+        Ok(())
+    }
+
     pub(super) fn power_off(&self, pid: u16, options: Options) -> bool {
         // The worker must have applied the preference, and a later revocation
         // must take effect even while a change is queued or awaiting a reply.
         pid == 0x316
             && options.shutdown
+            && !self.consent.stop.load(Ordering::Acquire)
             && self.consent.shutdown.load(Ordering::Acquire)
             && self.end() == Some(End::Shutdown)
     }

@@ -75,20 +75,28 @@ impl<T: Read + Write> Session<T> {
         let data = self.command(0x0f, 0x82, &[0, 0])?;
         Effects::read(pid, &ids, &data)
     }
-    pub(super) fn set_effect(&mut self, pid: u16, expected: Effects, new: Value) -> Result<()> {
+    pub(super) fn set_effect(
+        &mut self,
+        pid: u16,
+        expected: Effects,
+        new: Value,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         ensure!(
             pid != super::KEY_LIGHT,
             "Read lighting again before making this change."
         );
+        let mode = self.checked_mode(pid)?;
         ensure!(
-            self.checked_mode(pid)?.kind != 0,
+            mode.kind != 0,
             "Switch to Chroma before changing color lighting."
         );
         let live = self.effects(pid)?;
         ensure!(
-            live == expected,
+            live == expected && self.checked_mode(pid)? == mode,
             "Lighting changed on the lamp. Refresh before editing."
         );
+        authorize()?;
         self.write_effect(pid, live, new)
     }
     pub(super) fn write_effect(&mut self, pid: u16, live: Effects, new: Value) -> Result<()> {

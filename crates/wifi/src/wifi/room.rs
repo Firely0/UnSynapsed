@@ -230,7 +230,7 @@ struct Output {
 }
 impl Output {
     fn transmit(&self, frame: &[u8]) -> Result<()> {
-        ensure!(self.lease.active(), "Desktop control of this light ended.");
+        self.lease.check()?;
         ensure!(
             self.socket.send(frame)? == frame.len(),
             "Incomplete lighting frame"
@@ -266,6 +266,7 @@ impl Output {
             self.suspended = None;
         }
         if sleep && s.power {
+            self.lease.check()?;
             self.suspended = Some(s.kind);
             return self.channel.change_mode(s.owner, Some(false), Some(s.kind));
         }
@@ -281,7 +282,11 @@ impl Output {
         }
         let owner = self.channel.owner;
         let resumed = if shutdown { Ok(()) } else { self.resume() };
-        let result = self.channel.end_override(self.light, shutdown);
+        // Keep ordinary handback available after revocation. A shutdown
+        // action needs separate consent after the final ownership read.
+        let result = self.channel.end_override(self.light, || {
+            shutdown && self.lease.power_off(self.light.pid, self.options)
+        });
         if result.is_err() && self.channel.interrupted() {
             // A timed-out SET may have succeeded. Check identity and ownership
             // on a fresh channel before deciding if a release is still needed.
@@ -329,7 +334,7 @@ fn drive(
 }
 
 fn with_override(out: &mut Output, run: impl FnOnce(&mut Output) -> Result<()>) -> Result<()> {
-    let acquired = out.channel.acquire(out.light);
+    let acquired = out.channel.acquire(out.light, || out.lease.check());
     let confirmed = acquired.is_ok();
     let outcome = acquired.and_then(|_| if out.lease.active() { run(out) } else { Ok(()) });
     let shutdown = confirmed && out.lease.power_off(out.light.pid, out.options);

@@ -599,6 +599,7 @@ fn aether_zone_is_rechecked_and_verified_in_a_single_session() {
                 if stale {
                     assert_eq!(s.read(&mut [0; 1]).unwrap(), 0);
                 } else {
+                    reply(0, 0x84, &[], &[0, 0, 1, 1]);
                     reply(15, 2, after, after);
                     reply(15, 0x81, call, ids);
                     reply(15, 0x82, call, after);
@@ -651,7 +652,7 @@ fn white_only_or_unknown_fixed_mode_never_authorizes_a_setting_or_override() {
                     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
                 },
                 |mut session| {
-                    assert!(session.acquire(target).is_err());
+                    assert!(session.acquire(target, || Ok(())).is_err());
                     assert_eq!(session.owner, None);
                     assert!(session.apply(pid, Setting::ColorMode(1)).is_err());
                     assert!(session.apply(pid, Setting::Power(false)).is_err());
@@ -722,7 +723,7 @@ fn aether_scope_checks_connection_mode_owner_and_extension_length() {
             reply(0, 0x84, &[], &[0, 0, 1, 1]);
         },
         move |mut s| {
-            assert_eq!(s.acquire(target).unwrap(), owner);
+            assert_eq!(s.acquire(target, || Ok(())).unwrap(), owner);
             assert_eq!(s.strip_length().unwrap(), 96);
             s.release(target).unwrap();
             assert_eq!(s.owner, None);

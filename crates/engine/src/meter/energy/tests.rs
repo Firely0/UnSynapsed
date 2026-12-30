@@ -75,6 +75,36 @@ fn a_seat_grant_cannot_outlive_interrupted_audio_the_window_or_its_expiry() -> R
 }
 
 #[test]
+fn resumed_color_updates_cannot_renew_an_expired_seat_grant() -> Result<()> {
+    use crate::meter::Signal;
+    let active = |hit| Status::Live {
+        signal: Signal::analyzed(Energy::simulated(100, 60, false, hit)),
+        sounding: true,
+    };
+    for delay in [UI_LIMIT - Duration::from_millis(1), UI_LIMIT, UI_LIMIT * 3] {
+        let session = Session::simulated(active(None));
+        let seat = session.impact_source()?;
+        let at = seat.approved + delay;
+        // Both workers were busy. Audio continued. The window updates
+        // before the seat worker next checks its approval.
+        {
+            let mut state = session.0.lock().unwrap();
+            state.heartbeat = seat.approved;
+            assert!(state.publish(at, active(Some(at))));
+            state.renew(at);
+            assert!(!state.status.ended());
+        }
+        if delay >= UI_LIMIT {
+            assert!(seat.latest(at).is_err());
+        } else {
+            assert_eq!(seat.latest(at)?, Some(at));
+        }
+        assert!(fresh(&session.0, at, at, true).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
 fn aggregate_levels_from_generated_output_blocks_separate_bursts_from_sustained_tones() {
     use crate::catalog::levels::surround::spectrum::generated_levels;
     use std::f32::consts::TAU;

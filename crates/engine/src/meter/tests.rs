@@ -109,6 +109,7 @@ fn late_frames_cannot_resume_after_close_stale_output_or_stale_approval() {
     for delayed in [false, true] {
         let mut current = Current {
             heartbeat: now,
+            impacts_from: now,
             published: now,
             network: false,
             status: ready(),

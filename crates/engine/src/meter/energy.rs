@@ -15,7 +15,7 @@ const CALIBRATION: Duration = Duration::from_secs(2);
 const CLIP_HOLD: Duration = Duration::from_secs(1);
 const REFRACTORY: Duration = Duration::from_millis(900);
 const FRESH: Duration = Duration::from_millis(160);
-const UI_LIMIT: Duration = Duration::from_millis(500);
+pub(super) const UI_LIMIT: Duration = Duration::from_millis(500);
 const LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// A separate, time-limited permission for one seat. Players never use
@@ -29,7 +29,7 @@ pub(crate) struct ImpactSource {
 impl Session {
     pub(crate) fn impact_source(&self) -> Result<ImpactSource> {
         let approved = Instant::now();
-        let (energy, _) = fresh(&self.0, approved, true)?;
+        let (energy, _) = fresh(&self.0, approved, approved, true)?;
         Ok(ImpactSource {
             run: Arc::downgrade(&self.0),
             approved,
@@ -42,14 +42,15 @@ impl Session {
     }
 }
 
-fn fresh(run: &State, now: Instant, starting: bool) -> Result<(Energy, bool)> {
+fn fresh(run: &State, now: Instant, approved: Instant, starting: bool) -> Result<(Energy, bool)> {
     let mut state = run.lock().map_err(|_| anyhow::anyhow!(super::STOPPED))?;
     let status = state.check(now);
     let energy = status.frame(starting)?.energy().context(super::SELECT)?;
     ensure!(energy.calibrated(), super::CALIBRATING);
     ensure!(!energy.too_loud(), super::LOUD);
     ensure!(
-        now.saturating_duration_since(state.heartbeat) < UI_LIMIT
+        approved >= state.impacts_from
+            && now.saturating_duration_since(state.heartbeat) < UI_LIMIT
             && now.saturating_duration_since(energy.at) <= FRESH,
         "Haptic request expired."
     );
@@ -74,7 +75,7 @@ impl ImpactSource {
             "Haptic request expired."
         );
         let run = self.run.upgrade().context(super::STOPPED)?;
-        let (energy, sounding) = fresh(&run, now, starting)?;
+        let (energy, sounding) = fresh(&run, now, self.approved, starting)?;
         ensure!(
             energy.interruption == self.interruption,
             "Haptic request expired."

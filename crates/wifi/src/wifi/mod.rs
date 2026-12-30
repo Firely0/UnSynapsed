@@ -205,13 +205,30 @@ impl<T: std::io::Read + std::io::Write> Session<T> {
         Ok(())
     }
     fn apply(&mut self, pid: u16, setting: Setting) -> Result<()> {
+        ensure!(
+            self.owner.is_none(),
+            "Read lighting again before making this change."
+        );
         if pid == KEY_LIGHT {
             let change = self.prepare_key(setting, false)?;
             return self.write_key(change);
         }
+        self.apply_aether(pid, setting, || Ok(()))
+    }
+    fn apply_aether(
+        &mut self,
+        pid: u16,
+        setting: Setting,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            pid != KEY_LIGHT,
+            "Read lighting again before making this change."
+        );
         match setting {
             Setting::Power(on) => {
                 let mode = self.checked_mode(pid)?;
+                authorize()?;
                 self.change_mode(self.owner, Some(on), Some(mode.kind))?;
             }
             Setting::ColorMode(v) => {
@@ -221,6 +238,7 @@ impl<T: std::io::Read + std::io::Write> Session<T> {
                 );
                 let mode = self.checked_mode(pid)?;
                 ensure!(mode.kind <= 1, "This light has no white / color switch");
+                authorize()?;
                 self.change_mode(self.owner, Some(mode.power), Some(v))?;
             }
             Setting::Temperature(k) => {
@@ -232,6 +250,7 @@ impl<T: std::io::Read + std::io::Write> Session<T> {
                     "Check the panel temperature range"
                 );
                 self.checked_mode(pid)?;
+                authorize()?;
                 self.write_temperature(k)?;
             }
             Setting::White(level) | Setting::Chroma(level) => {
@@ -249,9 +268,10 @@ impl<T: std::io::Read + std::io::Write> Session<T> {
                     white || mode.kind != 0,
                     "Switch to Chroma before changing color lighting."
                 );
+                authorize()?;
                 self.write_brightness(pid, white, level)?;
             }
-            Setting::Effect(expected, value) => self.set_effect(pid, expected, value)?,
+            Setting::Effect(expected, value) => self.set_effect(pid, expected, value, authorize)?,
         }
         Ok(())
     }
