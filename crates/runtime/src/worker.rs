@@ -9,6 +9,7 @@ pub const POLLING_STOPPED: &str = "Automatic polling stopped. Check the original
 mod blade;
 mod game_lights;
 use crate::catalog::system::indicators;
+use crate::catalog::vent::{PAD, shortcut as pad};
 mod lighting_groups;
 mod lighting_release;
 pub use lighting_release::LightingRelease;
@@ -66,6 +67,11 @@ pub enum Job {
     Indicators(indicators::Command),
     Cooling(Box<crate::catalog::system::cooling::session::Request>),
     Fans(Box<crate::catalog::vent::session::Request>),
+    PadShortcut {
+        action: pad::Request,
+        generation: u64,
+        at: Instant,
+    },
     Screen(Box<crate::catalog::system::screen::Request>),
     SelectMap(u16, Slot, crate::bindings::keymaps::Action, u8),
     Panel(u16),
@@ -319,6 +325,7 @@ pub enum Reply {
     Indicators(Result<Option<indicators::Status>, String>),
     Cooling(crate::catalog::system::cooling::session::Active),
     Fans(crate::catalog::vent::session::Active),
+    PadShortcut(u64, Result<pad::Ready, String>),
     ScreenStatus(
         u16,
         Result<Box<crate::catalog::system::screen::View>, String>,
@@ -576,6 +583,7 @@ impl Job {
             Self::SystemAudio(r) => Some(r.pid),
             Self::Emote(Some(_)) => Some(crate::catalog::emote::PID),
             Self::Fans(r) => Some(r.pid),
+            Self::PadShortcut { .. } => Some(PAD),
             Self::Backlight(r) => Some(r.pid),
             Self::LightingRule(r) => Some(r.pid),
             Self::Polling(r, _) | Self::ReviseRate(_, r) => Some(r.pid),
@@ -1649,6 +1657,24 @@ impl Worker {
                 match received {
                     Ok(Request {
                         id,
+                        job:
+                            Job::PadShortcut {
+                                action,
+                                generation,
+                                at,
+                            },
+                        arrival,
+                    }) if pairing.is_none() => {
+                        let result = on_unit(arrival, || {
+                            state.pad_shortcut(action, generation, at, blade_power)
+                        });
+                        finish(
+                            id,
+                            Reply::PadShortcut(generation, result.map_err(|e| format!("{e:#}"))),
+                        );
+                    }
+                    Ok(Request {
+                        id,
                         job: Job::Indicators(command),
                         arrival,
                     }) if pairing.is_none() || command == indicators::Command::Stop => {
@@ -2309,6 +2335,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         }
         Job::PowerLight(r) => Reply::Controls(r.pid, Err(reason)),
         Job::Fans(r) => Reply::Controls(r.pid, Err(reason)),
+        Job::PadShortcut { generation, .. } => Reply::PadShortcut(generation, Err(reason)),
         Job::Cooling(r) => Reply::Controls(r.pid, Err(reason)),
         Job::Screen(r) => Reply::ScreenStatus(r.before.pid, Err(reason)),
         Job::ReviewStaticColor(r) => Reply::StaticColorReview(r.pid, Err(reason)),
@@ -2464,7 +2491,9 @@ impl Session {
         finish: &impl Fn(RequestId, Reply),
     ) -> Option<Request> {
         let reason = if !request.job.current_power(power) {
-            if matches!(request.job, Job::Indicators(_)) {
+            if matches!(request.job, Job::PadShortcut { .. }) {
+                "The cooling pad changed."
+            } else if matches!(request.job, Job::Indicators(_)) {
                 indicators::STOPPED
             } else {
                 "The sensitivity gesture ended."
@@ -2479,6 +2508,9 @@ impl Session {
     }
 
     fn current_request(&self, request: &Request) -> bool {
+        if let Job::PadShortcut { action, .. } = request.job {
+            return request.arrival == Some(action.pair().pad) && self.pad_attached(action.pair());
+        }
         if let Job::Indicators(command) = request.job {
             return match command {
                 indicators::Command::Start { device, .. } => {
@@ -5765,7 +5797,8 @@ impl Job {
             Self::Sensitivity(r) if !matches!(r.trigger, sensitivity::Trigger::Focus(..)) => {
                 r.power_generation
             }
-            Self::Indicators(indicators::Command::Start { generation, .. }) => *generation,
+            Self::Indicators(indicators::Command::Start { generation, .. })
+            | Self::PadShortcut { generation, .. } => *generation,
             Self::Button(_, _, Some(review)) => review.power_generation,
             _ => return true,
         };

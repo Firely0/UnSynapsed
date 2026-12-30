@@ -178,6 +178,7 @@ pub(super) fn eligible(action: &Destination) -> bool {
     !matches!(
         action,
         Destination::Combined(_)
+            | Destination::NextPad { .. }
             | Destination::MouseButton6 { .. }
             | Destination::HorizontalScroll { .. }
             | Destination::WheelButton(_)

@@ -38,7 +38,7 @@ impl Pad {
         })
     }
 
-    fn edition(link: &mut Link, tx: u8) -> Result<u8> {
+    pub(super) fn edition(link: &mut Link, tx: u8) -> Result<u8> {
         match *link.request(tx, 0, 0x86, 3, &[])?.as_slice() {
             [_, edition @ 0..=254, _] => Ok(edition),
             _ => bail!("Could not identify the cooling pad edition."),
@@ -136,11 +136,15 @@ impl Pad {
     // product ID big-endian, edition). This is a whole-list SET. Never
     // replace a second accessory or take over another active session.
     pub(super) fn connected(&self, blade: &mut Link) -> Result<bool> {
+        Self::listed(blade, self.edition)
+    }
+
+    pub(super) fn listed(blade: &mut Link, expected: u8) -> Result<bool> {
         let data = blade.request(TX, 0, 0xd8, 80, &[])?;
         match data.as_slice() {
             [0, rest @ ..] if rest.iter().all(|&b| b == 0) => Ok(false),
             &[1, connected @ 0..=1, hi, lo, edition, ref rest @ ..]
-                if [hi, lo] == ID && edition == self.edition && rest.iter().all(|&b| b == 0) =>
+                if [hi, lo] == ID && edition == expected && rest.iter().all(|&b| b == 0) =>
             {
                 Ok(connected == 1)
             }

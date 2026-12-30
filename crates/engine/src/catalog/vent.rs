@@ -10,6 +10,7 @@ mod hardware;
 pub use hardware::Reading;
 pub(super) use hardware::{pad_power, pwm, read};
 pub mod session;
+pub mod shortcut;
 #[cfg(test)]
 mod tests;
 

@@ -933,6 +933,7 @@ impl App {
         self.notices.disconnected(pid);
         self.studio.disconnected(pid);
         self.disconnect_stand(pid);
+        self.disconnect_pad_shortcut(pid);
         if let Some(session) = &self.surround
             && session.route.pid == pid
         {
@@ -1136,6 +1137,11 @@ impl App {
                 Reply::Indicators(result) => self.receive_indicators(result),
                 Reply::Cooling(status) => self.hardware.fan_rules = status,
                 Reply::Fans(status) => self.hardware.fan_sessions = status,
+                Reply::PadShortcut(generation, result) => {
+                    if completed && !stale {
+                        self.receive_pad_shortcut(generation, result);
+                    }
+                }
                 Reply::ScreenStatus(pid, value) => {
                     if self.hardware.selected == Some(pid) {
                         self.hardware.screen = Some(value);

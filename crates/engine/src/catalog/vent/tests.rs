@@ -1,5 +1,7 @@
 use super::*;
 
+mod shortcut;
+
 #[test]
 fn curves_retain_their_own_selectors_and_use_the_correct_units() {
     for pid in [CORE, PAD, PWM] {
@@ -38,6 +40,9 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct State {
+    blade_modes: [u8; 2],
+    listing: Option<[u8; 5]>,
+    edition: u8,
     mode: [u8; 8],
     level: [u8; 8],
     out: Vec<(u8, Vec<u8>)>,
@@ -90,6 +95,10 @@ impl Transport for Sim {
             s.power = power;
         }
         let data = match (p[6], p[7], b) {
+            (0, 0x86, [0, 0, 0]) => vec![0, s.edition, 0],
+            (0, 0xd8, _) => s.listing.unwrap_or_default().to_vec(),
+            (13, 0x80, _) => vec![2, 1, 2],
+            (13, 0x82, [1, n @ 1..=2, 0, 0]) => vec![1, *n, s.blade_modes[usize::from(*n - 1)], 0],
             (0, 0xb7, [0]) => vec![s.power[0]],
             (0, 0xd7, [0]) => vec![s.power[1]],
             (0, 0xb5, _) => {

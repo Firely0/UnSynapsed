@@ -41,12 +41,7 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, code: u8, range: Option<Limits>, curve
         if ui.selectable_label(state.rpm, "RPM").clicked() {
             state.rpm = true;
         }
-        if ui.selectable_label(!state.fahrenheit, "°C").clicked() {
-            state.fahrenheit = false;
-        }
-        if ui.selectable_label(state.fahrenheit, "°F").clicked() {
-            state.fahrenheit = true;
-        }
+        state.fahrenheit = crate::ui::cooler::choose_unit(ui);
     });
     if (i == 1) != gpu {
         state.gpu = i == 1;
@@ -349,13 +344,7 @@ pub(in crate::ui::product_page::settings) fn external(
         .collect();
     let before = points.clone();
     ui.horizontal_wrapped(|ui| {
-        if let Some(unit) = fahrenheit {
-            // The cooling pad shares one display unit with the history chart.
-            state.fahrenheit = unit;
-        } else {
-            ui.selectable_value(&mut state.fahrenheit, false, "°C");
-            ui.selectable_value(&mut state.fahrenheit, true, "°F");
-        }
+        state.fahrenheit = fahrenheit.unwrap_or_else(|| crate::ui::cooler::choose_unit(ui));
         if small(ui, tr("Reset curve")).clicked() {
             points = vent::factory(pid, p.source, p.index_for(pid))
                 .iter()

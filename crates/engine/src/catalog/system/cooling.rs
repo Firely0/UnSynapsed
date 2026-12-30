@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 pub mod hyperboost;
 pub mod profile;
 mod saver;
-pub use sensors::TemperatureHistory;
+pub use sensors::{Figures, Provider, Summary, TemperatureHistory};
 pub(in crate::catalog) mod sensors;
 pub mod session;
 const THERMAL: u8 = 13;

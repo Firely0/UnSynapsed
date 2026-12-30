@@ -2004,7 +2004,15 @@ impl App {
                     return;
                 }
                 if !menu && !matches!(c, Control::Threshold(_)) {
-                    caption(ui, trf!("On device · {0}", reading(pid, *c, *old)));
+                    let value = match (*c, *old) {
+                        (Control::Pump, Value::Pump(temp, rpm)) => {
+                            let coolant = super::cooler::temperature(temp, super::cooler::fahrenheit(ui));
+                            format!("{rpm} RPM · {} {coolant}", tr("Coolant temperature"))
+                        }
+                        (Control::Radiator, Value::FanSpeed(rpm)) => format!("{} · {rpm} RPM", tr("Measured")),
+                        _ => reading(pid, *c, *old),
+                    };
+                    caption(ui, trf!("On device · {0}", value));
                 }
                 if matches!(*c, Control::MicEq | Control::PlaybackEq) {
                     caption(ui, trf!("Edit the equalizer from {0}.", tr(c.tab_for(pid))));

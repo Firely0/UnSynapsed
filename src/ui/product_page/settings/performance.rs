@@ -594,7 +594,11 @@ impl App {
             if s.curve {
                 for (kind, t) in [("CPU", s.temps.cpu), ("GPU", s.temps.gpu)] {
                     if let Some(n) = t {
-                        caption(ui, format!("{kind}  {:.1}°C", f32::from(n) / 10.));
+                        let unit = crate::ui::cooler::fahrenheit(ui);
+                        caption(
+                            ui,
+                            format!("{kind}  {}", crate::ui::cooler::temperature(n, unit)),
+                        );
                     }
                 }
             }

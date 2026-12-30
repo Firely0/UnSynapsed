@@ -431,6 +431,7 @@ impl Request {
             Job::LiveButtons(request) => (Catalog(request.plan.pid), "activate assignments"),
             Job::ActivateButtons(request) => (Catalog(request.plan().pid), "activate assignments"),
             Job::Fans(r) => (Catalog(r.pid), "fan control"),
+            Job::PadShortcut { .. } => (Catalog(crate::catalog::vent::PAD), "fan control"),
             Job::Cooling(r) => {
                 use crate::catalog::system::cooling::session::Policy;
                 let action = if matches!(r.plan, Some((Policy::HyperBoost { .. }, _))) {

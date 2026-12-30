@@ -2062,6 +2062,11 @@ impl App {
                 let review = section == "Mic" && !crate::catalog::levels::rates::rates(p.pid).is_empty();
                 if !preview && self.hardware.selected == Some(p.pid) && self.hardware.connected.contains(&p.pid) {
                     self.app_audio_card(ui, p, section, &form);
+                    if p.pid == crate::catalog::hanbo::PID && section == "Performance" && !self.product.preview {
+                        card(ui, |ui| {
+                            self.system_temperatures(ui, p.pid);
+                        });
+                    }
                 }
                 let lighting_profile = if quick_lighting {
                     self.prepare_quick_lighting(p.pid, &mut form)

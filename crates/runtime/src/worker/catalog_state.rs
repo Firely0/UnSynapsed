@@ -1128,10 +1128,7 @@ impl Devices {
             && c.pid == crate::catalog::vent::PAD
             && matches!(c.next, Value::Vent(_))
         {
-            anyhow::ensure!(
-                !self.cooling.values().any(|rule| rule.hyperboost()),
-                "Stop HyperBoost before changing cooling pad settings."
-            );
+            self.pad_available()?;
         }
         // A local or onboard profile handover retires a native table
         // override before the old bank is left. A physical switch has
@@ -1538,20 +1535,30 @@ impl Devices {
 }
 
 impl Devices {
+    pub(super) fn pad_available(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.cooling.values().any(|rule| rule.hyperboost()),
+            "Stop HyperBoost before changing cooling pad settings."
+        );
+        anyhow::ensure!(
+            !self.fans.contains_key(&crate::catalog::vent::PAD),
+            "Stop the current fan session before starting another"
+        );
+        Ok(())
+    }
+
     pub fn fan_edit(&mut self, r: crate::catalog::vent::session::Request) -> Result<()> {
         use crate::catalog::vent::session::Rule;
         let pid = r.pid;
-        if pid == crate::catalog::vent::PAD && r.start.is_some() {
-            anyhow::ensure!(
-                !self.cooling.values().any(|rule| rule.hyperboost()),
-                "Stop HyperBoost before changing cooling pad settings."
-            );
-        }
         if r.start.is_some() {
-            anyhow::ensure!(
-                !self.fans.contains_key(&pid),
-                "Stop the current fan session before starting another"
-            );
+            if pid == crate::catalog::vent::PAD {
+                self.pad_available()?;
+            } else {
+                anyhow::ensure!(
+                    !self.fans.contains_key(&pid),
+                    "Stop the current fan session before starting another"
+                );
+            }
             if let Some(rule) = Rule::begin(self.get(pid), r)? {
                 self.fans.insert(pid, rule);
             }

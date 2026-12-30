@@ -2,6 +2,8 @@
 //! The separate program editor never uses sensor readings to set a speed.
 use super::*;
 use crate::catalog::system::cooling::{TemperatureHistory, profile::Temperatures};
+use crate::ui::cooler::{choose_unit, temperature};
+mod details;
 use std::time::Instant;
 
 const ICE: Color32 = Color32::from_rgb(92, 202, 255);
@@ -143,14 +145,6 @@ fn gauge(ui: &mut Ui, current: Option<Reading>) {
     });
 }
 
-pub(super) fn temperature(n: u16, fahrenheit: bool) -> String {
-    if fahrenheit {
-        format!("{:.1} °F", f32::from(n) * 0.18 + 32.)
-    } else {
-        format!("{:.1} °C", f32::from(n) / 10.)
-    }
-}
-
 fn temperatures(ui: &mut Ui, history: &TemperatureHistory, fahrenheit: bool) {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
@@ -244,6 +238,19 @@ fn temperatures(ui: &mut Ui, history: &TemperatureHistory, fahrenheit: bool) {
     }
 }
 
+pub(super) fn system(ui: &mut Ui, pid: u16, samples: &TemperatureHistory) -> bool {
+    let unit = ui
+        .horizontal_wrapped(|ui| {
+            heading(ui, tr("System temperatures"));
+            choose_unit(ui)
+        })
+        .inner;
+    panel(ui, |ui| temperatures(ui, samples, unit));
+    details::show(ui, pid, samples, unit);
+    ui.add_space(8.);
+    unit
+}
+
 pub(super) fn overview(
     ui: &mut Ui,
     current: Option<Reading>,
@@ -268,8 +275,7 @@ pub(super) fn overview(
                 .add_enabled(refresh, Button::new(tr("Refresh")))
                 .clicked();
         }
-        ui.selectable_value(fahrenheit, false, "°C");
-        ui.selectable_value(fahrenheit, true, "°F");
+        *fahrenheit = choose_unit(ui);
     });
     ui.add_space(6.);
     if let Some(samples) = samples
@@ -285,6 +291,9 @@ pub(super) fn overview(
             ui.add_space(4.);
             panel(ui, |ui| temperatures(ui, samples, *fahrenheit));
         }
+    }
+    if let Some(samples) = samples {
+        details::show(ui, PAD, samples, *fahrenheit);
     }
     ui.add_space(8.);
     read

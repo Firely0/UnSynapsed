@@ -22,6 +22,35 @@ fn uninterrupted(generation: u64, power: (bool, u64), last: SystemTime, now: Sys
             .is_ok_and(|d| d < Duration::from_secs(15))
 }
 impl Session {
+    pub(super) fn pad_attached(&self, pair: pad::Pair) -> bool {
+        pair.matches(&self.usb, &self.units, |pid| {
+            self.arrivals
+                .get(&pid)
+                .copied()
+                .filter(|_| !self.radios.contains_key(&pid))
+        })
+    }
+
+    pub(super) fn pad_shortcut(
+        &mut self,
+        action: pad::Request,
+        generation: u64,
+        at: Instant,
+        power: impl Fn() -> (bool, u64),
+    ) -> Result<pad::Ready> {
+        anyhow::ensure!(self.pad_attached(action.pair()), "The cooling pad changed.");
+        self.extra.pad_available()?;
+        // Never replay a queued key press after a long operation.
+        anyhow::ensure!(
+            !matches!(action, pad::Request::Next(_))
+                || at.elapsed() < unsynapsed_engine::hotkeys::TRIGGER_LIFETIME,
+            "The cooling pad shortcut expired. Check the pad again."
+        );
+        let ready = action.execute(|| power() == (false, generation))?;
+        ready.update(self.extra.get(PAD));
+        Ok(ready)
+    }
+
     pub(super) fn blade_attached(&self, device: Unit) -> bool {
         let pid = device.pid;
         indicators::supported(pid)
@@ -139,6 +168,60 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_shortcut_preflight_pins_both_devices_and_never_replays_stale_keys() {
+        let pair = pad::Pair {
+            blade: Unit::new(0x02b7, b"blade", 1),
+            pad: Unit::new(PAD, b"pad", 1),
+            levels: [1600, 2200, 2700],
+        };
+        let action = pad::Request::Next(pad::Ready::simulated(pair));
+        let mut host = Session::default();
+        for unit in [pair.blade, pair.pad] {
+            host.usb.push(unit.pid);
+            host.arrivals.insert(unit.pid, unit);
+        }
+        let mut request = Request {
+            id: RequestId(2),
+            arrival: Some(pair.pad),
+            job: Job::PadShortcut {
+                action,
+                generation: 3,
+                at: Instant::now(),
+            },
+        };
+        assert!(host.current_request(&request));
+        assert!(request.job.current_power((false, 3)));
+        assert!(!request.job.current_power((true, 3)));
+        assert!(!request.job.current_power((false, 4)));
+        assert!(!request.job.writes_lighting());
+        assert_eq!(request.job.arrival_pid(), Some(PAD));
+        let stale = Instant::now() - unsynapsed_engine::hotkeys::TRIGGER_LIFETIME;
+        assert!(
+            host.pad_shortcut(action, 3, stale, || panic!("expired"))
+                .unwrap_err()
+                .to_string()
+                .contains("expired")
+        );
+        for unit in [pair.blade, pair.pad] {
+            host.arrivals
+                .insert(unit.pid, Unit::new(unit.pid, b"new", 2));
+            assert!(!host.current_request(&request));
+            host.arrivals.insert(unit.pid, unit);
+            host.radios.insert(unit.pid, unit.pid);
+            assert!(!host.current_request(&request));
+            host.radios.clear();
+            host.units.push(Unit::new(unit.pid, b"second", 2));
+            assert!(!host.current_request(&request));
+            host.units.clear();
+        }
+        request.arrival = None;
+        assert!(!host.current_request(&request));
+        assert!(
+            matches!(aborted(request.job,"offline".into()),Reply::PadShortcut(3,Err(message)) if message=="offline")
+        );
+    }
 
     #[test]
     fn a_new_usb_arrival_external_keyboard_or_power_transition_cannot_take_the_session() {

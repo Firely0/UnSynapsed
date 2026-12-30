@@ -308,6 +308,7 @@ fn active_session_reports_its_own_target_and_only_stop_sends() {
     };
     let mut curve = FIXED.initial(PAD);
     curve.mode = Mode::Curve;
+    let expected_source = format!("Source · {}", curve.source.name());
     pad.app.hardware.fan_sessions.insert(
         PAD,
         vent::session::Status {
@@ -324,6 +325,7 @@ fn active_session_reports_its_own_target_and_only_stop_sends() {
     pad.at("2050");
     pad.click("°F");
     pad.at("Temperature   126.1 °F");
+    pad.at(&expected_source);
     assert!(pad.sent.is_empty() && pad.app.confirmation.is_none());
     pad.click("Refresh");
     assert!(pad.sent.is_empty() && pad.app.confirmation.is_none());
@@ -354,6 +356,40 @@ fn one_temperature_unit_covers_history_and_curve_without_editing_the_program() {
     pad.click("°C");
     pad.at("125°");
     pad.at("110°C");
+    assert!(pad.form.draft.is_empty() && pad.sent.is_empty() && pad.app.confirmation.is_none());
+}
+
+#[test]
+fn all_cooling_pages_share_the_display_unit_without_starting_a_control_session() {
+    use crate::catalog::hanbo;
+    let mut pad = Pad::new(FIXED);
+    pad.click("°F");
+    for pid in [CORE, PWM, hanbo::PID] {
+        let out = crate::ui::offscreen_frame(&pad.ctx, RawInput::default(), |ui| {
+            ui.set_width(460.);
+            assert!(pad.app.system_temperatures(ui, pid));
+            if pid == hanbo::PID {
+                let mut curve = hanbo::Setting::new(hanbo::Part::Pump, hanbo::Mode::Advanced);
+                let old = curve;
+                crate::ui::cooler::modes(ui, hanbo::Part::Pump, &mut curve);
+                assert_eq!(curve, old);
+            }
+        });
+        let labels = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(labels.contains(&"257°"), "{labels:?}");
+        match pid {
+            CORE => assert!(labels.iter().any(|s| s.contains("outside this enclosure"))),
+            hanbo::PID => assert!(labels.contains(&"68°") && labels.contains(&"140°")),
+            _ => {}
+        }
+    }
     assert!(pad.form.draft.is_empty() && pad.sent.is_empty() && pad.app.confirmation.is_none());
 }
 

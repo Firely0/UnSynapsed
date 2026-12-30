@@ -33,6 +33,37 @@ pub fn host_supported(pid: u16) -> bool {
     cfg!(any(windows, target_os = "linux")) && supported(pid)
 }
 
+/// An ordinary pad shortcut must not take a pad from an active or
+/// partially stopped session. Observe all fan selectors and the accessory
+/// list. No performance change, registration, GPU probe or power override.
+pub(in crate::catalog) fn shortcut_owner(blade: &mut Link, pad: &mut Link, tx: u8) -> Result<u8> {
+    ensure!(
+        supported(blade.pid) && pad.pid == PAD,
+        "Unsupported cooling controller"
+    );
+    let ids = read_ids(blade)?;
+    let first = read_mode(blade, ids[0])?;
+    ensure!(
+        first.0 != MODE
+            && [false, true]
+                .into_iter()
+                .any(|battery| { mode(blade.pid, first.0, battery).is_ok_and(|m| !m.pad) }),
+        "Stop HyperBoost before changing cooling pad settings."
+    );
+    for id in ids.into_iter().skip(1).filter(|id| *id != 0) {
+        ensure!(
+            read_mode(blade, id)? == first,
+            "Fan modes differ. Refresh once power settles."
+        );
+    }
+    let edition = Pad::edition(pad, tx)?;
+    ensure!(
+        !Pad::listed(blade, edition)?,
+        "The cooling pad is already managed by another controller."
+    );
+    Ok(edition)
+}
+
 pub(super) fn due(elapsed: std::time::Duration) -> Result<bool> {
     ensure!(
         elapsed.as_secs() < 5,
@@ -101,7 +132,7 @@ fn unchanged(blade: &mut Link, power: Power, previous: Setting) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_host_model(pid: u16) -> Result<()> {
+pub(in crate::catalog) fn check_host_model(pid: u16) -> Result<()> {
     use super::super::panel;
     for label in panel::model_labels().chain(panel::system_sku()) {
         policy::check_model(pid, &label)?;

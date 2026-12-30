@@ -19,6 +19,7 @@ mod launch;
 mod play;
 use crate::bindings::playback::Playback;
 mod on_the_fly;
+mod pad;
 mod presets;
 mod search;
 pub(super) mod sensitivity;
@@ -62,6 +63,9 @@ pub(super) enum Destination {
     Sensitivity {
         model: u16,
         action: Adjustment,
+    },
+    NextPad {
+        blade: u16,
     },
     GlobalBrightness(backlight::Action),
     Backlight {
@@ -188,6 +192,7 @@ impl Link {
                         Destination::Room(_) => true,
                         Destination::Mixer(id) => *id != 0,
                         Destination::AudioEq(a) => a.valid(),
+                        Destination::NextPad { blade } => pad::supported(*blade),
                         Destination::Speakers(action) => {
                             !matches!(action, crate::catalog::levels::outputs::Action::Speaker(_))
                                 && action.valid()
@@ -295,6 +300,7 @@ pub(super) struct State {
     queue: play::Queue,
     waiting: VecDeque<Waiting>,
     levels: brightness::Pending,
+    pad: pad::Status,
     pub(super) speakers:
         Option<Result<std::sync::Arc<crate::catalog::levels::outputs::List>, String>>,
     speaker_watch: sound::Watch,
@@ -326,6 +332,7 @@ impl State {
     }
     #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn sensitivity_power_changed(&mut self) {
+        self.pad = Default::default();
         // A resume or lost listener invalidates even a queued press or a
         // live button read completed against the previous power state.
         self.fly = None;
@@ -354,6 +361,7 @@ impl State {
     // This is independent of the window's visibility and local device playback.
     pub(super) fn suspend(&mut self) {
         self.tester = None;
+        self.pad = Default::default();
         self.revoke_launches();
         self.cancel_playback();
         self.cancel_button6();
@@ -687,6 +695,7 @@ impl App {
                             self.mixer_available() && self.mixer_presets().presets.contains_key(id)
                         }
                         Destination::AudioEq(a) => self.hardware.connected.contains(&a.target.pid),
+                        Destination::NextPad { blade } => self.pad_enabled(*blade),
                         Destination::Sensitivity { .. } | Destination::WheelButton(_) => {
                             let Some(scope) = self.registration_scope(l) else {
                                 return false;
@@ -1013,6 +1022,10 @@ impl App {
                 self.send(Job::Mic(action));
                 return;
             }
+            NextPad { blade } => {
+                self.run_pad_shortcut(key, blade, at);
+                return;
+            }
             GlobalBrightness(action) => {
                 self.queue_brightness(key, action);
                 return;
@@ -1138,6 +1151,7 @@ impl App {
         }
     }
     pub(super) fn poll_shortcuts(&mut self, ctx: &Context) {
+        self.retire_pad_shortcut();
         if self.closing || self.stopped {
             self.shortcuts.stop_test();
             self.shortcuts.fly = None;
@@ -1344,7 +1358,10 @@ impl App {
                 .iter()
                 .find(|l| l.enabled && l.conflicts(key, false))
             {
-                if link.action.sensitivity().is_some() && !self.shortcuts.registry.registered(key) {
+                if (link.action.sensitivity().is_some()
+                    || matches!(link.action, Destination::NextPad { .. }))
+                    && !self.shortcuts.registry.registered(key)
+                {
                     continue;
                 }
                 if own_window
@@ -1473,20 +1490,18 @@ impl App {
         #[cfg(not(target_os = "linux"))]
         let portal = false;
         let choices = || {
-            let actions = self.destinations();
+            let mut actions = self.destinations();
+            let active_pad = self.pad_destination(&mut actions);
             #[cfg(target_os = "linux")]
             if portal {
-                return actions
-                    .into_iter()
-                    .filter(|(a, _)| a.portal_kind().is_some())
-                    .collect();
+                actions.retain(|(a, _)| a.portal_kind().is_some());
             }
-            actions
+            (actions, active_pad)
         };
-        let actions = choices();
+        let (actions, active_pad) = choices();
         let aliases =
             if Language::current() != Language::English && self.shortcuts.editing.is_some() {
-                Language::English.labels(choices)
+                Language::English.labels(choices).0
             } else {
                 Vec::new()
             };
@@ -1526,6 +1541,8 @@ impl App {
                         |p| trf!("Stream Mixer · {0} · Unavailable", p.name),
                     ),
                     Destination::AudioEq(a) => notice(a.choice.label()),
+                    Destination::NextPad { blade } if active_pad == Some(*blade) => pad::title(*blade),
+                    Destination::NextPad { blade } => trf!("{0} · Unavailable", pad::title(*blade)),
                     Destination::Speakers(action) => tr(action.label()).to_owned(),
                     Destination::Combined(c) => combined::title(c),
                     Destination::HorizontalScroll {model,right} => format!("{} · {}", games::device_name(*model),assignment::scroll_label(*right)),
@@ -1561,6 +1578,7 @@ impl App {
         let mut remove = None;
         compact_card(ui, |ui| {
             heading(ui, tr("Global shortcuts"));
+            self.pad_shortcut_card(ui);
             #[cfg(target_os = "linux")]
             if portal {
                 self.wayland_sources(ui);
@@ -1797,7 +1815,9 @@ impl App {
                         ),
                     );
                 }
-                let approved = if let Some(Destination::Keymap { action, .. }) = &d.action {
+                let approved = if let Some(action @ Destination::NextPad { .. }) = &d.action {
+                    actions.iter().any(|(a, _)| a == action)
+                } else if let Some(Destination::Keymap { action, .. }) = &d.action {
                     if matches!(action, MapAction::Hold(_)) {
                         caption(
                             ui,
@@ -1982,6 +2002,7 @@ impl Destination {
             | Self::Mic(_)
             | Self::Speakers(_)
             | Self::AudioEq(_)
+            | Self::NextPad { .. }
             | Self::Hypershift { .. }
             | Self::LocalKeymap { .. }
             | Self::Keymap { .. } => Some(Kind::Device),

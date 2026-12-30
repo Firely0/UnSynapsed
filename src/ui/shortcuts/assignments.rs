@@ -362,6 +362,7 @@ impl App {
             Destination::Mic(action) => tr(action.name()).into(),
             Destination::Speakers(action) => self.sound_title(*action),
             Destination::Mixer(id) => self.mixer_shortcut_name(*id),
+            Destination::NextPad { blade } => pad::title(*blade),
             Destination::AudioEq(a) => format!(
                 "{} · {}",
                 games::device_name(a.target.pid),
@@ -1276,7 +1277,10 @@ impl App {
                                     && !l.mouse6()
                                     && (!matches!(l.action, Destination::Hypershift { .. })
                                         || self.trigger_can_hold())
-                                    && !matches!(l.action, Destination::WheelButton(_))
+                                    && !matches!(
+                                        l.action,
+                                        Destination::WheelButton(_) | Destination::NextPad { .. }
+                                    )
                                     && !self.shortcuts.registry.errors.contains_key(&l.chord)
                             })
                             .peekable();
