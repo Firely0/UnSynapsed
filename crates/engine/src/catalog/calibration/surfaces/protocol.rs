@@ -17,7 +17,7 @@ impl Sensor {
     fn open(l: &mut Link) -> Result<Self> {
         let p = PRODUCTS
             .get(&l.pid)
-            .filter(|p| p.controls.contains(&Control::Surface))
+            .filter(|p| p.controls.contains(&super::control(p.model)))
             .context("Unsupported surface sensor")?;
         let s = spec(p.model).context("Unknown calibration model")?;
         let tx = p
@@ -217,6 +217,7 @@ impl Snapshot {
         }
         match self.data {
             Setting::Automatic => {}
+            Setting::Focus(_) => unreachable!("separate tracking transaction"),
             Setting::Optical(values) => out.push((5, values.to_vec())),
             Setting::Laser {
                 coefficients,
@@ -237,7 +238,9 @@ impl Snapshot {
     }
 }
 pub fn read(l: &mut Link) -> Result<Setting> {
-    Sensor::open(l)?.read(l)
+    let s = Sensor::open(l)?;
+    ensure!(!s.spec.focus(), "Unsupported calibration mode");
+    s.read(l)
 }
 
 fn exact(s: &Sensor, l: &mut Link, op: u8) -> Result<Vec<u8>> {
@@ -256,6 +259,7 @@ pub fn change(l: &mut Link, old: Setting, new: Setting) -> Result<()> {
         "Choose a compatible surface"
     );
     let sensor = Sensor::open(l)?;
+    ensure!(!sensor.spec.focus(), "Unsupported calibration mode");
     let start = sensor.snapshot(l)?;
     sensor.check_stored(start.data, start.active)?;
     ensure!(
@@ -265,18 +269,35 @@ pub fn change(l: &mut Link, old: Setting, new: Setting) -> Result<()> {
     let end = start.target(new)?;
     let before = start.packets();
     let after = end.packets();
+    // At each step earlier fields should contain our edits and later
+    // fields their original data. This holds in both directions. Only a
+    // changing enable bit can legitimately lag behind a successful SET.
+    let check_others = |l: &mut Link, index: usize| -> Result<()> {
+        for (i, ((op, a), (_, b))) in before.iter().zip(&after).enumerate() {
+            if i == index || *op == 3 && start.active != end.active {
+                continue;
+            }
+            let expected = if i < index { b } else { a };
+            ensure!(
+                exact(&sensor, l, *op)? == *expected,
+                "Sensor changed during calibration"
+            );
+        }
+        Ok(())
+    };
     let mut attempted = Vec::new();
     let applied = (|| -> Result<()> {
-        for ((op, a), (next, b)) in before.iter().zip(&after) {
+        for (i, ((op, a), (next, b))) in before.iter().zip(&after).enumerate() {
             ensure!(op == next, "Mismatched sensor settings");
             if a == b {
                 continue;
             }
+            check_others(l, i)?;
             ensure!(
                 exact(&sensor, l, *op)? == *a,
                 "Calibration settings changed. Read controls again."
             );
-            attempted.push((*op, a, b));
+            attempted.push((i, *op, a, b));
             sensor.set(l, *op, b)?;
             if *op == 3 {
                 // The active flag can stay clear until the mat data has
@@ -296,16 +317,22 @@ pub fn change(l: &mut Link, old: Setting, new: Setting) -> Result<()> {
         // A timeout can mean the device accepted a command. Undo only the
         // bytes we actually sent and only while each register still agrees.
         let rollback = (|| -> Result<()> {
-            for (op, a, b) in attempted.into_iter().rev() {
+            for (i, op, a, b) in attempted.into_iter().rev() {
                 if op == 3 {
                     // A stale first read can still show the original state.
                     // Only compensate if we observe the attempted transition.
                     if sensor.wait_active(l, end.active)? {
+                        check_others(l, i)?;
+                        ensure!(
+                            sensor.active(l)? == end.active,
+                            "Sensor changed during calibration"
+                        );
                         sensor.set(l, op, a)?;
                         sensor.confirm_active(l, start.active)?;
                     }
                     continue;
                 }
+                check_others(l, i)?;
                 let value = exact(&sensor, l, op)?;
                 if value == *a {
                     continue;

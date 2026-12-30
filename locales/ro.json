@@ -9832,6 +9832,7 @@
   "To edit settings again, switch to XInput with Function + Menu + A or HID with Function + Menu + Y.": "Pentru a edita din nou setările, comutați la XInput cu Funcție + Meniu + A sau HID cu Funcție + Meniu + Y.",
   "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.": "Pentru a auzi efectul egalizatorului, direcționează microfonul către o ieșire în mixerul desktop și verifică nivelurile.",
   "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.": "Pentru a menține acest strat activ, atribuie acțiunea Ține apăsat Hypershift în scurtăturile aplicației sau asociază un mouse în Redare locală.",
+  "To measure this surface, connect the mouse by USB or use its own receiver.": "Pentru a măsura această suprafață, conectați mouse-ul prin USB sau folosiți receptorul său original.",
   "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.": "Pentru a procesa alt sunet, selectați o ieșire de redare separată ca sursă. Monitorizarea menține acea ieșire audibilă și nu salvează niciodată sunetul.",
   "To run the diagnostic separately, exit UnSynapsed from the tray first.": "Pentru a rula diagnosticarea separat, închideți mai întâi UnSynapsed din zona de notificare.",
   "To send local shortcuts, request Accessibility in Settings → Devices.": "Pentru a trimite comenzi rapide locale, solicitați Accesibilitate în Setări → Dispozitive.",

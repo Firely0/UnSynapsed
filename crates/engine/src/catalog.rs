@@ -1218,15 +1218,14 @@ fn table() -> Result<BTreeMap<u16, Product>> {
             );
             controls.push(Control::Tracking);
         }
-        if calibration::surfaces::spec(model).is_some() && matches!(variant, "Main" | "Receiver") {
+        if calibration::surfaces::spec(model).is_some_and(|s| !s.focus())
+            && matches!(variant, "Main" | "Receiver")
+        {
             ensure!(
                 family == "Mouse" && controls.iter().any(|c| matches!(c, Control::Dpi { .. })),
                 "Invalid mat sensor route {pid:04X}"
             );
-            controls.push(Control::Surface);
-        }
-        if pid == 0xb9 {
-            controls.push(Control::SurfaceTracking);
+            controls.push(calibration::surfaces::control(model));
         }
         if advanced::supported(pid) {
             ensure!(
@@ -1955,7 +1954,12 @@ impl Control {
             Self::Dynamic | Self::Rotation => advanced::read(l, self)?,
             Self::Tracking => Value::Tracking(calibration::read(l)?),
             Self::Surface => Value::Mat(calibration::surfaces::read(l)?),
-            Self::SurfaceTracking => Value::SurfaceTracking(calibration::mat::read(l)?),
+            Self::SurfaceTracking => {
+                ensure!(l.pid == 0xb9, "Unsupported surface sensor");
+                calibration::surfaces::read(l)?
+                    .profile_value(l.pid)
+                    .context("Invalid surface setting")?
+            }
             Self::SmartDimming => smart_dimming::read(l)?,
             Self::Stages { .. }
             | Self::Brightness { extended: true, .. }
@@ -2258,10 +2262,16 @@ impl Control {
             return calibration::surfaces::change(l, before, after);
         }
         if self == Self::SurfaceTracking {
+            ensure!(l.pid == 0xb9, "Unsupported surface sensor");
             let (Value::SurfaceTracking(before), Value::SurfaceTracking(after)) = (old, new) else {
                 bail!("Expected surface calibration settings")
             };
-            return calibration::mat::change(l, before, after);
+            use calibration::surfaces::Setting;
+            return calibration::surfaces::change(
+                l,
+                Setting::from_lift(before),
+                Setting::from_lift(after),
+            );
         }
         if self == Self::Tracking {
             let (Value::Tracking(before), Value::Tracking(after)) = (old, new) else {
@@ -5072,6 +5082,7 @@ mod tests {
         } else if let Some(s) = PRODUCTS
             .get(&pid)
             .and_then(|p| calibration::surfaces::spec(p.model))
+            .filter(|s| !s.focus())
         {
             // An unused surface register is empty. The generic proximity
             // fixture contains an active Orca asymmetric configuration.
@@ -7751,6 +7762,7 @@ mod tests {
                         let s = spec(p.model).unwrap();
                         Value::Mat(
                             s.setting(&Mat {
+                                landing: None,
                                 key: s.mats[0].clone(),
                                 level: 3,
                                 sample: None,

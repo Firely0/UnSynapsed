@@ -3705,8 +3705,8 @@ fn saved_tracking(prefs: &Preferences, asymmetric: bool) -> Option<Distances> {
     v.validate().ok()?;
     Some(v)
 }
-fn save_tracking(prefs: &mut Preferences, active: Distances) {
-    if active.validate().is_err() {
+pub(super) fn save_tracking(prefs: &mut Preferences, active: Distances) {
+    if active.validate().is_err() || matches!(active, Distances::Surface(_)) {
         return;
     }
     prefs.insert(
@@ -3714,6 +3714,7 @@ fn save_tracking(prefs: &mut Preferences, active: Distances) {
         Preference::Toggle(matches!(active, Distances::Asymmetric { .. })),
     );
     match active {
+        Distances::Surface(_) => (),
         Distances::Standard(n) => {
             let label = ["Low", "Medium", "High"][usize::from(n - 1)];
             prefs.insert(
@@ -3945,11 +3946,116 @@ fn wheel_editor(ui: &mut Ui, c: Control, edit: &mut Value) -> bool {
     true
 }
 
+pub(super) fn tracking_editor(
+    ui: &mut Ui,
+    pid: u16,
+    sensor: &mut Distances,
+    tracking_modes: [Option<Distances>; 2],
+    header: Option<CardHeaderSwitch>,
+) {
+    use crate::catalog::calibration::Distances::*;
+    if matches!(sensor, Surface(_)) {
+        caption(ui, tr("Calibrated surface"));
+        return;
+    }
+    let Some(family) = crate::catalog::calibration::Family::for_pid(pid) else {
+        return;
+    };
+    let mut asymmetric = matches!(sensor, Asymmetric { .. });
+    let id = ui.id().with(("calibration", pid));
+    let changed = family.maximum().is_some()
+        && if let Some(header) = header {
+            header
+                .dynamic(
+                    ui,
+                    &mut asymmetric,
+                    tr("Smart Tracking"),
+                    tr("Asymmetric Cut-Off"),
+                )
+                .on_hover_text(tr("Set independent lift-off and landing distances."))
+                .changed()
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let changed =
+                    check_option(ui, &mut asymmetric, tr("Enable Asymmetric Cut-off")).changed();
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
+                help(
+                    ui,
+                    r.center(),
+                    tr("Set independent lift-off and landing distances."),
+                );
+                changed
+            })
+            .inner
+        };
+    if changed {
+        let was = *sensor;
+        *sensor = ui.data_mut(|d| {
+            d.insert_temp(id.with(!asymmetric), was);
+            d.get_temp(id.with(asymmetric))
+                .or(tracking_modes[usize::from(asymmetric)])
+                .filter(|v| family.supports(*v))
+                .unwrap_or_else(|| family.fallback(asymmetric))
+        });
+    }
+    ui.add_space(8.);
+    if !family.supports(*sensor) {
+        ui.label(tr("Unknown tracking distance"));
+        return;
+    }
+    tracking_diagram(ui, family, *sensor);
+    ui.add_space(8.);
+    match sensor {
+        Surface(_) => (),
+        Standard(distance) => {
+            tracking_caption(ui, tr("TRACKING DISTANCE"));
+            tracking_distance_rail(ui, family.levels(), distance);
+        }
+        Asymmetric { lift, land } => {
+            let Some(limit) = family.maximum() else {
+                return;
+            };
+            asymmetric_fields(ui, lift, land, limit);
+        }
+    }
+}
+pub(super) fn tracking_defaults(
+    p: &crate::catalog::Product,
+    ps: Option<&crate::product::Profiles>,
+    live: Option<Value>,
+) -> Option<(Distances, [Option<Distances>; 2])> {
+    let family = crate::catalog::calibration::Family::model(p.model)?;
+    let prefs = ps.and_then(|v| v.preferences.get(&v.selected));
+    let modes = [false, true].map(|a| {
+        prefs
+            .and_then(|p| saved_tracking(p, a))
+            .filter(|d| family.supports(*d))
+    });
+    let asymmetric = matches!(
+        prefs.and_then(|v| v.get(&tracking_key("Asymmetric Cut-Off"))),
+        Some(Preference::Toggle(true))
+    );
+    let smart = |value| match value {
+        Value::Tracking(d) if !matches!(d, Distances::Surface(_)) && family.supports(d) => Some(d),
+        _ => None,
+    };
+    let current = ps
+        .and_then(|v| v.settings.get(&v.selected))
+        .and_then(|maps| maps.get(&p.pid))
+        .and_then(|m| m.get(&setting_key(Control::Tracking)))
+        .copied()
+        .and_then(smart)
+        .or(modes[usize::from(asymmetric)])
+        .or_else(|| live.and_then(smart))
+        .unwrap_or_else(|| family.fallback(false));
+    Some((current, modes))
+}
+
 fn tracking_caption(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).size(14.).color(INK));
 }
 
-fn asymmetric_fields(ui: &mut Ui, lift: &mut u8, land: &mut u8, limit: u8) {
+pub(super) fn asymmetric_fields(ui: &mut Ui, lift: &mut u8, land: &mut u8, limit: u8) {
     tracking_caption(ui, tr("LIFT-OFF DISTANCE"));
     if amount(ui, "lift", lift, 2..=limit, 1, "", true) {
         *land = (*land).min(*lift - 1);
@@ -3963,6 +4069,7 @@ fn asymmetric_fields(ui: &mut Ui, lift: &mut u8, land: &mut u8, limit: u8) {
 /// Illustrate selected settings, not a measured sensor height.
 fn tracking_diagram(ui: &mut Ui, family: crate::catalog::calibration::Family, sensor: Distances) {
     let (lift, landing, lift_label) = match sensor {
+        Distances::Surface(_) => return,
         Distances::Standard(distance) => {
             let levels = family.levels();
             let Some(index) = levels.iter().position(|&(n, _)| n == distance) else {
@@ -4786,7 +4893,7 @@ fn value_editor(
             let mut manual = level.is_some();
             let id = ui.id().with(("lift-off", pid));
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut manual, false, tr("Smart Tracking"));
+                ui.selectable_value(&mut manual, false, tr("Automatic"));
                 ui.selectable_value(&mut manual, true, tr("Manual Calibration"));
             });
             match (manual, *level) {
@@ -4803,67 +4910,7 @@ fn value_editor(
             }
         }
         (Control::Tracking, Value::Tracking(sensor)) => {
-            use crate::catalog::calibration::Distances::*;
-            let Some(family) = crate::catalog::calibration::Family::for_pid(pid) else {
-                return;
-            };
-            let mut asymmetric = matches!(sensor, Asymmetric { .. });
-            let id = ui.id().with(("calibration", pid));
-            let changed = family.maximum().is_some()
-                && if let Some(header) = header {
-                    header
-                        .dynamic(
-                            ui,
-                            &mut asymmetric,
-                            tr("Smart Tracking"),
-                            tr("Asymmetric Cut-Off"),
-                        )
-                        .on_hover_text(tr("Set independent lift-off and landing distances."))
-                        .changed()
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        let changed =
-                            check_option(ui, &mut asymmetric, tr("Enable Asymmetric Cut-off"))
-                                .changed();
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
-                        help(
-                            ui,
-                            r.center(),
-                            tr("Set independent lift-off and landing distances."),
-                        );
-                        changed
-                    })
-                    .inner
-                };
-            if changed {
-                let was = *sensor;
-                *sensor = ui.data_mut(|d| {
-                    d.insert_temp(id.with(!asymmetric), was);
-                    d.get_temp(id.with(asymmetric))
-                        .or(tracking_modes[usize::from(asymmetric)])
-                        .filter(|v| family.supports(*v))
-                        .unwrap_or_else(|| family.fallback(asymmetric))
-                });
-            }
-            ui.add_space(8.);
-            if !family.supports(*sensor) {
-                ui.label(tr("Unknown tracking distance"));
-                return;
-            }
-            tracking_diagram(ui, family, *sensor);
-            ui.add_space(8.);
-            match sensor {
-                Standard(distance) => {
-                    tracking_caption(ui, tr("TRACKING DISTANCE"));
-                    tracking_distance_rail(ui, family.levels(), distance);
-                }
-                Asymmetric { lift, land } => {
-                    let Some(limit) = family.maximum() else {
-                        return;
-                    };
-                    asymmetric_fields(ui, lift, land, limit);
-                }
-            }
+            tracking_editor(ui, pid, sensor, tracking_modes, header)
         }
         (Control::FreeSpin, Value::Toggle(free)) => {
             wheel_mode(ui, free);

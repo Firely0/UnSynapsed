@@ -716,8 +716,7 @@ impl Settings {
     }
 
     fn hardware(&mut self, d: &Value) {
-        let surface = self.surfaces(&d["calibration"]);
-        let tracking = self.tracking(&d["calibration"]["smartTracking"]);
+        let (tracking, surface) = self.calibration(&d["calibration"]);
         let wheel = &d["scrollWheel"];
         let table = &d["dpiStages"];
         // The Atheris edits the low-battery LED percentage. Other mice
@@ -811,6 +810,7 @@ impl Settings {
                     }
                     Control::Tracking if tracking.is_some() => tracking,
                     Control::Surface => surface,
+                    Control::SurfaceTracking if surface.is_some() => surface,
                     Control::SurfaceTracking
                         if d["calibration"]["calibrationTrackingMode"].is_boolean() =>
                     {

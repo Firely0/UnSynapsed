@@ -9832,6 +9832,7 @@
   "To edit settings again, switch to XInput with Function + Menu + A or HID with Function + Menu + Y.": "Щоб знову змінювати налаштування, увімкніть XInput за допомогою Function + Menu + A або HID за допомогою Function + Menu + Y.",
   "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.": "Щоб почути дію еквалайзера, спрямуйте мікрофон на вихід у мікшері на комп’ютері й перевірте рівні.",
   "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.": "Щоб утримувати цей шар, призначте дію «Утримувати Hypershift» у сполученнях клавіш програми або пов’яжіть мишу в розділі «Локальне відтворення».",
+  "To measure this surface, connect the mouse by USB or use its own receiver.": "Щоб виміряти цю поверхню, підключіть мишу через USB або скористайтеся її штатним приймачем.",
   "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.": "Щоб обробляти інший звук, виберіть джерелом окремий вихід відтворення. Під час моніторингу звук із нього й далі чути. Він ніколи не зберігається.",
   "To run the diagnostic separately, exit UnSynapsed from the tray first.": "Щоб запустити діагностику окремо, спочатку закрийте UnSynapsed через системний трей.",
   "To send local shortcuts, request Accessibility in Settings → Devices.": "Щоб надсилати локальні скорочення, запитайте універсальний доступ у розділі «Налаштування» → «Пристрої».",

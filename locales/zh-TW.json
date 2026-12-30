@@ -9832,6 +9832,7 @@
   "To edit settings again, switch to XInput with Function + Menu + A or HID with Function + Menu + Y.": "如要再次編輯設定，請按 Function + Menu + A 切換至 XInput，或按 Function + Menu + Y 切換至 HID。",
   "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.": "若要聽到此等化器的效果，請在桌面混音器中將麥克風導向輸出並檢查音量。",
   "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.": "若要保持此層啟用，請在應用程式快速鍵中指派「按住 Hypershift」，或在本機播放中連結滑鼠。",
+  "To measure this surface, connect the mouse by USB or use its own receiver.": "若要測量此表面，請透過 USB 或滑鼠原廠接收器連接滑鼠。",
   "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.": "若要處理其他音訊，請選取另一個播放輸出作為來源。監聽時仍可聽見該輸出的聲音，且不會儲存任何音訊。",
   "To run the diagnostic separately, exit UnSynapsed from the tray first.": "如要單獨執行診斷，請先從系統匣結束 UnSynapsed。",
   "To send local shortcuts, request Accessibility in Settings → Devices.": "若要傳送本機快速鍵，請在「設定」→「裝置」中要求輔助使用權限。",

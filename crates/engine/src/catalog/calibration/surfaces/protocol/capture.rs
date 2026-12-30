@@ -4,6 +4,7 @@
 use super::{Mat, Sample, Sensor, Setting, art};
 use crate::catalog::{
     Control, Session, Value,
+    calibration::{Distances, focus::Sampling},
     onboard::{
         self,
         local::{SurfaceEvent, SurfaceInput},
@@ -59,9 +60,17 @@ impl Request {
             .0
             .take()
             .context("Read this mouse before calibration.")?;
+        let distance = allowed.iter().find_map(|v| match *v {
+            (
+                Control::Tracking,
+                Value::Tracking(d @ (Distances::Standard(_) | Distances::Asymmetric { .. })),
+            ) => Some(d),
+            _ => None,
+        });
         ensure!(
             self.pid == l.pid
-                && allowed.contains(&(Control::Surface, Value::Mat(Setting::Automatic))),
+                && (distance.is_some()
+                    || allowed.contains(&(Control::Surface, Value::Mat(Setting::Automatic)))),
             "Select Default before calibrating."
         );
         onboard::guard(&mut l, session.2.take())?;
@@ -78,13 +87,14 @@ impl Request {
         );
         let data = SurfaceInput::open(self.pid, spec.laser())?;
         data.drain(|_| {})?;
-        self.capture(l, &sensor, preset, |consume| data.drain(consume))
+        self.capture(l, &sensor, preset, distance, |consume| data.drain(consume))
     }
     fn capture(
         mut self,
         mut l: crate::link::Link,
         sensor: &Sensor,
         preset: bool,
+        distance: Option<Distances>,
         mut drain: impl FnMut(&mut dyn FnMut(SurfaceEvent)) -> Result<()>,
     ) -> Result<Mat> {
         let spec = sensor.spec;
@@ -92,10 +102,24 @@ impl Request {
             !sensor.active(&mut l)? && self.signals.input.load(Acquire) == 0,
             "Select Default before calibrating."
         );
+        let mut smart = if spec.focus() {
+            ensure!(spec.custom && !preset, "Unsupported calibration mode");
+            Some(Sampling::prepare(
+                &mut l,
+                distance.context("Select Default before calibrating.")?,
+            )?)
+        } else {
+            ensure!(distance.is_none(), "Unsupported calibration mode");
+            None
+        };
         let mut started = false;
         let kind = u8::from(preset);
         let capture = (|| -> Result<Sample> {
-            sensor.set(&mut l, 3, &[1])?;
+            if let Some(s) = &mut smart {
+                s.start(&mut l, || self.signals.input.load(Acquire) == CANCEL)?;
+            } else {
+                sensor.set(&mut l, 3, &[1])?;
+            }
             // PixArt and Philips engines advance on the SET acknowledgement.
             // Only the Start notification below means collection has begun.
             ensure!(
@@ -103,7 +127,14 @@ impl Request {
                 "Calibration canceled"
             );
             if spec.laser() {
-                sensor.set(&mut l, 1, &[0, 10, 0, 0, 0, 0])?
+                sensor.set(&mut l, 1, &[0, 10, 0, 0, 0, 0])?;
+                ensure!(
+                    self.signals.input.load(Acquire) != CANCEL,
+                    "Calibration canceled"
+                );
+            }
+            if let Some(s) = &mut smart {
+                s.measuring();
             }
             started = true;
             sensor.set(&mut l, 9, &[kind, 0])?;
@@ -155,7 +186,9 @@ impl Request {
                 );
                 std::thread::sleep(Duration::from_millis(6));
             }
-            if spec.laser() {
+            if let Some(s) = &mut smart {
+                Ok(Sample::Focus(s.result(&mut l)?))
+            } else if spec.laser() {
                 let Setting::Laser { coefficients, .. } = sensor.stored(&mut l)? else {
                     bail!("Expected a laser sensor")
                 };
@@ -188,7 +221,10 @@ impl Request {
         // Some sensors report a clear bit throughout collection. A clear
         // reading cannot excuse a rejected disable. Always attempt cleanup,
         // then allow the applied configuration time to settle.
-        let disable = sensor.set(&mut l, 3, &[0]);
+        let disable = match smart {
+            Some(s) => s.restore(&mut l),
+            None => sensor.set(&mut l, 3, &[0]),
+        };
         let restored = sensor.wait_stable(&mut l, false, 2).and_then(|stable| {
             ensure!(
                 stable,
@@ -214,6 +250,61 @@ impl Request {
         Ok(self.mat)
     }
 }
+#[cfg(test)]
+mod focus_tests;
+
+#[test]
+fn sampled_tracking_restores_the_smart_mode_before_review_or_after_cancel() -> Result<()> {
+    use super::super::tests::sensor;
+    for cancel in [false, true] {
+        let (mut link, writes) = sensor(0x7b, [0, 4], None);
+        let dev = Sensor::open(&mut link)?;
+        let (handle, request) = Request::new(
+            link.pid,
+            Mat {
+                key: "Desk".into(),
+                level: 5,
+                landing: None,
+                sample: None,
+            },
+        );
+        let result = request.capture(link, &dev, false, Some(Distances::Standard(2)), |emit| {
+            match handle.phase() {
+                0 => {
+                    emit(SurfaceEvent::Status(0));
+                    if cancel {
+                        handle.cancel()
+                    } else {
+                        handle.finish()
+                    }
+                }
+                1 => {}
+                3 => emit(SurfaceEvent::Status(1)),
+                _ => unreachable!(),
+            }
+            Ok(())
+        });
+        assert_eq!(
+            writes.borrow().as_slice(),
+            &[
+                (3, vec![1]),
+                (11, vec![5, 0]),
+                (9, vec![0, 0]),
+                (9, vec![0, 1]),
+                (5, vec![0; 8]),
+                (11, vec![1, 1]),
+                (3, vec![0]),
+            ]
+        );
+        if cancel {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result?.sample, Some(Sample::Focus([47, 3])));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn viper_collects_by_notification_even_when_the_active_bit_stays_clear() -> Result<()> {
     use super::super::tests::measuring_sensor;
@@ -226,12 +317,13 @@ fn viper_collects_by_notification_even_when_the_active_bit_stays_clear() -> Resu
         let (mut link, writes) = measuring_sensor(config);
         let sensor = Sensor::open(&mut link)?;
         let mat = Mat {
+            landing: None,
             key: "Cloth".into(),
             level: 2,
             sample: None,
         };
         let (handle, request) = Request::new(link.pid, mat);
-        let result = request.capture(link, &sensor, false, |emit| {
+        let result = request.capture(link, &sensor, false, None, |emit| {
             match handle.phase() {
                 0 => {
                     emit(SurfaceEvent::Status(0));
@@ -368,12 +460,13 @@ mod cleanup_tests {
         let (handle, request) = Request::new(
             link.pid,
             Mat {
+                landing: None,
                 key: "Cloth".into(),
                 level: 2,
                 sample: None,
             },
         );
-        let result = request.capture(link, &sensor, false, |emit| {
+        let result = request.capture(link, &sensor, false, None, |emit| {
             match handle.phase() {
                 0 => {
                     emit(SurfaceEvent::Status(0));

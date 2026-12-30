@@ -2631,6 +2631,9 @@ impl Session {
                         backlight::supported(pid)
                             && self.usb.iter().filter(|&&id| id == unit.pid).count() == 1
                     }
+                    // Live calibration must open the mouse's notification
+                    // collection on this exact arrival, not a guest PID.
+                    Job::SampleSurface(_) => receiver.is_none(),
                     Job::ReviseRate(prior, _) => prior.rule.pid == pid,
                     Job::RestoreSettings(r) => {
                         unit.endpoint(pid) == r.unit
@@ -4854,6 +4857,7 @@ mod delivery_tests {
         let (_handle, measure) = surfaces::Request::new(
             pid,
             surfaces::Mat {
+                landing: None,
                 key: "Cloth".into(),
                 level: 2,
                 sample: None,
@@ -4889,6 +4893,32 @@ mod delivery_tests {
             request.arrival = Some(bt);
             assert!(!state.current_request(&request));
         }
+    }
+
+    #[test]
+    fn paired_guest_cannot_authorize_a_direct_calibration_listener() {
+        use crate::catalog::{calibration::surfaces, units::Unit};
+        let pid = 0x7d;
+        let receiver = Unit::new(0x271, b"shared", 1);
+        assert!(crate::pairing::carries(receiver.pid, pid));
+        let mut state = Session::default();
+        state.usb.push(receiver.pid);
+        state.radios.insert(pid, receiver.pid);
+        state.arrivals.insert(receiver.pid, receiver);
+        let (_handle, measure) = surfaces::Request::new(
+            pid,
+            surfaces::Mat {
+                landing: None,
+                key: "Desk".into(),
+                level: 5,
+                sample: None,
+            },
+        );
+        assert!(!state.current_request(&Request {
+            id: RequestId(1),
+            job: Job::SampleSurface(measure),
+            arrival: Some(receiver),
+        }));
     }
 
     #[test]

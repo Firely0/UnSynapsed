@@ -9832,6 +9832,7 @@
   "To edit settings again, switch to XInput with Function + Menu + A or HID with Function + Menu + Y.": "Um die Einstellungen wieder zu bearbeiten, wechseln Sie mit Function + Menu + A zu XInput oder mit Function + Menu + Y zu HID.",
   "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.": "Um diesen EQ zu hören, leiten Sie das Mikrofon im Desktop-Mixer an einen Ausgang und prüfen Sie die Pegel.",
   "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.": "Um diese Ebene zu halten, weisen Sie „Hypershift halten“ in den App-Verknüpfungen zu oder verknüpfen Sie unter „Lokale Wiedergabe“ eine Maus.",
+  "To measure this surface, connect the mouse by USB or use its own receiver.": "Um diese Oberfläche zu messen, schließen Sie die Maus per USB an oder verwenden Sie ihren Originalempfänger.",
   "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.": "Um andere Audiosignale zu verarbeiten, wählen Sie einen separaten Wiedergabeausgang als Quelle. Beim Monitoring bleibt dieser Ausgang hörbar. Es wird kein Audio gespeichert.",
   "To run the diagnostic separately, exit UnSynapsed from the tray first.": "Um die Diagnose separat auszuführen, beenden Sie UnSynapsed zuerst über den Infobereich.",
   "To send local shortcuts, request Accessibility in Settings → Devices.": "Fordern Sie für lokale Tastenkürzel unter „Einstellungen“ → „Geräte“ Zugriff auf die Bedienungshilfen an.",

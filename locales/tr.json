@@ -9832,6 +9832,7 @@
   "To edit settings again, switch to XInput with Function + Menu + A or HID with Function + Menu + Y.": "Ayarları yeniden düzenlemek için Function + Menu + A ile XInput moduna veya Function + Menu + Y ile HID moduna geçin.",
   "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.": "Bu ekolayzırın etkisini duymak için masaüstü mikserinde mikrofonu bir çıkışa yönlendirin ve seviyeleri kontrol edin.",
   "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.": "Bu katmanı etkin tutmak için Uygulama Kısayolları’nda Hypershift’i basılı tut eylemini atayın veya Yerel oynatma bölümünde bir fare bağlayın.",
+  "To measure this surface, connect the mouse by USB or use its own receiver.": "Bu yüzeyi ölçmek için fareyi USB ile bağlayın veya farenin kendi alıcısını kullanın.",
   "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.": "Başka bir sesi işlemek için kaynak olarak ayrı bir oynatma çıkışı seçin. Dinleme sırasında bu çıkış duyulmaya devam eder ve ses hiçbir zaman kaydedilmez.",
   "To run the diagnostic separately, exit UnSynapsed from the tray first.": "Tanılamayı ayrı olarak çalıştırmak için önce sistem tepsisinden UnSynapsed uygulamasından çıkın.",
   "To send local shortcuts, request Accessibility in Settings → Devices.": "Yerel kısayollar göndermek için Ayarlar → Cihazlar bölümünden Erişilebilirlik izni isteyin.",

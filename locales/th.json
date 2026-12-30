@@ -9832,6 +9832,7 @@
   "To edit settings again, switch to XInput with Function + Menu + A or HID with Function + Menu + Y.": "หากต้องการแก้ไขการตั้งค่าอีกครั้ง ให้กด Function + Menu + A เพื่อเปลี่ยนเป็น XInput หรือ Function + Menu + Y เพื่อเปลี่ยนเป็น HID",
   "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.": "หากต้องการฟังผลของ EQ นี้ ให้ส่งเสียงไมค์ไปยังเอาต์พุตในมิกเซอร์บนเดสก์ท็อปแล้วตรวจสอบระดับเสียง",
   "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.": "หากต้องการใช้เลเยอร์นี้ ให้กำหนด กด Hypershift ค้างไว้ ในทางลัดแอป หรือเชื่อมโยงเมาส์ในส่วนเล่นผ่านแอป",
+  "To measure this surface, connect the mouse by USB or use its own receiver.": "หากต้องการวัดพื้นผิวนี้ ให้เชื่อมต่อเมาส์ผ่าน USB หรือใช้ตัวรับสัญญาณที่มาพร้อมเมาส์",
   "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.": "หากต้องการประมวลผลเสียงอื่น ให้เลือกเอาต์พุตการเล่นแยกต่างหากเป็นแหล่งสัญญาณ ขณะฟังเสียงมอนิเตอร์ คุณจะยังได้ยินเสียงจากเอาต์พุตนั้นและจะไม่มีการบันทึกเสียง",
   "To run the diagnostic separately, exit UnSynapsed from the tray first.": "หากต้องการเรียกใช้การวินิจฉัยแยกต่างหาก ให้ออกจาก UnSynapsed ผ่านถาดระบบก่อน",
   "To send local shortcuts, request Accessibility in Settings → Devices.": "หากต้องการส่งปุ่มลัดในเครื่อง ให้ขอสิทธิ์การช่วยการเข้าถึงในการตั้งค่า → อุปกรณ์",

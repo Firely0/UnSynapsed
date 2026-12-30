@@ -9832,6 +9832,7 @@
   "To edit settings again, switch to XInput with Function + Menu + A or HID with Function + Menu + Y.": "再び設定を編集するには、Function + Menu + A で XInput に、または Function + Menu + Y で HID に切り替えてください。",
   "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.": "この EQ の効果を聴くには、デスクトップミキサーでマイクを出力先に接続し、レベルを確認します。",
   "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.": "このレイヤーを使うには、アプリのショートカットで「Hypershift を押し続ける」を割り当てるか、ローカル再生でマウスを連動させてください。",
+  "To measure this surface, connect the mouse by USB or use its own receiver.": "この表面を測定するには、USB またはマウス付属のレシーバーでマウスを接続してください。",
   "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.": "別の音声を処理するには、別の再生出力をソースとして選択してください。モニタリング中もその出力は聞こえたままで、音声は一切保存されません。",
   "To run the diagnostic separately, exit UnSynapsed from the tray first.": "診断を別途実行するには、まずシステムトレイから UnSynapsed を終了してください。",
   "To send local shortcuts, request Accessibility in Settings → Devices.": "ローカルショートカットを送信するには、「設定」→「デバイス」でアクセシビリティの許可を求めてください。",

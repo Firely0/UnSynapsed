@@ -9832,6 +9832,7 @@
   "To edit settings again, switch to XInput with Function + Menu + A or HID with Function + Menu + Y.": "설정을 다시 편집하려면 Function + Menu + A로 XInput으로 전환하거나 Function + Menu + Y로 HID로 전환하세요.",
   "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.": "이 EQ의 효과를 들으려면 데스크톱 믹서에서 마이크를 출력에 연결하고 레벨을 확인하세요.",
   "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.": "이 레이어를 유지하려면 앱 바로 가기에서 Hypershift 길게 누르기를 지정하거나 로컬 재생에서 마우스를 연동하세요.",
+  "To measure this surface, connect the mouse by USB or use its own receiver.": "이 표면을 측정하려면 마우스를 USB로 연결하거나 마우스에 포함된 수신기를 사용하세요.",
   "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.": "다른 오디오를 처리하려면 별도의 재생 출력을 소스로 선택하세요. 모니터링 중에도 해당 출력이 계속 들리며 오디오는 저장되지 않습니다.",
   "To run the diagnostic separately, exit UnSynapsed from the tray first.": "진단을 별도로 실행하려면 먼저 시스템 트레이에서 UnSynapsed를 종료하세요.",
   "To send local shortcuts, request Accessibility in Settings → Devices.": "로컬 단축키를 보내려면 설정 → 장치에서 손쉬운 사용 권한을 요청하세요.",

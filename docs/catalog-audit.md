@@ -267,6 +267,12 @@ One visual cell can represent a whole light. The [Blade Stealth 13 Base](https:/
 
 For `0221`, 16 base layouts have matching LED and key data in the manifest. Edition 128 shares layouts 1, 3, 4, 6 and 7. Edition 129 also shares 11 and 12. The Firefly’s edition 1 has the same visual layout as the base mat. Only the base DeathAdder Elite visual map is accepted on import. Its edition 128 assigns the logo differently. Changing these records requires checking the exact model, edition, layout, visible cells and key assignments against the lighting manifest.
 
+### Mouse calibration
+
+The Smart PixArt surface editor covers 11 models on 15 USB or receiver paths. The model-specific lists include 256 mat choices with ten lift-off levels each. Ten models also accept separate landing levels. Nine offer new custom samples. Model `0083` uses symmetric presets only, and `0094` offers preset mats without a custom entry. The Cobra and Basilisk V3 X HyperSpeed use a simpler sensor that stores a single level for the selected mat.
+
+Profile and simulated report checks cover both tracking modes, the sensor tables, interrupted sampling and partial changes to paired thresholds. An actual sensor must return a recognized mode and restorable parameters before a write. These checks do not verify the physical lift distance or the availability of every read command on every firmware revision.
+
 ### Compare local manifests
 
 Use `UnSynapsed --check-catalog path/to/AvailableDevices.json` to check the dashboard IDs alone. To review device metadata offline, keep each capture in its original directory structure under a separate root.

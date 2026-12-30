@@ -189,9 +189,7 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
         (v, _, Control::SurfaceTracking) => {
             matches!(v, Value::SurfaceTracking(None | Some(1..=10))) && pid == 0xb9
         }
-        (Value::Tracking(v), Value::Tracking(_), Control::Tracking) => {
-            super::calibration::Family::for_pid(pid).is_some_and(|family| family.supports(v))
-        }
+        (Value::Tracking(v), Value::Tracking(_), Control::Tracking) => v.accepts(pid),
         (Value::LimitedBrightness(n), Value::LimitedBrightness(_), _) => n <= 153,
         (Value::PowerMinutes(n), Value::PowerMinutes(_), _) => {
             matches!(n, 0 | 5 | 15 | 30 | 45 | 60)
