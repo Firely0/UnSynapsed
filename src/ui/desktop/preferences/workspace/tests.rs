@@ -437,6 +437,68 @@ fn rename_and_delete_commit_all_saved_references_without_granting_matching_repla
 }
 
 #[test]
+fn dormant_local_shortcuts_reserve_restore_names_and_repair_detaches_only_affected_ones()
+-> Result<()> {
+    use crate::{bindings::switch::Local, profile_file::backup};
+    let dir = tempfile::tempdir()?;
+    let files = files(&dir);
+    let (mut before, mut after) = change();
+    before.desktop.games.clear();
+    after.desktop.games.clear();
+    let link = |usage, enabled, model, name: &str| {
+        let local = Local {
+            model,
+            name: name.into(),
+            program: [1; 32],
+            approval: [2; 32],
+            scene: None,
+        };
+        serde_json::json!({
+            "chord":{"usage":usage,"mods":0}, "enabled":enabled, "action":{"Local":local}
+        })
+    };
+    before.desktop.global = serde_json::from_value(serde_json::json!([
+        link(65, true, NAGA_V2, "Work"),
+        link(66, false, NAGA_V2, "Work"),
+        link(67, true, WIRED, "Work"),
+        link(68, false, NAGA_V2, "Other")
+    ]))?;
+    after.desktop.global = before.desktop.global[2..].to_vec();
+    seed(&files, &before);
+    let current = files.verify(&before)?;
+    assert!(
+        files
+            .replace(current, &before, &after, |step| {
+                ensure!(step != Boundary::Library, "interrupted");
+                Ok(())
+            })
+            .is_err()
+    );
+    let mut independent = before.desktop.clone();
+    independent.hide_notices = !independent.hide_notices;
+    fs::write(&files.desktop, serde_json::to_vec_pretty(&independent)?)?;
+    WorkspaceRepair::read(&files.desktop)?.commit()?;
+    let repaired = Preferences::read(&files.desktop)?;
+    assert_eq!(repaired.global, after.desktop.global);
+    assert_eq!(repaired.hide_notices, independent.hide_notices);
+
+    // A legacy library can also lack the target of a disabled shortcut.
+    // Adding a backup must not make it usable when the key is re-enabled.
+    independent.global.remove(0);
+    let dormant = Contents {
+        library: after.library,
+        desktop: independent,
+    };
+    let archive =
+        backup::prepare(before.library, BTreeMap::new(), BTreeMap::new())?.write(dir.path())?;
+    let review = backup::review_cancellable(&archive, &backup::Names::default(), || false)?;
+    let merged = dormant.with_destination(|d| review.merge(d, || false))?;
+    let names = &merged.library.products[&NAGA_V2].entries;
+    assert!(!names.contains_key("Work") && names.contains_key("Work (2)"));
+    Ok(())
+}
+
+#[test]
 fn repair_keeps_unrelated_edits_and_checks_every_file_again_after_review() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let files = files(&dir);

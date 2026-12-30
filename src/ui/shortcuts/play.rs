@@ -4,6 +4,52 @@ use super::*;
 use playback::Target;
 use std::{collections::VecDeque, time::Instant};
 
+impl App {
+    /// Key Binds also lists saved, disabled links. The trigger stored on
+    /// a device is a chord, so its playback method lives on the link.
+    pub(in crate::ui) fn macro_shortcut_labels<'a>(
+        &'a self,
+        selected: &'a str,
+    ) -> impl Iterator<Item = (Binding, String)> + 'a {
+        self.global_links().iter().filter_map(move |link| {
+            let Destination::Macro {
+                name,
+                revision,
+                method,
+            } = &link.action
+            else {
+                return None;
+            };
+            if name != selected {
+                return None;
+            }
+            let mode = match method {
+                Playback::Multiple(n) => trf!("Play {0}×", n),
+                other => tr(other.label()).to_owned(),
+            };
+            let status = if !link.enabled {
+                Some(tr("Disabled"))
+            } else if self.revisions().get(name) != Some(revision) {
+                Some(tr("Review"))
+            } else if self.shortcuts.tester.is_some() {
+                Some(tr("Local playback · Paused"))
+            } else if !self.shortcuts.trigger_available(link.chord) {
+                Some(tr("Unregistered"))
+            } else {
+                self.shortcuts
+                    .last_macro
+                    .as_ref()
+                    .and_then(|report| report.message(link))
+            };
+            let mut label = format!("{} · {mode}", link.chord.label());
+            if let Some(status) = status {
+                label = format!("{status} · {label}");
+            }
+            Some((link.chord.binding(), label))
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Request {
     pub key: Chord,
@@ -406,6 +452,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_binds_report_the_saved_method_and_actual_shortcut_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        app.library.macros = vec![Sequence {
+            name: "Side".into(),
+            steps: vec![Step::Down(4), Step::Up(4)],
+        }];
+        let revision = app.revisions()["Side"];
+        let make = |usage, enabled, method| Link {
+            chord: Chord { usage, mods: 0 },
+            enabled,
+            action: Destination::Macro {
+                name: "Side".into(),
+                revision,
+                method,
+            },
+        };
+        let first = make(104, false, Playback::Multiple(3));
+        let other = make(105, true, Playback::Queue);
+        assert!(app.save_global_links(vec![first.clone(), other.clone()]));
+        app.shortcuts
+            .registry
+            .errors
+            .insert(other.chord, "Busy".into());
+        let list = |app: &App| app.macro_shortcut_labels("Side").collect::<Vec<_>>();
+        let labels = list(&app);
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].0, first.chord.binding());
+        assert_eq!(labels[0].1, "Disabled · F13 · Play 3×");
+        assert_eq!(labels[1].0, other.chord.binding());
+        assert_eq!(labels[1].1, "Unregistered · F14 · Queue");
+        assert_eq!(app.macro_shortcut_labels("Unknown").count(), 0);
+        app.library.macros[0].steps = vec![Step::Down(5), Step::Up(5)];
+        app.macro_library_changed();
+        assert_eq!(list(&app)[1].1, "Review · F14 · Queue");
+    }
+
     #[test]
     fn an_enabled_link_alone_cannot_keep_a_lost_trigger_active() {
         let key = Chord {

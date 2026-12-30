@@ -362,6 +362,58 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_macros_keep_profile_pickers_open_without_committing_partial_assignments()
+    -> Result<()> {
+        for (pid, product) in [(WIRED, None), (MODEL, None), (MODEL, Some(MODEL))] {
+            let docs = records("account", pid, "lost", "child");
+            let mut source = fixtures::installed(docs.clone(), vec![], vec![]);
+            source.stores.get_mut("macros").unwrap().rows = Err("Unavailable".into());
+            let lib = Library::default();
+            let review =
+                |s: &mut Snapshot| s.preview(None, &lib, product, true, false, &Default::default());
+            let (unchanged, report) = review(&mut source)?;
+            assert_eq!(unchanged, lib);
+            assert!(report.contains("Unavailable") && source.fields.profiles.is_empty());
+            let assignments = &mut source.installed.row_mut(pid, 0).unwrap().choice.assignments;
+            assert_eq!(assignments.len(), 2);
+            assert!(assignments.iter().all(|row| row.enabled));
+            assignments[0].enabled = false;
+            assert_eq!(review(&mut source)?.0, lib);
+            source.installed.row_mut(pid, 0).unwrap().choice.assignments[1].enabled = false;
+            let (kept, _) = review(&mut source)?;
+            assert!(kept.macros.is_empty());
+            if pid == WIRED {
+                assert!(kept.profiles[0].macro_names.is_empty());
+            } else {
+                assert!(kept.products[&pid].entries.contains_key("First"));
+            }
+            assert_eq!(source.stores["nodes"].rows.as_ref().unwrap(), &docs);
+
+            // The command-line routes have no assignment picker.
+            let read = |name: &str, _: &mut Vec<String>| {
+                if name == "nodes" {
+                    Ok(docs.clone())
+                } else {
+                    bail!("Unavailable")
+                }
+            };
+            let checked = if let Some(pid) = product {
+                selected_buttons(
+                    &crate::catalog::PRODUCTS[&pid],
+                    &lib,
+                    &Default::default(),
+                    None,
+                    read,
+                )
+            } else {
+                welcome::stage(&lib, true, false, read)
+            };
+            assert!(format!("{:#}", checked.unwrap_err()).contains("Unavailable"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_missing_macro_store_is_no_longer_required_after_all_references_are_removed() -> Result<()>
     {
         let docs = records("account", WIRED, "lost", "child");

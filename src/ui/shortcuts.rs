@@ -133,8 +133,12 @@ fn local_map_title(pid: u16, action: MapAction) -> String {
 }
 
 impl Link {
+    pub(super) fn targets_local_profile(&self, model: u16, name: &str) -> bool {
+        matches!(&self.action, Destination::Local(l) if l.model == model && l.name == name)
+    }
+
     pub(super) fn local_switch_trigger(&self, model: u16, name: &str) -> Option<String> {
-        matches!(&self.action,Destination::Local(l) if l.model==model && l.name==name)
+        self.targets_local_profile(model, name)
             .then(|| self.chord.label())
     }
 

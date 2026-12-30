@@ -530,6 +530,7 @@ impl Job {
             Self::Inspect(pid) if !crate::catalog::display::supported(*pid) => Some(*pid),
             Self::Change(c) | Self::ManualRate(c, _) => Some(c.pid),
             Self::Button(t, ..) => Some(t.pid),
+            Self::LiveButtons(s) => Some(s.plan.pid),
             Self::StoreButton(plan) => Some(plan.target().pid),
             Self::Memory(r) => Some(r.pid()),
             Self::SelectMap(pid, ..) | Self::Controller(pid, _) => Some(*pid),
@@ -608,7 +609,6 @@ impl Job {
                 Some(*pid)
             }
             Self::Firmware(target) => Some(target.transport()),
-            Self::LiveButtons(s) => Some(s.plan.pid),
             Self::ActivateButtons(s) => Some(s.plan().pid),
             Self::Sensitivity(r) => Some(r.sensor.pid),
             Self::Panel(pid) => Some(*pid),
@@ -2792,8 +2792,8 @@ impl Session {
         }
         // A foreground link must never fall back to selecting by PID.
         match &request.job {
-            Job::Actuation(r) => r.gate.is_none(),
-            Job::LiveButtons(r) => r.focus.is_none(),
+            Job::Actuation(r) if r.gate.is_some() => false,
+            Job::LiveButtons(r) if r.focus.is_some() => false,
             // Passive reads may predate a known arrival. Never attach such a
             // request to a newly discovered device or start a calibration.
             Job::Controller(pid, action) => {
@@ -5738,6 +5738,63 @@ mod delivery_tests {
             );
             assert!(preflight(Job::Button(target, None, None), power).is_some());
         }
+    }
+
+    #[test]
+    fn an_unidentified_editor_cannot_adopt_a_new_mouse_keyboard_or_guest() -> Result<()> {
+        use crate::catalog::{PRODUCTS, units::Unit};
+        use crate::product::Profiles;
+        let profiles = Profiles::default();
+        let mouse = 0xa8;
+        let plan = side_buttons::Plan::manual(
+            &PRODUCTS[&mouse],
+            &profiles,
+            &profiles.selected,
+            Some(6),
+            None,
+            &[],
+            true,
+        )?
+        .unwrap();
+        for job in [
+            Job::Actuation(actuation::Request {
+                pid: 0x2e5,
+                gate: None,
+                edit: None,
+            }),
+            Job::LiveButtons(side_buttons::Request { plan, focus: None }),
+        ] {
+            let pid = job.arrival_pid().unwrap();
+            let mut request = Request {
+                id: RequestId(1),
+                job,
+                arrival: None,
+            };
+            let mut state = Session::default();
+            assert!(!state.current_request(&request));
+            state.usb.push(pid);
+            assert!(state.current_request(&request));
+            let unit = Unit::new(pid, b"new", 2);
+            state.arrivals.insert(pid, unit);
+            assert!(!state.current_request(&request));
+            request.arrival = Some(unit);
+            assert!(state.current_request(&request));
+
+            if pid == mouse {
+                let receiver = Unit::new(0x271, b"shared", 3);
+                assert!(crate::pairing::carries(receiver.pid, pid));
+                state.usb = vec![receiver.pid];
+                state.arrivals.clear();
+                state.radios.insert(pid, receiver.pid);
+                request.arrival = None;
+                assert!(!state.current_request(&request));
+                state.arrivals.insert(receiver.pid, receiver);
+                assert!(!state.current_request(&request));
+                request.arrival = Some(receiver);
+                assert!(state.current_request(&request));
+            }
+        }
+        Ok(())
     }
 
     #[test]

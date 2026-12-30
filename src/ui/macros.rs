@@ -1353,19 +1353,13 @@ impl App {
             let summary = match self.seq.steps.first() {
                 Some(Step::Part(MacroPart::Sequence)) => tr("Sequence Macro").to_string(),
                 Some(Step::Part(_)) => tr("Phased Macro").to_string(),
-                _ => {
-                    let (min, max) = self
-                        .seq
-                        .resolved(&self.library.macros)
-                        .as_deref()
-                        .unwrap_or(&self.seq)
-                        .duration_range_ms();
-                    if min == max {
-                        format!("{:.3}s", max as f64 / 1000.)
-                    } else {
+                _ => match self.draft_duration() {
+                    Some((min, max)) if min == max => format!("{:.3}s", max as f64 / 1000.),
+                    Some((min, max)) => {
                         format!("{:.3}s – {:.3}s", min as f64 / 1000., max as f64 / 1000.)
                     }
-                }
+                    None => tr("Unavailable").to_owned(),
+                },
             };
             let top = rect(o, 82., 10., record_left - 90., 34.);
             let mut title = child(ui, top, "duration");
@@ -1565,7 +1559,7 @@ impl App {
         let mut local_count = 0;
         for profile in &self.library.profiles {
             for (&key, binding) in &profile.maps {
-                if saved.is_some()
+                if let Some(name) = saved
                     && ((binding.kind.is_macro()
                         && profile.macro_names.get(&key).map(String::as_str) == saved
                         && self.editor.matches_slot(binding.value))
@@ -1584,7 +1578,7 @@ impl App {
                             } else {
                                 tr("Standard")
                             },
-                            editing::playback(binding)
+                            self.saved_playback(name, binding, None)
                         ),
                     );
                 }
@@ -1597,9 +1591,9 @@ impl App {
             for (profile, layers) in &profiles.entries {
                 for (index, layer) in layers.iter().enumerate() {
                     for (key, a) in layer {
-                        if saved.is_none()
-                            || a.name.as_deref() != saved
-                                && self.desktop_macro_name(&a.binding) != saved
+                        let Some(name) = saved else { continue };
+                        if self.desktop_macro_name(&a.binding) != saved
+                            && (!a.binding.kind.is_macro() || a.name.as_deref() != saved)
                         {
                             continue;
                         }
@@ -1609,29 +1603,53 @@ impl App {
                         } else {
                             "Hypershift"
                         };
-                        let label = p
-                            .layout()
-                            .buttons
-                            .iter()
-                            .find(|b| &b.id == key)
-                            .map_or_else(
-                                || key.clone(),
-                                |b| format!("{}  ·  {}", tr(&b.view), input_caption(&b.label)),
-                            );
+                        let input = p.layout().buttons.iter().find(|b| &b.id == key);
+                        let label = input.map_or_else(
+                            || key.clone(),
+                            |b| format!("{}  ·  {}", tr(&b.view), input_caption(&b.label)),
+                        );
                         ui.label(format!("{profile}  ·  {}", p.name));
                         caption(
                             ui,
                             format!(
                                 "{layer_name}  ·  {label}  ·  {}",
-                                editing::playback(&a.binding)
+                                self.saved_playback(name, &a.binding, input.map(|b| (p, b)))
                             ),
                         );
                     }
                 }
             }
         }
-        if saved.is_some() && local_count == 0 {
-            caption(ui, tr("No saved profile uses this name."));
+        if let Some(name) = saved {
+            for stand in self.stand_macro_links(name) {
+                local_count += 1;
+                ui.label(format!(
+                    "{}  ·  {}",
+                    stand.profile,
+                    crate::catalog::PRODUCTS[&stand.pid].name
+                ));
+                caption(
+                    ui,
+                    format!(
+                        "{}  ·  {}  ·  {}",
+                        stand.label,
+                        tr("Local playback"),
+                        tr("Play once")
+                    ),
+                );
+            }
+            if local_count == 0 {
+                caption(ui, tr("No saved profile uses this name."));
+            }
+            let mut links = self.macro_shortcut_labels(name).peekable();
+            if links.peek().is_some() {
+                ui.separator();
+                overline(ui, tr("App shortcuts"));
+                for (_, status) in links {
+                    caption(ui, status);
+                }
+                caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
+            }
         }
         if !self.online {
             return;

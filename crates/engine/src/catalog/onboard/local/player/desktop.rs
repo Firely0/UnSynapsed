@@ -10,7 +10,9 @@ mod x11;
 pub mod assignments;
 pub mod controls;
 mod guard;
+mod timing;
 pub use super::hold::held_chord;
+pub use timing::{Delays, DraftTiming, mapping_timing, shortcut_timing};
 
 pub(super) const SESSION_LIMIT: Duration = Duration::from_secs(120);
 
@@ -173,13 +175,13 @@ pub fn key_voices(
 }
 /// Validate the actual timeline before it has a saved name or a shortcut.
 pub fn check_draft(draft: &Sequence, library: &[Sequence]) -> Result<()> {
-    draft.local_steps(library, validate_steps).map(drop)
+    shortcut_timing(draft, library).map(drop)
 }
 /// Keypads and focused per-device mappings use the local key compiler.
 /// This only checks the timeline. Choosing a trigger and approving its
 /// source and destination remain separate steps.
 pub fn check_mapping_draft(draft: &Sequence, library: &[Sequence]) -> Result<()> {
-    mapping_steps(draft, library).map(drop)
+    mapping_timing(draft, library).map(drop)
 }
 fn program(name: &str, library: &[Sequence]) -> Result<Program> {
     Ok(Program::Macro(

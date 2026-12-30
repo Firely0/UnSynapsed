@@ -51,9 +51,13 @@ impl Preferences {
             DOCK => Some(Target::Dock),
             _ => None,
         };
-        self.local_playback
+        self.global
             .iter()
-            .any(|(&pid, approval)| same(pid) && approval.references(name))
+            .any(|link| link.targets_local_profile(model, name))
+            || self
+                .local_playback
+                .iter()
+                .any(|(&pid, approval)| same(pid) && approval.references(name))
             || self
                 .media_rows
                 .iter()

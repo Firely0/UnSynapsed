@@ -64,6 +64,8 @@ impl Affected {
                 DOCK => Group::Dedicated(Target::Dock),
                 model => Group::Catalog(model),
             };
+            next.global
+                .retain(|link| !link.targets_local_profile(*model, name));
             next.follow_profile(before, group, name, None);
         }
         for game in next.games.values_mut() {

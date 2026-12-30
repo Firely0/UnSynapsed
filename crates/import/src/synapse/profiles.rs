@@ -91,13 +91,25 @@ impl Snapshot {
         choices: &reuse::Choices,
     ) -> Result<(Library, String)> {
         let scopes = self.installed.scopes();
+        let mut unavailable = None;
         let read = |name: &str, notes: &mut Vec<String>| {
             let store = self
                 .stores
                 .entry(name.into())
                 .or_insert_with(|| Store::read(reader.as_deref_mut(), name));
             notes.extend(store.warnings.iter().cloned());
-            let mut rows = store.rows.clone().map_err(anyhow::Error::msg)?;
+            let mut rows = match &store.rows {
+                Ok(rows) => rows.clone(),
+                // The device picker and profiles-only review must first
+                // discover every assignment, including unavailable ones.
+                Err(error) if name == "macros" && (product.is_some() || profiles && !macros) => {
+                    let message = format!("Could not read macros · {error}");
+                    notes.push(message.clone());
+                    unavailable = Some(message);
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(anyhow::Error::msg(error.clone())),
+            };
             if let Some(scopes) = &scopes {
                 rows.retain(|row| {
                     let Some(path) = row["path"].as_str() else {
@@ -132,6 +144,16 @@ impl Snapshot {
                 read,
             )
         };
+        if let Some(message) = unavailable
+            && self.installed.needs_macros()
+        {
+            // Never commit a partial catalog draft. Keep the picker and the
+            // original snapshot so the user can explicitly omit its references.
+            result?;
+            ensure!(!self.installed.is_empty(), "{message}");
+            self.fields = FieldReview::default();
+            return Ok((lib.clone(), message));
+        }
         // An initially rejected strict profile can become valid after
         // omitting just one assignment. Its remaining macros still need
         // folder metadata from the same read, never a later database.

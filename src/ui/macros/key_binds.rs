@@ -180,7 +180,7 @@ fn assignment_tile(
     device: &str,
     profile: &str,
     label: &str,
-    action: &Binding,
+    playback: &str,
     draw: impl FnOnce(&Ui, Rect),
 ) -> Tile {
     let (tile, response) = ui.allocate_exact_size(vec2(290., 230.), Sense::click());
@@ -197,9 +197,10 @@ fn assignment_tile(
         .painter()
         .with_clip_rect(tile.shrink(6.).intersect(ui.clip_rect()));
     for (y, s, size, color) in [
-        (46., device.to_uppercase(), 14., INK),
-        (65., trf!("Profile · {0}", profile), 12., SOFT),
-        (83., label.to_owned(), 12., SOFT),
+        (42., device.to_uppercase(), 14., INK),
+        (61., trf!("Profile · {0}", profile), 12., SOFT),
+        (79., label.to_owned(), 12., SOFT),
+        (97., playback.to_owned(), 12., SOFT),
     ] {
         let ink = if response.hovered() { GREEN } else { color };
         let row = input_line(ui, &s, size, tile.width() - 22., ink);
@@ -227,10 +228,7 @@ fn assignment_tile(
     }
     if response
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!(
-            "{device} · {profile}\n{label} · {}",
-            editing::playback(action)
-        ))
+        .on_hover_text(format!("{device} · {profile}\n{label}\n{playback}"))
         .clicked()
     {
         Tile::Edit
@@ -273,6 +271,36 @@ fn buttons(model: &Model) -> Vec<(u8, String)> {
 }
 
 impl App {
+    // Describe the saved assignment, not an assertion about the active slot.
+    // The separate On Mouse section is based on a real device read.
+    pub(super) fn saved_playback(
+        &self,
+        name: &str,
+        action: &Binding,
+        catalog: Option<(&Product, &crate::product::Input)>,
+    ) -> String {
+        if action.kind == ActionKind::Shortcut
+            && let Some((_, label)) = self.macro_shortcut_labels(name).find(|(b, _)| b == action)
+        {
+            return format!("{} · {label}", tr("App shortcuts"));
+        }
+        let detail = editing::playback(action);
+        let Some((product, input)) = catalog else {
+            return detail;
+        };
+        if action.kind.is_macro() {
+            if input.requires_macro_shortcut(product) {
+                return trf!("Draft · {0}", detail);
+            }
+            if crate::catalog::onboard::inputs::route(product, input).is_some_and(|r| r.local())
+                || crate::game_keys::assignments::available(product, input)
+            {
+                return format!("{} · {detail}", tr("Local playback"));
+            }
+        }
+        detail
+    }
+
     pub(super) fn macro_blocker(&self, name: &str) -> Option<String> {
         self.deletion_blocker(&[name].into())
     }
@@ -761,7 +789,7 @@ impl App {
                         product.name,
                         profile,
                         stand.label,
-                        &Binding::new(ActionKind::MacroRepeat),
+                        &format!("{} · {}", tr("Local playback"), tr("Play once")),
                         |ui, rect| {
                             self.photos.draw(ui, pid, rect);
                         },
@@ -794,7 +822,8 @@ impl App {
                         };
                         let layer = if key >= 256 { "Hypershift" } else { tr("Standard") };
                         let label = format!("{layer} · {label}");
-                        let tile = assignment_tile(ui, model.name, &p.name, &label, action, |ui, rect| {
+                        let playback = self.saved_playback(name, action, None);
+                        let tile = assignment_tile(ui, model.name, &p.name, &label, &playback, |ui, rect| {
                             self.artwork.draw(ui, "v3", rect.shrink2(vec2(49.5, 0.)))
                         });
                         if tile == Tile::Remove {
@@ -837,16 +866,10 @@ impl App {
                                 let mode = if layer == 1 { "Hypershift" } else { tr("Standard") };
                                 let label = input.map_or_else(
                                     || format!("{mode} · {key}"),
-                                    |(_, b)| {
-                                        let label = format!("{mode} · {}", input_location(product,b));
-                                        if action.binding.kind.is_macro() && b.requires_macro_shortcut(product) {
-                                            trf!("Draft · {0}", label)
-                                        } else {
-                                            label
-                                        }
-                                    },
+                                    |(_, b)| format!("{mode} · {}", input_location(product,b)),
                                 );
-                                let tile = assignment_tile(ui, product.name, profile, &label, &action.binding, |ui, rect| {
+                                let playback = self.saved_playback(name, &action.binding, input.map(|(_, b)| (product, b)));
+                                let tile = assignment_tile(ui, product.name, profile, &label, &playback, |ui, rect| {
                                     if !self.photos.draw(ui, product.model, rect) {
                                         self.artwork.device_symbol(ui, product.family, rect.center(), 60.);
                                     }
@@ -1185,6 +1208,37 @@ mod tests {
             assert!(app.macro_blocker("Jump").unwrap().contains("Caller"));
         }
     }
+}
+
+#[test]
+fn saved_bindings_distinguish_host_only_triggers_local_inputs_and_device_actions() {
+    let app = App::workspace(&Context::default());
+    let binding = Binding::new(ActionKind::MacroHeld);
+    let mut routes = [false; 3];
+    for product in PRODUCTS.values().filter(|p| p.can_assign() && !p.bluetooth) {
+        for input in product
+            .layout()
+            .buttons
+            .iter()
+            .filter(|b| b.accepts_macro(product, false))
+        {
+            let label = app.saved_playback("Side", &binding, Some((product, input)));
+            if input.requires_macro_shortcut(product) {
+                assert!(label.starts_with("Draft · "), "{label}");
+                routes[0] = true;
+            } else if crate::game_keys::assignments::available(product, input)
+                || crate::catalog::onboard::inputs::route(product, input)
+                    .is_some_and(|route| route.local())
+            {
+                assert!(label.starts_with("Local playback · "), "{label}");
+                routes[1] = true;
+            } else {
+                assert_eq!(label, editing::playback(&binding));
+                routes[2] = true;
+            }
+        }
+    }
+    assert_eq!(routes, [true; 3]);
 }
 
 #[test]
