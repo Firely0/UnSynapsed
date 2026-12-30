@@ -151,21 +151,35 @@ impl Editor<'_> {
         let current = room
             .controllers
             .get(&self.light.key())
-            .and_then(|c| c.playing.as_deref());
-        if self.light.pid != 0x30c {
-            if let Some(choice) = option_strip(
-                ui,
-                &[tr("Quick Effects"), tr("Advanced Effects")],
-                usize::from(room.advanced),
-            ) {
-                room.advanced = choice == 1;
-                if !room.advanced && current.is_some() {
-                    *self.job = Some(Action::Quick);
-                }
-            }
-            ui.add_space(10.);
+            .and_then(|c| c.playing.clone());
+        if let Some(track) = &current {
+            projection::playing(ui, track);
         }
-        if self.light.pid != 0x30c && room.advanced {
+        if self.light.pid != 0x30c {
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (RoomTab::Quick, "Quick Effects"),
+                    (RoomTab::Live, "Live effects"),
+                    (RoomTab::Studio, "Advanced Effects"),
+                ] {
+                    if ui.selectable_value(&mut room.tab, tab, tr(label)).clicked() {
+                        room.review = None;
+                        if tab == RoomTab::Quick && current.is_some() {
+                            *self.job = Some(Action::Quick);
+                        }
+                    }
+                }
+            });
+            ui.add_space(10.);
+            if room.tab == RoomTab::Live {
+                room.live_panel(ui, self.light, current.as_ref(), self.advanced, self.job);
+                return;
+            }
+            if room.tab == RoomTab::Quick {
+                live::wave_hint(ui, self.light.pid);
+            }
+        }
+        if self.light.pid != 0x30c && room.tab == RoomTab::Studio {
             if !self.advanced {
                 caption(
                     ui,
@@ -173,20 +187,41 @@ impl Editor<'_> {
                 );
             }
             let mut usable = 0;
-            ui.add_enabled_ui(self.advanced, |ui| {
-                for (name, t) in saved.iter().filter(|(_, t)| wifi::room::compatible(t)) {
-                    usable += 1;
-                    if ui
-                        .selectable_label(current == Some(name.as_str()), name)
-                        .clicked()
-                    {
-                        *self.job = Some(Action::Play(name.clone(), t.clone()));
-                    }
+            for (name, timeline) in saved {
+                let Some(review) = wifi::scenes::Review::new(timeline) else {
+                    continue;
+                };
+                usable += 1;
+                let selected = current.as_ref().is_some_and(|track| track.matches(name));
+                let play = ui
+                    .push_id(name, |ui| {
+                        if review.mixed() {
+                            let expanded = room.review.as_deref() == Some(name.as_str());
+                            let label = format!("{} · {}", name, tr("Review"));
+                            if ui.selectable_label(selected || expanded, label).clicked() {
+                                room.review = (!expanded).then(|| name.clone());
+                            }
+                            if expanded {
+                                projection::review(ui, review);
+                                return primary(ui, tr("Play global layers"), self.advanced);
+                            }
+                            false
+                        } else {
+                            ui.add_enabled_ui(self.advanced, |ui| {
+                                ui.selectable_label(selected, name).clicked()
+                            })
+                            .inner
+                        }
+                    })
+                    .inner;
+                if play {
+                    *self.job = Some(Action::Play(room.scenes.reviewed(name, review)));
+                    room.review = None;
                 }
-                if current.is_some() && command(ui, tr("Stop effect")).clicked() {
-                    *self.job = Some(Action::Quick);
-                }
-            });
+            }
+            if self.advanced && current.is_some() && command(ui, tr("Stop effect")).clicked() {
+                *self.job = Some(Action::Quick);
+            }
             if usable == 0 {
                 caption(
                     ui,
@@ -220,6 +255,12 @@ impl Editor<'_> {
             if amount(ui, "room-idle", &mut n, 1..=15, 1, " min", opts.idle) {
                 opts.minutes = n;
             }
+            #[cfg(windows)]
+            check_option(
+                ui,
+                &mut opts.shutdown,
+                tr("When Windows shuts down or restarts"),
+            );
             if old != opts {
                 self.room.rules_preview = Some(opts);
             }
@@ -234,6 +275,136 @@ impl Editor<'_> {
             );
         });
     }
+}
+
+#[test]
+fn mixed_room_playback_requires_the_review_button_and_an_owned_light() {
+    use crate::studio::{Kind, Layer, Output};
+    let ctx = Context::default();
+    let light: Light =
+        serde_json::from_str(r#"{"pid":781,"ip":"192.168.8.12","mac":[2,3,4,5,6,7]}"#).unwrap();
+    let mut mouse = Layer::new(Kind::Static, 4000);
+    mouse.target = Some(Output::Mouse);
+    mouse.name = "Logo".into();
+    let t = Timeline {
+        layers: vec![mouse, Layer::new(Kind::Tidal, 4000)],
+        ..Default::default()
+    };
+    let saved = BTreeMap::from([("Desk".into(), t)]);
+    let mut room = Room {
+        tab: RoomTab::Studio,
+        ..Default::default()
+    };
+    let mut click = |label: &str, owns| {
+        let mut job = None;
+        let mut draw = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(375., 610.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    Editor {
+                        controls: &Controls::default(),
+                        light,
+                        preview: &mut None,
+                        room: &mut room,
+                        advanced: owns,
+                        options: &mut Options::default(),
+                        job: &mut job,
+                    }
+                    .effects(ui, &saved);
+                },
+            )
+        };
+        draw(vec![]);
+        let result = draw(vec![]);
+        let pos = result
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        for pressed in [true, false] {
+            draw(vec![
+                eframe::egui::Event::PointerMoved(pos),
+                eframe::egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        job
+    };
+    assert!(click(&format!("Desk · {}", tr("Review")), false).is_none());
+    assert!(click(tr("Play global layers"), false).is_none());
+    let Some(Action::Play(show)) = click(tr("Play global layers"), true) else {
+        panic!()
+    };
+    assert_eq!(show.timeline().layers, [saved["Desk"].layers[1].clone()]);
+    assert!(show.track().unwrap().matches("Desk"));
+}
+
+#[test]
+fn shutdown_is_a_separate_monitor_bar_rule_on_supported_desktops() {
+    let ctx = Context::default();
+    let previous = Language::current();
+    let controls = Controls {
+        power: Some(true),
+        kind: Some(2),
+        ..Default::default()
+    };
+    for &lang in Language::ALL {
+        lang.activate();
+        crate::ui::configure_fonts(&ctx);
+        for pid in [0x30d, 0x310, 0x316, 0x317] {
+            let light: Light = serde_json::from_value(serde_json::json!({
+                "pid":pid,"ip":"192.168.8.11","mac":[2,3,4,5,6,7]
+            }))
+            .unwrap();
+            let mut options = Options::default();
+            let mut job = None;
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                Editor {
+                    controls: &controls,
+                    light,
+                    preview: &mut None,
+                    room: &mut Room::default(),
+                    advanced: false,
+                    options: &mut options,
+                    job: &mut job,
+                }
+                .draw(ui, &BTreeMap::new());
+            });
+            let has = |label: &str| {
+                output.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                Shape::Text(t) if t.galley.text()==label)
+                })
+            };
+            assert_eq!(
+                has(tr("When display is turned off")),
+                pid == 0x316,
+                "{lang:?}"
+            );
+            assert_eq!(
+                has(tr("When Windows shuts down or restarts")),
+                pid == 0x316 && cfg!(windows),
+                "{lang:?}"
+            );
+            assert_eq!(options, Options::default());
+            assert!(job.is_none());
+        }
+    }
+    previous.activate();
 }
 
 pub(super) fn bends(

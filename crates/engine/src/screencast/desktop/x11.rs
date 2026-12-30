@@ -1,16 +1,26 @@
-//! One login listener for all explicit X11 shares. No D-Bus work is
+//! One login listener per policy. No D-Bus work is
 //! performed per frame. A closed channel never becomes ready again.
 use super::*;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::watch;
 
-static ACTIVE: Mutex<Weak<X11Session>> = Mutex::new(Weak::new());
-
 pub(crate) struct X11Session(watch::Receiver<bool>);
 
 impl X11Session {
     pub(crate) fn start() -> Result<Arc<Self>> {
-        let mut active = ACTIVE.lock().unwrap();
+        static ACTIVE: Mutex<Weak<X11Session>> = Mutex::new(Weak::new());
+        Self::listen_on(&ACTIVE, true)
+    }
+
+    // Aether has no X11 blanking fallback. Require logind even for an
+    // X11 desktop, and never share a grant across these two policies.
+    pub(crate) fn require_login() -> Result<Arc<Self>> {
+        static STRICT: Mutex<Weak<X11Session>> = Mutex::new(Weak::new());
+        Self::listen_on(&STRICT, false)
+    }
+
+    fn listen_on(slot: &Mutex<Weak<Self>>, x11_fallback: bool) -> Result<Arc<Self>> {
+        let mut active = slot.lock().unwrap();
         if let Some(existing) = active.upgrade()
             && existing.ready().is_ok()
         {
@@ -18,13 +28,13 @@ impl X11Session {
         }
         let (tx, rx) = watch::channel(false);
         std::thread::Builder::new()
-            .name("Ambient X11 session".into())
+            .name("lighting-login".into())
             .spawn(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
-                    rt.block_on(listen(tx, monitor(false, true)));
+                    rt.block_on(listen(tx, monitor(false, x11_fallback)));
                 }
             })?;
         let session = Arc::new(Self(rx));

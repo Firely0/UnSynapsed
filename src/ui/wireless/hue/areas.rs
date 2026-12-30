@@ -1,5 +1,6 @@
 use super::*;
 use crate::studio::{Kind, Layer};
+use crate::wifi::scenes::{Review, Scenes, Show};
 use serde::{Deserialize, Serialize};
 
 #[derive(PartialEq, Eq, Clone, Serialize, Deserialize)]
@@ -22,11 +23,20 @@ impl Scene {
             Self::Unavailable => tr("Choose an effect"),
         }
     }
-    fn timeline(
+    fn review<'a>(&self, saved: &'a BTreeMap<String, Timeline>) -> Option<Review<'a>> {
+        let Self::Studio(name) = self else {
+            return None;
+        };
+        Review::new(saved.get(name)?)
+    }
+
+    fn prepare(
         &self,
         color: [u8; 3],
         saved: &BTreeMap<String, Timeline>,
-    ) -> anyhow::Result<Timeline> {
+        scenes: &mut Scenes,
+        reviewed: bool,
+    ) -> anyhow::Result<Show> {
         match self {
             Self::Unavailable => anyhow::bail!("Choose an available effect."),
             Self::Effect(kind) => {
@@ -34,19 +44,21 @@ impl Scene {
                 if *kind == Kind::Static {
                     layer.stops = BTreeMap::from([(0, color), (1000, color)]);
                 }
-                Ok(Timeline {
+                Show::temporary(&Timeline {
                     layers: vec![layer],
                     level: 100,
                     ..Default::default()
                 })
             }
-            Self::Studio(name) => saved
-                .get(name)
-                .filter(|t| Area::supports(t))
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Choose a Studio scene without device or key selections.")
-                }),
+            Self::Studio(name) => {
+                if reviewed && let Some(review) = self.review(saved) {
+                    return Ok(scenes.reviewed(name, review));
+                }
+                let timeline = saved
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("Choose an available effect."))?;
+                scenes.play(name, timeline)
+            }
         }
     }
 }
@@ -164,6 +176,7 @@ impl Preset {
         ui: &mut Ui,
         saved: &BTreeMap<String, Timeline>,
         session: Option<&Session>,
+        scenes: &mut Scenes,
     ) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -174,7 +187,7 @@ impl Preset {
                 .selected_text(self.scene.label())
                 .show_ui(ui, |ui| {
                     for kind in Kind::ALL {
-                        if kind == Kind::Battery || (kind == Kind::Audio && !crate::meter::AVAILABLE) {
+                        if matches!(kind, Kind::Battery | Kind::Reactive) || (kind == Kind::Audio && !crate::meter::AVAILABLE) {
                             continue;
                         }
                         changed |= ui
@@ -186,7 +199,7 @@ impl Preset {
                         caption(ui, tr("Studio"));
                         for (name, t) in saved {
                             let option = Scene::Studio(name.clone());
-                            ui.add_enabled_ui(Area::supports(t), |ui| {
+                            ui.add_enabled_ui(Review::new(t).is_some(), |ui| {
                                 changed |= ui.selectable_value(&mut self.scene, option, name.as_str()).clicked();
                             })
                             .response
@@ -200,18 +213,29 @@ impl Preset {
                 changed |= ui.color_edit_button_srgb(&mut self.color).changed();
             }
         });
-        if let Some(s) = session
-            && changed
-        {
-            match self
-                .scene
-                .timeline(self.color, saved)
-                .and_then(|t| s.effect(t))
+        let preview = self.scene.review(saved);
+        let mixed = preview.is_some_and(Review::mixed);
+        if let Some(track) = session.and_then(Session::playing) {
+            projection::playing(ui, &track);
+        }
+        if let Some(review) = preview.filter(|r| r.mixed()) {
+            projection::review(ui, review);
+        }
+        // Choosing a mixed scene only opens its review. Starting the subset
+        // on an already streaming area requires a second explicit click.
+        if let Some(s) = session {
+            let apply = if mixed {
+                primary(ui, tr("Play global layers"), true)
+            } else {
+                changed
+            };
+            if apply
+                && let Err(e) = self
+                    .scene
+                    .prepare(self.color, saved, scenes, mixed)
+                    .and_then(|show| s.effect(show))
             {
-                Ok(()) => {}
-                Err(e) => {
-                    ui.label(notice(e.to_string()));
-                }
+                ui.label(notice(e.to_string()));
             }
         }
         ui.label(tr("Global brightness"));
@@ -222,7 +246,8 @@ impl Preset {
         }
         let valid = match &self.scene {
             Scene::Unavailable => false,
-            Scene::Studio(name) => saved.get(name).is_some_and(Area::supports),
+            Scene::Studio(_) => preview.is_some(),
+            Scene::Effect(Kind::Battery | Kind::Reactive) => false,
             Scene::Effect(Kind::Audio) => crate::meter::AVAILABLE,
             _ => true,
         };
@@ -243,6 +268,7 @@ impl Entertainment {
         saved: &BTreeMap<String, Timeline>,
         book: &mut HueSettings,
         dirty: &mut bool,
+        scenes: &mut Scenes,
     ) -> anyhow::Result<()> {
         if !bridge.can_stream() {
             caption(
@@ -324,7 +350,7 @@ impl Entertainment {
         let before = self.preset.clone();
         let valid = ui
             .add_enabled_ui(!stopping, |ui| {
-                self.preset.choose(ui, saved, self.session.as_ref())
+                self.preset.choose(ui, saved, self.session.as_ref(), scenes)
             })
             .inner;
         if switched || before != self.preset {
@@ -359,7 +385,13 @@ impl Entertainment {
                     size
                 ),
             );
-            if primary(ui, tr("Start streaming"), valid) {
+            let mixed = self.preset.scene.review(saved).is_some_and(Review::mixed);
+            let label = if mixed {
+                tr("Play global layers")
+            } else {
+                tr("Start streaming")
+            };
+            if primary(ui, label, valid) {
                 let Some(area) = self
                     .areas
                     .iter()
@@ -370,7 +402,9 @@ impl Entertainment {
                 self.session = Some(Session::begin(
                     bridge.clone(),
                     area.clone(),
-                    self.preset.scene.timeline(self.preset.color, saved)?,
+                    self.preset
+                        .scene
+                        .prepare(self.preset.color, saved, scenes, mixed)?,
                     self.preset.level,
                 )?);
             }
@@ -382,6 +416,52 @@ impl Entertainment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_hue_choice_only_joins_a_lamp_clock_after_reviewing_the_same_copy() {
+        let mut t = Timeline::default();
+        let mut mouse = Layer::new(Kind::Static, 4000);
+        mouse.target = Some(crate::studio::Output::Mouse);
+        mouse.name = "Right button".into();
+        t.layers.push(mouse);
+        let mut saved = BTreeMap::from([("Dusk".into(), t)]);
+        let mut scenes = Scenes::default();
+        let scene = Scene::Studio("Dusk".into());
+        let lamp = scenes.reviewed("Dusk", scene.review(&saved).unwrap());
+        assert!(scene.prepare([0; 3], &saved, &mut scenes, false).is_err());
+        let area = scene.prepare([0; 3], &saved, &mut scenes, true).unwrap();
+        assert_eq!(area.timeline().layers.len(), 1);
+        assert_eq!(area.timeline(), lamp.timeline());
+        assert!(area.track().unwrap().same(&lamp.track().unwrap()));
+        saved.get_mut("Dusk").unwrap().level = 90;
+        scenes.changed(&saved);
+        assert!(!area.track().unwrap().matches("Dusk"));
+        assert_eq!(area.timeline().level, 35);
+        assert!(scene.prepare([0; 3], &saved, &mut scenes, false).is_err());
+        let revision = scene.prepare([0; 3], &saved, &mut scenes, true).unwrap();
+        assert!(!area.track().unwrap().same(&revision.track().unwrap()));
+        assert_eq!(revision.timeline().level, 90);
+
+        let ctx = Context::default();
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            crate::ui::configure_fonts(&ctx);
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(265.);
+                projection::playing(ui, &area.track().unwrap());
+                projection::review(ui, scene.review(&saved).unwrap());
+            });
+            for msg in ["Dusk", "Right button", tr("Skipped"), tr("Play")] {
+                assert!(
+                    output.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Text(t) if t.galley.text().contains(msg))),
+                    "{lang:?}: {msg}"
+                );
+            }
+        }
+        previous.activate();
+    }
 
     #[test]
     fn reconnect_restores_choices_only_for_the_same_bridge_and_current_areas() {
@@ -429,7 +509,12 @@ mod tests {
         assert!(
             studio
                 .scene
-                .timeline(studio.color, &BTreeMap::new())
+                .prepare(
+                    studio.color,
+                    &BTreeMap::new(),
+                    &mut Scenes::default(),
+                    false
+                )
                 .is_err()
         );
     }
@@ -452,7 +537,12 @@ mod tests {
         let saved = BTreeMap::from([("Night".to_owned(), Timeline::default())]);
         let loaded = hue.presets.preset("bridge", "two");
         assert_eq!(loaded.level, 31);
-        assert!(loaded.scene.timeline(loaded.color, &saved).is_err());
+        assert!(
+            loaded
+                .scene
+                .prepare(loaded.color, &saved, &mut Scenes::default(), true)
+                .is_err()
+        );
         assert!(hue.entertainment.preset.scene == Scene::Unavailable);
     }
 

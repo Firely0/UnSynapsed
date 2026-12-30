@@ -1,4 +1,4 @@
-//! Desktop power notifications on the device worker.
+//! Shared desktop power notifications for local devices and room lights.
 #[cfg(target_os = "macos")]
 use unsynapsed_base::power_events::macos::Monitor;
 #[cfg(target_os = "windows")]
@@ -11,11 +11,12 @@ use unsynapsed_base::{
 use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Pending {
-    pub(super) sleeping: bool,
-    pub(super) shutting_down: bool,
-    pub(super) generation: u64,
-    pub(super) capabilities: Capabilities,
+pub struct Pending {
+    pub sleeping: bool,
+    pub shutting_down: bool,
+    pub generation: u64,
+    pub desktop_generation: u64,
+    pub capabilities: Capabilities,
 }
 
 impl Pending {
@@ -38,6 +39,10 @@ impl Pending {
                         self.generation = self.generation.saturating_add(1);
                     }
                     self.shutting_down = true;
+                }
+                #[cfg(windows)]
+                Event::DesktopLost => {
+                    self.desktop_generation = self.desktop_generation.saturating_add(1);
                 }
                 Event::Resume => {
                     if !resumed {
@@ -100,7 +105,7 @@ impl Shared {
     fn new() -> Self {
         let subscribers = Arc::new(Subscribers::default());
         let events = subscribers.clone();
-        let monitor = if unsynapsed_engine::TEST_SUPPORT {
+        let monitor = if crate::TEST_SUPPORT {
             None
         } else {
             Monitor::start_with_wake(Wake::new(move || events.notify())).ok()
@@ -120,13 +125,13 @@ impl Shared {
     }
 }
 
-pub(super) struct Listener {
+pub struct Listener {
     shared: Arc<Mutex<Shared>>,
     // Only live workers receive a wake. The last one closes the monitor.
     _wake: Arc<Wake>,
 }
 impl Listener {
-    pub(super) fn start(wake: Wake) -> Self {
+    pub fn start(wake: Wake) -> Self {
         static MONITOR: Mutex<Weak<Mutex<Shared>>> = Mutex::new(Weak::new());
         let mut root = MONITOR.lock().unwrap_or_else(|e| e.into_inner());
         let shared = root.upgrade().unwrap_or_else(|| {
@@ -146,7 +151,7 @@ impl Listener {
         }
     }
 
-    pub(super) fn capabilities(&self) -> Capabilities {
+    pub fn capabilities(&self) -> Capabilities {
         self.shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -156,7 +161,7 @@ impl Listener {
             .unwrap_or_default()
     }
 
-    pub(super) fn drain(&self) -> Pending {
+    pub fn drain(&self) -> Pending {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let Shared {
             monitor, pending, ..
@@ -195,6 +200,19 @@ mod tests {
         drop(a);
         subscribers.notify();
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_lock_is_latched_separately_for_interactive_sessions() {
+        let mut p = Pending::default();
+        p.receive([Event::DesktopLost]);
+        assert_eq!(p.desktop_generation, 1);
+        assert_eq!(p.generation, 0);
+        assert!(!p.sleeping && !p.shutting_down);
+        p.receive([Event::Resume]);
+        assert_eq!(p.generation, 1);
+        assert_eq!(p.desktop_generation, 1);
     }
 
     #[test]

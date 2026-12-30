@@ -1,5 +1,6 @@
 //! Explicit Aether override. Each lamp has one connection and one owner.
 //! A saved device alone never starts a connection or a lighting effect.
+use super::scenes::{Show, Track};
 use super::*;
 use crate::studio::Timeline;
 use std::{
@@ -13,16 +14,21 @@ use std::{
     time::{Duration, Instant},
 };
 mod frames;
+mod lease;
+pub mod live;
 mod playback;
+pub use super::scenes::compatible;
 use frames::Canvas;
-pub use frames::compatible;
+use lease::{Consent, Lease};
 use playback::Player;
+use unsynapsed_base::wake::Wake;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub bends: strip::Layout,
     pub display: bool,
+    pub shutdown: bool,
     pub idle: bool,
     pub minutes: u8,
 }
@@ -42,21 +48,23 @@ pub enum Action {
     Design(Options),
     Identify,
     Flash { segment: usize, expected: u8 },
-    Play(String, Timeline),
+    Play(Show),
     Quick,
 }
 pub enum Event {
-    Ready(Controls, Option<String>, &'static str),
+    Ready(Controls, Option<Track>, &'static str),
     End(Result<()>),
 }
 pub struct Control {
     pub light: Light,
     pub controls: Option<Controls>,
-    pub playing: Option<String>,
+    pub playing: Option<Track>,
     pub waiting: bool,
     link: Arc<GameLink>,
-    cancel: Arc<AtomicBool>,
-    task: Option<Sender<Action>>,
+    consent: Consent,
+    // Power notifications only wake the worker. All decisions and device
+    // work still run on its existing connection.
+    task: Option<Sender<Option<Action>>>,
     receive: Receiver<Event>,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -73,8 +81,9 @@ impl Control {
         );
         let (task, queue) = mpsc::channel();
         let (send, receive) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let abort = Arc::clone(&cancel);
+        let consent = Consent::new(options);
+        let approval = consent.clone();
+        let wake = task.clone();
         let link = Arc::new(GameLink::default());
         let stream_link = link.clone();
         let join = thread::Builder::new()
@@ -84,7 +93,12 @@ impl Control {
                     let _ = send.send(msg);
                     repaint();
                 };
-                let result = drive(light, options, queue, &abort, stream_link, &mut sender);
+                let wake = Wake::new(move || {
+                    let _ = wake.send(None);
+                });
+                let result = Lease::open(approval, wake).and_then(|lease| {
+                    drive(light, options, queue, lease, stream_link, &mut sender)
+                });
                 sender(Event::End(result));
             })?;
         Ok(Self {
@@ -93,7 +107,7 @@ impl Control {
             playing: None,
             waiting: true,
             link,
-            cancel,
+            consent,
             task: Some(task),
             receive,
             join: Some(join),
@@ -108,8 +122,18 @@ impl Control {
             Action::Quick
                 | Action::Set(Setting::Power(false) | Setting::ColorMode(0) | Setting::Effect(..))
         );
-        if self.waiting || self.task.as_ref().is_none_or(|q| q.send(a).is_err()) {
+        let shutdown = match &a {
+            Action::Design(options) => Some(options.shutdown),
+            _ => None,
+        };
+        if shutdown == Some(false) {
+            self.consent.set_shutdown(false);
+        }
+        if self.waiting || self.task.as_ref().is_none_or(|q| q.send(Some(a)).is_err()) {
             return false;
+        }
+        if shutdown == Some(true) {
+            self.consent.set_shutdown(true);
         }
         self.waiting = true;
         if release {
@@ -131,7 +155,7 @@ impl Control {
         .then_some(&self.link)
     }
     pub fn stop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        self.consent.stop();
         self.link.follow(None);
         self.task = None;
     }
@@ -165,6 +189,7 @@ impl Drop for Control {
 
 struct Output {
     light: Light,
+    lease: Lease,
     channel: Session<TcpStream>,
     socket: UdpSocket,
     options: Options,
@@ -173,6 +198,7 @@ struct Output {
 }
 impl Output {
     fn transmit(&self, frame: &[u8]) -> Result<()> {
+        ensure!(self.lease.active(), "Desktop control of this light ended.");
         ensure!(
             self.socket.send(frame)? == frame.len(),
             "Incomplete lighting frame"
@@ -193,12 +219,17 @@ impl Output {
         Ok(())
     }
     fn reconcile(&mut self) -> Result<device::Status> {
+        self.reconcile_with(crate::activity::sample)
+    }
+    fn reconcile_with(
+        &mut self,
+        sample: impl FnOnce() -> crate::activity::Activity,
+    ) -> Result<device::Status> {
         let s = self.check()?;
         if self.light.pid != 0x316 {
             return Ok(s);
         }
-        let sleep = (self.options.idle || self.options.display)
-            && self.options.off(crate::activity::sample());
+        let sleep = (self.options.idle || self.options.display) && self.options.off(sample());
         if self.suspended.is_some() && (s.power || self.suspended != Some(s.kind)) {
             self.suspended = None;
         }
@@ -212,19 +243,24 @@ impl Output {
         }
         Ok(s)
     }
-    fn release(&mut self) -> Result<()> {
+    fn release(&mut self, shutdown: bool) -> Result<()> {
         if self.channel.owner.is_none() {
             return Ok(());
         }
         let owner = self.channel.owner;
-        let resumed = self.resume();
-        let result = self.channel.release(self.light);
+        let resumed = if shutdown { Ok(()) } else { self.resume() };
+        let result = self.channel.end_override(self.light, shutdown);
         if result.is_err() && self.channel.interrupted() {
             // A timed-out SET may have succeeded. Check identity and ownership
             // on a fresh channel before deciding if a release is still needed.
             let mut s = connect(self.light.ip, false)?;
             s.owner = owner;
             s.release(self.light)?;
+            if shutdown {
+                // A fresh owner check can confirm release, not the outcome
+                // of the unacknowledged power command. Never resend it.
+                result?;
+            }
         } else {
             result?;
         }
@@ -235,30 +271,37 @@ impl Output {
 fn drive(
     light: Light,
     options: Options,
-    queue: Receiver<Action>,
-    cancel: &AtomicBool,
+    queue: Receiver<Option<Action>>,
+    lease: Lease,
     link: Arc<GameLink>,
     send: &mut impl FnMut(Event),
 ) -> Result<()> {
+    if !lease.active() {
+        return Ok(());
+    }
     let channel = connect(light.ip, false)?;
     let socket = network::frames(light.ip, channel.tcp())?;
-    if cancel.load(Ordering::Acquire) {
+    if !lease.active() {
         return Ok(());
     }
     let mut out = Output {
         light,
+        lease,
         channel,
         socket,
         options,
         link,
         suspended: None,
     };
-    with_override(&mut out, |out| listen(out, queue, cancel, send))
+    with_override(&mut out, |out| listen(out, queue, send))
 }
 
 fn with_override(out: &mut Output, run: impl FnOnce(&mut Output) -> Result<()>) -> Result<()> {
-    let outcome = out.channel.acquire(out.light).and_then(|_| run(out));
-    match (outcome, out.release()) {
+    let acquired = out.channel.acquire(out.light);
+    let confirmed = acquired.is_ok();
+    let outcome = acquired.and_then(|_| if out.lease.active() { run(out) } else { Ok(()) });
+    let shutdown = confirmed && out.lease.power_off(out.light.pid, out.options);
+    match (outcome, out.release(shutdown)) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) => Err(e),
         (Ok(()), Err(e)) => Err(e.context("Could not verify the return to normal mode")),
@@ -283,8 +326,7 @@ fn confirm_mode(pid: u16, mode: device::Status, controls: &Controls) -> Result<(
 
 fn listen(
     out: &mut Output,
-    queue: Receiver<Action>,
-    cancel: &AtomicBool,
+    queue: Receiver<Option<Action>>,
     send: &mut impl FnMut(Event),
 ) -> Result<()> {
     let mut player = Player::default();
@@ -298,23 +340,27 @@ fn listen(
         None,
         "UnSynapsed is controlling this light.",
     ));
-    while !cancel.load(Ordering::Acquire) {
+    while out.lease.active() {
         let active = player.active() && mode.power && mode.kind != 0;
         let tick = if active {
             next.saturating_duration_since(Instant::now())
         } else {
-            Duration::from_millis(400)
+            Duration::from_millis(120)
         };
         match queue.recv_timeout(tick) {
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
-            Ok(job) => {
-                if cancel.load(Ordering::Acquire) {
+            Ok(None) => continue,
+            Ok(Some(job)) => {
+                if !out.lease.active() {
                     break;
                 }
                 out.check()?;
-                let msg = player.action(out, job, cancel)?;
-                if cancel.load(Ordering::Acquire) {
+                if !out.lease.active() {
+                    break;
+                }
+                let msg = player.action(out, job)?;
+                if !out.lease.active() {
                     break;
                 }
                 mode = out.reconcile()?;
@@ -323,6 +369,9 @@ fn listen(
                 send(Event::Ready(controls, player.name(), msg));
                 last = Instant::now();
             }
+        }
+        if !out.lease.active() {
+            break;
         }
         if last.elapsed() >= Duration::from_secs(2) {
             mode = out.reconcile()?;
@@ -333,7 +382,7 @@ fn listen(
             && mode.kind != 0
             && player.active()
             && Instant::now() >= next
-            && !cancel.load(Ordering::Acquire)
+            && out.lease.active()
         {
             next = Instant::now() + Duration::from_millis(40);
             player.render(out)?;
@@ -403,6 +452,7 @@ fn resizing_a_playing_strip_stops_frames_and_returns_ownership() {
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             socket.connect(sink.local_addr().unwrap()).unwrap();
             let mut out = Output {
+                lease: Lease::simulated(Options::default()),
                 channel,
                 socket,
                 light: Light {
@@ -419,8 +469,9 @@ fn resizing_a_playing_strip_stops_frames_and_returns_ownership() {
             };
             let err = with_override(&mut out, |out| {
                 let mut player = Player::default();
-                let play = Action::Play("Test".into(), Timeline::default());
-                player.action(out, play, &AtomicBool::new(false))?;
+                let play =
+                    Action::Play(scenes::Scenes::default().play("Test", &Timeline::default())?);
+                player.action(out, play)?;
                 player.verify(out)?;
                 player.render(out)
             })
@@ -461,7 +512,7 @@ fn only_the_running_color_stream_can_grant_or_keep_link() {
         playing: None,
         waiting: false,
         link: Arc::default(),
-        cancel: Arc::default(),
+        consent: Consent::default(),
         task: Some(task),
         receive: mpsc::channel().1,
         join: None,
@@ -469,7 +520,10 @@ fn only_the_running_color_stream_can_grant_or_keep_link() {
     with_server(|feed, port| {
         send(port, "GET", "/razer/chromasdk", &serde_json::Value::Null);
         assert!(session.game_link().is_none());
-        session.playing = Some("Room".into());
+        session.playing = scenes::Scenes::default()
+            .play("Room", &Timeline::default())
+            .unwrap()
+            .track();
         for action in [
             Action::Quick,
             Action::Set(Setting::Power(false)),

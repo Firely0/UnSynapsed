@@ -6,13 +6,19 @@ use crate::wifi::{
     strip,
 };
 use std::collections::BTreeMap;
+mod live;
 mod panel;
+use live::RoomTab;
+pub(super) use live::wave_hint;
 
 #[derive(Default)]
 pub(super) struct Room {
+    pub(super) scenes: wifi::scenes::Scenes,
+    review: Option<String>,
     last_error: Option<String>,
     controllers: BTreeMap<String, Control>,
-    advanced: bool,
+    tab: RoomTab,
+    live: Option<live::Draft>,
     rules_preview: Option<Options>,
 }
 impl Room {
@@ -35,11 +41,25 @@ impl Room {
     }
     fn reset_view(&mut self) {
         self.rules_preview = None;
-        self.advanced = false;
+        self.tab = RoomTab::Quick;
+        self.live = None;
+        self.review = None;
     }
 }
 
 impl WifiDialog {
+    pub(in crate::ui) fn timelines_changed(
+        &mut self,
+        saved: &BTreeMap<String, crate::studio::Timeline>,
+    ) {
+        self.room.scenes.changed(saved);
+        self.room.review = None;
+    }
+    pub(super) fn open_live(&mut self, light: Light) {
+        if self.selected == Some(light) && crate::catalog::room_lights::supports_stream(light.pid) {
+            self.room.tab = RoomTab::Live;
+        }
+    }
     pub(in crate::ui) fn light_error(&mut self) -> Option<String> {
         self.room.last_error.take()
     }
@@ -104,7 +124,13 @@ impl WifiDialog {
         self.room.reset_view();
         self.message.clear();
         if let Some(c) = self.room.controllers.get(&l.key()) {
-            self.room.advanced = c.playing.is_some();
+            if let Some(track) = c.playing.as_ref() {
+                self.room.tab = if track.effect().is_some() {
+                    RoomTab::Live
+                } else {
+                    RoomTab::Studio
+                };
+            }
         } else {
             self.start(ctx, Request::Read(l));
         }
@@ -277,7 +303,7 @@ impl App {
                     caption(
                         ui,
                         if owns {
-                            tr("UnSynapsed controls this light until you turn off override or exit the app.")
+                            tr("Override ends when you stop it, exit the app, lock the desktop or put the computer to sleep.")
                         } else {
                             tr("Enable override to use Studio effects or identify sections. Direct changes to the lamp’s own settings stay on the lamp.")
                         },

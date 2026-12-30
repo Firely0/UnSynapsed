@@ -13,7 +13,7 @@ mod lighting_groups;
 mod lighting_release;
 pub use lighting_release::LightingRelease;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-mod power_events;
+use unsynapsed_engine::power_events;
 mod receiver;
 use crate::catalog::polling::{Rule, Status};
 mod catalog_state;
@@ -1317,6 +1317,7 @@ impl Worker {
                         shutting_down,
                         generation,
                         capabilities: caps,
+                        ..
                     } = desktop_power.drain();
                     let blocked = sleeping || shutting_down;
                     let power = (blocked, generation);

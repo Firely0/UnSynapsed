@@ -439,22 +439,7 @@ impl Editor {
         // Initialize a newly chosen direction even if the settings card is closed.
         let choices = dirs
             .iter()
-            .map(|&code| {
-                (
-                    i32::from(code),
-                    match code {
-                        1 => "Left",
-                        2 => "Right",
-                        3 => "Up",
-                        4 => "Down",
-                        5 => "Outward",
-                        6 => "Inward",
-                        8 | 11 => "Clockwise",
-                        7 | 12 => "Counterclockwise",
-                        _ => "Device",
-                    },
-                )
-            })
+            .map(|&code| (i32::from(code), direction_name(code)))
             .collect::<Vec<_>>();
         let default = if dirs.contains(&2) {
             2
@@ -640,6 +625,20 @@ impl Editor {
             }
         }
         *self != prior
+    }
+}
+
+pub(super) fn direction_name(code: u8) -> &'static str {
+    match code {
+        1 => "Left",
+        2 => "Right",
+        3 => "Up",
+        4 => "Down",
+        5 => "Outward",
+        6 => "Inward",
+        8 | 11 => "Clockwise",
+        7 | 12 => "Counterclockwise",
+        _ => "Device",
     }
 }
 

@@ -255,6 +255,7 @@ impl HueDialog {
         b: Bridge,
         saved: &BTreeMap<String, Timeline>,
         feed: Option<&Feed>,
+        scenes: &mut wifi::scenes::Scenes,
     ) {
         ui.label(trf!("Bridge {0}  ·  {1}", b.id(), b.ip()));
         if self.save_failed {
@@ -317,10 +318,14 @@ impl HueDialog {
         }
         if self.streaming_tab {
             ui.separator();
-            if let Err(e) =
-                self.entertainment
-                    .show(ui, &b, saved, &mut self.presets, &mut self.presets_dirty)
-            {
+            if let Err(e) = self.entertainment.show(
+                ui,
+                &b,
+                saved,
+                &mut self.presets,
+                &mut self.presets_dirty,
+                scenes,
+            ) {
                 self.message = e.to_string();
             } else if self.streaming() {
                 self.message.clear();
@@ -357,6 +362,7 @@ impl HueDialog {
         ctx: &Context,
         saved: &BTreeMap<String, Timeline>,
         feed: Option<&Feed>,
+        scenes: &mut wifi::scenes::Scenes,
     ) {
         if !self.open {
             return;
@@ -370,7 +376,7 @@ impl HueDialog {
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!self.busy(), |ui| {
                         if let Some(b) = self.bridge.clone() {
-                            self.controls(ui, b, saved, feed)
+                            self.controls(ui, b, saved, feed, scenes)
                         } else {
                             self.setup(ui)
                         }
@@ -491,7 +497,9 @@ impl App {
             heading(ui, tr("Hue Chroma Integration"));
             ui.add_enabled_ui(!hue.open && !hue.busy(), |ui| {
                 if let Some(b) = hue.bridge.clone() {
-                    hue.controls(ui, b, self.timelines(), self.room_feed());
+                    let mut scenes = std::mem::take(&mut self.wifi.room.scenes);
+                    hue.controls(ui, b, self.timelines(), self.room_feed(), &mut scenes);
+                    self.wifi.room.scenes = scenes;
                 } else {
                     ui.label(tr("Scan for a Hue Bridge to begin."));
                     hue.setup(ui);

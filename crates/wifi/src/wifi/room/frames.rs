@@ -6,6 +6,7 @@ use unsynapsed_engine::chroma::Frame;
 
 pub(super) struct Canvas {
     pub(super) geometry: Layout,
+    pub(super) wave: Option<Layout>,
     runs: Vec<Run>,
 }
 
@@ -29,19 +30,6 @@ impl Run {
     fn count(&self) -> usize {
         usize::from(self.rows) * usize::from(self.cols)
     }
-}
-
-pub fn compatible(t: &Timeline) -> bool {
-    t.layers.iter().all(|l| {
-        !l.enabled()
-            || (l.target.is_none()
-                && l.mask.is_empty()
-                && l.pixels.is_none()
-                && l.kind != crate::studio::Kind::Battery
-                && !l.uses_keys()
-                && (l.kind != crate::studio::Kind::Audio || crate::meter::AVAILABLE))
-    }) && t.layers.iter().any(|l| l.enabled())
-        && t.validate().is_ok()
 }
 
 impl Canvas {
@@ -117,7 +105,11 @@ impl Canvas {
             outline: 0,
             design_size: 4096,
         };
-        Ok(Self { geometry, runs })
+        Ok(Self {
+            geometry,
+            wave: None,
+            runs,
+        })
     }
     pub(super) fn render(
         &self,
@@ -140,7 +132,14 @@ impl Canvas {
                 let index = run.cells.start + i;
                 let color = match game {
                     Some(frame) => frame.cell(&self.geometry, cell, index),
-                    None => t.pixel(time, run.region, &self.geometry, cell, peak)?,
+                    None => {
+                        let layout = self.wave.as_ref().unwrap_or(&self.geometry);
+                        let point = layout
+                            .cells
+                            .get(index)
+                            .context("Invalid LED matrix dimensions")?;
+                        t.pixel(time, run.region, layout, point, peak)?
+                    }
                 };
                 *dst = color.map(|x| ((u16::from(x) * u16::from(t.level) + 50) / 100) as u8);
             }

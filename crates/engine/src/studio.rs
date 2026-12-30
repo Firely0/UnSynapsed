@@ -312,6 +312,10 @@ impl Layer {
     pub fn contains(&self, zone: u8) -> bool {
         self.enabled() && (self.mask.is_empty() || self.mask.contains(&zone))
     }
+    /// A room projection cannot reuse live samples or a capture request.
+    pub fn has_screen_data(&self) -> bool {
+        self.screen().is_some() || self.projection.is_some() || self.ambient_average.is_some()
+    }
     /// The live source is fixed at Start, independent of later editor changes.
     pub fn ambient_display(&self) -> crate::catalog::scenes::AmbientDisplay {
         self.display

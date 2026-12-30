@@ -13,6 +13,7 @@ pub mod bindings;
 pub mod brightness;
 pub mod catalog;
 pub mod chroma;
+pub mod desktop;
 pub mod device;
 pub mod equalizer;
 pub mod game_keys;
@@ -28,6 +29,8 @@ pub mod matching;
 pub mod model;
 pub mod pairing;
 pub mod panels;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod power_events;
 pub mod product;
 pub mod routes;
 #[cfg(target_os = "linux")]

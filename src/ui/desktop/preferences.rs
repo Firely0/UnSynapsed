@@ -777,6 +777,7 @@ impl App {
                         data.startup_lighting.keys().map(|&t| (t, None)).collect();
                 }
                 self.studio.timelines_changed();
+                self.wifi.timelines_changed(&data.timelines);
                 self.desk.prefs.data = data;
                 true
             }
@@ -1394,6 +1395,7 @@ impl App {
         let previous = &self.desk.prefs.data;
         if data.timelines != previous.timelines {
             self.studio.timelines_changed();
+            self.wifi.timelines_changed(&data.timelines);
         }
         // Importing, editing, deleting or renaming a scene is local.
         // Never dispatch it as a side effect of that operation.

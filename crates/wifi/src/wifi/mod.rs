@@ -15,6 +15,7 @@ mod network;
 mod network_name;
 mod protocol;
 pub mod room;
+pub mod scenes;
 pub mod strip;
 #[cfg(test)]
 mod tests;

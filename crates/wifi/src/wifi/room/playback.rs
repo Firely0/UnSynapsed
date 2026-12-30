@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Player {
-    source: Option<(String, Timeline, Instant)>,
+    source: Option<(Show, Instant)>,
     canvas: Option<Canvas>,
     length: Option<u8>,
     meter: Option<crate::meter::Meter>,
@@ -11,8 +11,8 @@ impl Player {
     pub(super) fn active(&self) -> bool {
         self.source.is_some()
     }
-    pub(super) fn name(&self) -> Option<String> {
-        self.source.as_ref().map(|s| s.0.clone())
+    pub(super) fn name(&self) -> Option<Track> {
+        self.source.as_ref().and_then(|s| s.0.track())
     }
     pub(super) fn verify(&mut self, out: &mut Output) -> Result<()> {
         if let Some(length) = self.length {
@@ -36,12 +36,7 @@ impl Player {
         *self = Self::default();
         Ok(())
     }
-    pub(super) fn action(
-        &mut self,
-        out: &mut Output,
-        job: Action,
-        stop: &AtomicBool,
-    ) -> Result<&'static str> {
+    pub(super) fn action(&mut self, out: &mut Output, job: Action) -> Result<&'static str> {
         let pid = out.light.pid;
         Ok(match job {
             Action::Refresh => {
@@ -61,8 +56,8 @@ impl Player {
             Action::Design(options) => {
                 self.verify(out)?;
                 out.options = options;
-                if self.active() {
-                    self.canvas = Some(Canvas::for_light(pid, self.length, options.bends)?);
+                if let Some((show, _)) = &self.source {
+                    self.canvas = Some(Canvas::for_show(pid, self.length, options.bends, show)?);
                 }
                 "Layout and lighting rules saved on this computer."
             }
@@ -92,11 +87,20 @@ impl Player {
                         "The strip was switched off or disconnected"
                     );
                     for data in [&on, &off] {
-                        if stop.load(Ordering::Acquire) {
+                        if !out.lease.active() {
                             return Ok("Stopping identification.");
                         }
                         out.transmit(data)?;
-                        thread::sleep(Duration::from_millis(500));
+                        let due = Instant::now() + Duration::from_millis(500);
+                        while Instant::now() < due {
+                            if !out.lease.active() {
+                                return Ok("Stopping identification.");
+                            }
+                            thread::sleep(
+                                due.saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(40)),
+                            );
+                        }
                     }
                 }
                 if !self.active() {
@@ -104,21 +108,25 @@ impl Player {
                 }
                 "Section preview finished."
             }
-            Action::Play(name, mut t) => {
-                ensure!(compatible(&t), "Select a Studio effect for all devices.");
+            Action::Play(show) => {
+                let t = show.timeline();
+                ensure!(compatible(t), "Select a Studio effect for all devices.");
                 let state = out.channel.status()?;
                 ensure!(
                     state.power && state.kind != 0,
                     "Turn on color lighting before starting a Studio effect."
                 );
-                t.positions.clear();
-                t.extents.clear();
                 self.length = if pid == room_lights::STRIP {
                     Some(out.channel.strip_length()?)
                 } else {
                     None
                 };
-                self.canvas = Some(Canvas::for_light(pid, self.length, out.options.bends)?);
+                self.canvas = Some(Canvas::for_show(
+                    pid,
+                    self.length,
+                    out.options.bends,
+                    &show,
+                )?);
                 self.meter = if t
                     .layers
                     .iter()
@@ -128,9 +136,14 @@ impl Player {
                 } else {
                     None
                 };
-                self.source = Some((name, t, Instant::now()));
+                let live = show.track().and_then(|t| t.effect()).is_some();
+                self.source = Some((show, Instant::now()));
                 self.render(out)?;
-                "Sending the Studio effect over the local network."
+                if live {
+                    "Streaming"
+                } else {
+                    "Sending the Studio effect over the local network."
+                }
             }
             Action::Quick => {
                 if self.active() {
@@ -141,8 +154,9 @@ impl Player {
         })
     }
     pub(super) fn render(&mut self, out: &Output) -> Result<()> {
-        if let (Some((_, t, start)), Some(board)) = (&self.source, &self.canvas) {
-            let ms = (start.elapsed().as_millis() % u128::from(t.length)) as u32;
+        if let (Some((show, local)), Some(board)) = (&self.source, &self.canvas) {
+            let ms = show.time(*local, Instant::now());
+            let t = show.timeline();
             let level = self
                 .meter
                 .as_mut()

@@ -8,11 +8,24 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 thread_local! {
     static EVENTS: std::cell::RefCell<Option<Source>> = const { std::cell::RefCell::new(None) };
+    static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn desktop_event(message: u32, code: WPARAM) -> Option<Event> {
+    (message == WM_WTSSESSION_CHANGE
+        && matches!(
+            u32::try_from(code).ok(),
+            Some(WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT)
+        ))
+    .then_some(Event::DesktopLost)
 }
 
 fn sleep_event(message: u32, code: WPARAM) -> Option<Event> {
@@ -53,12 +66,18 @@ unsafe extern "system" fn window_proc(
     if message == WM_DESTROY {
         // DefWindowProc may destroy this window in response to WM_CLOSE.
         // End the queue as well, even when the monitor did not request it.
+        if REGISTERED.replace(false) {
+            // SAFETY: this is the same window and message thread that
+            // registered. The handle still exists during WM_DESTROY.
+            unsafe { WTSUnRegisterSessionNotification(hwnd) };
+        }
         drop(EVENTS.with_borrow_mut(Option::take));
         unsafe { PostQuitMessage(0) };
         return 0;
     }
-    if let Some(event) =
-        sleep_event(message, wparam).or_else(|| shutdown_event(message, wparam, lparam))
+    if let Some(event) = sleep_event(message, wparam)
+        .or_else(|| shutdown_event(message, wparam, lparam))
+        .or_else(|| desktop_event(message, wparam))
     {
         EVENTS.with_borrow(|events| {
             if let Some(source) = events {
@@ -177,6 +196,9 @@ fn run(source: Source, ready: mpsc::SyncSender<io::Result<u32>>) {
             let _ = ready.send(Err(error));
             return;
         }
+        // Watch only this login. The foreground check remains mandatory
+        // even if the listener starts before WTS is ready.
+        REGISTERED.set(WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0);
         if ready.send(Ok(id)).is_ok() {
             let mut message = MSG::default();
             while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -194,6 +216,29 @@ fn run(source: Source, ready: mpsc::SyncSender<io::Result<u32>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locking_a_session_is_distinct_from_power_loss_or_unlock() {
+        for code in [
+            WTS_SESSION_LOCK,
+            WTS_CONSOLE_DISCONNECT,
+            WTS_REMOTE_DISCONNECT,
+        ] {
+            assert_eq!(
+                desktop_event(WM_WTSSESSION_CHANGE, code as WPARAM),
+                Some(Event::DesktopLost)
+            );
+            assert_eq!(desktop_event(WM_POWERBROADCAST, code as WPARAM), None);
+        }
+        for code in [
+            WTS_SESSION_UNLOCK,
+            WTS_CONSOLE_CONNECT,
+            WTS_REMOTE_CONNECT,
+            WTS_SESSION_LOGON,
+        ] {
+            assert_eq!(desktop_event(WM_WTSSESSION_CHANGE, code as WPARAM), None);
+        }
+    }
 
     #[test]
     fn shutdown_notifications_distinguish_commit_cancel_and_logoff() {

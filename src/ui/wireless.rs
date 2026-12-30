@@ -6,6 +6,7 @@ pub(super) use hue::HueSettings;
 mod lighting;
 mod linked;
 mod names;
+mod projection;
 mod room;
 use crate::chroma::Feed;
 use crate::pairing::{
@@ -340,6 +341,7 @@ fn passphrase_paste_is_bounded_and_not_recoverable_by_undo() {
 pub(super) struct WifiDialog {
     pub hue: hue::HueDialog,
     room: room::Room,
+    live_page: Option<Light>,
     pub open: bool,
     setup: bool,
     pub lights: wifi::Lights,
@@ -369,6 +371,7 @@ impl Default for WifiDialog {
             open: false,
             hue: Default::default(),
             room: Default::default(),
+            live_page: None,
             setup: false,
             load_error: list.is_err(),
             lights: list.unwrap_or_default(),
@@ -628,6 +631,15 @@ impl WifiDialog {
         }
         if let Some(l) = self.selected {
             self.local_name(ui, l);
+            if crate::catalog::room_lights::supports_stream(l.pid) {
+                room::wave_hint(ui, l.pid);
+                if command(ui, tr("Open live effects")).clicked() {
+                    self.live_page = Some(l);
+                    self.open = false;
+                    self.clear_setup();
+                    return;
+                }
+            }
             if self.room.active(l) {
                 ui.label(tr("UnSynapsed override is active on the device page."));
                 if command(ui, tr("Stop override")).clicked() {
@@ -957,9 +969,19 @@ impl App {
     pub(super) fn wireless_dialogs(&mut self, ctx: &Context) {
         self.pair_dialog(ctx);
         self.wifi.show(ctx);
+        if let Some(light) = self.wifi.live_page.take()
+            && self.wifi.selected == Some(light)
+            && self.wifi.lights.contains(&light)
+            && self.wifi.pending.is_none()
+        {
+            self.open_light(ctx, light);
+            self.wifi.open_live(light);
+        }
         if self.wifi.hue.open {
             let mut hue = std::mem::take(&mut self.wifi.hue);
-            hue.show(ctx, self.timelines(), self.room_feed());
+            let mut scenes = std::mem::take(&mut self.wifi.room.scenes);
+            hue.show(ctx, self.timelines(), self.room_feed(), &mut scenes);
+            self.wifi.room.scenes = scenes;
             self.wifi.hue = hue;
         }
         if self.wifi.hue.presets_dirty && !ctx.input(|i| i.pointer.primary_down()) {

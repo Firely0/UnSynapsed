@@ -25,6 +25,8 @@ pub use view::ScreenPreview;
 mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+pub(crate) use mac::active_session;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]

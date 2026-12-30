@@ -131,6 +131,10 @@ impl<T: Read + Write> Session<T> {
         Ok(mac)
     }
     pub(super) fn release(&mut self, light: Light) -> Result<()> {
+        self.end_override(light, false)
+    }
+
+    pub(super) fn end_override(&mut self, light: Light, shutdown: bool) -> Result<()> {
         self.verify(light)?;
         let owner = self.owner.context("No light override is active")?;
         let state = Status::read(&self.command(0, 0x84, &[])?)?;
@@ -142,7 +146,31 @@ impl<T: Read + Write> Session<T> {
             state.owner == Some(owner),
             "Control changed hands. No release command was sent."
         );
-        self.change_mode(None, None, None)?;
+        if shutdown && light.pid == 0x316 && state.power && matches!(state.kind, 1 | 2) {
+            // 0316 explicitly combines release with power off at shutdown.
+            // Both selectors are left alone (FF). This is distinct from an
+            // ordinary power edit and from handing back an override on quit.
+            let result = self.command(0, 4, &[0, 255, 0, 255, 0, 0, 0, 0, 0, 0]);
+            if let Err(e) = result {
+                if !self.interrupted() {
+                    self.release(light)?;
+                }
+                return Err(e);
+            }
+            let after = Status::read(&self.command(0, 0x84, &[])?)?;
+            if after.owner == Some(owner) {
+                // A light can reject the special command while still
+                // acknowledging the packet. Return our own lease normally.
+                self.release(light)?;
+            }
+            self.owner = None;
+            ensure!(
+                after.owner.is_none() && !after.power,
+                "The light did not confirm the change"
+            );
+        } else {
+            self.change_mode(None, None, None)?;
+        }
         Ok(())
     }
 }

@@ -72,6 +72,18 @@ impl Area {
         ])
     }
 }
+/// Timing shared by app-rendered Quick Effects and Aether waves.
+pub fn wave_period(rate: i32) -> u32 {
+    match rate {
+        75 => 10000,
+        55 => 6000,
+        40 => 4000,
+        25 => 2500,
+        15 | 16 => 1500,
+        _ => 4000,
+    }
+}
+
 const DURATION: u32 = 120000;
 fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Result<Layer> {
     let text = |k| {
@@ -168,14 +180,7 @@ fn layer<'a>(target: Output, get: impl Fn(&str) -> Option<&'a Preference>) -> Re
     }
     layer.motion.period = Some(match kind {
         Kind::Wheel if effect == "Wheel" => 4000,
-        Kind::Wave | Kind::Wheel => match number("Wave Rate", 33) {
-            75 => 10000,
-            55 => 6000,
-            40 => 4000,
-            25 => 2500,
-            15 | 16 => 1500,
-            _ => 4000,
-        },
+        Kind::Wave | Kind::Wheel => wave_period(number("Wave Rate", 33)),
         Kind::Reactive => REACTIVE_DURATIONS[(number("Duration", 2).clamp(1, 3) - 1) as usize],
         Kind::Starlight => match number("Duration", 2) {
             1 => 3000,

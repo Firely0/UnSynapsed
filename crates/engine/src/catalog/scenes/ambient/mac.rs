@@ -88,9 +88,10 @@ pub(super) fn discover() -> Result<Vec<Monitor>> {
     monitors::layout(screens, ())
 }
 
-fn guard(screen: Screen) -> Result<()> {
+// This only checks console flags. Room lights can use the same test
+// without opening a screen or requesting screen access.
+pub(crate) fn active_session() -> Result<()> {
     ensure!(!crate::TEST_SUPPORT, INACTIVE);
-    let id = screen.quartz_id()?;
     // SAFETY: this Copy function returns an owned dictionary of Core
     // Foundation values keyed by strings for the caller's Quartz session.
     // Inspect only state flags, retaining no session or account metadata.
@@ -106,7 +107,12 @@ fn guard(screen: Screen) -> Result<()> {
                     .context(INACTIVE)
             })
             .transpose()
-    })?;
+    })
+}
+
+fn guard(screen: Screen) -> Result<()> {
+    active_session()?;
+    let id = screen.quartz_id()?;
     // SAFETY: the selected display ID was checked against the active list.
     // Preflight only checks existing access and never prompts for permission.
     unsafe {
