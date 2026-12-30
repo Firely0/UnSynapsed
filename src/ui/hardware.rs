@@ -11,6 +11,7 @@ mod camera;
 pub(super) mod cooling;
 mod display;
 mod dsp;
+pub(super) mod game_haptics;
 mod matching;
 mod nommo;
 mod readout;
@@ -2287,7 +2288,9 @@ impl App {
                 return;
             }
             if crate::catalog::freyja::supported(pid)
-                && matches!(change.next, Value::Haptics { enabled: false, .. })
+                && (matches!(change.next, Value::Haptics { enabled: false, .. })
+                    || (self.freyja.game_active()
+                        && matches!(change.control, Control::Haptics | Control::HapticZone(_))))
             {
                 self.freyja.stop();
             }
@@ -2323,6 +2326,14 @@ impl App {
         use crate::catalog::freyja::Zone;
 
         ui.add_space(12.);
+        if self.freyja.game_active() {
+            let feed = self.worker.chroma.get();
+            if self.game_haptics.live(ui, feed) {
+                self.freyja.stop();
+                self.hardware.message = "Game haptics stopped.".into();
+            }
+            return;
+        }
         if self.freyja.active() {
             caption(
                 ui,
@@ -2346,6 +2357,24 @@ impl App {
                 ui,
                 tr("Connect via USB and enable haptic intensity to test the zones."),
             );
+        }
+        if let Some(unit) = self.hardware.arrival(pid)
+            && unit.pid == pid
+            && !unit.bluetooth
+            && unit != unit.persistent()
+        {
+            let feed = self.worker.chroma.get();
+            let request = ui
+                .collapsing(tr("Game haptics"), |ui| {
+                    self.game_haptics
+                        .show(ui, unit, feed, ready && enabled, &mut self.freyja)
+                })
+                .body_returned
+                .flatten();
+            if let Some(request) = request {
+                self.send(Job::Freyja(request));
+                return;
+            }
         }
         ui.add_enabled_ui(ready && enabled, |ui| {
             ui.label(tr("Test one zone at the current intensity"));
@@ -3197,21 +3226,23 @@ fn complete_argb_live_brightness(
     live.iter().any(|&found| found) && (0..6).all(|i| live[i] == (ports.length(i) != 0))
 }
 
+// The same five timer values have different triggers. Keep the stable
+// SilenceDetection and SilenceTimeout profile keys for all three seats.
+pub(super) fn seat_sleep_source(pid: u16) -> Option<&'static str> {
+    match pid {
+        0xf64 | 0xf6d => Some("Sleep when the computer is idle"),
+        0xf66 => Some("Sleep when no audio is playing"),
+        _ => None,
+    }
+}
+
 pub(super) fn control_title(pid: u16, c: Control) -> &'static str {
     match c {
         Control::FreeSpin => "Scrolling Mode",
         Control::Indicator(_) => "LED Indicator",
-        Control::SilenceDetection | Control::SilenceTimeout
-            if crate::catalog::PRODUCTS
-                .get(&pid)
-                .is_some_and(|p| p.family == "Chair") =>
-        {
-            if c == Control::SilenceDetection {
-                "Enter sleep mode when idle"
-            } else {
-                "Sleep after"
-            }
-        }
+        Control::SilenceDetection => seat_sleep_source(pid).unwrap_or_else(|| c.label()),
+        Control::SilenceTimeout if matches!(pid, 0xf64 | 0xf6d) => "Computer idle time",
+        Control::SilenceTimeout if pid == 0xf66 => "Time without audio playback",
         _ => c.label(),
     }
 }

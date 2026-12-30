@@ -2,6 +2,7 @@
 //! and 3942 (chunks 2812/1133) share region IDs. Soma has its own
 //! 51-byte previews. A preview ends by itself and never changes gain.
 use super::{Link, PRODUCTS, Value, accessory, levels::surround::spectrum::Meter};
+mod games;
 use anyhow::{Result, ensure};
 use std::{
     sync::{Arc, Weak},
@@ -21,7 +22,8 @@ pub(crate) fn transaction(pid: u16) -> Result<u8> {
 const SAMPLE: Duration = Duration::from_millis(40);
 const GAP: Duration = Duration::from_millis(500);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Zone {
     UpperBack,
     LowerBack,
@@ -145,11 +147,13 @@ pub(super) fn chair_report(p: &[u8; 90]) -> bool {
 pub struct Playback {
     permit: Option<Arc<()>>,
     test: Option<Instant>,
+    game: bool,
 }
 pub struct Request {
     pub pid: u16,
     permit: Weak<()>,
     zone: Option<Zone>,
+    game: Option<crate::chroma::haptics::Connection>,
     created: Instant,
 }
 impl Playback {
@@ -159,9 +163,11 @@ impl Playback {
             pid,
             permit: Arc::downgrade(&permit),
             zone,
+            game: None,
             created: Instant::now(),
         };
         self.permit = Some(permit);
+        self.game = false;
         self.test = zone.map(|_| request.created);
         request
     }
@@ -212,6 +218,8 @@ struct Monitor {
 pub struct Player {
     monitor: Option<Monitor>,
     last: Option<Instant>,
+    game: Option<games::Game>,
+    recent: std::collections::VecDeque<Instant>,
 }
 
 fn enabled(link: &mut Link) -> Result<()> {
@@ -248,12 +256,17 @@ fn pulse(
 impl Player {
     pub fn start(&mut self, request: Request) -> Result<&'static str> {
         self.monitor = None;
+        self.game = None;
         ensure!(
             request.permit.strong_count() != 0
                 && request.created.elapsed() < Duration::from_secs(2),
             "Haptic request expired."
         );
         ensure!(supported(request.pid), "USB seat haptics required");
+        if let Some(connection) = request.game {
+            self.game = Some(games::Game::new(connection));
+            return Ok("Game haptics enabled.");
+        }
         let mut link = PRODUCTS[&request.pid].open_controls()?;
         if let Some(zone) = request.zone {
             ensure!(
@@ -278,9 +291,20 @@ impl Player {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.monitor.as_ref().map(|m| m.next)
+        self.monitor
+            .as_ref()
+            .map(|m| m.next)
+            .or_else(|| self.game.as_ref().map(|m| m.next))
     }
-    pub fn tick(&mut self, usb: &[u16], pairing: bool) -> Result<()> {
+    pub fn tick(
+        &mut self,
+        usb: &[u16],
+        arrivals: &std::collections::BTreeMap<u16, super::units::Unit>,
+        pairing: bool,
+    ) -> Result<()> {
+        if self.game.is_some() {
+            return self.tick_game(usb, arrivals, pairing);
+        }
         // Only put the session back if the route and meter stay valid.
         let Some(mut monitor) = self.monitor.take() else {
             return Ok(());

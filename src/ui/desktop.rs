@@ -610,7 +610,11 @@ impl App {
                 start,
                 wide,
                 tr("Haptics"),
-                tr("Stop audio pulses and close the playback monitor"),
+                if self.freyja.game_active() {
+                    tr("Stop game haptics")
+                } else {
+                    tr("Stop audio pulses and close the playback monitor")
+                },
             ) {
                 self.freyja.stop();
             }

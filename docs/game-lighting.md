@@ -113,9 +113,26 @@ Each device type checks the actions in order. **Only while idle** also runs when
 
 These local actions respond to lighting events sent by the game. UnSynapsed does not inspect health, player input or game memory.
 
+## Game haptics on a USB seat
+
+**Freyja** on its USB receiver (0F45), **Soma Pro** (0F66) and **Soma Sensa HD Haptics** (0F6D) can play short, user-defined sequences of their four existing zone test pulses. Game haptics are off by default. They have separate controls from audio pulses, headset presets and controller vibration. UnSynapsed cannot load Sensa files or reproduce a game's authored waveforms.
+
+1. Enable **Allow Chroma game lighting** and launch a compatible native game. A title comes from the client and cannot establish its identity. Only approve games you recognize.
+2. Open the seat’s haptic controls, read its settings and check the intensity of each relevant zone. Set a comfortable device level from 1 to 3 and enable haptics. Keep the window visible.
+3. Expand **Game haptics**. Pick a name under **Recent events** to fill in a draft or choose **New**. Enter the exact registered game title and event, for example `Turn_Haptic`. Include the suffix when the sender uses it. The event never inherits an RGB alias, fallback, key list or cooldown. A name ending in `_Chroma` only addresses lighting.
+4. Choose the zones in order, up to four pulses, and a delay of 500 to 1,500 ms between pulses. **Maximum device level** and **Maximum zone intensity (%)** are limits on the existing settings. The app skips a pattern that exceeds either limit. It never raises or lowers the seat’s gain.
+5. Set **Priority** from 0 to 9. A larger number can interrupt another pattern. Equal numbers favor the game already playing. A different event from that game may take over. Repeating the current event does not restart it. To map a stop, save another event with **Stop this game’s pattern** checked.
+6. **Save** stores the pattern locally. Check the exact live session for each game you trust, then choose **Enable for 15 minutes**. Games that do not report window focus stay silent unless you allow them separately. A background report or an expired focus report cancels pending pulses.
+
+Up to 64 patterns fit in the local seat library. The app checks at most four steps per ten seconds, including muted and rejected steps. A delayed step expires after 250 ms. Sequences expire after six seconds and never queue behind another game. The device ends each individual pulse on its own. **Pulse sent** means the report was sent. There is no readback of motor movement.
+
+Use **Stop game haptics** or the haptics stop button in the window header to cancel pending pulses. Hiding the window, unplugging the seat, starting receiver pairing, changing haptic controls or stopping the listener also ends playback. A session that disconnects or is paused loses its grant. Reconnecting a device or starting the game again requires a new approval.
+
 ## Local endpoints for developers
 
 The host runs only when enabled. **Running** lists the available transports.
+
+The optional haptic extension is available to native REST clients with category `game`. Include `"unsynapsed_haptics":1` in registration and check for the same field in the response. The native kit does this for `USC_GAME`. Send the exact name with `POST /event`. An empty name clears only this session’s pending pulses. With focus reporting, send a boolean `foreground` on each heartbeat at least every two seconds. A focus report expires after 3.5 seconds. Neither browser clients nor WebSocket clients can enroll.
 
 | Transport | Address | Availability |
 | --- | --- | --- |

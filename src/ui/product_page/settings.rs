@@ -1472,6 +1472,20 @@ impl App {
                 heading(ui, tr(title));
             }
         }
+        // The compact Power card puts the switch in its header. Keep the
+        // timer's trigger visible even before a read or with the switch off.
+        if section == "Power"
+            && g.name == "Wireless Power Saving"
+            && let Some(source) = hardware::seat_sleep_source(p.pid)
+        {
+            caption(ui, tr(source));
+        }
+        if p.pid == 0xf36 && section == "Lighting" && g.name == "Effects" {
+            caption(
+                ui,
+                tr("Bluetooth only changes the cushion’s brightness. Effects are saved locally."),
+            );
+        }
         if section == "OLED" && g.name == "OLED Language" && crate::catalog::oled::supported(p.pid)
         {
             self.oled_controls(ui, p.pid, true);
@@ -3597,6 +3611,111 @@ mod tests {
                 .iter()
                 .any(|g| g.name == "LED Indicator")
         );
+    }
+
+    #[test]
+    fn seat_power_names_the_real_trigger_even_with_a_disabled_timer() {
+        use crate::catalog::{Control, Value, power};
+        let before = Language::current();
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.5);
+        let mut app = App::workspace(&ctx);
+        for &lang in Language::ALL {
+            lang.activate();
+            crate::ui::configure_fonts(&ctx);
+            for pid in [0xf64, 0xf6d, 0xf66] {
+                let p = &PRODUCTS[&pid];
+                app.product.select(p);
+                app.hardware.selected = Some(pid);
+                let (trigger, duration) = if pid == 0xf66 {
+                    (
+                        "Sleep when no audio is playing",
+                        "Time without audio playback",
+                    )
+                } else {
+                    ("Sleep when the computer is idle", "Computer idle time")
+                };
+                assert_eq!(
+                    hardware::control_title(pid, Control::SilenceDetection),
+                    trigger
+                );
+                assert_eq!(
+                    hardware::control_title(pid, Control::SilenceTimeout),
+                    duration
+                );
+                assert_eq!(
+                    power::silence_presets(pid).unwrap(),
+                    [1200, 1800, 2400, 3000, 3600]
+                );
+                for enabled in [None, Some(false), Some(true)] {
+                    app.hardware.readings.clear();
+                    if let Some(on) = enabled {
+                        for (control, value) in [
+                            (Control::SilenceDetection, Value::Toggle(on)),
+                            (Control::SilenceTimeout, Value::Sleep(1200)),
+                        ] {
+                            app.hardware
+                                .readings
+                                .push((control, Ok(value), Some(value)));
+                        }
+                    }
+                    let output = crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(430., 1600.))),
+                            ..Default::default()
+                        },
+                        |ui| app.setting_cards(ui, p, "Power", false),
+                    );
+                    assert!(
+                        output.shapes.iter().any(
+                            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr(trigger))
+                        ),
+                        "{lang:?} {pid:04X}, {enabled:?}"
+                    );
+                    assert!(app.pending.is_none() && app.confirmation.is_none());
+                }
+            }
+        }
+        before.activate();
+        for pid in [0xf45, 0xf6e, 0x570, 0x5a2] {
+            assert_eq!(hardware::seat_sleep_source(pid), None);
+        }
+    }
+
+    #[test]
+    fn cushion_exposes_only_brightness_and_marks_effects_local() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&0xf36];
+        app.product.select(p);
+        let cards = groups(&app, p, "Lighting");
+        let effects = cards.iter().find(|g| g.name == "Effects").unwrap();
+        assert!(effects.hardware.is_none() && !effects.fields.is_empty());
+        let before = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            crate::ui::configure_fonts(&ctx);
+            let output = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(430., 2400.))),
+                    ..Default::default()
+                },
+                |ui| app.setting_cards(ui, p, "Lighting", false),
+            );
+            let note =
+                tr("Bluetooth only changes the cushion’s brightness. Effects are saved locally.");
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == note)),
+                "{lang:?}"
+            );
+            assert!(app.pending.is_none() && app.confirmation.is_none());
+        }
+        before.activate();
     }
 
     #[test]

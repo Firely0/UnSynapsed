@@ -95,6 +95,7 @@ impl Session {
                 state.disconnect_editor();
             }
             state.clients.remove(&self.id);
+            state.remove_haptic_client(self.id);
             drop(state);
             self.effects.clear();
             self.effect_bytes = 0;
@@ -121,15 +122,20 @@ impl Session {
             }
             ("POST", "/event") => body["name"].as_str().and_then(|text| {
                 let mut state = self.feed.state();
+                if text.is_empty() && state.clients.get(&self.id)?.haptic_source {
+                    state.haptic_event(self.id, text, now);
+                    return Some(result(0));
+                }
                 let library = state.library.clone();
                 let client = state.clients.get_mut(&self.id)?;
-                Some(result(client.events.fire_for(
-                    &library,
-                    &client.title,
-                    client.registered,
-                    text,
-                    now,
-                )))
+                let rgb =
+                    client
+                        .events
+                        .fire_for(&library, &client.title, client.registered, text, now);
+                if matches!(rgb, 0 | NOT_FOUND) && state.haptic_event(self.id, text, now) {
+                    return Some(result(0));
+                }
+                Some(result(rgb))
             }),
             ("GET" | "PUT", "/editor") => self.feed.editor_request(self.id, method, body),
             ("GET", "/status") => self.status(),
@@ -139,9 +145,14 @@ impl Session {
                     let Some(value) = focus.as_bool() else {
                         return result(BAD_PARAMETER);
                     };
-                    if let Some(client) = self.feed.state().clients.get_mut(&self.id) {
+                    let mut state = self.feed.state();
+                    if let Some(client) = state.clients.get_mut(&self.id) {
                         client.foreground = value;
                         client.focus_reported = true;
+                        client.last_focus = Some(now);
+                        if !value {
+                            state.cancel_haptics(self.id);
+                        }
                     }
                 }
                 self.tick += 1;

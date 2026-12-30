@@ -832,6 +832,14 @@ mod tests {
             let path = "C:/Games/雪_ON.chroma";
             assert!(trf!("Saved to {0}", path).contains(path));
             assert!(trf!("Source channels · {0}", 8).contains('8'));
+            assert_eq!(
+                notice("Game haptics stopped. Haptic device disconnected."),
+                trf!(
+                    "Game haptics stopped. {0}",
+                    tr("Haptic device disconnected.")
+                ),
+                "{lang:?}"
+            );
         }
         Language::English.activate();
     }

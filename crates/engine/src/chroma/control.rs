@@ -74,6 +74,9 @@ pub struct AppInfo {
     pub last_event: Option<std::sync::Arc<super::events::commands::Report>>,
     pub foreground: bool,
     pub focus_reported: bool,
+    /// Only this host's opt-in, native REST game registrations qualify.
+    /// Session eligibility is independent of the user's playback grant.
+    pub haptic_source: bool,
     pub warning: Option<String>,
 }
 
@@ -180,6 +183,7 @@ impl Feed {
                 state.disconnect_editor();
             }
             state.rules.clone_from(rules);
+            state.revoke_paused_haptics();
         }
     }
     pub fn applications(&self) -> Vec<AppInfo> {
@@ -229,6 +233,7 @@ impl Feed {
                     last_frame_age: c.last_frame.map(|t| now.saturating_duration_since(t)),
                     foreground: c.foreground,
                     focus_reported: c.focus_reported,
+                    haptic_source: c.haptic_source,
                     warning: c.warning.clone(),
                 }
             })

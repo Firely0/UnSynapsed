@@ -61,7 +61,9 @@ std::string registration(const USC_AppInfo& app) {
             json += '"';
         }
     }
-    return json + R"(],"unsynapsed_editor":1,"unsynapsed_routing":1})";
+    json += R"(],"unsynapsed_editor":1,"unsynapsed_routing":1)";
+    if (app.category == USC_GAME) json += R"(,"unsynapsed_haptics":1)";
+    return json + "}";
 }
 
 std::string focus() {
@@ -122,6 +124,8 @@ void Session::open(const USC_AppInfo& app) {
     const auto server = exchange("GET", root, {}, false);
     if (server.text("provider") != "UnSynapsed") throw Error{USC_SERVICE_NOT_ACTIVE};
     const auto instance_info = exchange("POST", root, body, false);
+    haptic_events = app.category == USC_GAME && instance_info.has("unsynapsed_haptics") &&
+                    instance_info.number("unsynapsed_haptics") == 1;
     const auto port = instance_info.number("sessionid", 65535);
     // The local host uses the port as session ID. Verify both fields
     // and construct our own destination. Never follow a returned URL.
@@ -605,8 +609,12 @@ USC_Result USC_CALL QueryDevice(USC_Guid device, USC_DeviceInfo* info) {
 }
 
 void chroma::Session::event(const USC_Char* name) {
-    // An empty WYVRN event clears haptics only. Leave RGB and the host alone.
-    if (name && !*name) return;
+    // An empty WYVRN event clears haptics only. Older listeners never
+    // accepted empty RGB labels, so only forward it after negotiation.
+    if (name && !*name) {
+        if (haptic_events) send("POST", "/event", R"({"name":""})");
+        return;
+    }
     send("POST", "/event", R"({"name":)" + quoted(name, 257, 128, false) + "}");
 }
 

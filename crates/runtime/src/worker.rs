@@ -1116,8 +1116,17 @@ impl Worker {
                 if scenes::device_lighting_pending().is_some() {
                     state.reconcile_device_lighting();
                 }
-                if let Err(e) = state.freyja.tick(&state.usb, pairing.is_some()) {
-                    send(Reply::Freyja(Err(format!("Audio pulses stopped. {e:#}"))));
+                let game_haptics = state.freyja.playing_game();
+                if let Err(e) = state
+                    .freyja
+                    .tick(&state.usb, &state.arrivals, pairing.is_some())
+                {
+                    let reason = if game_haptics {
+                        format!("Game haptics stopped. {e:#}")
+                    } else {
+                        format!("Audio pulses stopped. {e:#}")
+                    };
+                    send(Reply::Freyja(Err(reason)));
                 }
                 if reviewed.as_ref().is_some_and(|(r, _)| r.expired()) {
                     reviewed = None;
@@ -3441,6 +3450,7 @@ impl Session {
             }
             Job::RestoreSettings(request) => {
                 let unit = request.unit;
+                self.freyja.release_game(unit.pid);
                 let mut activated = None;
                 let pid = unit.pid;
                 let receiver = self.radios.get(&pid).copied().unwrap_or(pid);
@@ -3667,6 +3677,12 @@ impl Session {
                 });
             }
             Job::Change(change) => {
+                if matches!(
+                    change.control,
+                    crate::catalog::Control::Haptics | crate::catalog::Control::HapticZone(_)
+                ) {
+                    self.freyja.release_game(change.pid);
+                }
                 if self.panels.argb_live_levels(std::slice::from_ref(&change)) {
                     let mut attempted = false;
                     let result = self

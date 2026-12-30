@@ -975,6 +975,8 @@ void plugin(Api& api) {
     OK(api.PluginCoreSetEventName(USC_TEXT("@Idle_Green;hotkeys=W,A,S,D")));
     OK(api.PluginCoreSetEventName(USC_TEXT("@Idle_Red;hotkeys=Q;hotkey_cooldown=30")));
     OK(api.PluginCoreSetEventName(USC_TEXT("@ClearHotkeys")));
+    OK(api.PluginCoreSetEventName(USC_TEXT("")));
+    OK(api.SetEventName(USC_TEXT("")));
 
     int colors[703]{}, keys[132]{};
     for (int i = 0; i < 703; ++i) colors[i] = i + 1;

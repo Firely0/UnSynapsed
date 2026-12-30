@@ -165,7 +165,11 @@ class Scenario:
                 uri = f"http://localhost:{self.port}{PREFIX}"
             if self.scenario == "wrong-path":
                 uri += "?next=elsewhere"
-            return {"sessionid": self.port, "uri": uri}
+            response = {"sessionid": self.port, "uri": uri}
+            if self.scenario == "--plugin":
+                assert data["unsynapsed_haptics"] == 1
+                response["unsynapsed_haptics"] = 1
+            return response
 
         if path == PREFIX + "/heartbeat":
             self.beats.append(time.monotonic())
@@ -350,12 +354,14 @@ def layers(root, instance):
 def plugin(case):
     assert case.calls[1][2] == {
         "title": "Plugin runtime", "category": "game", "device_supported": CLASSES,
-        "unsynapsed_editor": 1, "unsynapsed_routing": 1,
+        "unsynapsed_editor": 1, "unsynapsed_routing": 1, "unsynapsed_haptics": 1,
     }
     assert [body for method, path, body in case.calls if method == "POST" and path == PREFIX + "/event"] == [
         {"name": "@Idle_Green;hotkeys=W,A,S,D"},
         {"name": "@Idle_Red;hotkeys=Q;hotkey_cooldown=30"},
         {"name": "@ClearHotkeys"},
+        {"name": ""},
+        {"name": ""},
     ]
     stored = [body for method, path, body in case.calls if method == "POST" and path == PREFIX + "/" + DESKTOP]
     assert len(stored) == 2 and stored[0]["param"][18][36] == 703
@@ -579,7 +585,8 @@ def editor_dialog(root, instance):
             case = exercise(root, instance, mode, cwd=temp, editor_script=script)
             classes = ["keyboard", "chromalink"] if mode == "--editor-files" else ["keyboard"]
             assert case.calls[1][2] == {"title": "Editor test", "device_supported": classes,
-                                        "category": "game", "unsynapsed_editor": 1, "unsynapsed_routing": 1}
+                                        "category": "game", "unsynapsed_editor": 1, "unsynapsed_routing": 1,
+                                        "unsynapsed_haptics": 1}
 
         run("--editor-dialog", [closed] * 3 + [grant, *transfer(keyboard, True)] +
             [opened] * 3 + [closed] * 3)

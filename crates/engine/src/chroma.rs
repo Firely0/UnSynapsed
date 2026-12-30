@@ -8,6 +8,7 @@ mod control;
 pub mod editor;
 pub mod events;
 mod frame;
+pub mod haptics;
 mod http;
 mod server;
 mod stream;
@@ -97,6 +98,8 @@ struct Client {
     focus_reported: bool,
     last_frame: Option<std::time::Instant>,
     editor_source: bool,
+    haptic_source: bool,
+    last_focus: Option<std::time::Instant>,
     events: events::Events,
     frames: BTreeMap<Address, frame::legacy::Canvas>,
     warning: Option<String>,
@@ -108,6 +111,7 @@ struct State {
     clients: BTreeMap<u64, Client>,
     rules: Rules,
     editor: std::sync::Weak<editor::Transfer>,
+    haptics: Option<haptics::Grant>,
     library: Arc<events::Library>,
     preview: Option<events::Audition>,
     inventory: Inventory,
@@ -131,6 +135,8 @@ impl State {
                 focus_reported: false,
                 last_frame: None,
                 editor_source: false,
+                haptic_source: false,
+                last_focus: None,
                 events: events::Events::default(),
                 frames: Default::default(),
                 warning: None,
@@ -246,12 +252,14 @@ impl Host {
     pub fn set(&mut self, enabled: bool) {
         if !enabled {
             if let Some((stop, thread)) = self.task.take() {
+                self.feed.state().haptics = None;
                 let _ = stop.send(());
                 let _ = thread.join();
                 let mut s = self.feed.state();
                 s.listening = false;
                 s.ports = Ports::default();
                 s.clients.clear();
+                s.haptics = None;
                 s.disconnect_editor();
                 s.preview = None;
                 s.error = None;
@@ -269,6 +277,7 @@ impl Host {
                 let result = server::serve(feed.clone(), rx);
                 let mut state = feed.state();
                 state.clients.clear();
+                state.haptics = None;
                 state.preview = None;
                 state.listening = false;
                 state.ports = Ports::default();

@@ -43,6 +43,7 @@ public:
     bool lost = false;
     bool open_instance = false;
     bool forward_events = false;
+    bool haptic_events = false;
 
     void open(const USC_AppInfo& app);
     void close();

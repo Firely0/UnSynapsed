@@ -197,7 +197,18 @@ fn initialize(
         "http://127.0.0.1"
     };
     let uri = format!("{scheme}:{}/chromasdk", listener.port);
-    let info = json!({"sessionid":listener.port,"uri":uri});
+    let mut info = json!({"sessionid":listener.port,"uri":uri});
+    // Never offer haptics to browser or WebSocket clients. A native
+    // game must opt in, and the desktop must separately grant access
+    // to its exact live registration and a specific USB arrival.
+    if request.origin.is_none()
+        && request.body["unsynapsed_haptics"].as_u64() == Some(1)
+        && let Some(client) = feed.state().clients.get_mut(&session.id)
+        && client.game
+    {
+        client.haptic_source = true;
+        info["unsynapsed_haptics"] = 1.into();
+    }
     spawn_local(instance(
         listener,
         transport.clone(),

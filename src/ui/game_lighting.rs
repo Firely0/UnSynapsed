@@ -117,7 +117,7 @@ impl App {
     }
 
     pub(super) fn animation_dirty(&self) -> bool {
-        self.game_lights.clips.dirty()
+        self.game_lights.clips.dirty() || self.game_haptics.dirty()
     }
     pub(super) fn stop_animation_preview(&mut self) {
         self.game_lights.clips.stop_preview();
@@ -131,9 +131,13 @@ impl App {
             if self.game_lights.clips.mapping_dirty() {
                 heading(ui, tr("Game events"));
                 ui.label(tr("Discard changes to this game event?"));
-            } else {
+            } else if self.game_lights.clips.dirty() {
                 heading(ui, tr("Chroma animations"));
                 ui.label(tr("Discard your changes to the Chroma animation and exit?"));
+            }
+            if self.game_haptics.dirty() {
+                heading(ui, tr("Game haptics"));
+                ui.label(tr("Discard changes to this game event?"));
             }
             ui.horizontal_wrapped(|ui| {
                 if command(ui, tr("Cancel")).clicked() {
@@ -158,9 +162,15 @@ impl App {
         }
     }
     pub(super) fn game_library_pending(&self) -> bool {
-        self.game_lights.clips.pending()
+        self.game_lights.clips.pending() || self.game_haptics.pending()
     }
     pub(super) fn poll_game_library(&mut self, ctx: &Context, enabled: bool) {
+        self.game_haptics.poll(ctx);
+        if self.freyja.game_active()
+            && (!enabled || ctx.input(|i| i.viewport().minimized == Some(true)))
+        {
+            self.freyja.stop();
+        }
         if let Some(feed) = self.worker.chroma.get() {
             let visible = self.page == Screen::LightingSettings
                 && !ctx.input(|i| i.viewport().minimized == Some(true));
