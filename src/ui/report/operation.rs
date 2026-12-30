@@ -252,6 +252,7 @@ impl App {
     // a cached arrival reappears. An already-open preview remains frozen.
     pub(in crate::ui) fn recheck_device_context(&mut self) {
         self.recheck_saves();
+        self.recheck_catalog_inventory();
         self.recheck_profile_readings();
         self.recheck_macro_review();
         if self

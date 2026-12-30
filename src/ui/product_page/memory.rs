@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 pub(in crate::ui) struct Dialog {
     pub open: bool,
     inventory: Option<Inventory>,
+    owner: Option<InventoryOwner>,
     maps: Option<storage::keymap::Maps>,
     review: Option<Box<Review>>,
     allow_target: bool,
@@ -15,15 +16,48 @@ pub(in crate::ui) struct Dialog {
     pub(in crate::ui) active: Option<u8>,
 }
 
+// The status menu can still use a verified capacity after this window
+// closes. A matching active slot alone cannot identify the old directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InventoryOwner {
+    source: games::Source,
+    plate: Option<u8>,
+}
+
+impl InventoryOwner {
+    fn capture(app: &App, pid: u16) -> Self {
+        Self {
+            source: games::Source::capture(app, PRODUCTS[&pid].model, pid),
+            plate: app.hardware.plates.get(&pid).copied(),
+        }
+    }
+}
+
 pub(super) fn available(p: &Product) -> bool {
     storage::spec(p.pid).is_some() || storage::bluetooth(p.pid)
 }
 
 impl App {
+    fn current_inventory(&self, pid: u16) -> bool {
+        self.inventory_available()
+            && self.hardware.connected.contains(&pid)
+            && self.product.memory.owner == Some(InventoryOwner::capture(self, pid))
+    }
+
+    pub(in crate::ui) fn recheck_catalog_inventory(&mut self) {
+        if let Some(inv) = &self.product.memory.inventory
+            && !self.current_inventory(inv.pid)
+        {
+            self.product.memory.invalidate();
+        }
+    }
+
     pub(in crate::ui) fn reviewed_capacity(&self, pid: u16, slot: &Slot) -> Option<String> {
         let inv = self.product.memory.inventory.as_ref()?;
-        (inv.pid == pid && inv.key(inv.active).as_ref().ok() == Some(slot))
-            .then(|| crate::ui::onboard::capacity(pid, inv.capacity, &inv.slots))
+        (inv.pid == pid
+            && self.current_inventory(pid)
+            && inv.key(inv.active).as_ref().ok() == Some(slot))
+        .then(|| crate::ui::onboard::capacity(pid, inv.capacity, &inv.slots))
     }
 }
 
@@ -214,6 +248,16 @@ impl App {
             self.send(Job::Memory(Request::Inspect(p.pid)));
         }
     }
+    pub(in crate::ui) fn catalog_memory_open(&self, pid: u16) -> bool {
+        self.product.opened(pid) && self.product.memory.open
+    }
+
+    pub(in crate::ui) fn discard_catalog_review(&mut self, pid: u16, pending: bool) {
+        if self.catalog_memory_open(pid) && (pending || self.product.memory.review.is_some()) {
+            self.product.memory.invalidate();
+        }
+    }
+
     pub(in crate::ui) fn catalog_slot(&mut self, pid: u16, slot: u8, key: Option<Slot>) {
         let was_local = self.live_catalog_profile(pid);
         let changed = self.switching.observe(pid, slot, key);
@@ -254,6 +298,7 @@ impl App {
             .is_some_and(|inv| inv.active != slot || changed)
         {
             dialog.inventory = None;
+            dialog.owner = None;
             dialog.maps = None;
             dialog.review = None;
             dialog.message = "The active slot changed. Refresh the list before continuing.".into();
@@ -315,6 +360,7 @@ impl App {
             }
             Ok(Response::Preview(plan)) => {
                 if visible && self.product.memory.open {
+                    self.product.memory.owner = Some(InventoryOwner::capture(self, pid));
                     self.product.memory.inventory = Some(plan.inventory.clone());
                     self.product.memory.review = Some(plan);
                     self.product.memory.message.clear();
@@ -410,6 +456,7 @@ impl App {
                 open: true,
                 active: Some(inventory.active),
                 inventory: Some(inventory),
+                owner: Some(InventoryOwner::capture(self, pid)),
                 maps,
                 message,
                 review: None,
@@ -423,6 +470,8 @@ impl App {
     }
 
     pub(super) fn show_catalog_memory(&mut self, ctx: &Context, p: &Product) {
+        self.recheck_profile_review();
+        self.recheck_catalog_inventory();
         if self.report.showing() {
             return;
         }
@@ -482,6 +531,14 @@ impl App {
 }
 
 impl Dialog {
+    fn invalidate(&mut self) {
+        *self = Self {
+            open: self.open,
+            message: "The device or profile changed. Review it again.".into(),
+            ..Default::default()
+        };
+    }
+
     fn contents(
         &mut self,
         ui: &mut Ui,
@@ -788,6 +845,230 @@ pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_slot_capacity_expires_after_a_receiver_child_changes() {
+        use crate::catalog::units::Unit;
+        use unsynapsed_engine::simulation::{dock, mock_with_inventory};
+        for open in [true, false] {
+            let mut app = App::workspace(&Context::default());
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            let pid = 0x00a8;
+            let unit = Unit::new(DOCK, b"receiver", 1);
+            let directory = |first| {
+                let id = pid as u8;
+                let data = if first {
+                    [2, 1, 0, id, 0, 255, 255]
+                } else {
+                    [2, 0, 255, 255, 1, 0, id]
+                };
+                crate::pairing::Inventory::read(&mut dock(data)).unwrap()
+            };
+            app.hardware.refresh(
+                Ok(crate::worker::Inventory {
+                    usb: vec![DOCK],
+                    arrivals: [(DOCK, unit)].into(),
+                    radios: [(pid, DOCK)].into(),
+                    receiver_slots: [(DOCK, directory(true))].into(),
+                    ..Default::default()
+                }),
+                false,
+            );
+            app.open_product(pid);
+            app.open_catalog_memory(&PRODUCTS[&pid]);
+            let Some((id, Job::Memory(Request::Inspect(_)), _)) = script.next_request() else {
+                panic!("expected a scripted slot read")
+            };
+            let mut link = mock_with_inventory();
+            link.pid = pid;
+            let inv = storage::inspect(&mut link).unwrap();
+            let slot = inv.key(inv.active).unwrap();
+            script.deliver(Some(id), Reply::Memory(pid, Ok(Response::Inventory(inv))));
+            app.replies();
+            app.product.memory.open = open;
+            app.recheck_device_context();
+            assert!(app.reviewed_capacity(pid, &slot).is_some());
+            app.hardware.receiver_slots.insert(DOCK, directory(false));
+            app.recheck_device_context();
+            app.hardware.receiver_slots.insert(DOCK, directory(true));
+            assert!(app.reviewed_capacity(pid, &slot).is_none());
+            assert!(app.product.memory.inventory.is_none());
+            assert_eq!(app.product.memory.open, open);
+            assert!(app.pending.is_none() && script.next_request().is_none());
+        }
+    }
+
+    #[test]
+    fn only_the_original_keypad_can_follow_a_selected_keymap() {
+        use crate::bindings::keymaps::Action;
+        use crate::catalog::units::Unit;
+        use unsynapsed_engine::simulation::{mock_with_inventory, with_library_root};
+        for replaced in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            with_library_root(dir.path(), || {
+                let mut app = App::workspace(&Context::default());
+                let (worker, script) = Worker::scripted();
+                app.worker = worker;
+                app.test_desktop(&dir);
+                let pid = storage::joystick::PID;
+                let model = PRODUCTS[&pid].model;
+                app.hardware.connected.push(pid);
+                app.hardware.arrivals.insert(pid, Unit::new(pid, b"pad", 1));
+                app.hardware.inventory_current = true;
+                let set = app.library.products.entry(model).or_default();
+                let first = set.selected.clone();
+                set.entries.entry("Work".into()).or_default();
+                set.link_slot(1, Some(2), "Work".into());
+                set.link_slot(1, Some(1), first.clone());
+                app.library
+                    .save(route(app.pid).model, &Library::default())
+                    .unwrap();
+                // Reuse the synthetic directory's single factory slot. Its
+                // five-bank wire response isn't a keypad protocol fixture.
+                let mut mock = mock_with_inventory();
+                mock.pid = NAGA_V2;
+                let mut inv = storage::inspect(&mut mock).unwrap();
+                inv.pid = pid;
+                inv.capacity = storage::spec(pid).unwrap().slots;
+                app.send(Job::SelectMap(
+                    pid,
+                    inv.key(1).unwrap(),
+                    Action::Select(2),
+                    104,
+                ));
+                let Some((id, Job::SelectMap(..), _)) = script.next_request() else {
+                    panic!("expected a scripted keymap selection")
+                };
+                if replaced {
+                    app.hardware.arrivals.insert(pid, Unit::new(pid, b"pad", 2));
+                }
+                // The global shortcut only follows the returned slot and map.
+                let maps = storage::keymap::Maps {
+                    slot: 1,
+                    active: 2,
+                    entries: vec![],
+                };
+                script.deliver(
+                    Some(id),
+                    Reply::Memory(pid, Ok(Response::Keymaps(inv, maps, true))),
+                );
+                app.replies();
+                let set = &app.library.products[&model];
+                let expected = if replaced { first.as_str() } else { "Work" };
+                assert_eq!(set.selected, expected);
+                assert_eq!(set.onboard[&1], expected);
+                assert!(app.pending.is_none() && script.next_request().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn a_late_inventory_or_slot_change_cannot_restore_a_replacement_panel() {
+        use crate::catalog::units::Unit;
+        for activate in [false, true] {
+            let mut app = App::workspace(&Context::default());
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            let pid = NAGA_V2;
+            let unit = Unit::new(pid, b"catalog", 1);
+            app.hardware.connected.push(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            app.hardware.inventory_current = true;
+            app.open_product(pid);
+            let mut mock = unsynapsed_engine::simulation::mock_with_inventory();
+            mock.pid = pid;
+            let mut inv = storage::inspect(&mut mock).unwrap();
+            inv.slots.insert(2, "Work".into());
+            let response = if activate {
+                app.product.memory.open = true;
+                app.send(Job::Memory(Request::Activate(inv.clone(), 2)));
+                inv.active = 2;
+                Response::Switched(inv)
+            } else {
+                app.open_catalog_memory(&PRODUCTS[&pid]);
+                Response::Inventory(inv)
+            };
+            let Some((id, Job::Memory(_), _)) = script.next_request() else {
+                panic!("expected a scripted profile operation")
+            };
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"catalog", 2));
+            app.recheck_device_context();
+            app.hardware.arrivals.insert(pid, unit);
+            app.hardware.message = "Replacement panel".into();
+            script.deliver(Some(id), Reply::Memory(pid, Ok(response)));
+            app.replies();
+            assert!(app.product.memory.inventory.is_none());
+            assert!(!app.switching.observed.contains_key(&pid));
+            assert_eq!(app.hardware.message, "Replacement panel");
+            assert!(app.pending.is_none() && script.next_request().is_none());
+        }
+    }
+
+    #[test]
+    fn a_catalog_profile_preview_expires_when_the_plate_changes() {
+        use crate::catalog::units::Unit;
+        use unsynapsed_engine::simulation::{
+            mock_with_inventory, with_control_links, with_library_root,
+        };
+        for while_reading in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            with_library_root(dir.path(), || {
+                let mut app = App::workspace(&Context::default());
+                let (worker, script) = Worker::scripted();
+                app.worker = worker;
+                app.test_desktop(&dir);
+                let pid = NAGA_V2;
+                app.hardware.connected.push(pid);
+                app.hardware
+                    .arrivals
+                    .insert(pid, Unit::new(pid, b"catalog", 1));
+                app.hardware.plates.insert(pid, 1);
+                app.hardware.inventory_current = true;
+                app.open_product(pid);
+                let profiles = app.library.products.entry(pid).or_default();
+                profiles.entries.get_mut(&profiles.selected).unwrap()[0].insert(
+                    "ScrollButton".into(),
+                    Assignment {
+                        binding: Binding::default(),
+                        name: None,
+                    },
+                );
+                let p = &PRODUCTS[&pid];
+                app.product.memory.open = true;
+                let source = source(&app.library, p).unwrap();
+                app.send(Job::Memory(Request::Review(Box::new(source), 1, false)));
+                let Some((id, Job::Memory(request), _)) = script.next_request() else {
+                    panic!("expected a scripted profile review")
+                };
+                let mut mock = mock_with_inventory();
+                mock.pid = pid;
+                let response = with_control_links(vec![mock], || {
+                    crate::catalog::Session::default().memory(&Default::default(), request)
+                })
+                .unwrap();
+                let replace = |app: &mut App| {
+                    app.hardware.plates.insert(pid, 2);
+                    app.recheck_device_context();
+                    app.hardware.plates.insert(pid, 1);
+                };
+                if while_reading {
+                    replace(&mut app);
+                }
+                script.deliver(Some(id), Reply::Memory(pid, Ok(response)));
+                app.replies();
+                if !while_reading {
+                    assert!(app.product.memory.review.is_some());
+                    replace(&mut app);
+                }
+                assert!(app.product.memory.review.is_none());
+                assert!(app.product.memory.inventory.is_none());
+                assert!(app.pending.is_none() && script.next_request().is_none());
+            });
+        }
+    }
 
     #[test]
     fn controller_presets_keep_gaps_and_unnamed_slots_distinct() {

@@ -19,6 +19,49 @@ fn threshold(app: &mut App, ctx: &Context, script: &Script) -> RequestId {
 }
 
 #[test]
+fn a_dedicated_profile_preview_expires_when_the_receiver_child_changes() {
+    for while_reading in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let (mut app, script) = mouse(&Context::default(), &dir);
+            app.hardware.connected = vec![DOCK];
+            app.hardware.paired_routes.insert(DOCK);
+            app.hardware.inventory_current = true;
+            app.hardware
+                .receiver_slots
+                .insert(DOCK, receiver(DONGLE, true));
+            app.review_changed_mouse("Private name", 1);
+            let Some((id, Job::ReviewOnboard(request), _)) = script.next_request() else {
+                panic!("expected a scripted profile review")
+            };
+            let preview = unsynapsed_engine::simulation::mock_with_inventory()
+                .review_onboard(*request)
+                .unwrap();
+            let replace = |app: &mut App| {
+                app.hardware
+                    .receiver_slots
+                    .insert(DOCK, receiver(DONGLE, false));
+                app.recheck_device_context();
+                app.hardware
+                    .receiver_slots
+                    .insert(DOCK, receiver(DONGLE, true));
+            };
+            if while_reading {
+                replace(&mut app);
+            }
+            script.deliver(Some(id), Reply::OnboardReview(Box::new(preview)));
+            app.replies();
+            if !while_reading {
+                assert!(app.onboard.is_some() && app.msg.starts_with("Review the destination"));
+                replace(&mut app);
+            }
+            assert!(app.onboard.is_none());
+            assert!(app.pending.is_none() && script.next_request().is_none());
+        });
+    }
+}
+
+#[test]
 fn only_the_reviewed_receiver_child_can_gain_an_onboard_profile_link() {
     for replaced in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -176,6 +219,56 @@ fn a_replaced_slot_plate_or_child_retires_the_wait_without_accepting_the_reply()
             assert!(script.next_request().is_none());
         });
     }
+}
+
+#[test]
+fn a_macro_upload_prompt_expires_with_the_reviewed_receiver_child() {
+    let dir = tempfile::tempdir().unwrap();
+    unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+        let (mut app, script) = mouse(&Context::default(), &dir);
+        app.hardware.connected = vec![DOCK];
+        app.hardware.paired_routes.insert(DOCK);
+        app.hardware.inventory_current = true;
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, receiver(DONGLE, true));
+        let old = app.library.clone();
+        let mut next = old.profiles[0].clone();
+        next.name = "Second".into();
+        next.maps.insert(
+            52,
+            Binding {
+                value: 0,
+                ..Binding::new(ActionKind::MacroRepeat)
+            },
+        );
+        next.macro_names.insert(52, "Tap".into());
+        app.library.macros.push(Sequence {
+            name: "Tap".into(),
+            steps: vec![Step::Down(4), Step::Up(4)],
+        });
+        app.library.profiles.push(next);
+        app.library.save(route(DOCK).model, &old).unwrap();
+        app.activate_mouse("Second");
+        let Some((id, Job::Activate(ticket, false), _)) = script.next_request() else {
+            panic!("expected a scripted activation")
+        };
+        assert_eq!(ticket.macros.len(), 1);
+        script.deliver(Some(id), Reply::ActivationUpload(ticket));
+        app.replies();
+        assert!(matches!(app.confirmation, Some(Job::Activate(_, true))));
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, receiver(DONGLE, false));
+        app.recheck_device_context();
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, receiver(DONGLE, true));
+        assert!(app.confirmation.is_none());
+        assert_ne!(app.msg, "Waiting for device…");
+        assert!(app.active_profiles().is_empty());
+        assert!(app.pending.is_none() && script.next_request().is_none());
+    });
 }
 
 #[test]

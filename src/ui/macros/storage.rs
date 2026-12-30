@@ -225,6 +225,97 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_rechecks_the_macro_destination_before_submission() {
+        for replaced in [true, false] {
+            let mut app = App::workspace(&Context::default());
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            app.pid = WIRED;
+            app.online = true;
+            app.hardware.connected.push(WIRED);
+            app.hardware
+                .arrivals
+                .insert(WIRED, Unit::new(WIRED, b"mouse", 1));
+            app.hardware.inventory_current = true;
+            let macro_copy = Sequence {
+                name: "Tap".into(),
+                steps: vec![Step::Down(4), Step::Up(4)],
+            };
+            app.confirm_macro_change(Job::Upload(macro_copy.clone(), None));
+            if replaced {
+                app.hardware
+                    .arrivals
+                    .insert(WIRED, Unit::new(WIRED, b"mouse", 2));
+            }
+            app.resolve_confirmation(true);
+            assert!(app.confirmation.is_none());
+            if replaced {
+                assert!(app.pending.is_none());
+                assert_eq!(
+                    app.desk.message.as_deref(),
+                    Some("The device or profile changed. Review it again.")
+                );
+            } else {
+                let Some((id, Job::Upload(request, None), _)) = script.next_request() else {
+                    panic!("expected the original mouse's scripted request")
+                };
+                assert_eq!(request, macro_copy);
+                script.deliver(Some(id), Reply::Error("Simulated cancellation".into()));
+                app.replies();
+            }
+            assert!(app.pending.is_none() && script.next_request().is_none());
+        }
+    }
+
+    #[test]
+    fn a_late_onboard_macro_read_cannot_replace_the_new_editors_draft() {
+        for replaced in [true, false] {
+            let mut app = App::workspace(&Context::default());
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            app.online = true;
+            app.pid = WIRED;
+            app.hardware.connected.push(WIRED);
+            app.hardware
+                .arrivals
+                .insert(WIRED, Unit::new(WIRED, b"mouse", 1));
+            app.hardware.inventory_current = true;
+            app.send(Job::Import(7));
+            let Some((id, Job::Import(7), _)) = script.next_request() else {
+                panic!("expected a scripted macro read")
+            };
+            assert!(app.editor.loading);
+            let previous = Sequence {
+                name: "Earlier mouse".into(),
+                steps: vec![Step::Down(4), Step::Up(4)],
+            };
+            let draft = Sequence {
+                name: "Current draft".into(),
+                steps: vec![Step::Delay(40)],
+            };
+            if replaced {
+                app.hardware
+                    .arrivals
+                    .insert(WIRED, Unit::new(WIRED, b"mouse", 2));
+                app.seq = draft.clone();
+                app.msg = "Replacement editor".into();
+            }
+            script.deliver(Some(id), Reply::Imported(7, previous.clone()));
+            app.replies();
+            assert!(!app.editor.loading);
+            assert!(app.pending.is_none() && script.next_request().is_none());
+            if replaced {
+                assert_eq!(app.seq, draft);
+                assert_eq!(app.editor.onboard, None);
+                assert_eq!(app.msg, "Replacement editor");
+            } else {
+                assert_eq!(app.seq, previous);
+                assert_eq!(app.editor.onboard, Some(7));
+            }
+        }
+    }
+
+    #[test]
     fn one_explicit_check_pins_the_usb_unit_and_receiver_child_without_saving() {
         let dir = tempfile::tempdir().unwrap();
         with_library_root(dir.path(), || {

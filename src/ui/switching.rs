@@ -211,6 +211,19 @@ impl App {
             self.info("Connect the device and store two profiles before cycling.");
         }
     }
+    // A discarded read still completes the initiating shortcut. Do not let
+    // the cycle remain busy or select a slot using a replacement's links.
+    pub(super) fn discard_profile_cycle(&mut self, request: Option<RequestId>) {
+        if self
+            .switching
+            .cycle
+            .take_if(|c| Some(c.request) == request)
+            .is_some()
+        {
+            self.info("The device or profile changed. Read controls again.");
+        }
+    }
+
     pub(super) fn finish_cycle(
         &mut self,
         pid: u16,
@@ -1077,6 +1090,60 @@ mod tests {
             origin: Origin::Manual,
         }
     }
+    #[test]
+    fn a_stale_cycle_inventory_cannot_choose_a_profile_for_a_new_plate() {
+        for replaced in [true, false] {
+            let mut app = App::workspace(&Context::default());
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            let pid = NAGA_V2;
+            let p = &PRODUCTS[&pid];
+            let unit = crate::catalog::units::Unit::new(pid, b"mouse", 1);
+            app.hardware.arrivals.insert(pid, unit);
+            app.hardware.connected.push(pid);
+            app.hardware.inventory_current = true;
+            app.hardware.plates.insert(pid, 1);
+            let mut mock = unsynapsed_engine::simulation::mock_with_inventory();
+            mock.pid = pid;
+            let mut inv = onboard::inspect(&mut mock).unwrap();
+            inv.driver = false;
+            inv.slots.insert(2, "Work".into());
+            let set = app.library.products.entry(p.model).or_default();
+            for id in [1, 2] {
+                let key = inv.key(id).unwrap();
+                set.entries.entry(key.label.clone()).or_default();
+                set.onboard.insert(id, key.label.clone());
+                set.stored_slots.insert(id, key);
+            }
+            app.cycle_profiles(p.model, false);
+            let Some((id, Job::Memory(onboard::Request::Inspect(target)), _)) =
+                script.next_request()
+            else {
+                panic!("expected a scripted cycle read")
+            };
+            assert_eq!(target, pid);
+            if replaced {
+                app.hardware.plates.insert(pid, 2);
+                app.recheck_device_context();
+                app.hardware.plates.insert(pid, 1);
+            }
+            script.deliver(
+                Some(id),
+                Reply::Memory(pid, Ok(onboard::Response::Inventory(inv))),
+            );
+            app.replies();
+            assert!(app.switching.cycle.is_none() && app.pending.is_none());
+            assert!(script.next_request().is_none());
+            if replaced {
+                assert!(app.switching.queue.is_empty());
+                assert!(!app.switching.observed.contains_key(&pid));
+            } else {
+                assert_eq!(app.switching.queue[0].slot.id, 2);
+                assert_eq!(app.switching.observed[&pid], 1);
+            }
+        }
+    }
+
     #[test]
     fn disconnected_cycle_consumes_only_its_own_late_inventory() {
         let mut app = App::workspace(&Context::default());

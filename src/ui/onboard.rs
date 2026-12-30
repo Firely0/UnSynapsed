@@ -319,6 +319,19 @@ impl App {
         self.onboard = None;
     }
 
+    pub(super) fn discard_mouse_review(&mut self) {
+        if self
+            .onboard
+            .as_ref()
+            .is_some_and(|d| matches!(d.step, Step::Reading | Step::Review(_)))
+        {
+            self.clear_onboard();
+            if self.msg == "Review the destination before saving to the mouse." {
+                self.msg = "The device or profile changed. Review it again.".into();
+            }
+        }
+    }
+
     pub(super) fn open_onboard(&mut self) {
         self.desk.more = false;
         self.desk.assignment = false;
@@ -415,6 +428,7 @@ impl App {
     }
 
     pub(super) fn onboard_dialog(&mut self, ctx: &Context) {
+        self.recheck_profile_review();
         if self.desk.message.is_some() || self.confirmation.is_some() {
             return;
         }

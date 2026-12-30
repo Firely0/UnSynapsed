@@ -395,6 +395,9 @@ impl App {
         }
     }
     fn resolve_confirmation(&mut self, yes: bool) {
+        if yes {
+            self.recheck_saves();
+        }
         if yes && self.hardware.inventory_failed() {
             return;
         }
@@ -1262,7 +1265,7 @@ impl App {
                         && self.confirmation.is_none()
                         && self.current_catalog_activation(&request)
                     {
-                        self.confirmation = Some(Job::ActivateButtons(request));
+                        self.confirm_macro_change(Job::ActivateButtons(request));
                     } else {
                         self.info("The profile changed. Select it again to review macro uploads.");
                     }
@@ -1275,7 +1278,7 @@ impl App {
                         && self.current_activation(&request)
                         && self.confirmation.is_none()
                     {
-                        self.confirmation = Some(Job::Activate(request, true));
+                        self.confirm_macro_change(Job::Activate(request, true));
                     } else {
                         self.info("The profile changed. Select it again to review macro uploads.");
                     }
@@ -1347,7 +1350,7 @@ impl App {
                         && self.confirmation.is_none()
                         && self.current_assignment(&request)
                     {
-                        self.confirmation = Some(Job::Assign(request, true));
+                        self.confirm_macro_change(Job::Assign(request, true));
                     } else {
                         self.info("The profile or connection changed. Save the assignment again to write it.");
                     }
@@ -1911,7 +1914,7 @@ impl App {
                             "The onboard macro changed. Refresh the mouse before deleting.".into();
                     } else {
                         self.msg = "Review the onboard macro before deleting it.".into();
-                        self.confirmation = Some(Job::Delete(ticket));
+                        self.confirm_macro_change(Job::Delete(ticket));
                     }
                 }
                 Reply::Imported(id, seq) => {

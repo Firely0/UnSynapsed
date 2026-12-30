@@ -1728,7 +1728,7 @@ impl App {
             Err(e) => caption(ui, notice(e.to_string())),
             Ok((len, seq)) => {
                 if upload {
-                    self.confirmation = Some(Job::Upload(seq.into_owned(), None));
+                    self.confirm_macro_change(Job::Upload(seq.into_owned(), None));
                 }
                 if on_mouse {
                     caption(

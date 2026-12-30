@@ -618,6 +618,82 @@ fn a_delayed_resume_keeps_playback_failures_until_reconnect() -> anyhow::Result<
 }
 
 #[test]
+fn a_replacement_cannot_inherit_a_late_activation_or_its_restart_choice() {
+    for with_macro in [false, true] {
+        for replaced in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+                let mut app = App::workspace(&Context::default());
+                let (worker, script) = Worker::scripted();
+                app.worker = worker;
+                app.test_desktop(&dir);
+                let p = &PRODUCTS[&0x85];
+                let unit = Unit::new(p.pid, b"original", 1);
+                app.hardware.connected.push(p.pid);
+                app.hardware.arrivals.insert(p.pid, unit);
+                app.hardware.inventory_current = true;
+                let mut layers = crate::product::Layers::default();
+                let binding = if with_macro {
+                    app.library.macros.push(Sequence {
+                        name: "Tap".into(),
+                        steps: vec![Step::Down(4), Step::Up(4)],
+                    });
+                    Binding {
+                        value: 0,
+                        ..Binding::new(ActionKind::MacroRepeat)
+                    }
+                } else {
+                    Binding::from_report(&[2, 2, 0, 33, 0, 0, 0]).unwrap()
+                };
+                layers[0].insert(
+                    "Button4".into(),
+                    crate::product::Assignment {
+                        binding,
+                        name: with_macro.then(|| "Tap".to_owned()),
+                    },
+                );
+                let set = app.library.products.entry(p.model).or_default();
+                set.entries.insert("Work".into(), layers);
+                app.library
+                    .save(route(app.pid).model, &Library::default())
+                    .unwrap();
+                let original = app.library.clone();
+                let plan = app.manual_plan(p, "Work").unwrap().unwrap();
+                app.activate_catalog_inputs(plan);
+                let (id, job, _) = script.next_request().unwrap();
+                let verified = match job {
+                    Job::LiveButtons(request) if !with_macro => request.plan,
+                    Job::ActivateButtons(request) if with_macro => request.plan().clone(),
+                    _ => panic!("expected a scripted assignment activation"),
+                };
+                let choice = Choice::plan(&verified).unwrap();
+                if replaced {
+                    app.hardware
+                        .arrivals
+                        .insert(p.pid, Unit::new(p.pid, b"replacement", 2));
+                    app.hardware.message = "Replacement panel".into();
+                }
+                script.deliver(Some(id), Reply::LiveButtons(Ok(verified)));
+                app.replies();
+                assert!(app.pending.is_none() && script.next_request().is_none());
+                assert!(app.playback.is_empty() && app.local_approvals().is_empty());
+                if replaced {
+                    assert!(app.active_profiles().is_empty());
+                    assert!(!app.live_catalog_profile(p.pid));
+                    assert_eq!(app.library, original);
+                    assert_eq!(app.hardware.message, "Replacement panel");
+                    assert!(app.last_save_summary(p.pid, None).is_none());
+                } else {
+                    assert!(app.active_profiles().get(&key(p.pid, unit)) == Some(&choice));
+                    assert!(app.live_catalog_profile(p.pid));
+                    assert_eq!(app.library.products[&p.model].selected, "Work");
+                }
+            });
+        }
+    }
+}
+
+#[test]
 fn a_live_button_save_advances_only_the_confirmed_assignment() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut app = App::workspace(&Context::default());
