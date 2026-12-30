@@ -15,6 +15,18 @@ mod radio;
 #[cfg(test)]
 pub(super) mod workflows;
 
+pub(super) fn follow_settings(book: &mut restore::Book, model: u16, old: &str, new: Option<&str>) {
+    book.retain(|_, device| {
+        if PRODUCTS.get(&device.pid).is_some_and(|p| p.model == model)
+            && let Some(settings) = device.profiles.remove(old)
+            && let Some(name) = new
+        {
+            device.profiles.insert(name.into(), settings);
+        }
+        !device.profiles.is_empty() || device.shared.is_some()
+    });
+}
+
 // A rule may be paused while another physical slot or local profile is
 // selected. Stopping it must revoke the original approval, not the selection.
 struct RateOwner {
@@ -818,6 +830,12 @@ impl App {
         }
     }
     pub(super) fn follow_restore_settings(&mut self, model: u16, old: &str, new: Option<&str>) {
+        self.follow_restore_sessions(model, old, new);
+        if !self.restore_settings().is_empty() {
+            self.save_restore_settings(|book| follow_settings(book, model, old, new));
+        }
+    }
+    pub(super) fn follow_restore_sessions(&mut self, model: u16, old: &str, new: Option<&str>) {
         for ((pid, _), owner) in &mut self.reconnect.sessions {
             if PRODUCTS[pid].model == model && owner.profile == old {
                 owner.profile = new.unwrap_or_default().to_owned();
@@ -845,20 +863,6 @@ impl App {
                 owner.profile = new.unwrap_or_default().to_owned();
             }
         }
-        if self.restore_settings().is_empty() {
-            return;
-        }
-        self.save_restore_settings(|book| {
-            book.retain(|_, d| {
-                if PRODUCTS.get(&d.pid).is_some_and(|p| p.model == model)
-                    && let Some(s) = d.profiles.remove(old)
-                    && let Some(name) = new
-                {
-                    d.profiles.insert(name.into(), s);
-                }
-                !d.profiles.is_empty() || d.shared.is_some()
-            })
-        });
     }
     pub(super) fn polling_profile_pending(&self, pid: u16) -> bool {
         self.reconnect

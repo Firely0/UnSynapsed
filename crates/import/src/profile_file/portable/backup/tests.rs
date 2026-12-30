@@ -9,6 +9,7 @@ use crate::{
 use unsynapsed_engine::studio::Output;
 
 mod matrix;
+mod merge;
 mod validation;
 
 const KEYBOARD: u16 = 0x258;

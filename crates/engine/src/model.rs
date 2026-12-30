@@ -581,7 +581,7 @@ impl Library {
 
     // Older installations already have profiles and macros under a model
     // name. Keep using that file in place so upgrades never split a library.
-    fn path_in(dir: &Path, model: &Model) -> Result<std::path::PathBuf> {
+    pub fn path_in(dir: &Path, model: &Model) -> Result<std::path::PathBuf> {
         let legacy = dir.join(format!("{}.json", model.key));
         if legacy.try_exists()? {
             return Ok(legacy);
@@ -658,7 +658,7 @@ impl Library {
 
     fn save_at(&self, path: &Path, model: &Model, previous: &Self) -> Result<()> {
         self.validate(model)?;
-        let _lock = crate::storage::lock(path)?;
+        let _lock = crate::storage::lock_workspace_file(path)?;
         let original = read_optional(path)?;
         ensure!(
             &Self::decode(model, original.as_deref())? == previous,

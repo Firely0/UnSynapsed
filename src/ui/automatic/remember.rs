@@ -331,6 +331,19 @@ pub(in crate::ui) struct Saved {
 }
 pub(in crate::ui) type Book = Vec<Saved>;
 
+impl Saved {
+    pub(in crate::ui) fn references(&self, target: Target, name: &str) -> bool {
+        self.key.target == target && self.key.profile.as_deref() == Some(name)
+    }
+    pub(in crate::ui) fn follow(&mut self, target: Target, old: &str, new: Option<&str>) -> bool {
+        if !self.references(target, old) {
+            return true;
+        }
+        self.key.profile = new.map(str::to_owned);
+        new.is_some()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Owner {
     unit: Unit,
@@ -501,13 +514,7 @@ impl App {
         new: Option<&str>,
     ) {
         self.save_mouse_settings(|book| {
-            book.retain_mut(|saved| {
-                if saved.key.target != target || saved.key.profile.as_deref() != Some(old) {
-                    return true;
-                }
-                saved.key.profile = new.map(str::to_owned);
-                new.is_some()
-            });
+            book.retain_mut(|saved| saved.follow(target, old, new));
         });
     }
     fn owner_of(&self, target: Target) -> Option<Owner> {

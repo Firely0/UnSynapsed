@@ -9,6 +9,7 @@ mod language;
 mod mac_permissions;
 mod preferences;
 pub(crate) use preferences::DesktopStartup;
+pub(super) use preferences::{WorkspaceRepair, WorkspaceSave};
 #[cfg(target_os = "linux")]
 pub(super) use preferences::{desktop_exec, personal_entry};
 mod tabs;

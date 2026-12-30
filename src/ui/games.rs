@@ -344,16 +344,23 @@ impl App {
         })
     }
     pub(super) fn stored_choices(&self) -> Vec<Selection> {
-        let mut v: Vec<_> = (0..self.library.profiles.len())
-            .filter_map(|i| self.mouse_selection(i))
+        // Commands bind to an explicit slot. The profile editor instead
+        // follows a name, preferring its active copy when one is available.
+        let mut v: Vec<_> = self
+            .library
+            .onboard
+            .keys()
+            .filter_map(|&id| self.mouse_slot_selection(id))
             .collect();
         for pid in self.hardware.connected_models() {
             let Some(p) = PRODUCTS.get(&pid).filter(|p| !p.dedicated()) else {
                 continue;
             };
             if let Some(profiles) = self.library.products.get(&p.model) {
-                for name in profiles.entries.keys() {
-                    if let Some(choice) = self.catalog_selection(p, name) {
+                for (&id, name) in &profiles.onboard {
+                    if profiles.entries.contains_key(name)
+                        && let Some(choice) = self.catalog_slot_selection(p, id)
+                    {
                         v.push(choice);
                     }
                 }

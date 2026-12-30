@@ -346,7 +346,7 @@ impl Recovery {
     }
 
     fn commit(self) -> Result<(Library, PathBuf)> {
-        let _lock = crate::storage::lock(&self.path)?;
+        let _lock = crate::storage::lock_workspace_file(&self.path)?;
         ensure!(
             fs::symlink_metadata(&self.path)?.is_file() && fs::read(&self.path)? == self.original,
             "The library changed since review. Reopen the app before restoring."

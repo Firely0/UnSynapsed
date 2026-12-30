@@ -339,6 +339,17 @@ fn retarget(event: &mut Option<Action>, old: &str, new: Option<&str>) {
 }
 
 impl Book {
+    pub(in crate::ui) fn macro_names(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .values()
+            .flat_map(|r| &r.0)
+            .flat_map(|item| item.events.iter().flatten())
+            .filter_map(|action| match action {
+                Action::Macro(name, _) => Some(name.as_str()),
+                _ => None,
+            })
+    }
+
     pub(in crate::ui) fn uses_scene(&self, name: &str) -> bool {
         self.0
             .values()

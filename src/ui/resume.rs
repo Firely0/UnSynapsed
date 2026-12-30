@@ -48,6 +48,17 @@ pub(super) fn stamp(data: &impl Serialize) -> Option<[u8; 32]> {
 }
 
 impl Choice {
+    pub(super) fn references(&self, model: u16, name: &str) -> bool {
+        self.model == model && self.name == name
+    }
+    pub(super) fn follow(&mut self, model: u16, old: &str, new: Option<&str>) -> bool {
+        if !self.references(model, old) {
+            return true;
+        }
+        let Some(name) = new else { return false };
+        name.clone_into(&mut self.name);
+        true
+    }
     fn mouse(ticket: &Local) -> Option<Self> {
         let p = &ticket.profile;
         // Ordinary live keys and DPI are independent of the underlying bank.
@@ -116,16 +127,7 @@ impl App {
             .values()
             .any(|c| c.model == model && c.name == old)
         {
-            self.save_active_profiles(|book| {
-                book.retain(|_, c| {
-                    if c.model != model || c.name != old {
-                        return true;
-                    }
-                    let Some(name) = new else { return false };
-                    name.clone_into(&mut c.name);
-                    true
-                })
-            });
+            self.save_active_profiles(|book| book.retain(|_, c| c.follow(model, old, new)));
         }
     }
     fn remember_choice(&mut self, pid: u16, choice: Option<Choice>) {

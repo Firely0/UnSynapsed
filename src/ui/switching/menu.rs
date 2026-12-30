@@ -101,7 +101,7 @@ impl App {
                 s.pid == if mouse { self.pid } else { pid } && (s.model == WIRED) == mouse
             }) {
                 items.push(Item {
-                    title: s.name.clone(),
+                    title: s.stored_label(),
                     action: Action::Stored(s.slot.clone()),
                     checked: live.is_none()
                         && active.as_ref().is_some_and(|slot| s.slot.matches(slot)),
@@ -160,8 +160,8 @@ impl App {
     }
 
     pub(in crate::ui) fn current_tray_item(&self, choice: &crate::tray::Item) -> bool {
-        // Battery, translations and check marks may change under a native
-        // menu. Only a stored row uses its raw profile name as its title.
+        // Check a stored row's alias as well as its slot. Changing language
+        // with a native menu open can require reopening that menu.
         self.tray_items().iter().any(|r| {
             r.same_device(choice)
                 && r.action == choice.action
@@ -216,7 +216,7 @@ impl App {
                     s.pid == if mouse { self.pid } else { pid }
                         && (s.model == WIRED) == mouse
                         && s.slot == key
-                        && s.name == choice.title
+                        && s.stored_label() == choice.title
                 }) {
                     self.games.manual(s.model);
                     self.begin_switch(s);
@@ -299,11 +299,9 @@ mod tests {
             .unwrap();
         assert_eq!(mouse.connection, DOCK);
         assert!(!dock.same_device(mouse));
-        assert!(
-            items
-                .iter()
-                .any(|i| i.checked && i.title == "Play" && matches!(i.action, Action::Stored(_)))
-        );
+        assert!(items.iter().any(|i| i.checked
+            && i.title == trf!("Slot {0} · {1}", 1, "Play")
+            && matches!(i.action, Action::Stored(_))));
         assert!(
             !items
                 .iter()

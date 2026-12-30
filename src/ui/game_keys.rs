@@ -2,6 +2,7 @@
 //! Linked Games can remember explicitly reviewed mappings. Device tests are temporary.
 pub(super) mod labels;
 mod linked;
+pub(super) use linked::follow as follow_profile;
 mod workspaces;
 use super::*;
 use crate::catalog::onboard::actuation::priority::{GateLease, GateStatus};

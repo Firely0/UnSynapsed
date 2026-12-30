@@ -114,6 +114,34 @@ impl Resolver<'_> {
     }
 }
 
+impl Library {
+    /// Keep absent targets of local shortcuts and assignments absent. An
+    /// imported macro must not become the missing half of a local action,
+    /// even when the action currently points to a numbered alias.
+    pub fn merge_avoiding<'a>(
+        &mut self,
+        drafts: &'a [Sequence],
+        mut reserved: BTreeSet<String>,
+    ) -> Result<BTreeMap<&'a str, String>> {
+        for saved in &self.macros {
+            reserved.remove(&saved.name);
+        }
+        let mut resolver = Resolver::default();
+        resolver.actual.indexed = Some(0);
+        resolver
+            .actual
+            .exact
+            .extend(reserved.into_iter().map(|name| (name, None)));
+        let mut names = BTreeMap::new();
+        for source in Sequence::dependency_order(drafts, drafts)? {
+            let seq = redirect(source, &names);
+            let index = resolver.insert(self, seq);
+            names.insert(source.name.as_str(), self.macros[index].name.clone());
+        }
+        Ok(names)
+    }
+}
+
 fn redirect(source: &Sequence, names: &BTreeMap<&str, String>) -> Sequence {
     let mut seq = source.clone();
     for step in &mut seq.steps {
@@ -324,6 +352,27 @@ mod tests {
             name: name.into(),
             steps,
         }
+    }
+
+    #[test]
+    fn missing_local_macro_links_reserve_names_without_satisfying_incoming_calls() -> Result<()> {
+        let incoming = [
+            seq("Parent", vec![Macro("Child".into())]),
+            seq("Child", vec![Delay(40)]),
+        ];
+        let reserved = || ["Child".into(), "Child (2)".into(), "Parent".into()].into();
+        let mut lib = Library::default();
+        let aliases = lib.merge_avoiding(&incoming, reserved())?;
+        assert_eq!(aliases["Child"], "Child (3)");
+        assert_eq!(aliases["Parent"], "Parent (2)");
+        assert_eq!(lib.macros[1].steps, [Macro("Child (3)".into())]);
+        let prior = lib.clone();
+        assert_eq!(lib.merge_avoiding(&incoming, reserved())?, aliases);
+        assert_eq!(lib, prior);
+        let missing = [seq("Broken", vec![Macro("Child (3)".into())])];
+        assert!(lib.merge_avoiding(&missing, reserved()).is_err());
+        assert_eq!(lib, prior);
+        Ok(())
     }
 
     #[test]

@@ -67,6 +67,21 @@ pub fn lock(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+/// A library and its desktop preferences can change in one operation.
+/// Standalone saves must keep an interrupted operation recoverable.
+pub fn pending_workspace(path: &Path) -> PathBuf {
+    path.with_file_name("workspace.pending.json")
+}
+
+pub fn lock_workspace_file(path: &Path) -> Result<fs::File> {
+    let guard = lock(path)?;
+    ensure!(
+        !pending_workspace(path).try_exists()?,
+        "A workspace save was interrupted. Reopen UnSynapsed to finish it."
+    );
+    Ok(guard)
+}
+
 pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),

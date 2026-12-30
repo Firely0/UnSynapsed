@@ -26,6 +26,13 @@ pub(in crate::ui) struct Scope {
 }
 
 impl Startup {
+    pub(in crate::ui) fn follow(&mut self, old: &str, new: Option<&str>) -> bool {
+        if self.scope.profile.as_deref() != Some(old) {
+            return true;
+        }
+        self.scope.profile = new.map(str::to_owned);
+        new.is_some()
+    }
     // Empty names are forbidden for saved timelines. Reserve this versioned
     // marker for an explicit opt-in to the approved ARGB profile's live presets.
     // Old builds will discard it as an orphan, not play a different timeline.
@@ -129,6 +136,7 @@ impl State {
 }
 
 impl App {
+    #[cfg(test)]
     pub(in crate::ui) fn follow_startup_profile(
         &mut self,
         model: u16,
@@ -139,14 +147,9 @@ impl App {
         if let Some(approval) = self.startup_lighting().get(&target)
             && approval.scope.profile.as_deref() == Some(old)
         {
-            self.save_startup_lighting(
-                target,
-                new.map(|name| {
-                    let mut renamed = approval.clone();
-                    renamed.scope.profile = Some(name.into());
-                    renamed
-                }),
-            );
+            let mut renamed = approval.clone();
+            let keep = renamed.follow(old, new);
+            self.save_startup_lighting(target, keep.then_some(renamed));
         }
     }
 

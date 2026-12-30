@@ -7,11 +7,13 @@ mod backup;
 mod lighting;
 mod scene_options;
 mod timeline;
+mod workspace;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(any(not(windows), test))]
 use std::fs;
 use std::{collections::BTreeMap, io, path::Path};
+pub(in crate::ui) use workspace::{WorkspaceRepair, WorkspaceSave};
 
 // The first nine entries also define the default keyboard shortcuts.
 const DESTINATIONS: &[(Screen, &str)] = &[
@@ -275,6 +277,7 @@ impl Preferences {
     }
 
     fn read(path: &Path) -> Result<Self> {
+        workspace::recover(path)?;
         Self::decode(crate::storage::read_optional(path)?.as_deref())
     }
 
@@ -366,7 +369,7 @@ impl Preferences {
         Ok(value)
     }
     fn save(&self, path: &Path, previous: &Self) -> Result<()> {
-        let _guard = crate::storage::lock(path)?;
+        let _guard = crate::storage::lock_workspace_file(path)?;
         let original = crate::storage::read_optional(path)?;
         ensure!(
             Self::decode(original.as_deref())? == *previous,
@@ -421,6 +424,7 @@ enum RoomTab {
 #[derive(Default)]
 pub(super) struct State {
     backup: backup::Panel,
+    interrupted: bool,
     room_tab: RoomTab,
     quick_light: Light,
     quick_name: String,
@@ -707,6 +711,7 @@ impl App {
     }
 
     pub(in crate::ui) fn init_desktop(&mut self, startup: DesktopStartup) -> bool {
+        self.desk.prefs.interrupted = startup.0.as_ref().is_err_and(workspace::interrupted);
         self.desk.prefs.api_suspended = startup.0.is_err().then_some(ApiSuspension::Unavailable);
         // A failed read cannot prove whether the main library reserved a
         // shortcut or paused automatic mappings in a retained workspace.
@@ -1327,31 +1332,7 @@ impl App {
             .and_then(|file| data.save(&file, &self.desk.prefs.data))
         {
             Ok(()) => {
-                let previous = &self.desk.prefs.data;
-                if data.timelines != previous.timelines {
-                    self.studio.timelines_changed();
-                }
-                // Importing, editing, deleting or renaming a scene is local.
-                // Never dispatch it as a side effect of that operation.
-                self.studio.startup.retain(|target, _| {
-                    previous
-                        .startup_lighting
-                        .get(target)
-                        .is_some_and(|approval| {
-                            data.startup_lighting.get(target) == Some(approval)
-                                && data.timelines.get(&approval.name)
-                                    == previous.timelines.get(&approval.name)
-                        })
-                });
-                let links_changed = previous.global != data.global;
-                if links_changed {
-                    self.shortcuts.links_changed(&previous.global, &data.global);
-                }
-                if links_changed || previous.stand != data.stand || previous.games != data.games {
-                    self.shortcuts.revoke_launches();
-                }
-                self.desk.hide_notices = data.hide_notices;
-                self.desk.prefs.data = data;
+                self.install_preferences(data);
                 self.msg = "Preferences saved locally.".into();
                 true
             }
@@ -1360,6 +1341,33 @@ impl App {
                 false
             }
         }
+    }
+    fn install_preferences(&mut self, data: Preferences) {
+        let previous = &self.desk.prefs.data;
+        if data.timelines != previous.timelines {
+            self.studio.timelines_changed();
+        }
+        // Importing, editing, deleting or renaming a scene is local.
+        // Never dispatch it as a side effect of that operation.
+        self.studio.startup.retain(|target, _| {
+            previous
+                .startup_lighting
+                .get(target)
+                .is_some_and(|approval| {
+                    data.startup_lighting.get(target) == Some(approval)
+                        && data.timelines.get(&approval.name)
+                            == previous.timelines.get(&approval.name)
+                })
+        });
+        let links_changed = previous.global != data.global;
+        if links_changed {
+            self.shortcuts.links_changed(&previous.global, &data.global);
+        }
+        if links_changed || previous.stand != data.stand || previous.games != data.games {
+            self.shortcuts.revoke_launches();
+        }
+        self.desk.hide_notices = data.hide_notices;
+        self.desk.prefs.data = data;
     }
 
     pub(in crate::ui) fn offer_tutorial(&mut self, topic: guides::Topic, ui: &Ui) {

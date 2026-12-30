@@ -12,6 +12,29 @@ mod menu;
 
 pub(super) const NAGA_BLE: u16 = 0x00e9;
 
+// Legacy links may have just a label. Never synthesize a new label for
+// links that already carry the firmware identity.
+pub(super) fn saved_slot(lib: &Library, group: profiles::Group, id: u8) -> Option<(&str, Slot)> {
+    // A dedicated mouse and its catalog BLE page can share a model ID.
+    // Their local links belong to different editors.
+    let model = match group {
+        profiles::Group::Dedicated(Target::Mouse) => {
+            return Some((lib.onboard.get(&id)?, lib.mouse_slot(id)?));
+        }
+        profiles::Group::Dedicated(_) => return None,
+        profiles::Group::Catalog(model) => model,
+    };
+    let set = lib.products.get(&model)?;
+    let name = set.onboard.get(&id)?;
+    let slot = set
+        .stored_slots
+        .get(&id)
+        .filter(|s| s.id == id)
+        .cloned()
+        .unwrap_or_else(|| Slot::named(id, if id == 1 { "Default" } else { name }));
+    Some((name, slot))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
     Manual,
@@ -31,6 +54,10 @@ pub(super) struct Selection {
     pub origin: Origin,
 }
 impl Selection {
+    pub(super) fn stored_label(&self) -> String {
+        trf!("Slot {0} · {1}", self.slot.id, self.name)
+    }
+
     // Keep saved names and USB identities in game rules. Bluetooth replies
     // can confirm only a slot number, never the name or contents of a slot.
     pub(super) fn device_slot(&self) -> Slot {
@@ -293,16 +320,11 @@ impl App {
         {
             return None;
         }
-        let set = self.library.products.get(&p.model)?;
-        let name = set.onboard.get(&id)?;
+        let (name, saved) = saved_slot(&self.library, profiles::Group::Catalog(p.model), id)?;
         let slot = if onboard::bluetooth(p.pid) {
             Slot::named(id, &format!("Profile {id}"))
         } else {
-            set.stored_slots
-                .get(&id)
-                .filter(|s| s.id == id)
-                .cloned()
-                .unwrap_or_else(|| Slot::named(id, if id == 1 { "Default" } else { name }))
+            saved
         };
         Some(Selection {
             model: p.model,
@@ -1136,6 +1158,27 @@ mod tests {
         assert!(app.ticket(&choice).is_none());
     }
 
+    #[test]
+    fn dedicated_and_catalog_aliases_remain_separate_for_the_same_model() {
+        let mut lib = Library::default();
+        lib.onboard.insert(2, "USB".into());
+        let dedicated = profiles::Group::Dedicated(Target::Mouse);
+        let catalog = profiles::Group::Catalog(WIRED);
+        assert!(saved_slot(&lib, catalog, 2).is_none());
+        lib.products
+            .entry(WIRED)
+            .or_default()
+            .onboard
+            .insert(2, "BLE".into());
+        assert_eq!(
+            saved_slot(&lib, dedicated, 2),
+            Some(("USB", Slot::named(2, "USB")))
+        );
+        assert_eq!(
+            saved_slot(&lib, catalog, 2),
+            Some(("BLE", Slot::named(2, "BLE")))
+        );
+    }
     #[test]
     fn explicit_mouse_slot_beats_a_shared_name_and_stale_owners_never_queue_a_switch() {
         let mut app = App::workspace(&Context::default());

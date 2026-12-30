@@ -519,12 +519,16 @@ The library, button labels, desktop settings and Wi-Fi light list use separate w
 
 ### Portable backup (beta)
 
-**Keep the original workspace.** This beta exports files and previews a restore in a temporary library. It cannot replace or merge your library.
+**Keep the original workspace.** The backup contains a portable subset of one workspace. Review the items it can restore before writing any files.
 
 1. Open **Settings > Profiles > Portable backup** and choose **Review export**. The review captures this workspace’s saved profiles, macros, quick lighting scenes and Studio timelines. If you make more edits, start a new review to include them.
 2. Check **Skipped**. The app counts skipped assignments and settings separately from entire profiles and macros.
 3. Choose an existing private local folder and select **Export**. UnSynapsed verifies the file before saving it as `UnSynapsed Backup.unsynapsed-backup`. It adds a number if that name is taken. The file is unencrypted and can contain names and recorded keystrokes.
 4. Choose **Preview restore**, select a local `.unsynapsed-backup` file up to 16 MiB and click **Preview**. This checks the file and compares names with the current workspace. Previewing leaves your files, settings and devices unchanged.
+5. To create a separate workspace, choose **Restore to a new folder**, select a private destination and click **Restore**. The app creates a new `UnSynapsed Restore-…` folder with verified `library.json` and `desktop.json` files. It keeps the current workspace open. The new files are unencrypted.
+6. To restore into the current workspace, choose **Review merge** instead. Check which names and keypad banks will change. **Add to this workspace** keeps existing settings and approvals, reuses identical copies and numbers conflicting names. It avoids old links to missing items. Restoring the same data again leaves existing copies in place.
+
+Before merging, the app saves the original local files together in a `workspace-before-restore-…` folder beside the library. Keep that folder private. It can contain device-specific settings, access tokens and permissions. Share only the filtered portable archive with someone you trust. If a merge is interrupted, reopen the app to finish the checked save.
 
 The preview lists duplicate names, unknown models, unsupported connections and missing macro references. Profiles on different models can share a name. A matching name in your library cannot replace a missing macro in a backup. Conflicting keypad numbers are left unassigned so both mappings can survive.
 
@@ -532,7 +536,15 @@ The archive leaves out device slots, pairing credentials, app permissions, game 
 
 ## Managing local profiles
 
+Renaming or removing a profile saves the library and its links together. A rename keeps the stored slot identity. Removal disconnects the profile’s named links and approvals. A direct slot link stays attached to the device bank. Review changed input mappings again before using them.
+
+If a save is interrupted, reopen UnSynapsed. The app checks the saved files before finishing the change. If another editor also changed the files, automatic links stay paused. Choose **Settings > Profiles > Review interrupted save**. **Repair profile links** saves a private copy beside the library and disconnects links to the listed profiles. Reopen UnSynapsed and review those links. Keep the recovery copy private because it contains local settings and permissions.
+
 **Settings → Profiles** lists connected devices with profile controls and devices with saved profiles, even when unplugged. **Load** opens a profile in its editor. For a linked slot, **Switch** requests activation. Where available, **Preview** opens the local copy without switching. **Remove** deletes the local profile and its assignments. The macro library, profiles on other devices and onboard settings stay intact.
+
+If you store a profile in more than one slot, choosing it by name keeps the verified active copy when possible. The tray, shortcuts, macro switches and Linked Games show each linked slot separately. A command saved for slot 4 still selects slot 4 when slot 1 has the same name. If the slot identity changes, review the command and select the new target.
+
+When you rename a profile used in a macro, review the affected switches and any macros that call them. **Rename** updates only switches whose saved slot still matches. **Cancel** leaves the library unchanged. Review and save affected macro shortcuts again before using them. For any missing or replaced slot, reopen the macro and choose the correct target.
 
 If you remove the profile open in the dedicated mouse or dock editor, that editor returns to the last device read. Cancel the removal and save a copy first to keep unsaved changes. Choosing **Remove and discard edits** clears the unsaved changes as well. The last removal clears the saved group. A catalog editor may show a temporary **Default** until you save a new profile.
 

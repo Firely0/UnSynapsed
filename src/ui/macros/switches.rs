@@ -173,7 +173,7 @@ impl App {
                     }
                 }
                 for item in items {
-                    let text = trf!("Slot {0} · {1}", item.slot.id, item.name);
+                    let text = item.stored_label();
                     choice(
                         ui,
                         Action::Profile {

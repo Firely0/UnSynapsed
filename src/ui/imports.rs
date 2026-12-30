@@ -151,6 +151,9 @@ enum Transfer {
     Saved(Box<Change>),
     Preview(Recovery),
     Restored(Library, PathBuf),
+    Workspace(Box<desktop::WorkspaceSave>),
+    ReviewWorkspace(Box<desktop::WorkspaceRepair>),
+    RepairedWorkspace(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -171,6 +174,8 @@ enum Dialog {
     },
     Working(Pending<Transfer>, Phase),
     Review(Box<Recovery>, String),
+    RepairWorkspace(Box<desktop::WorkspaceRepair>),
+    ConfirmWorkspace(Box<desktop::WorkspaceSave>),
     Message(String),
 }
 
@@ -204,6 +209,34 @@ impl Dialog {
     fn body(&mut self, ui: &mut Ui) -> Action {
         ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(270., 492.));
         match self {
+            Dialog::ConfirmWorkspace(plan) => {
+                plan.show_review(ui);
+                return ui
+                    .horizontal_wrapped(|ui| {
+                        if command(ui, tr("Cancel")).clicked() {
+                            Action::Close
+                        } else if primary(ui, tr("Rename"), true) {
+                            Action::SaveFile
+                        } else {
+                            Action::Wait
+                        }
+                    })
+                    .inner;
+            }
+            Dialog::RepairWorkspace(plan) => {
+                plan.show(ui);
+                return ui
+                    .horizontal_wrapped(|ui| {
+                        if command(ui, tr("Cancel")).clicked() {
+                            Action::Close
+                        } else if primary(ui, tr("Repair profile links"), true) {
+                            Action::Restore
+                        } else {
+                            Action::Wait
+                        }
+                    })
+                    .inner;
+            }
             Dialog::Profiles(p) => return p.show(ui),
             Dialog::Confirm(change) => {
                 let unchanged = !change.pending() && change.before == change.after;
@@ -373,6 +406,56 @@ pub(super) struct Imports {
 }
 
 impl App {
+    pub(super) fn review_interrupted_workspace(&mut self, desktop: PathBuf) {
+        if !self.import_modal() {
+            self.imports.dialog = Some(start(Phase::Reading, move || {
+                desktop::WorkspaceRepair::read(&desktop)
+                    .map(Box::new)
+                    .map(Transfer::ReviewWorkspace)
+            }));
+        }
+    }
+    pub(super) fn save_workspace(&mut self, save: desktop::WorkspaceSave) -> Result<()> {
+        anyhow::ensure!(
+            !self.import_modal(),
+            "Wait for the current changes to finish, then try again."
+        );
+        if save.needs_review() {
+            save.verify_review(self)?;
+            self.imports.dialog = Some(Dialog::ConfirmWorkspace(Box::new(save)));
+            return Ok(());
+        }
+        self.commit_workspace_save(save)
+    }
+    fn commit_workspace_save(&mut self, mut save: desktop::WorkspaceSave) -> Result<()> {
+        save.verify_review(self)?;
+        let task = Pending::spawn(move || {
+            save.write()?;
+            Ok(Transfer::Workspace(Box::new(save)))
+        })?;
+        self.imports.dialog = Some(Dialog::Working(task, Phase::Writing));
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn confirm_workspace_review(&mut self, accept: bool) -> Result<()> {
+        let Some(Dialog::ConfirmWorkspace(save)) = self.imports.dialog.take() else {
+            anyhow::bail!("Missing workspace review");
+        };
+        if accept {
+            self.commit_workspace_save(*save)?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn complete_workspace_save(&mut self) -> Result<Option<String>> {
+        let Some(Dialog::Working(task, Phase::Writing)) = self.imports.dialog.take() else {
+            anyhow::bail!("Missing workspace save");
+        };
+        let Transfer::Workspace(save) = task.0.recv_timeout(Duration::from_secs(10))?? else {
+            anyhow::bail!("Unexpected transfer");
+        };
+        save.finish(self)
+    }
     pub(super) fn writing_import(&self) -> bool {
         matches!(
             self.imports.dialog,
@@ -418,6 +501,20 @@ impl App {
 
     fn accept_step(&mut self, step: Transfer) -> Option<Dialog> {
         match step {
+            Transfer::ReviewWorkspace(plan) => Some(Dialog::RepairWorkspace(plan)),
+            Transfer::RepairedWorkspace(path) => {
+                self.workspace_repaired();
+                Some(Dialog::Message(format!(
+                    "Profile links repaired. Reopen UnSynapsed to continue. Original files · {}",
+                    path.display()
+                )))
+            }
+            Transfer::Workspace(save) => match save.finish(self) {
+                Ok(message) => message.map(Dialog::Message),
+                Err(error) => Some(Dialog::Message(format!(
+                    "Could not complete the operation. {error:#}"
+                ))),
+            },
             Transfer::Folder(product) => Some(Dialog::Folder {
                 product,
                 path: String::new(),
@@ -565,7 +662,11 @@ impl App {
         let title = self.import_window_controls(&modal.backdrop_response, writing);
         let restore = modal.inner == Action::Restore;
         let close = modal.inner == Action::Close;
-        if restore && let Dialog::Review(plan, _) = dialog {
+        if restore && let Dialog::RepairWorkspace(plan) = dialog {
+            self.imports.dialog = Some(start(Phase::Writing, move || {
+                plan.commit().map(Transfer::RepairedWorkspace)
+            }));
+        } else if restore && let Dialog::Review(plan, _) = dialog {
             self.imports.dialog = Some(start(Phase::Writing, move || {
                 let (library, backup) = plan.restore(model)?;
                 Ok(Transfer::Restored(library, backup))
@@ -586,6 +687,13 @@ impl App {
             }));
             ctx.request_repaint();
         } else if let Action::SaveFile = modal.inner
+            && let Dialog::ConfirmWorkspace(save) = dialog
+        {
+            if let Err(error) = self.commit_workspace_save(*save) {
+                self.imports.dialog = Some(Dialog::Message(format!("{error:#}")));
+            }
+            ctx.request_repaint();
+        } else if let Action::SaveFile = modal.inner
             && let Dialog::Confirm(change) = dialog
         {
             self.imports.dialog = self.accept_step(Transfer::Accepted(change));
@@ -600,9 +708,12 @@ impl App {
         {
             self.imports.dialog = match result {
                 Ok(step) => self.accept_step(step),
-                Err(e) => Some(Dialog::Message(format!(
-                    "Could not complete the operation. {e:#}"
-                ))),
+                Err(e) => {
+                    self.check_workspace_error(&e);
+                    Some(Dialog::Message(format!(
+                        "Could not complete the operation. {e:#}"
+                    )))
+                }
             };
             ctx.request_repaint();
         } else {

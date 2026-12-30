@@ -121,6 +121,13 @@ fn local_map_title(pid: u16, action: MapAction) -> String {
 }
 
 impl Link {
+    pub(super) fn macro_name(&self) -> Option<&str> {
+        match &self.action {
+            Destination::Macro { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
     fn mouse6(&self) -> bool {
         matches!(self.action, Destination::MouseButton6 { .. })
     }
@@ -798,7 +805,7 @@ impl App {
                         slot: s.slot.clone(),
                         scene: None,
                     },
-                    format!("{name} · {}", s.name),
+                    format!("{name} · {}", s.stored_label()),
                 ));
             }
             if choices.iter().filter(|s| s.model == model).count() > 1 {

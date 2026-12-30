@@ -365,12 +365,25 @@ impl App {
         lib.folders.record_new(&self.library, &lib.macros);
         self.preserve_local_playback(&lib)?;
         lib.save(model, &self.library)?;
+        self.install_library_edit(lib);
+        Ok(())
+    }
+    pub(in crate::ui) fn install_library_edit(&mut self, lib: Library) {
         if self.library.macros != lib.macros {
             self.macro_library_changed();
         }
         self.library = lib;
         self.review_changed_links();
-        Ok(())
+    }
+    pub(in crate::ui) fn reload_renamed_switches(&mut self, before: &Library) {
+        if let Some(name) = &self.editor.saved
+            && !self.dirty()
+            && before.macros.contains(&self.seq)
+            && let Some(updated) = self.library.macros.iter().find(|m| &m.name == name)
+            && updated != &self.seq
+        {
+            self.open_sequence(updated.clone(), true);
+        }
     }
     fn staged_macro(&self) -> Result<Library> {
         if let Some(issue) = editing::name_issue(

@@ -162,6 +162,15 @@ impl Portable {
         lib: &Library,
         messages: &mut Vec<String>,
     ) -> Result<()> {
+        self.resolve_banks_with(lib, |base, bank| {
+            messages.push(format!("Keymaps · {base} → {bank}"));
+        })
+    }
+    pub(super) fn resolve_banks_with(
+        &mut self,
+        lib: &Library,
+        mut renamed: impl FnMut(&str, &str),
+    ) -> Result<()> {
         let Some(set) = lib
             .products
             .get(&self.model)
@@ -223,7 +232,7 @@ impl Portable {
                 (bank, BTreeMap::new())
             };
             if bank != base {
-                messages.push(format!("Keymaps · {base} → {bank}"));
+                renamed(&base, &bank);
             }
             for c in group {
                 if let Some(name) = c.member().and_then(|m| names.get(&m.id)) {

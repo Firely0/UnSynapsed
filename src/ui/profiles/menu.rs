@@ -56,7 +56,7 @@ struct Rename {
 }
 
 impl Group {
-    pub(super) fn model(self) -> u16 {
+    pub(in crate::ui) fn model(self) -> u16 {
         match self {
             Self::Dedicated(Target::Mouse) => WIRED,
             Self::Dedicated(Target::Dock) => DOCK,

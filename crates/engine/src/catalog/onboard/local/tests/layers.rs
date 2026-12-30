@@ -458,6 +458,15 @@ fn approved_bank_starts_on_the_activated_map_even_with_a_different_editor_select
             };
             assert_eq!(bank.start, expected);
         }
+        let mut removed = plan.clone();
+        removed.follow("Other", None);
+        // The library still has both names, as after importing a new map
+        // that reuses the deleted name. Only a new activation can resume it.
+        assert!(!removed.empty());
+        assert!(!removed.requested(&lib.products[&p.model]));
+        assert!(!removed.can_resume(p, &lib));
+        removed.select("Default");
+        assert!(removed.can_resume(p, &lib));
         plan.follow("Other", Some("Renamed"));
         assert_eq!(plan.selection(), Some("Renamed"));
         assert!(selected_rules(p, &lib, false, Some(&plan)).0.is_empty());

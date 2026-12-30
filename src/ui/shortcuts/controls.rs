@@ -234,6 +234,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_copy_remains_available_to_every_command_when_another_copy_is_active() -> Result<()> {
+        for pid in [WIRED, 0x00a7, 0x0a74] {
+            for route in ["macro", "shortcut", "tray"] {
+                for replaced in [false, true] {
+                    let ctx = Context::default();
+                    let mut app = App::workspace(&ctx);
+                    let (worker, script) = Worker::scripted();
+                    app.worker = worker;
+                    let unit = Unit::new(pid, b"copies", 1);
+                    app.hardware.connected = vec![pid];
+                    app.hardware.arrivals.insert(pid, unit);
+                    let model = PRODUCTS[&pid].model;
+                    let first = Slot::named(1, "Default");
+                    let fourth = Slot {
+                        id: 4,
+                        label: "Work".into(),
+                        identity: Some([4; 16]),
+                    };
+                    let aliases = [(1, "Work".into()), (4, "Work".into())].into();
+                    let keys = [(1, first.clone()), (4, fourth.clone())].into();
+                    if pid == WIRED {
+                        app.online = true;
+                        app.pid = pid;
+                        app.snap.slot = 1;
+                        app.library.profiles.push(Profile {
+                            name: "Work".into(),
+                            ..Default::default()
+                        });
+                        app.library.onboard = aliases;
+                        app.library.stored_slots = keys;
+                    } else {
+                        let set = app.library.products.entry(model).or_default();
+                        set.entries.insert("Work".into(), Default::default());
+                        set.onboard = aliases;
+                        set.stored_slots = keys;
+                        app.switching.observe(pid, 1, Some(first));
+                    }
+                    let choices = app.stored_choices();
+                    assert_eq!(choices.len(), 2, "{pid:04x}");
+                    assert_eq!(choices[1].slot, fourth);
+                    let destination = Destination::Profile {
+                        model,
+                        slot: fourth.clone(),
+                        scene: None,
+                    };
+                    let label = app
+                        .destinations()
+                        .into_iter()
+                        .find(|(d, _)| *d == destination)
+                        .unwrap()
+                        .1;
+                    assert!(label.contains(&choices[1].stored_label()));
+                    let item = app
+                        .tray_items()
+                        .into_iter()
+                        .find(|i| i.action == crate::tray::Action::Stored(fourth.clone()))
+                        .unwrap();
+                    assert!(!item.checked && item.title == choices[1].stored_label());
+                    if replaced {
+                        let map = if pid == WIRED {
+                            &mut app.library.stored_slots
+                        } else {
+                            &mut app.library.products.get_mut(&model).unwrap().stored_slots
+                        };
+                        map.get_mut(&4).unwrap().identity = Some([9; 16]);
+                    }
+                    match route {
+                        "tray" => app.choose_tray_item(item),
+                        "shortcut" => {
+                            app.run_shortcut(
+                                &ctx,
+                                Chord { mods: 3, usage: 67 },
+                                destination,
+                                std::time::Instant::now(),
+                                None,
+                            );
+                            app.poll_switches(&ctx);
+                        }
+                        _ => {
+                            app.shortcuts.devices = Devices::capture(&app);
+                            let action = Action::Profile {
+                                model,
+                                name: "Work".into(),
+                                slot: fourth.clone(),
+                                scene: None,
+                            };
+                            assert_eq!(app.issue_macro_control(&action, true).is_ok(), !replaced);
+                        }
+                    }
+                    if replaced {
+                        assert!(script.next_request().is_none());
+                    } else {
+                        let Some((_, Job::Switch(ticket), _)) = script.next_request() else {
+                            panic!("{pid:04x} {route}: {}", app.msg);
+                        };
+                        assert_eq!(ticket.target, fourth);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn delayed_navigation_follows_intentional_slots_but_not_a_new_receiver() -> Result<()> {
         use crate::pairing::DOCK_PRO;
         let mut app = App::workspace(&Context::default());

@@ -98,20 +98,11 @@ impl App {
         self.games.draft.slots.finish(reader, result);
     }
 
-    // The library menu picks one bank per profile name. Here the user is
-    // selecting a slot, including separate copies with the same local name.
     pub(super) fn game_choices(&self) -> Vec<Selection> {
-        let mut choices = Vec::new();
+        let mut choices = self.stored_choices();
         // A paired Naga can confirm numbers only. Keep the existing USB
         // keys in its local links, never extend direct switching to BLE.
-        if self.online {
-            choices.extend(
-                self.library
-                    .onboard
-                    .keys()
-                    .filter_map(|&id| self.mouse_slot_selection(id)),
-            );
-        } else if self.hardware.connected.contains(&switching::NAGA_BLE) {
+        if !self.online && self.hardware.connected.contains(&switching::NAGA_BLE) {
             for (&id, name) in &self.library.onboard {
                 if let Some(slot) = self.library.mouse_slot(id) {
                     choices.push(Selection {
@@ -122,20 +113,6 @@ impl App {
                         from: None,
                         origin: Origin::Manual,
                     });
-                }
-            }
-        }
-        for pid in self.hardware.connected_models() {
-            let Some(p) = PRODUCTS.get(&pid).filter(|p| !p.dedicated()) else {
-                continue;
-            };
-            if let Some(set) = self.library.products.get(&p.model) {
-                for (&id, name) in &set.onboard {
-                    if set.entries.contains_key(name)
-                        && let Some(choice) = self.catalog_slot_selection(p, id)
-                    {
-                        choices.push(choice);
-                    }
                 }
             }
         }

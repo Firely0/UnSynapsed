@@ -880,16 +880,8 @@ impl App {
         });
     }
 
-    fn profile_removed(&mut self, group: Group, name: &str, active: bool) {
+    pub(super) fn profile_removed(&mut self, group: Group, name: &str, active: bool) {
         self.forget_local_activation(group.model(), name);
-        if let Group::Dedicated(target) = group {
-            self.follow_mouse_settings(target, name, None);
-        }
-        if group == Group::Dedicated(Target::Mouse) {
-            self.follow_key_link(WIRED, name, None);
-        } else if group == Group::Dedicated(Target::Dock) {
-            self.follow_key_link(DOCK, name, None);
-        }
         if let Group::Dedicated(target) = group
             && active
         {
@@ -897,7 +889,6 @@ impl App {
         }
         if let Group::Catalog(model) = group {
             self.product.forget_profile(model, name, active);
-            self.follow_key_link(model, name, None);
             self.hardware.forget_profile(model, name);
         } else if let Some(draft) = self.removal_draft(group, name) {
             self.set_editor(self.live_profile(draft.target));
@@ -969,8 +960,10 @@ impl App {
                     .selected_profile(target)
                     .is_some_and(|p| p.name == name),
             };
-            if group.remove(&mut next, &name) && self.update_library(next) {
-                self.profile_removed(group, &name, active);
+            if group.remove(&mut next, &name)
+                && let Err(error) = self.save_profile_links(next, group, &name, None, active)
+            {
+                self.info(format!("Could not save profiles. {error:#}"));
             }
         }
     }
@@ -978,6 +971,7 @@ impl App {
     pub(super) fn profiles(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             heading(ui, tr("Local profiles"));
+            self.interrupted_workspace(ui);
             ui.horizontal_wrapped(|ui| {
                 if command(ui, tr("Import Razer profiles")).clicked() {
                     self.import_profiles();

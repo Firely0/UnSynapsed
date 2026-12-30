@@ -1,6 +1,5 @@
-//! A backup contains portable data for one workspace. The only writable
-//! operation is creating a new export. A restore preview builds and validates
-//! a fresh library in memory, then drops it before returning to the caller.
+//! A backup contains portable data for one workspace. Stage a fresh
+//! library independently of the destination before offering any changes.
 use super::*;
 use crate::{
     catalog::saved,
@@ -9,11 +8,13 @@ use crate::{
 use unsynapsed_engine::studio::{Timeline, exchange};
 
 mod archive;
+mod merge;
 mod policy;
 #[cfg(test)]
 mod tests;
 
-pub use archive::{EXTENSION, preview, preview_cancellable};
+pub use archive::{EXTENSION, preview, preview_cancellable, restore_folder, review_cancellable};
+pub use merge::{Destination, Merged};
 
 const MAX_ENTRIES: usize = 4096;
 
@@ -94,6 +95,8 @@ impl Kind {
 pub enum Status {
     Included,
     NameTaken,
+    AddAs(String),
+    Reuse(String),
     Duplicate,
     Unsupported(u16),
     Missing(String),
@@ -565,16 +568,16 @@ fn link_macros(macros: &[Sequence], report: &mut Report) -> BTreeSet<String> {
 }
 
 #[derive(Default)]
-struct Trial {
-    library: Library,
-    scenes: BTreeMap<String, Light>,
-    studio: BTreeMap<String, Timeline>,
-    report: Report,
+pub struct Restore {
+    pub library: Library,
+    pub scenes: BTreeMap<String, Light>,
+    pub studio: BTreeMap<String, Timeline>,
+    pub report: Report,
 }
 
 impl Bundle {
     #[cfg(test)]
-    fn stage(self, existing: &Names) -> Result<Trial> {
+    fn stage(self, existing: &Names) -> Result<Restore> {
         self.stage_on(existing, saved::accepts, &|| false)
     }
     fn stage_on(
@@ -582,9 +585,9 @@ impl Bundle {
         existing: &Names,
         available: impl Fn(u16, &str, Value) -> bool,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Trial> {
+    ) -> Result<Restore> {
         checkpoint(cancelled)?;
-        let mut trial = Trial::default();
+        let mut trial = Restore::default();
         let lib = &mut trial.library;
         let report = &mut trial.report;
         let studio = self

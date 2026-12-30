@@ -49,6 +49,12 @@ impl Automatic {
     pub fn selection(&self) -> Option<&str> {
         self.selection.as_deref()
     }
+    /// Reserve even paused or unavailable sources when restoring a backup.
+    pub fn references(&self, name: &str) -> bool {
+        self.selection() == Some(name)
+            || self.buttons.contains_key(name)
+            || self.shifted.contains_key(name)
+    }
     /// An activation never grants permissions or clears an explicit pause.
     pub fn select(&mut self, name: &str) {
         self.selection = Some(name.to_owned());
@@ -93,10 +99,11 @@ impl Automatic {
         }
     }
     pub fn follow(&mut self, old: &str, new: Option<&str>) {
-        if self.selection() == Some(old)
-            && let Some(name) = new
-        {
-            self.select(name);
+        if self.selection() == Some(old) {
+            // None is a legacy choice that follows the editor. Remember a
+            // deletion explicitly, even if a new map later reuses this name
+            // in a bank with independently approved controls.
+            self.select(new.unwrap_or_default());
         }
         for map in [&mut self.buttons, &mut self.shifted] {
             let previous = map.remove(old);
@@ -140,7 +147,8 @@ impl Automatic {
     }
     fn active(&self, map: &Approvals, set: &Profiles) -> bool {
         let name = self.target(set);
-        set.entries.contains_key(name)
+        !name.is_empty()
+            && set.entries.contains_key(name)
             && (map.contains_key(name)
                 || keymaps::member(set, name).is_some_and(|current| {
                     map.keys()
