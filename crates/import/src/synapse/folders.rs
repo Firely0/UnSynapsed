@@ -29,8 +29,18 @@ fn walk(node: &Value, at: &mut Folder, by_guid: &BTreeMap<String, String>, out: 
             return;
         }
         if let (Some(name), Some(children)) = (node["name"].as_str(), node["childs"].as_array()) {
-            at.push(name.to_owned());
-            if let Some(date) = created(node) {
+            // An invalid path still conflicts with another placement of
+            // the same GUID. Keep a rejected component instead of copying
+            // an oversized label into every descendant's path.
+            at.push(if name.len() <= 99 {
+                name.into()
+            } else {
+                String::new()
+            });
+            if out.folders.len() < 1024
+                && !at.iter().any(String::is_empty)
+                && let Some(date) = created(node)
+            {
                 out.folders.entry(at.clone()).or_insert(date);
             }
             for item in children {
@@ -60,8 +70,29 @@ fn walk(node: &Value, at: &mut Folder, by_guid: &BTreeMap<String, String>, out: 
             .or_insert_with(|| Some(at.clone()));
     }
 }
-pub(super) fn collect(rows: &[Value], names: &BTreeMap<String, String>) -> Folders {
+fn payload(text: &str, budget: &mut json::Budget) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        payload: &'a serde_json::value::RawValue,
+    }
+    let raw = serde_json::from_str::<Envelope<'_>>(text)?.payload.get();
+    // Depending on the store revision the folder tree is either a
+    // direct JSON value or JSON encoded in a string.
+    let inner: String;
+    let data = if raw.starts_with('"') {
+        inner = serde_json::from_str(raw)?;
+        inner.as_str()
+    } else {
+        raw
+    };
+    budget.check(data.as_bytes())?;
+    Ok(serde_json::from_str(data)?)
+}
+
+pub(super) fn collect(rows: &[Value], names: &BTreeMap<String, String>) -> Result<Folders> {
     let mut found = Entries::default();
+    let mut budget = json::Budget::default();
     for row in rows {
         if !row["path"]
             .as_str()
@@ -69,22 +100,14 @@ pub(super) fn collect(rows: &[Value], names: &BTreeMap<String, String>) -> Folde
         {
             continue;
         }
-        let Some(body) = row["common"]["body"]
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        else {
+        let Some(text) = row["common"]["body"].as_str() else {
             continue;
         };
-        let payload = &body["payload"];
-        let inner = payload
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok());
-        walk(
-            inner.as_ref().unwrap_or(payload),
-            &mut vec![],
-            names,
-            &mut found,
-        );
+        match payload(text, &mut budget) {
+            Ok(data) => walk(&data, &mut vec![], names, &mut found),
+            Err(e) if e.is::<json::TooLarge>() => return Err(e),
+            Err(_) => continue,
+        }
     }
     let mut folders = Folders {
         created: found.dates,
@@ -100,20 +123,19 @@ pub(super) fn collect(rows: &[Value], names: &BTreeMap<String, String>) -> Folde
         .into_iter()
         .filter(|(p, _)| folders.paths.contains(p))
         .collect();
-    folders
+    Ok(folders)
 }
-pub(super) fn from_records(rows: &[Value], macros: &[Value]) -> Folders {
+pub(super) fn from_records(rows: &[Value], macros: &[Value]) -> Result<Folders> {
     let mut seen = BTreeSet::new();
     let mut unique = BTreeMap::new();
     for m in macros {
-        if let (Some(id), Some(name)) = (m["guid"].as_str(), m["name"].as_str())
-            && !id.is_empty()
-        {
-            if seen.insert(id) {
-                unique.insert(id.into(), name.into());
-            } else {
-                unique.remove(id);
-            }
+        let Some(id) = m["guid"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            unique.remove(id);
+        } else if let Some(name) = m["name"].as_str().filter(|s| s.len() <= 99) {
+            unique.insert(id.into(), name.into());
         }
     }
     collect(rows, &unique)
@@ -126,6 +148,70 @@ mod tests {
         let payload = json!({"type":"folder","name":"Games","childs":[{"type":"folder","name":"Keys","childs":[child]}]});
         json!({"path":"/macro/editorProfiles/group","common":{"body":json!({"payload":payload.to_string()}).to_string()}})
     }
+
+    #[test]
+    fn folder_payloads_share_one_budget_but_failed_metadata_leaves_the_actions_usable() -> Result<()>
+    {
+        use crate::synapse::{
+            json::{Budget, TooLarge},
+            profiles::fixtures,
+            store::LIMIT,
+        };
+        let mut remaining = Budget::default();
+        remaining.charge(LIMIT - 67)?;
+        assert_eq!(payload(r#"{"payload":[]}"#, &mut remaining)?, json!([]));
+        assert!(
+            payload(r#"{"payload":"[]"}"#, &mut remaining)
+                .unwrap_err()
+                .is::<TooLarge>()
+        );
+
+        let (docs, macros) = fixtures::mouse_records();
+        let deep = format!("{}0{}", "[".repeat(64), "]".repeat(64));
+        let folders = vec![json!({"path":"/macro/editorProfiles/test",
+            "common":{"body":json!({"payload":deep}).to_string()}})];
+        let mut selection = fixtures::installed(docs, macros, folders);
+        let (lib, notes) = selection.preview(
+            None,
+            &Library::default(),
+            None,
+            true,
+            true,
+            &Default::default(),
+        )?;
+        assert_eq!(lib.macros.len(), 1);
+        assert_eq!(lib.profiles[0].macro_names[&65], lib.macros[0].name);
+        assert!(lib.folders.is_empty());
+        assert!(notes.contains("Could not load macro folders"), "{notes}");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_folder_names_cannot_expand_into_paths_or_make_a_duplicate_placement_unique()
+    -> Result<()> {
+        let oversized = json!({"type":"folder", "name":"x".repeat(100), "date":4, "childs":[
+            {"guid":"x","date":8},{"guid":"y"}
+        ]});
+        let docs = [row(oversized), row(json!("x")), row(json!("z"))];
+        let records = [
+            json!({"guid":"x", "name":"Ambiguous"}),
+            json!({"guid":"y", "name":"Invalid"}),
+            json!({"guid":"z", "name":"Valid"}),
+        ];
+        let folders = from_records(&docs, &records)?;
+        assert_eq!(folders.created["Ambiguous"], 8);
+        assert_eq!(folders.entries.len(), 1);
+        assert_eq!(folders.entries["Valid"], ["Games", "Keys"]);
+
+        let mut found = Entries::default();
+        for i in 0..1025 {
+            let entry = json!({"type":"folder","name":i.to_string(),"date":1,"childs":[]});
+            walk(&entry, &mut Vec::new(), &BTreeMap::new(), &mut found);
+        }
+        assert_eq!(found.folders.len(), 1024);
+        Ok(())
+    }
+
     #[test]
     fn import_preserves_creation_order_across_renames_at_root_and_in_folders() {
         let docs = [
@@ -136,7 +222,7 @@ mod tests {
             json!({"guid":"x","name":"One"}),
             json!({"guid":"y","name":"Two"}),
         ];
-        let f = from_records(&docs, &entries);
+        let f = from_records(&docs, &entries).unwrap();
         assert_eq!(f.created["One"], 500);
         assert_eq!(f.created["Two"], 1234);
         let mut target = Folders::default();
@@ -156,9 +242,15 @@ mod tests {
         let r = row(json!({"type":"file","guid":"x","name":"wrong"}));
         let docs = [r.clone(), row(json!("missing"))];
         let original = json!({"guid":"x","name":"Jump"});
-        let f = from_records(&docs, std::slice::from_ref(&original));
+        let f = from_records(&docs, std::slice::from_ref(&original)).unwrap();
         assert_eq!(f.entries["Jump"], ["Games", "Keys"]);
-        assert!(from_records(&[r], &[original.clone(), original]).is_empty());
+        for duplicate in [original.clone(), json!({"guid":"x"})] {
+            assert!(
+                from_records(std::slice::from_ref(&r), &[original.clone(), duplicate])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         let mut target = Folders::default();
         target.import(
             &f,

@@ -756,7 +756,7 @@ impl Library {
         Ok(names)
     }
     pub fn merge_one(&mut self, seq: crate::bindings::Sequence) -> usize {
-        reuse::Resolver::default().insert(self, seq)
+        reuse::Resolver::default().insert(self, seq, |_| true)
     }
 }
 impl Library {

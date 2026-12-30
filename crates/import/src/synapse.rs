@@ -187,8 +187,8 @@ fn read_one(
         })?;
         warnings.extend(notes);
         let drafts = review_records(batch, &records, folders, warnings)?;
-        match groups {
-            Ok(rows) => folders.import(&folders::from_records(&rows, &records), &drafts, None),
+        match groups.and_then(|rows| folders::from_records(&rows, &records)) {
+            Ok(source) => folders.import(&source, &drafts, None),
             Err(e) => warnings.push(format!("Could not load macro folders · {e:#}")),
         }
         return Ok(drafts);

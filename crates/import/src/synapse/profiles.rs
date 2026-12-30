@@ -397,11 +397,8 @@ impl Batch<'_> {
         if ids.is_empty() {
             return;
         }
-        match read(&mut self.warnings) {
-            Ok(rows) => {
-                let folders = super::folders::collect(&rows, &ids);
-                self.out.folders.import(&folders, new, None);
-            }
+        match read(&mut self.warnings).and_then(|rows| super::folders::collect(&rows, &ids)) {
+            Ok(folders) => self.out.folders.import(&folders, new, None),
             Err(e) => self
                 .warnings
                 .push(format!("Could not load macro folders · {e:#}")),
@@ -2411,6 +2408,53 @@ mod tests {
         docs[1] = doc("/account/devices/231/profiles/id", data);
         assert_eq!(convert(&Library::default(), &docs, &ms)?.0, partial);
         assert!(convert(&Library::default(), &docs, &ms[1..]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn separate_assignments_keep_identical_actions_distinct_even_with_a_literal_alias() -> Result<()>
+    {
+        use crate::bindings::{Sequence, Step};
+        let (mut docs, _) = mouse_records();
+        let mut data = example();
+        let assignment = |key, id| {
+            json!({"inputID":key,"outputType":"macroGroup",
+            "macroGroup":{"guid":id,"macroPlaybackOption":"Once"}})
+        };
+        data["sidePanelMappings"] = json!({"12ButtonSide":[
+            assignment("KEY_1","a"), assignment("KEY_2","b")
+        ]});
+        docs[1] = doc("/account/devices/231/profiles/id", data);
+        let macros = [("a", "Tap"), ("b", "Tap (2)")].map(|(guid, name)|
+            json!({"guid":guid,"name":name,"appEngine":{"events":[{"type":"delay","ms":20}]}}));
+        let mut saved = Library::default();
+        for (name, delay) in [("Tap", 10), ("Saved", 20)] {
+            saved.macros.push(Sequence {
+                name: name.into(),
+                steps: vec![Step::Delay(delay)],
+            });
+        }
+        for all in [false, true] {
+            for explicit in [false, true] {
+                let mut choices = reuse::Choices::default();
+                if explicit {
+                    choices.0.insert("Tap (2)".into(), "Saved".into());
+                }
+                let read = |lib| {
+                    fixtures::installed(docs.clone(), macros.to_vec(), Vec::new())
+                        .preview(None, lib, None, true, all, &choices)
+                        .map(|(lib, _)| lib)
+                };
+                let imported = read(&saved)?;
+                let profile = &imported.profiles[0];
+                assert_eq!(
+                    profile.macro_names[&64],
+                    if explicit { "Saved" } else { "Tap (2)" }
+                );
+                assert_eq!(profile.macro_names[&65], "Tap (2) (2)");
+                assert_eq!(read(&imported)?, imported);
+            }
+        }
         Ok(())
     }
 

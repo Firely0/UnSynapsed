@@ -13,13 +13,28 @@ pub struct Choices(pub BTreeMap<String, String>);
 
 /// Keep the original preview's names even when reusing a child makes its
 /// caller identical to a saved macro. A later literal "Name (2)" must not
-/// take the caller's choice or metadata. Only track additions while replaying
-/// choices. The saved prefix is shared with the working library.
+/// take the caller's choice or metadata. Copy the added actions only while
+/// replaying choices. The saved prefix is shared with the working library.
 #[derive(Default)]
 pub struct Session {
     choices: Choices,
     saved: usize,
     staged: Vec<Staged>,
+    // A profile can resolve a separate dependency graph for each button.
+    // Keep automatic ownership across those graphs without cloning events.
+    owners: HashMap<Slot, String>,
+    undo: Vec<Change>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Slot {
+    Preview(usize),
+    Actual(usize),
+}
+
+enum Change {
+    Claimed(Slot),
+    Staged,
 }
 
 struct Staged {
@@ -32,6 +47,7 @@ struct Staged {
 #[derive(Default)]
 pub(super) struct Resolver<'a> {
     originals: BTreeMap<&'a str, String>,
+    ambiguous: BTreeSet<&'a str>,
     preview: Names,
     actual: Names,
 }
@@ -39,7 +55,6 @@ pub(super) struct Resolver<'a> {
 #[derive(Default)]
 struct Names {
     indexed: Option<usize>,
-    claimed: Option<BTreeSet<usize>>,
     // None is an ambiguous saved name. It occupies a slot but cannot match.
     exact: HashMap<String, Option<usize>>,
     numbered: HashMap<String, Vec<Option<usize>>>,
@@ -51,23 +66,8 @@ impl Names {
         seq: &mut Sequence,
         saved: &[Sequence],
         staged: &[Staged],
+        available: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        let resolved = self.choose(seq, saved, staged);
-        if let Some(claimed) = &mut self.claimed {
-            // A miss appends one draft. Remember its index even when an
-            // explicit reuse choice later changes its preview label.
-            claimed.insert(resolved.unwrap_or(saved.len() + staged.len()));
-        }
-        resolved
-    }
-
-    fn choose(
-        &mut self,
-        seq: &mut Sequence,
-        saved: &[Sequence],
-        staged: &[Staged],
-    ) -> Option<usize> {
-        let available = |i: usize| self.claimed.as_ref().is_none_or(|c| !c.contains(&i));
         let get = |i: usize| {
             saved
                 .get(i)
@@ -123,22 +123,35 @@ impl Names {
     }
 }
 
-impl Resolver<'_> {
-    pub(super) fn for_group(drafts: &[Sequence]) -> Self {
+impl<'a> Resolver<'a> {
+    pub(super) fn for_group(drafts: &'a [Sequence]) -> Self {
         let mut resolver = Self::default();
-        // Unique source names are independent call targets. Preserve the
-        // established preview order and do not fold a later literal into
-        // a numbered alias. Repeated source names keep their existing rules.
-        let mut seen = BTreeSet::new();
-        if drafts.len() > 1 && drafts.iter().all(|d| seen.insert(&d.name)) {
-            resolver.preview.claimed = Some(BTreeSet::new());
-            resolver.actual.claimed = Some(BTreeSet::new());
+        if drafts.len() < 2 {
+            return resolver;
+        }
+        // Mixed actions under one name cannot be a call target. Keep
+        // their established matching rules without weakening other names.
+        let mut seen = BTreeMap::new();
+        for seq in drafts {
+            if let Some(previous) = seen.insert(seq.name.as_str(), seq)
+                && !previous.same_actions(seq)
+            {
+                resolver.ambiguous.insert(&seq.name);
+            }
         }
         resolver
     }
 
-    pub(super) fn insert(&mut self, library: &mut Library, mut seq: Sequence) -> usize {
-        if let Some(i) = self.actual.resolve(&mut seq, &library.macros, &[]) {
+    pub(super) fn insert(
+        &mut self,
+        library: &mut Library,
+        mut seq: Sequence,
+        available: impl Fn(usize) -> bool,
+    ) -> usize {
+        if let Some(i) = self
+            .actual
+            .resolve(&mut seq, &library.macros, &[], available)
+        {
             return i;
         }
         library.macros.push(seq);
@@ -165,9 +178,9 @@ impl Library {
             .exact
             .extend(reserved.into_iter().map(|name| (name, None)));
         let mut names = BTreeMap::new();
+        let mut session = Session::default();
         for source in Sequence::dependency_order(drafts, drafts)? {
-            let seq = redirect(source, &names);
-            let index = resolver.insert(self, seq);
+            let index = session.merge(self, source, &names, &mut resolver)?;
             names.insert(source.name.as_str(), self.macros[index].name.clone());
         }
         Ok(names)
@@ -280,16 +293,50 @@ impl Session {
         Self {
             choices: choices.clone(),
             saved,
-            staged: Vec::new(),
+            ..Default::default()
         }
     }
 
     pub fn checkpoint(&self) -> usize {
-        self.staged.len()
+        self.undo.len()
     }
 
     pub fn rollback(&mut self, checkpoint: usize) {
-        self.staged.truncate(checkpoint);
+        while self.undo.len() > checkpoint {
+            match self.undo.pop().unwrap() {
+                Change::Claimed(slot) => {
+                    self.owners.remove(&slot);
+                }
+                Change::Staged => {
+                    self.staged.pop();
+                }
+            }
+        }
+    }
+
+    fn available(&self, slot: Slot, source: Option<&str>) -> bool {
+        source.is_none_or(|name| self.owners.get(&slot).is_none_or(|owner| owner == name))
+    }
+
+    fn claim(&mut self, slot: Slot, source: Option<&str>) {
+        if let Some(source) = source
+            && let std::collections::hash_map::Entry::Vacant(entry) = self.owners.entry(slot)
+        {
+            entry.insert(source.into());
+            self.undo.push(Change::Claimed(slot));
+        }
+    }
+
+    fn automatic(
+        &mut self,
+        library: &mut Library,
+        seq: Sequence,
+        owner: Option<&str>,
+        resolver: &mut Resolver<'_>,
+    ) -> usize {
+        let i = resolver.insert(library, seq, |i| self.available(Slot::Actual(i), owner));
+        self.claim(Slot::Actual(i), owner);
+        i
     }
 
     /// A tolerant profile importer may skip a row after resolving a macro.
@@ -315,14 +362,22 @@ impl Session {
         resolver: &mut Resolver<'a>,
     ) -> Result<usize> {
         let mut seq = redirect(source, names);
+        let owner =
+            (!resolver.ambiguous.contains(source.name.as_str())).then_some(source.name.as_str());
         if self.choices.0.is_empty() {
-            return Ok(resolver.insert(library, seq));
+            return Ok(self.automatic(library, seq, owner, resolver));
         }
         let mut original = redirect(source, &resolver.originals);
-        let existing =
-            resolver
-                .preview
-                .resolve(&mut original, &library.macros[..self.saved], &self.staged);
+        let existing = resolver.preview.resolve(
+            &mut original,
+            &library.macros[..self.saved],
+            &self.staged,
+            |i| self.available(Slot::Preview(i), owner),
+        );
+        self.claim(
+            Slot::Preview(existing.unwrap_or(self.saved + self.staged.len())),
+            owner,
+        );
         resolver
             .originals
             .insert(&source.name, original.name.clone());
@@ -337,18 +392,35 @@ impl Session {
                 "The calls in “{}” no longer match the original import. Review the child macros again.",
                 original.name
             );
+            if index < self.saved {
+                // A child choice can make a different caller match this
+                // saved entry after preview. The user approved the child
+                // alone, so resolve independent callers separately.
+                if !self.available(Slot::Actual(index), owner) {
+                    return Ok(self.automatic(library, seq, owner, resolver));
+                }
+                self.claim(Slot::Actual(index), owner);
+            }
             return Ok(destination);
         }
         let destination = if let Some(target) = self.choices.0.get(&original.name) {
             Self::target(&library.macros, &seq, target)?
-        } else if let Some(index) = resolver.actual.resolve(&mut seq, &library.macros, &[]) {
-            // Resolving children can make a repeated import an exact match.
-            index
         } else {
-            seq.name.clone_from(&original.name);
-            library.macros.push(seq);
-            library.macros.len() - 1
+            // Resolving children can make a repeated import an exact match.
+            let index = resolver
+                .actual
+                .resolve(&mut seq, &library.macros, &[], |i| {
+                    self.available(Slot::Actual(i), owner)
+                })
+                .unwrap_or_else(|| {
+                    seq.name.clone_from(&original.name);
+                    library.macros.push(seq);
+                    library.macros.len() - 1
+                });
+            self.claim(Slot::Actual(index), owner);
+            index
         };
+        self.undo.push(Change::Staged);
         self.staged.push(Staged {
             original,
             destination,
@@ -450,6 +522,98 @@ mod tests {
             "Parent",
             vec![Macro("Saved".into()), Macro("Tap (2) (2)".into())]
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_a_child_cannot_silently_reuse_two_independent_callers() -> Result<()> {
+        let mut lib = Library {
+            macros: vec![
+                seq("Child", vec![Delay(1)]),
+                seq("Saved", vec![Delay(2)]),
+                seq("Caller", vec![Delay(3)]),
+                seq("Caller (2)", vec![Macro("Saved".into())]),
+            ],
+            ..Default::default()
+        };
+        let incoming = [
+            seq("Child", vec![Delay(2)]),
+            seq("Caller", vec![Macro("Child".into())]),
+            seq("Saved", vec![Delay(2)]),
+            seq("Caller (2)", vec![Macro("Saved".into())]),
+        ];
+        let choices = Choices([("Child (2)".into(), "Saved".into())].into());
+        let names = lib.merge_group(&incoming, &choices)?;
+        assert_eq!(names["Child"], "Saved");
+        assert_eq!(names["Caller"], "Caller (2)");
+        assert_eq!(names["Caller (2)"], "Caller (2) (2)");
+        let imported = lib.clone();
+        assert_eq!(lib.merge_group(&incoming, &choices)?, names);
+        assert_eq!(lib, imported);
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_releases_an_existing_numbered_match_for_the_next_profile() -> Result<()> {
+        let saved = Library {
+            macros: vec![
+                seq("Tap", vec![Delay(1)]),
+                seq("Tap (2)", vec![Delay(2)]),
+                seq("Saved", vec![Delay(3)]),
+            ],
+            ..Default::default()
+        };
+        for explicit in [false, true] {
+            let mut choices = Choices::default();
+            if explicit {
+                choices.0.insert("Extra".into(), "Saved".into());
+            }
+            let mut session = Session::new(&choices, saved.macros.len());
+            let mut lib = saved.clone();
+            let mark = session.checkpoint();
+            let proposed = [seq("Tap", vec![Delay(2)])];
+            assert_eq!(
+                lib.merge_session(&proposed, &mut session)?["Tap"],
+                "Tap (2)"
+            );
+            session.rollback(mark);
+            let literal = [seq("Tap (2)", vec![Delay(2)])];
+            assert_eq!(
+                lib.merge_session(&literal, &mut session)?["Tap (2)"],
+                "Tap (2)"
+            );
+            if explicit {
+                let extra = [seq("Extra", vec![Delay(3)])];
+                assert_eq!(lib.merge_session(&extra, &mut session)?["Extra"], "Saved");
+            }
+            session.verify()?;
+            assert_eq!(lib, saved);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_repeated_sources_cannot_collapse_independent_aliases() -> Result<()> {
+        for last in [4, 5] {
+            let source = [
+                seq("Tap", vec![Delay(2)]),
+                seq("Tap", vec![Delay(2)]),
+                seq("Duplicate", vec![Delay(4)]),
+                seq("Duplicate", vec![Delay(last)]),
+                seq("Tap (2)", vec![Delay(2)]),
+            ];
+            let mut lib = Library {
+                macros: vec![seq("Tap", vec![Delay(1)])],
+                ..Default::default()
+            };
+            let names = lib.merge_group(&source, &Choices::default())?;
+            assert_eq!(names["Tap"], "Tap (2)");
+            assert_eq!(names["Tap (2)"], "Tap (2) (2)");
+            assert_eq!(lib.macros.len(), 4 + usize::from(last != 4));
+            let previous = lib.clone();
+            assert_eq!(lib.merge_group(&source, &Choices::default())?, names);
+            assert_eq!(lib, previous);
+        }
         Ok(())
     }
 
