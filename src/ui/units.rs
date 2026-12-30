@@ -171,6 +171,7 @@ impl App {
         self.hardware.lighting_disabled = disabled;
         self.worker.manage_lighting(enabled);
         if !enabled {
+            self.stop_bridge();
             self.stop_meter();
             self.writes.cancel_lighting();
             self.shortcuts.clear_room_shortcuts();
@@ -432,6 +433,8 @@ impl Window {
             for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
                 if preference == Management {
                     app.set_lighting_management(false);
+                } else {
+                    app.stop_bridge();
                 }
                 app.devices.game_lighting = false;
             }

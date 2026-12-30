@@ -78,6 +78,22 @@ For the Seiren Emote, play an animation with two or more frames. [Razer’s Chro
 
 Stop game lighting, exit the game or use the device's own lighting controls to take back control. UnSynapsed restores earlier lighting where the route supports it and leaves detected external changes alone. A stalled REST session expires after 15 seconds without a valid request. WebSocket clients use ping and pong to stay connected.
 
+## Link a local lighting bridge
+
+If you develop a companion app that already controls your own lights, you can receive the five Chroma Link colors on the same computer. The [protocol and Python example](https://github.com/remesis/UnSynapsed/tree/main/integrations/lighting) include a simulator with five lamps. Use the source version that matches your desktop. This experimental interface needs a compatible companion. It does not scan for controllers, load plug-ins or supply a general driver.
+
+1. Give one trusted app exclusive control of the lights you plan to use. Keep those lights out of any other RGB stream.
+2. Enable **Allow Chroma game lighting** under **Settings > Lighting**. In **Local lighting bridge**, choose **Pair**. Enter the displayed port in your companion. For the simulator, run `python integrations/lighting/demo.py` in a private terminal from the project root.
+3. Check the app name, then enter the eight digits shown in that app in UnSynapsed. The name and capabilities come from the app. A correct code ties the request to that connection. It cannot tell you who published the app.
+4. Choose a Chroma Link channel from 1 to 5 for each zone. All start **Off**. Choose **Share for 2 hours**, then confirm the same mapping in the other app. Finish pairing within two minutes. Any wrong code requires a new pairing.
+5. Start a game that sends Chroma Link colors or test a Chroma Link animation. The selected zones receive their exact channels, including black. Connected apps see one shared virtual Link output while the bridge is ready. Zone names and pairing codes stay out of the game inventory.
+
+Only a native companion on IPv4 loopback can pair. Any local program can attempt the connection while pairing is open. Ordinary local clients, an explicitly approved browser origin and the animation editor can all contribute colors through the existing game service. Game priority, pause and exclusions still apply. The companion receives selected colors without game titles, device addresses or input events.
+
+Choose **Pause** to release the lights while staying paired, then **Continue** to share again. Losing game colors also requests restoration. To end the run, use **Stop lighting bridge** or the Chroma Link stop button at the top of the window. Hiding or minimizing the window, locking the desktop, sleeping, disabling lighting or changing the game service ends the run. A new connection needs new approval.
+
+Only the companion can verify the lights and restore the previous settings. UnSynapsed reports its reply. If the connection fails, the companion must release the lights on disconnect or after two seconds without a message. Check the lights in the other app whenever a conflict occurs or restoration is unconfirmed. Restore manually only after checking the correct lights and who currently controls them.
+
 ## Use your own animations
 
 **Settings > Lighting > Chroma animations** manages a local event library. Choose **New** and a canvas size, or use **Import** to open a version 1 `.chroma` file. You can work offline with game and device lighting turned off. **Play** previews the animation in the app. **Test lights for 10 seconds** sends it to compatible lights when game lighting is enabled.

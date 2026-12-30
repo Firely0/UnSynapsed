@@ -88,6 +88,7 @@ impl App {
     fn end_capture(&mut self, to_tray: bool) {
         self.stop_animation_preview();
         self.stop_meter();
+        self.stop_bridge();
         self.close_app_mic(to_tray);
         self.freyja.stop();
         self.mixer.close_desk();
@@ -220,6 +221,7 @@ impl App {
         // close or a pending worker defers request_exit.
         if exit {
             self.close_app_mic(false);
+            self.stop_bridge();
             self.mixer.stop_taps();
             self.product.stop_previews();
         }
@@ -263,6 +265,9 @@ impl App {
         if !self.exit_after_io || self.closing {
             return;
         }
+        if self.bridge_exit_notice(ctx) {
+            return;
+        }
         // tick skips run_devices while exiting. Settle the last explicit click
         // here, then let replies finish any accepted write before teardown.
         self.flush_polling_edits(ctx);
@@ -289,10 +294,22 @@ impl App {
         }
     }
 
+    fn bridge_exit_notice(&mut self, ctx: &Context) -> bool {
+        if !self.poll_bridge(ctx, false) {
+            return false;
+        }
+        self.exit_after_io = false;
+        if let Some(tray) = &self.tray {
+            tray.show();
+        }
+        true
+    }
+
     // Native close (without a tray) and tray Exit must drain the same work.
     // In particular import completions are consumed on the next visible frame.
     fn exit_io_pending(&self) -> bool {
-        self.writing_import()
+        self.bridge_busy()
+            || self.writing_import()
             || self.wifi.busy()
             || self.studio_writing()
             || self.backup_writing()
@@ -311,6 +328,9 @@ impl App {
     pub(super) fn request_exit(&mut self, ctx: &Context) {
         self.shortcuts.revoke_launches();
         self.end_capture(false);
+        if self.bridge_exit_notice(ctx) {
+            return;
+        }
         if self.assignment_pending() {
             self.defer_assignment(assignment::Leave::Exit);
             ctx.request_repaint();

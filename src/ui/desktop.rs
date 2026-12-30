@@ -663,7 +663,22 @@ impl App {
         };
         let language = self.language_menu(ui, o + vec2(w - 145., 60.));
         let center = o + vec2(w / 2., 60.);
+        let bridge = self.bridge_busy();
+        let count = usize::from(self.surround.is_some())
+            + usize::from(self.audio_route.active())
+            + usize::from(self.meter_active())
+            + usize::from(bridge)
+            + usize::from(self.freyja.active())
+            + usize::from(self.mixer.session.is_some())
+            + usize::from(self.keyboard_block_status().is_some());
+        let count = count + usize::from(!self.app_audio.is_empty());
         let width = (language.left() - center.x - 12.) * 2.;
+        let width = if count > 0 {
+            let reserved = o.x + 135. + 36. * count as f32;
+            width.min(((center.x - reserved) * 2.).max(32.))
+        } else {
+            width
+        };
         let galley = input_line(ui, &title, 14., width, SOFT);
         let title_rect = Rect::from_center_size(center, galley.size());
         if galley.elided {
@@ -674,14 +689,13 @@ impl App {
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
         let mut start = o + vec2(135., 60.);
-        let count = usize::from(self.surround.is_some())
-            + usize::from(self.audio_route.active())
-            + usize::from(self.meter_active())
-            + usize::from(self.freyja.active())
-            + usize::from(self.mixer.session.is_some())
-            + usize::from(self.keyboard_block_status().is_some());
-        let count = count + usize::from(!self.app_audio.is_empty());
         let wide = title_rect.left() - start.x > 115. * count as f32;
+        if bridge {
+            if stop_session(ui, start, wide, "Chroma Link", tr("Stop lighting bridge")) {
+                self.stop_bridge();
+            }
+            start.x += if wide { 115. } else { 36. };
+        }
         if self.meter_active() {
             if stop_session(
                 ui,

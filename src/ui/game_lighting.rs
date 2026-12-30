@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog::units::Unit;
 use crate::chroma::{self, Feed, Kind, Policy, Rules};
 use std::collections::{BTreeMap, BTreeSet};
+mod bridge;
 mod clips;
 mod commands;
 mod output;
@@ -14,6 +15,7 @@ pub(in crate::ui) use clips::native_limit;
 pub(super) struct State {
     pub rules: Rules,
     pub request: Option<Rules>,
+    bridge: bridge::Panel,
     clips: clips::Manager,
     meter: output::Meter,
     reactive: reactive::Choice,
@@ -133,7 +135,7 @@ impl App {
         if self.hardware.lighting_disabled {
             return;
         }
-        if self.streaming_link() {
+        if self.streaming_link() || self.bridge_streaming() {
             inventory.include(Kind::Link);
         }
         if !self.inventory_available() {
@@ -196,6 +198,7 @@ impl App {
         self.game_lights.clips.pending() || self.game_haptics.pending()
     }
     pub(super) fn poll_game_library(&mut self, ctx: &Context, enabled: bool) {
+        self.poll_bridge(ctx, enabled);
         self.poll_game_reactive(ctx, enabled);
         self.game_haptics.poll(ctx);
         if self.freyja.game_active()

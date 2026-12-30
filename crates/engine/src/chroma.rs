@@ -10,6 +10,7 @@ pub mod events;
 mod frame;
 pub mod haptics;
 mod http;
+pub mod partner;
 pub mod reactive;
 mod server;
 mod stream;
@@ -115,6 +116,7 @@ struct State {
     clients: BTreeMap<u64, Client>,
     rules: Rules,
     editor: std::sync::Weak<editor::Transfer>,
+    partner: std::sync::Weak<()>,
     haptics: Option<haptics::Grant>,
     library: Arc<events::Library>,
     preview: Option<events::Audition>,

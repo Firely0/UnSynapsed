@@ -105,6 +105,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", type=Path, help="new directory for release kit files")
     args = parser.parse_args()
+    run(sys.executable, "-B", "-s", "integrations/lighting/test_partner.py")
+    integration_test("chroma::partner::tests::python_companion",
+                     UNSYNAPSED_TEST_PARTNER_PY=str(Path(sys.executable).absolute()))
     stage = args.stage.resolve() if args.stage else None
     if stage:
         stage.mkdir(parents=True)

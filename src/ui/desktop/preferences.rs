@@ -2108,6 +2108,7 @@ impl App {
     fn lighting_integration_settings(&mut self, ui: &mut Ui) {
         self.meter_card(ui);
         self.chroma_lighting_settings(ui);
+        self.bridge_card(ui);
         self.startup_lighting_page(ui);
         #[cfg(windows)]
         if crate::catalog::dynamic_lighting::supported() {
