@@ -3553,7 +3553,11 @@ mod tests {
         // Input-channel controls are only available on Windows.
         #[cfg(windows)]
         {
-            assert_eq!(text_rects(&frame, "INPUT CHANNELS").len(), 1, "INPUT CHANNELS");
+            assert_eq!(
+                text_rects(&frame, "INPUT CHANNELS").len(),
+                1,
+                "INPUT CHANNELS"
+            );
             // Every input has a meter. Directional speakers also have a handle.
             for label in crate::catalog::levels::surround::system::CHANNELS {
                 let expected = if label == "LFE" { 1 } else { 2 };
