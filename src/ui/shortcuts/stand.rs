@@ -11,40 +11,56 @@ use std::{
     time::Instant,
 };
 
+mod approval;
 mod config;
 mod monitor;
 mod run;
 mod view;
 #[cfg(target_os = "linux")]
 mod wayland;
+pub(in crate::ui) use approval::Origin;
 pub(in crate::ui) use config::Book;
 const PID: u16 = StandInput::PID;
 #[derive(Default)]
 pub(super) struct State {
     binding: Option<String>,
-    launches: Arc<()>,
+    authority: Arc<()>,
+    pub(super) playback: Option<Origin>,
     watcher: Option<monitor::Watch>,
     #[cfg(target_os = "linux")]
     input: Option<(String, crate::hotkeys::wayland::Sensor)>,
     audio: monitor::Audio,
     queue: VecDeque<Task>,
+    shortcut_edit_at: Option<Instant>,
     message: String,
     editor: Option<view::Editor>,
 }
 impl State {
-    pub(super) fn launch_approval(&self) -> Weak<()> {
-        Arc::downgrade(&self.launches)
+    pub(super) fn approval(&self) -> Weak<()> {
+        Arc::downgrade(&self.authority)
     }
     fn clear_actions(&mut self) {
         self.queue.clear();
-        if Arc::weak_count(&self.launches) != 0 {
-            self.launches = Arc::default();
+        self.playback = None;
+        if Arc::weak_count(&self.authority) != 0 {
+            self.authority = Arc::default();
         }
     }
     pub(super) fn discard_pending(&mut self) {
         self.clear_actions();
         if let Some(watcher) = &mut self.watcher {
             let _ = watcher.read(true);
+        }
+    }
+    pub(super) fn links_changed(&mut self) {
+        self.shortcut_edit_at = Some(Instant::now());
+    }
+    fn discard_old_shortcuts(&mut self) {
+        // A sensor edge may still be in the channel when a link is
+        // revoked and saved again. Use the original event time.
+        if let Some(changed) = self.shortcut_edit_at {
+            self.queue
+                .retain(|t| t.kind != Kind::Shortcut || t.time > changed);
         }
     }
     pub(super) fn is_active(&self, id: &str) -> bool {
@@ -84,6 +100,7 @@ impl App {
             // The replacement can have the same product and rule. Drop the
             // old watcher, pending actions, approval and audio restore state.
             self.shortcuts.stand = State::default();
+            self.recheck_local_source();
         }
     }
     fn stand_key(&self) -> Option<&str> {
@@ -218,6 +235,7 @@ impl App {
             stand.message = label.into();
         }
         let stand = &mut self.shortcuts.stand;
+        stand.discard_old_shortcuts();
         let Some(task) = stand.queue.front() else {
             return;
         };

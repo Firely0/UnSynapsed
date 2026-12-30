@@ -485,6 +485,7 @@ impl App {
                 .is_ok_and(|(pid, c)| pid == s.pid && s.config == c)
     }
     pub(in crate::ui) fn review_changed_links(&mut self) {
+        self.recheck_local_source();
         #[cfg(windows)]
         self.review_hybrid_approval();
         self.game_keys.retry_link = None;
@@ -602,6 +603,7 @@ impl App {
         }
     }
     pub(in crate::ui) fn disconnect_linked_inputs(&mut self, pid: u16) {
+        self.shortcuts.forget_shortcut_input(pid);
         if self
             .game_keys
             .blocks

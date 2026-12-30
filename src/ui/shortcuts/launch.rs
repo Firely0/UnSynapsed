@@ -326,12 +326,12 @@ mod tests {
     fn changing_the_stand_rule_only_releases_its_own_presses() {
         let mut state = State::default();
         let desktop = Arc::downgrade(&state.launching.approval);
-        let sensor = state.stand.launch_approval();
+        let sensor = state.stand.approval();
         assert!(approved(&desktop, Some(&sensor)));
         state.stand.suspend();
         assert!(!approved(&desktop, Some(&sensor)));
         assert!(approved(&desktop, None));
-        let next = state.stand.launch_approval();
+        let next = state.stand.approval();
         state.revoke_launches();
         assert!(!approved(&desktop, Some(&next)));
     }
@@ -340,13 +340,13 @@ mod tests {
     fn replacing_a_stand_revokes_only_its_pending_launches() {
         let mut app = App::workspace(&Context::default());
         let desktop = Arc::downgrade(&app.shortcuts.launching.approval);
-        let sensor = app.shortcuts.stand.launch_approval();
+        let sensor = app.shortcuts.stand.approval();
         app.disconnect_catalog(0x028d);
         assert!(approved(&desktop, Some(&sensor)));
         app.disconnect_catalog(crate::catalog::onboard::local::StandInput::PID);
         assert!(!approved(&desktop, Some(&sensor)));
         assert!(approved(&desktop, None));
-        let next = app.shortcuts.stand.launch_approval();
+        let next = app.shortcuts.stand.approval();
         assert!(approved(&desktop, Some(&next)));
     }
 

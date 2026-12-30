@@ -4,15 +4,44 @@ use super::*;
 use crate::bindings::switch::{Action, scene_revision};
 use crate::{catalog::units::Unit, studio::Output};
 use anyhow::{Context as _, Result, bail, ensure};
+use std::time::Instant;
+#[cfg(test)]
+mod arrivals;
 
 // Keep the logical connection ID and its physical arrival together. A
 // receiver child uses the receiver's Unit. A slot is intentionally absent:
 // an earlier step can change it before a later Navigate or Lighting row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Connection {
+    pid: u16,
+    unit: Unit,
+}
+
+// Inventory replies can overtake queued shortcut and stand events. Record
+// when each unambiguous output became available, independently of its peers.
+#[derive(Default)]
+pub(super) struct Arrivals(BTreeMap<Output, (Connection, Instant)>);
+
+impl Arrivals {
+    fn observe(&mut self, devices: Devices, now: Instant) {
+        self.0
+            .retain(|key, (unit, _)| devices.units.get(key) == Some(&Some(*unit)));
+        for (key, unit) in devices.units {
+            if let Some(unit) = unit {
+                self.0.entry(key).or_insert((unit, now));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
-pub(super) struct Devices(BTreeMap<Output, Option<(u16, Unit)>>);
+pub(super) struct Devices {
+    units: BTreeMap<Output, Option<Connection>>,
+    pressed: Option<Instant>,
+}
 
 impl Devices {
-    pub(super) fn capture(app: &App) -> Self {
+    fn capture(app: &App) -> Self {
         let mut devices = Self::default();
         let hw = &app.hardware;
         if hw.inventory_failed() {
@@ -27,31 +56,53 @@ impl Devices {
             };
             // A model-only row cannot choose between two live connections.
             devices
-                .0
+                .units
                 .entry(Output::Product(p.model))
                 .and_modify(|entry| *entry = None)
-                .or_insert_with(|| hw.arrival(pid).map(|unit| (pid, unit)));
+                .or_insert_with(|| hw.arrival(pid).map(|unit| Connection { pid, unit }));
         }
         if app.online
             && hw.connected.contains(&app.pid)
             && let Some(unit) = hw.arrival(app.pid)
             && (route(app.pid).paired().is_none() || hw.paired_routes.contains(&app.pid))
         {
-            devices.0.insert(Output::Mouse, Some((app.pid, unit)));
+            let connection = Connection { pid: app.pid, unit };
+            devices.units.insert(Output::Mouse, Some(connection));
             if route(app.pid).paired().is_some() {
-                devices.0.insert(Output::Dock, Some((app.pid, unit)));
+                devices.units.insert(Output::Dock, Some(connection));
             }
         }
         devices
     }
 
+    pub(super) fn for_press(app: &App, at: Instant) -> Self {
+        Self {
+            pressed: Some(at),
+            ..Self::capture(app)
+        }
+    }
+
     pub(super) fn accepts(&self, app: &App, target: Output) -> bool {
-        matches!(self.0.get(&target), Some(Some(_)))
-            && self.0.get(&target) == Self::capture(app).0.get(&target)
+        let Some(Some(unit)) = self.units.get(&target) else {
+            return false;
+        };
+        self.pressed.is_none_or(|at| {
+            app.shortcuts
+                .arrivals
+                .0
+                .get(&target)
+                .is_some_and(|(current, since)| current == unit && *since < at)
+        }) && Self::capture(app).units.get(&target) == Some(&Some(*unit))
     }
 }
 
 impl State {
+    pub(in crate::ui) fn forget_shortcut_input(&mut self, pid: u16) {
+        self.arrivals
+            .0
+            .retain(|_, (c, _)| c.pid != pid && c.unit.pid != pid);
+    }
+
     pub(in crate::ui) fn finish_device_step(&mut self, id: RequestId, r: &Reply) {
         let Some((_, request)) = self.device_step.take_if(|(expected, _)| *expected == id) else {
             return;
@@ -69,9 +120,14 @@ impl State {
 }
 
 impl App {
+    pub(in crate::ui) fn refresh_shortcut_inputs(&mut self) {
+        let devices = Devices::capture(self);
+        self.shortcuts.arrivals.observe(devices, Instant::now());
+    }
+
     // Bind at the original press, before an item can wait in the queue.
     // A nested macro may also contain a device row. Plain taps need no map.
-    pub(super) fn macro_devices(&self, name: &str) -> Devices {
+    pub(super) fn macro_devices(&self, name: &str, at: Instant) -> Devices {
         if self
             .library
             .macros
@@ -83,7 +139,7 @@ impl App {
                     .any(|s| matches!(s, Step::Switch(_) | Step::Macro(_)))
             })
         {
-            Devices::capture(self)
+            Devices::for_press(self, at)
         } else {
             Devices::default()
         }
@@ -517,9 +573,11 @@ mod tests {
         let choices = app.stored_choices();
         assert_eq!(choices.len(), 2);
         app.switching.observe(pid, 1, Some(choices[0].slot.clone()));
-        app.shortcuts.devices = app.macro_devices("Nested");
-        assert!(app.macro_devices("Tap").0.is_empty());
-        assert!(app.macro_devices("Next").accepts(&app, output));
+        app.refresh_shortcut_inputs();
+        let at = Instant::now() + Duration::from_millis(1);
+        app.shortcuts.devices = app.macro_devices("Nested", at);
+        assert!(app.macro_devices("Tap", at).units.is_empty());
+        assert!(app.macro_devices("Next", at).accepts(&app, output));
         // Advance the first row, then resolve the second against the new slot.
         app.switching.observe(pid, 2, Some(choices[1].slot.clone()));
         let active = app.switching.identities[&pid].clone();

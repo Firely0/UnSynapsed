@@ -329,6 +329,7 @@ pub(super) struct State {
     button6: Option<playback::Session>,
     fly: Option<on_the_fly::Gesture>,
     device_step: Option<(RequestId, playback::controls::Request)>,
+    arrivals: controls::Arrivals,
     devices: controls::Devices,
     queue: play::Queue,
     waiting: VecDeque<Waiting>,
@@ -1039,7 +1040,10 @@ impl App {
         }
         let selected = match action {
             Local(local) => {
-                if let Err(e) = self.run_local_shortcut(*local, key, at, expected) {
+                if let Err(e) = self
+                    .local_origin(key)
+                    .and_then(|source| self.run_local_shortcut(*local, source, at, expected))
+                {
                     self.info(format!("{e:#}"));
                 }
                 return;
@@ -1187,7 +1191,7 @@ impl App {
                 self.play_link(
                     play::Request {
                         key,
-                        devices: self.macro_devices(&name),
+                        devices: self.macro_devices(&name, at),
                         name,
                         revision,
                         method,

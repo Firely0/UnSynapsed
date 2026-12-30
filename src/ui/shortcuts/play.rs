@@ -133,6 +133,7 @@ impl State {
         // changes. A press from before Save belongs to the old assignment.
         self.tester = None;
         self.registry.discard_pending();
+        self.stand.links_changed();
         self.sensitivity.retain(|key, _| {
             previous.iter().find(|l| l.chord == *key) == next.iter().find(|l| l.chord == *key)
         });
@@ -205,6 +206,7 @@ impl State {
     }
 
     pub(super) fn cancel_playback(&mut self) {
+        self.stand.playback = None;
         self.toggle_at = None;
         self.device_step = None;
         self.devices = Default::default();
@@ -383,8 +385,11 @@ impl App {
         let links = self.global_links();
         let armed = (s.trigger.is_none()
             && self
-                .active_stand_id()
-                .is_some_and(|v| self.shortcuts.stand.is_active(v)))
+                .shortcuts
+                .stand
+                .playback
+                .as_ref()
+                .is_some_and(|origin| origin.current(self)))
             || links.iter().any(|l| {
                 l.enabled
                     && Some(l.chord) == s.trigger
@@ -429,6 +434,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             playback::Progress::Done => {
+                self.shortcuts.stand.playback = None;
                 self.shortcuts.devices = Default::default();
                 // Starting a worker doesn't mean it delivered the step. An
                 // interruption must leave the sequence on the unfinished part.
@@ -701,11 +707,12 @@ mod tests {
         }];
         app.hardware.connected.push(model);
         let mut queue = Queue::default();
-        let now = Instant::now();
         for arrival in [1, 2] {
             app.hardware
                 .arrivals
                 .insert(model, Unit::new(model, b"mouse", arrival));
+            app.refresh_shortcut_inputs();
+            let now = Instant::now() + Duration::from_millis(1);
             assert!(queue.push(
                 now,
                 Request {
@@ -713,10 +720,11 @@ mod tests {
                     name: name.clone(),
                     revision,
                     method,
-                    devices: app.macro_devices(&name)
+                    devices: app.macro_devices(&name, now)
                 }
             ));
         }
+        let now = Instant::now() + Duration::from_millis(1);
         let first = queue.pop(now, &links).unwrap();
         let second = queue.pop(now, &links).unwrap();
         assert!(!first.devices.accepts(&app, output));
@@ -728,11 +736,11 @@ mod tests {
             .arrivals
             .insert(0x00a8, Unit::new(0x00a8, b"receiver", 1));
         assert!(!second.devices.accepts(&app, output));
-        let ambiguous = app.macro_devices(&name);
+        let ambiguous = app.macro_devices(&name, now);
         app.hardware.connected.pop();
         assert!(!ambiguous.accepts(&app, output));
         app.hardware.arrivals.clear();
-        assert!(!app.macro_devices(&name).accepts(&app, output));
+        assert!(!app.macro_devices(&name, now).accepts(&app, output));
     }
 
     #[test]

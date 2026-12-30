@@ -195,6 +195,19 @@ impl App {
         Ok(())
     }
 
+    // Replacing a revoked shortcut with the same shortcut between two
+    // foreground polls cannot restore the old press.
+    pub(in crate::ui) fn recheck_local_source(&mut self) {
+        if self
+            .game_keys
+            .shortcut
+            .as_ref()
+            .is_some_and(|s| !s.source.current(self))
+        {
+            self.stop_local_keys();
+        }
+    }
+
     pub(in crate::ui::game_keys) fn poll_local_shortcut(&mut self, ctx: &Context) -> bool {
         let Some(active) = self.game_keys.shortcut.as_ref() else {
             return false;

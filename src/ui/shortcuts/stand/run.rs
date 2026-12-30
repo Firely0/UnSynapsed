@@ -62,7 +62,7 @@ impl App {
         }
         Ok(playback::Target::Window(window.clone()))
     }
-    pub(super) fn stand_shortcut(&self, key: Chord, id: &str) -> Option<&Destination> {
+    pub(super) fn stand_link(&self, key: Chord, id: &str) -> Option<&Link> {
         let link = self
             .global_links()
             .iter()
@@ -70,7 +70,10 @@ impl App {
         (eligible(&link.action)
             && hash(link).as_deref() == Some(id)
             && self.available_chords().contains(&key))
-        .then_some(&link.action)
+        .then_some(link)
+    }
+    pub(super) fn stand_shortcut(&self, key: Chord, id: &str) -> Option<&Destination> {
+        self.stand_link(key, id).map(|link| &link.action)
     }
     pub(super) fn stand_game(&self, id: &str, p: &Launch) -> Option<&crate::games::Game> {
         let Launch::Program { file, .. } = p else {
@@ -79,17 +82,13 @@ impl App {
         let g = self.game_links().get(id)?;
         (!g.removed && crate::programs::same_path(file, g.program.as_deref()?)).then_some(g)
     }
-    fn stand_macro(
-        &mut self,
-        time: Instant,
-        window: &Window,
-        source: Option<(&str, [u8; 32])>,
-    ) -> Result<()> {
+    fn stand_macro(&mut self, time: Instant, window: &Window, origin: Origin) -> Result<()> {
         ensure!(window.focused(), "The active window changed.");
         ensure!(
             self.shortcuts.playing.is_none(),
             "Another macro is already playing."
         );
+        let source = origin.sequence()?;
         let target = self.stand_input(
             window,
             time,
@@ -128,11 +127,12 @@ impl App {
             &self.wake,
         )?);
         self.shortcuts.devices =
-            source.map_or_else(Default::default, |(n, _)| self.macro_devices(n));
+            source.map_or_else(Default::default, |(n, _)| self.macro_devices(n, time));
+        self.shortcuts.stand.playback = Some(origin);
         Ok(())
     }
     fn launch_from_stand(&mut self, ctx: &Context, time: Instant, target: Launch) -> Result<()> {
-        let source = self.shortcuts.stand.launch_approval();
+        let source = self.shortcuts.stand.approval();
         self.shortcuts
             .launching
             .start(ctx, time, target, Some(source))
@@ -169,26 +169,28 @@ impl App {
                     target.matches_program(game),
                     "The linked game is not in front. Pause skipped."
                 );
-                self.stand_macro(t.time, target, None)?;
+                self.stand_macro(t.time, target, self.stand_origin(t.event, &t.action)?)?;
             }
-            Action::Macro(name, revision) => {
-                self.stand_macro(t.time, window()?, Some((&name, revision)))?
+            Action::Macro(..) => {
+                self.stand_macro(t.time, window()?, self.stand_origin(t.event, &t.action)?)?
             }
-            Action::Shortcut(chord, id) => {
+            Action::Shortcut(chord, ref id) => {
                 let d = self
-                    .stand_shortcut(chord, &id)
+                    .stand_shortcut(chord, id)
                     .cloned()
                     .context("The shortcut changed. Select it again.")?;
                 match d {
                     Destination::Launch(target) => self.launch_from_stand(ctx, t.time, target)?,
                     Destination::Macro {
-                        name,
-                        revision,
                         method: Playback::Once,
-                    } => self.stand_macro(t.time, window()?, Some((&name, revision)))?,
+                        ..
+                    } => {
+                        self.stand_macro(t.time, window()?, self.stand_origin(t.event, &t.action)?)?
+                    }
                     Destination::Local(local) => {
                         let target = self.stand_input(window()?, t.time, EventInput::Local)?;
-                        self.run_local_shortcut(*local, chord, t.time, Some(&target))?;
+                        let source = Initiator::Stand(self.stand_origin(t.event, &t.action)?);
+                        self.run_local_shortcut(*local, source, t.time, Some(&target))?;
                     }
                     other => {
                         let target =

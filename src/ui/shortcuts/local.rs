@@ -21,28 +21,35 @@ pub(super) fn title(local: &Local, program: Option<&str>) -> String {
 
 pub(in crate::ui) enum Initiator {
     Link(Box<Link>),
-    Stand(String, [u8; 32]),
+    Stand(stand::Origin),
+}
+
+impl Link {
+    pub(super) fn local_authority(&self, app: &App) -> bool {
+        self.enabled
+            && app.global_links().contains(self)
+            && match &self.action {
+                Destination::Local(_) => true,
+                Destination::Macro { name, revision, .. } => {
+                    app.revisions().get(name) == Some(revision)
+                }
+                _ => false,
+            }
+    }
 }
 
 impl Initiator {
     pub(in crate::ui) fn current(&self, app: &App) -> bool {
         match self {
-            Self::Link(link) => {
-                link.enabled
-                    && app.global_links().contains(link)
-                    && match &link.action {
-                        Destination::Local(_) => true,
-                        Destination::Macro { name, revision, .. } => {
-                            app.revisions().get(name) == Some(revision)
-                        }
-                        _ => false,
-                    }
-            }
-            Self::Stand(id, revision) => {
-                app.active_stand_id() == Some(id)
-                    && app.shortcuts.stand.is_active(id)
-                    && app.revisions().values().any(|hash| hash == revision)
-            }
+            Self::Link(link) => link.local_authority(app),
+            Self::Stand(origin) => origin.current(app),
+        }
+    }
+
+    fn link(&self) -> Option<&Link> {
+        match self {
+            Self::Link(link) => Some(link),
+            Self::Stand(origin) => origin.link(),
         }
     }
 }
@@ -74,7 +81,7 @@ impl App {
             })
     }
 
-    fn local_origin(&self, key: Chord) -> Result<Initiator> {
+    pub(super) fn local_origin(&self, key: Chord) -> Result<Initiator> {
         let link = self
             .global_links()
             .iter()
@@ -113,7 +120,7 @@ impl App {
     pub(super) fn run_local_shortcut(
         &mut self,
         local: Local,
-        key: Chord,
+        source: Initiator,
         at: std::time::Instant,
         target: Option<&playback::Target>,
     ) -> Result<()> {
@@ -121,11 +128,10 @@ impl App {
             at.elapsed() <= Duration::from_millis(250),
             "The target application changed."
         );
-        let devices = controls::Devices::capture(self);
+        let devices = controls::Devices::for_press(self, at);
         let window = self.local_switch_window(&local, target, &devices)?;
-        let source = self.local_origin(key)?;
         ensure!(
-            matches!(&source, Initiator::Link(l) if matches!(&l.action, Destination::Local(v) if **v == local)),
+            matches!(source.link().map(|l| &l.action), Some(Destination::Local(v)) if **v == local),
             "Choose a local target first."
         );
         let scene = if let Some(s) = &local.scene
@@ -157,20 +163,35 @@ impl App {
             ensure!(self.scene_ready(), "Cannot start this scene right now.");
             self.checked_macro_scene(s.target, &s.name, s.revision)?;
         }
-        let source = if let Some(chord) = session.trigger {
+        let source = self.local_macro_origin(session.trigger, session.revision, session.method)?;
+        self.begin_local_shortcut(local.clone(), source, window)
+    }
+
+    pub(super) fn local_macro_origin(
+        &self,
+        trigger: Option<Chord>,
+        approved: [u8; 32],
+        playback: Playback,
+    ) -> Result<Initiator> {
+        let source = if let Some(chord) = trigger {
             let initiator = self.local_origin(chord)?;
             ensure!(
                 matches!(&initiator, Initiator::Link(l) if matches!(&l.action,
-                Destination::Macro {revision, method, ..} if *revision == session.revision && *method == session.method)),
+                Destination::Macro {revision, method, ..} if *revision == approved && *method == playback)),
                 "Choose a local target first."
             );
             initiator
         } else {
-            let id = self
-                .active_stand_id()
+            let origin = self
+                .shortcuts
+                .stand
+                .playback
+                .as_ref()
+                .filter(|origin| origin.permits_step(approved, playback))
                 .context("Choose a local target first.")?;
-            Initiator::Stand(id.into(), session.revision)
+            Initiator::Stand(origin.clone())
         };
-        self.begin_local_shortcut(local.clone(), source, window)
+        ensure!(source.current(self), "Choose a local target first.");
+        Ok(source)
     }
 }

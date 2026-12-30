@@ -325,3 +325,135 @@ fn naga_and_catalog_buttons_can_switch_locally_without_a_slot_or_a_hardware_requ
     }
     Ok(())
 }
+
+#[test]
+fn stand_shortcuts_keep_both_approvals_after_a_direct_or_macro_switch() -> Result<()> {
+    use crate::catalog::onboard::local::{StandInput, desktop};
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let events = with_library_root(dir.path(), || {
+        script::with_held_key(|| {
+            let (mut app, worker) = editor(&ctx, &dir, Unit::new(0x203, b"Board", 1));
+            let program = game(&mut app, dir.path().join("player.exe"))?;
+            let key = profile(&mut app, "Play", [4, 7]);
+            let local = app.local_review(key, program, None)?.local;
+            app.library.macros.push(crate::bindings::Sequence {
+                name: "Switch".into(),
+                steps: vec![Step::Switch(Box::new(Action::Local(Box::new(
+                    local.clone(),
+                ))))],
+            });
+            app.macro_library_changed();
+            let revision = desktop::revision("Switch", &app.library.macros)?;
+            let direct = link(&local)?;
+            let through_macro: Link = serde_json::from_value(serde_json::json!({
+                "action": {"Macro": {"name":"Switch","revision":revision}},
+                "enabled":true, "chord":{"usage":65,"mods":0}
+            }))?;
+            let unrelated: Link = serde_json::from_value(serde_json::json!({
+                "action":{"Local":local}, "enabled":true, "chord":{"usage":66,"mods":0}
+            }))?;
+            for (link, replacement) in [(&direct, &through_macro), (&through_macro, &direct)] {
+                for reason in ["stand", "remove", "disable", "replace"] {
+                    assert!(app.save_global_links(vec![link.clone()]));
+                    let source = app.scripted_stand_shortcut(link)?;
+                    let review = app.reviewed_switch(&local, None)?;
+                    let active = Active {
+                        source,
+                        local: local.clone(),
+                        window: Window {
+                            app: review.id.clone(),
+                            window: 1,
+                        },
+                    };
+                    app.begin_reviewed_switch(review, active)?;
+                    assert!(app.save_global_links(vec![link.clone(), unrelated.clone()]));
+                    assert!(app.poll_local_shortcut(&ctx));
+                    assert!(app.game_keys.armed.as_ref().unwrap().active());
+                    match reason {
+                        "stand" => {
+                            app.disconnect_catalog(StandInput::PID);
+                            // Even the identical rule on a replacement stand needs a fresh event.
+                            let fresh = app.scripted_stand_shortcut(link)?;
+                            assert!(fresh.current(&app));
+                        }
+                        "remove" => {
+                            assert!(app.save_global_links(vec![]));
+                            assert!(app.save_global_links(vec![link.clone()]));
+                        }
+                        "disable" => {
+                            let mut disabled = serde_json::to_value(link)?;
+                            disabled["enabled"] = false.into();
+                            assert!(app.save_global_links(vec![serde_json::from_value(disabled)?]));
+                        }
+                        "replace" => assert!(app.save_global_links(vec![replacement.clone()])),
+                        _ => unreachable!(),
+                    }
+                    app.game_keys.check = None;
+                    app.poll_local_shortcut(&ctx);
+                    assert!(
+                        app.game_keys.armed.is_none() && app.game_keys.shortcut.is_none(),
+                        "{reason}"
+                    );
+                }
+            }
+            // A keyboard press on the same shortcut is independent of the stand.
+            assert!(app.save_global_links(vec![direct]));
+            let review = app.reviewed_switch(&local, None)?;
+            start(&mut app, review)?;
+            app.disconnect_catalog(StandInput::PID);
+            assert!(app.poll_local_shortcut(&ctx));
+            assert!(app.game_keys.armed.as_ref().unwrap().active());
+            assert!(app.save_global_links(vec![]));
+            assert!(app.game_keys.armed.is_none());
+            assert!(worker.next_request().is_none());
+            Ok(())
+        })
+    })?;
+    assert_eq!(events, [(4, true), (4, false)].repeat(9));
+    Ok(())
+}
+
+#[test]
+fn replacing_an_unrelated_receiver_keeps_the_held_local_key_until_its_own_board_changes()
+-> Result<()> {
+    use crate::{pairing::DOCK_PRO, worker::Inventory};
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let events = with_library_root(dir.path(), || {
+        script::with_held_key(|| {
+            let board = |n| Unit::new(0x0203, b"Board", n);
+            let (mut app, worker) = editor(&ctx, &dir, board(1));
+            let inventory = |board: Unit, generation| Inventory {
+                usb: vec![board.pid, DOCK_PRO],
+                arrivals: [
+                    (board.pid, board),
+                    (DOCK_PRO, Unit::new(DOCK_PRO, b"Receiver", generation)),
+                ]
+                .into(),
+                radios: [(0x00a8, DOCK_PRO)].into(),
+                ..Default::default()
+            };
+            worker.deliver(None, Reply::Products(Ok(inventory(board(1), 1)), false));
+            app.replies();
+            let program = game(&mut app, dir.path().join("player.exe"))?;
+            let key = profile(&mut app, "Play", [4, 7]);
+            let review = app.local_review(key, program, None)?;
+            assert!(app.save_global_links(vec![link(&review.local)?]));
+            start(&mut app, review)?;
+            worker.deliver(None, Reply::Products(Ok(inventory(board(1), 2)), false));
+            app.replies();
+            app.game_keys.check = None;
+            assert!(app.poll_local_shortcut(&ctx));
+            assert!(app.game_keys.armed.as_ref().unwrap().active());
+            worker.deliver(None, Reply::Products(Ok(inventory(board(2), 2)), false));
+            app.replies();
+            assert!(app.game_keys.armed.is_none() && app.game_keys.shortcut.is_none());
+            assert!(!app.poll_local_shortcut(&ctx));
+            assert!(worker.next_request().is_none());
+            Ok(())
+        })
+    })?;
+    assert_eq!(events, [(4, true), (4, false)]);
+    Ok(())
+}

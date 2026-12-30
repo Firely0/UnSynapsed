@@ -1497,13 +1497,17 @@ impl App {
         if links_changed {
             self.shortcuts.links_changed(&previous.global, &data.global);
         }
-        if links_changed || previous.stand != data.stand || previous.games != data.games {
+        let sources_changed = links_changed || previous.stand != data.stand;
+        if sources_changed || previous.games != data.games {
             self.shortcuts.revoke_launches();
         }
         self.desk.hide_notices = data.hide_notices;
         let approvals_changed = previous.active_profiles != data.active_profiles
             || previous.local_playback != data.local_playback;
         self.desk.prefs.data = data;
+        if sources_changed {
+            self.recheck_local_source();
+        }
         if approvals_changed {
             self.recheck_game_returns();
         }

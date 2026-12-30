@@ -899,6 +899,7 @@ impl App {
         }
         self.pid = pid;
         self.online = true;
+        self.refresh_shortcut_inputs();
         self.snap = snapshot;
         self.remember_mouse_read();
         self.set_library(library);
@@ -1331,6 +1332,7 @@ impl App {
                     let changed = self.current_mouse_slot().is_some()
                         && self.current_mouse_slot() != snapshot.active_key();
                     self.slot_changed(*snapshot);
+                    self.refresh_shortcut_inputs();
                     self.recheck_device_context();
                     if changed {
                         self.remember_physical(self.pid);
@@ -1514,6 +1516,7 @@ impl App {
                                     .is_ok_and(|r| !self.hardware.same_connection(*pid, r)))
                     });
                     self.hardware.refresh(result, detect);
+                    self.refresh_shortcut_inputs();
                     self.recheck_device_context();
                     self.retain_wheel_sources();
                     if self.online {
