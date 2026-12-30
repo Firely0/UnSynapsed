@@ -5,7 +5,7 @@ use super::{Client, Feed, Inventory, Kind, State};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 impl Kind {
@@ -56,10 +56,23 @@ pub fn valid_rules(rules: &Rules) -> bool {
 
 #[derive(Debug)]
 pub struct AppInfo {
+    /// Local, in-memory registration number. Never a process or device ID.
+    pub session: u64,
+    pub rank: usize,
     pub title: String,
+    pub game: bool,
     pub requested: u8,
+    pub allowed: u8,
+    /// Eligible outputs in the requested classes before user restrictions.
+    pub available: u8,
+    /// Contributes to the current picture, even for an offline canvas.
     pub sending: u8,
+    /// Contributes to an eligible output, including partial overlays.
+    pub controlling: u8,
+    pub models: Vec<u16>,
+    pub last_frame_age: Option<Duration>,
     pub foreground: bool,
+    pub focus_reported: bool,
     pub warning: Option<String>,
 }
 
@@ -171,20 +184,51 @@ impl Feed {
     pub fn applications(&self) -> Vec<AppInfo> {
         let state = self.state();
         let current = state.snapshot();
+        // A class picture can remain in the composition when every
+        // connected model in that class has its own overriding picture.
+        let overrides = current.0.keys().filter_map(|address| address.1).collect();
+        let now = Instant::now();
         state
             .ordered()
             .into_iter()
             .rev()
-            .map(|(id, c, _)| AppInfo {
-                title: c.title.clone(),
-                requested: c.registered,
-                sending: current
-                    .0
-                    .iter()
-                    .filter(|(_, paint)| paint.owners().any(|owner| owner == id))
-                    .fold(0, |mask, (address, _)| mask | address.0.bit()),
-                foreground: c.foreground,
-                warning: c.warning.clone(),
+            .enumerate()
+            .map(|(index, (id, c, allowed))| {
+                let mut sending = 0;
+                let mut controlling = 0;
+                let mut models = Vec::new();
+                for (address, paint) in &current.0 {
+                    if !paint.owners().any(|owner| owner == id) {
+                        continue;
+                    }
+                    let bit = address.0.bit();
+                    sending |= bit;
+                    let present = if let Some(model) = address.1 {
+                        models.push(model);
+                        state.inventory.count(&[model]) != 0
+                    } else {
+                        state.inventory.has_unclaimed(bit, &overrides)
+                    };
+                    if present {
+                        controlling |= bit;
+                    }
+                }
+                AppInfo {
+                    session: id,
+                    rank: index + 1,
+                    title: c.title.clone(),
+                    game: c.game,
+                    requested: c.registered,
+                    allowed,
+                    available: c.registered & state.inventory.classes,
+                    sending,
+                    controlling,
+                    models,
+                    last_frame_age: c.last_frame.map(|t| now.saturating_duration_since(t)),
+                    foreground: c.foreground,
+                    focus_reported: c.focus_reported,
+                    warning: c.warning.clone(),
+                }
             })
             .collect()
     }
@@ -504,6 +548,85 @@ mod tests {
         assert_eq!(active(), (false, k));
         drop(game);
         assert_eq!(active(), (true, k));
+    }
+
+    #[test]
+    fn identical_titles_share_grants_but_keep_independent_frames_focus_and_lifetimes() {
+        let feed = Feed::default();
+        let inventory = || {
+            let mut inventory = Inventory::default();
+            inventory.add(&crate::catalog::PRODUCTS[&0x0227]);
+            inventory
+        };
+        feed.configure(inventory(), &Rules::new());
+        let info = registration(&"X".repeat(64), "game");
+        let mut first = Session::open(&feed, &info).unwrap();
+        let mut second = Session::open(&feed, &info).unwrap();
+        let path = "/chromasdk/keyboard";
+        let model = "/chromasdk/devid=F85E7473-8F03-45B6-A16E-CE26CB8D2441";
+        let heartbeat = "/chromasdk/heartbeat";
+        let apps = feed.applications();
+        assert_eq!((apps[0].rank, apps[0].session), (1, second.id));
+        assert_eq!((apps[1].rank, apps[1].session), (2, first.id));
+        assert!(
+            apps.iter()
+                .all(|c| c.game && !c.focus_reported && c.last_frame_age.is_none())
+        );
+        assert_eq!(first.command("PUT", path, &color(7))["result"], 0);
+        let stored = second.command("POST", model, &color(8));
+        assert_eq!(second.command("PUT", path, &json!({}))["result"], 87);
+        let apps = feed.applications();
+        assert!(apps[0].last_frame_age.is_none());
+        assert!(apps[1].last_frame_age.is_some());
+        assert_eq!(apps[1].controlling, 1);
+        assert_eq!(
+            second.command("PUT", "/chromasdk/effect", &stored)["result"],
+            0
+        );
+        let apps = feed.applications();
+        assert_eq!(
+            (apps[0].allowed, apps[0].available, apps[0].controlling),
+            (63, 1, 1)
+        );
+        assert_eq!(apps[0].models, [0x0227]);
+        assert_eq!((apps[1].sending, apps[1].controlling), (1, 0));
+        assert!(apps[0].last_frame_age.is_some());
+        first.command("PUT", heartbeat, &json!({"foreground":true}));
+        let apps = feed.applications();
+        assert_eq!(apps[0].session, first.id);
+        assert!(apps[0].focus_reported && apps[0].foreground);
+        assert_eq!(apps[0].controlling, 1);
+        assert_eq!(apps[1].sending, 0);
+        first.command("PUT", heartbeat, &json!({"foreground":false}));
+        let apps = feed.applications();
+        assert!(apps[1].focus_reported && !apps[1].foreground);
+        let paused = Policy {
+            paused: true,
+            ..Policy::default()
+        };
+        feed.configure(inventory(), &Rules::from([("X".repeat(64), paused)]));
+        assert!(
+            feed.applications()
+                .iter()
+                .all(|c| c.allowed == 0 && c.available == 1 && c.controlling == 0)
+        );
+        feed.configure(Inventory::default(), &Rules::new());
+        assert!(
+            feed.applications()
+                .iter()
+                .all(|c| c.allowed == 63 && c.available == 0 && c.controlling == 0)
+        );
+        feed.configure(inventory(), &Rules::new());
+        second.last = Instant::now() - crate::chroma::api::EXPIRY;
+        assert_eq!(second.command("PUT", heartbeat, &json!({}))["result"], 1168);
+        let apps = feed.applications();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(
+            (apps[0].session, apps[0].rank, apps[0].controlling),
+            (first.id, 1, 1)
+        );
+        first.close();
+        assert!(feed.applications().is_empty());
     }
 
     #[test]

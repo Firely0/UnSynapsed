@@ -393,6 +393,53 @@ mod tests {
     }
 
     #[test]
+    fn opted_in_publications_report_registered_routes_independent_of_inventory() {
+        let feed = Feed::default();
+        let mut info = registration("Mix", "game");
+        let mut plain = Session::open(&feed, &info).unwrap();
+        let desktop = format!("/chromasdk/devid={DESKTOP}");
+        assert_eq!(
+            plain.command("PUT", &desktop, &color(9)),
+            json!({"result":0})
+        );
+
+        info["unsynapsed_routing"] = json!(1);
+        let mut session = Session::open(&feed, &info).unwrap();
+        let effect = "/chromasdk/effect";
+        for (id, kind, _) in DEVICES {
+            let path = format!("/chromasdk/devid={id}");
+            let mask = json!({"result":0, "published_mask":kind.bit()});
+            assert_eq!(session.command("PUT", &path, &color(9)), mask);
+            let saved = session.command("POST", &path, &color(7));
+            assert!(saved.get("published_mask").is_none());
+            assert_eq!(session.command("PUT", effect, &saved), mask);
+            assert_eq!(
+                session.command("DELETE", effect, &saved),
+                json!({"result":0})
+            );
+            assert_eq!(
+                session.command("PUT", effect, &saved),
+                json!({"result":1168})
+            );
+        }
+        info["device_supported"] = json!(["keyboard", "chromalink"]);
+        let mut pair = Session::open(&feed, &info).unwrap();
+        let expected = json!({"result":0,"published_mask":33});
+        let id = pair.command("POST", &desktop, &color(0));
+        assert_eq!(pair.command("PUT", effect, &id), expected);
+        assert_eq!(pair.command("PUT", &desktop, &color(1)), expected);
+        assert_eq!(
+            pair.command("PUT", "/chromasdk/mouse", &color(2)),
+            json!({"result":87})
+        );
+        let keys = pair.command("POST", "/chromasdk/keyboard", &color(3));
+        assert_eq!(
+            pair.command("PUT", effect, &json!({"ids":[id["id"],keys["id"]]})),
+            json!({"results":[expected,{"result":0,"published_mask":1}]})
+        );
+    }
+
+    #[test]
     fn chromabox_preserves_four_independent_strips_only_on_the_hdk() {
         with_server(|feed, port| {
             assert!(crate::catalog::scenes::game_candidate(0x0f09));

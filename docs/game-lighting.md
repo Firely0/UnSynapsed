@@ -16,6 +16,8 @@ Open **Settings > Lighting**. Keep **Manage device lighting** enabled globally a
 
 The portable archives include the optional kit in `integrations/chroma/`. On Windows choose `x64` or `Win32` to match the **client**. The Linux kit targets x64. The Mac library is universal. Keep the library beside your own integration. UnSynapsed does not install it, register a system component or change any game files. The standalone downloads, AppImage and in-app updater carry the host itself. The kit is unnecessary for an existing compatible REST game.
 
+If you develop a client, check the [compatibility table and optional C++20 loader](../integrations/chroma/README.md#which-clients-can-initialize) before initializing. An application that requires every export in the reference Unicode loader will fail at startup.
+
 Some native clients [validate the Razer signature](https://doc.wyvrn.com/docs/chroma-sdk/chroma-cpp-sdk/#security). UnSynapsed has its own API library and does not supply or impersonate a signed Razer component. Do not replace game or system libraries.
 
 ## Control who gets the lights
@@ -32,6 +34,10 @@ Games can send colors for keyboards, mice, headsets, mouse mats, keypads and Chr
 Device counts include each eligible mouse and dock once, even when several editors show the same connection. A sleeping mouse on a shared dock makes both of those outputs unavailable until the route is verified again. The keyboard can stay available. A shared virtual Chroma Link stream counts separately. Games still address the entire class or a supported model.
 
 If a Naga V3 Pro sleeps on Mouse Dock V2 Pro, the game waits for the same receiver, paired devices, radio slots and onboard profile. Before resuming a painted effect, UnSynapsed checks the last colors and brightness again. A manual edit takes priority. If a game closes while the mouse is still asleep, the app cannot safely restore those colors later.
+
+Each registration has a session number while connected. Two clients with the same title keep separate frames and session numbers. They share one set of saved permissions. A lower rank number means higher priority. The focus status comes from the client. A client that never reports focus can still send colors.
+
+Open **Live lighting details** on an individual session. **Registered devices** shows what that client requested. **Allowed devices** reflects your settings, and **Available outputs** shows eligible connected types before those permissions. **Controlling now** counts only current contributions to eligible outputs. If another app overrides every connected model, a background frame can still be waiting underneath. **Model overrides** lists model-specific contributions, including those waiting for a device. The last accepted frame time updates on successful paints and stored effect selections. A heartbeat, a saved effect awaiting selection or a rejected frame leaves it unchanged.
 
 A **Connected** status confirms the session. **Sending colors** shows the device types the client is driving. The connection still needs a working live lighting route, enabled zones and permission to use them. A device that accepts a static color may not accept live frames. Game colors do not replace onboard profiles.
 
@@ -58,6 +64,8 @@ Stop game lighting, exit the game or use the device's own lighting controls to t
 **Settings > Lighting > Chroma animations** manages a local event library. Choose **New** and a canvas size, or use **Import** to open a version 1 `.chroma` file. You can work offline with game and device lighting turned off. **Play** previews the animation in the app. **Test lights for 10 seconds** sends it to compatible lights when game lighting is enabled.
 
 Choose **Edit** on a saved or imported clip. Paint individual pixels, change the frame duration in milliseconds, and add, duplicate or move frames. **Undo** and **Redo** keep up to 12 steps. **Save changes** replaces only the selected event and device layout. Use **Save as copy** and give the new clip its own event name to keep both.
+
+The file keeps the duration you enter, including values below 33 ms. For playback each frame lasts at least 33 ms. Fast changes can be missed. The optional native player accepts up to 1,024 frames per clip. The editor shows a warning for longer clips and Studio asks before exporting one. To use one of these clips in the native player, shorten it or split it into separate files. The desktop editor still exports every frame.
 
 A [native client](../integrations/chroma/README.md#sending-a-clip-to-the-editor) can offer a single animation while game lighting is on. Close any open clip and select **Receive from** for the client you expect. Apps supply their own names. You have 60 seconds to start and finish the transfer. Only approve a source you trust. The result opens as an unsaved draft. Games cannot read your library or write changes back to the source file.
 

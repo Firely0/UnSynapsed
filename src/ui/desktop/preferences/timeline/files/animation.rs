@@ -13,6 +13,32 @@ use crate::{
 use anyhow::Context as _;
 use std::path::Path;
 
+// Rendering can collapse repeated colors, so only the finished clip can
+// say how many frames will reach the native reader. Keep it immutable
+// between the budget warning and the user's export.
+pub(super) struct Rendered {
+    pub clip: Animation,
+    pub folder: PathBuf,
+}
+
+impl Rendered {
+    pub fn checked(self) -> anyhow::Result<Phase> {
+        if self.clip.fits_native_player() {
+            self.write()
+        } else {
+            Ok(Phase::LargeClip(self))
+        }
+    }
+
+    pub fn write(&self) -> anyhow::Result<Phase> {
+        let clip = self.clip.clone();
+        let path = self.folder.clone();
+        Ok(Phase::Writing(Pending::spawn(move || {
+            files::export(&path, &clip)
+        })?))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Picker {
     pub enabled: bool,
@@ -42,6 +68,12 @@ impl Picker {
             ui,
             tr(
                 "Render one saved timeline for one device at up to 30 fps. Device brightness stays separate.",
+            ),
+        );
+        caption(
+            ui,
+            tr(
+                "The animation combines layers into one color plane. Keep a Studio backup to edit the layers.",
             ),
         );
         if self.name.is_none() && p.timelines.len() == 1 {
@@ -216,8 +248,11 @@ impl Picker {
                 .and_then(|n| p.timelines.get(n))
                 .context("Timeline")?
                 .clone();
-            Ok(Phase::Writing(Pending::spawn(move || {
-                files::export(&path, &device.render(&t)?)
+            Ok(Phase::Rendering(Pending::spawn(move || {
+                Ok(Rendered {
+                    folder: path,
+                    clip: device.render(&t)?,
+                })
             })?))
         } else if let Some(clip) = self.clip.clone() {
             let device = self.device().context("Choose a device")?;

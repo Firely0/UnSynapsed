@@ -49,9 +49,9 @@ public:
     Reply send(const char* method, const std::string& suffix, const std::string& body = {});
     void heartbeat();
     void event(const USC_Char* name);
-    void publish(const Frame& frame, USC_Guid* output = nullptr);
+    uint32_t publish(const Frame& frame, USC_Guid* output = nullptr);
     void draw(uint32_t device, int effect, const void* data, USC_Guid* output);
-    void stored(const char* method, USC_Guid id);
+    void stored(USC_Guid id, bool remove);
     void connected(USC_DeviceInfo* device);
 };
 

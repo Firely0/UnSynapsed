@@ -89,6 +89,18 @@ void export_files(Api& api) {
     CHECK(api.PluginSaveAnimation(id, copy) == -1);
     api.PluginMakeBlankFrames(id, 2, 1801.f, 0xff);
     CHECK(api.PluginSaveAnimation(id, USC_TEXT("exports/long.chroma")) == -1);
+    // In-memory edits and files use the source duration. A short frame
+    // must never be silently rewritten to the display interval.
+    constexpr auto timing = USC_TEXT("exports/timing.chroma");
+    api.PluginMakeBlankFrames(id, 2, 0.010f, 0x030201);
+    int timing_colors[5]{11, 12, 13, 14, 15};
+    CHECK(api.PluginUpdateFrame(id, 1, 0.125f, timing_colors, 5, nullptr, 0) == id);
+    CHECK(api.PluginSaveAnimation(id, timing) == id);
+    CHECK(api.PluginGetFrameDuration(id, 0) == 0.010f);
+    const int imported = api.PluginOpenAnimation(timing);
+    CHECK(imported > id && api.PluginGetFrameDuration(imported, 0) == 0.010f);
+    CHECK(api.PluginGetFrameDuration(imported, 1) == 0.125f);
+    CHECK(api.PluginSaveAnimation(imported, USC_TEXT("exports/roundtrip.chroma")) == imported);
     api.PluginMakeBlankFrames(id, 1, 0.001f, 0x030201);
     const auto destination = USC_TEXT("exports/\u96ea.chroma");
     std::atomic<int> winner = -1;

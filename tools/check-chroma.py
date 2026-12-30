@@ -50,6 +50,18 @@ def check(build, arch, stage):
             run("lipo", library, "-verify_arch", "x86_64", "arm64")
             run("codesign", "--force", "--sign", "-", "--timestamp=none", library)
             run("codesign", "--verify", "--all-architectures", library)
+        elif sys.platform == "win32":
+            library = stage / ("UnSynapsedChroma64.dll" if arch == "x64" else "UnSynapsedChroma.dll")
+        else:
+            library = stage / "libUnSynapsedChroma.so"
+        for source in ["UnSynapsedChroma.h", "UnSynapsedChromaLoader.h", "probe.cpp", "sample.cpp"]:
+            if not (stage / source).is_file():
+                raise RuntimeError(f"Missing native client source {source}")
+        # Validate the installed release artifact independently of the
+        # test-only library. Neither command opens a session on port 54235.
+        probe = exe.with_name("chroma-probe" + exe.suffix)
+        run(probe, library)
+        run(exe, "--exports", library)
 
 
 def secure_test(root):
@@ -84,7 +96,7 @@ Choose the architecture of the program using the library.
 - [64-bit client](x64/README.md)
 - [32-bit client](Win32/README.md)
 
-Each folder includes a library, a C header, a C++ example and the license.
+Each folder includes a library, the C header, a C++20 loader, two examples and the license.
 Games compatible with local REST only need the running app.
 """
 

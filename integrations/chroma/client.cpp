@@ -61,7 +61,7 @@ std::string registration(const USC_AppInfo& app) {
             json += '"';
         }
     }
-    return json + R"(],"unsynapsed_editor":1})";
+    return json + R"(],"unsynapsed_editor":1,"unsynapsed_routing":1})";
 }
 
 std::string focus() {
@@ -156,10 +156,21 @@ void Session::heartbeat() {
 #endif
 }
 
-void Session::publish(const Frame& frame, USC_Guid* output) {
+// Older hosts do not report routes. Never guess based on the active
+// clips, device count, or the unrelated numeric DEVICE_INFO_TYPE.
+static uint32_t published_mask(const Reply& reply, uint32_t supported) {
+    if (!reply.has("published_mask")) return 0;
+    const auto mask = reply.unsigned_number("published_mask");
+    if (!mask || (mask & ~supported) || (mask != supported && !std::has_single_bit(mask)))
+        throw Error{USC_INVALID_DATA};
+    return mask;
+}
+
+uint32_t Session::publish(const Frame& frame, USC_Guid* output) {
     const auto reply = send(output ? "POST" : "PUT", frame.endpoint, frame.json);
-    if (!output) return;
+    if (!output) return published_mask(reply, supported);
     *output = effect_id(reply.text("id"));
+    return 0;
 }
 
 void Session::draw(uint32_t device, int effect, const void* data, USC_Guid* output) {
@@ -168,8 +179,12 @@ void Session::draw(uint32_t device, int effect, const void* data, USC_Guid* outp
     if (!output) player.take_over(device);
 }
 
-void Session::stored(const char* method, USC_Guid id) {
-    send(method, "/effect", R"({"id":")" + guid_text(id) + R"("})");
+void Session::stored(USC_Guid id, bool remove) {
+    const auto reply = send(remove ? "DELETE" : "PUT", "/effect", R"({"id":")" + guid_text(id) + R"("})");
+    if (!remove) {
+        const auto mask = published_mask(reply, supported);
+        if (mask) player.take_over(mask);
+    }
 }
 
 void Session::connected(USC_DeviceInfo* device) {
@@ -604,8 +619,15 @@ USC_Result USC_CALL SetEventName(const USC_Char* name) {
 
 USC_Result USC_CALL CreateEffect(USC_Guid device, int effect, const void* data, USC_Guid* id) {
     return invoke([=](Session& s) {
-        s.publish(encode(device, effect, data), id);
-        if (!id && std::memcmp(&device, &desktop, sizeof device) == 0) s.player.take_over(USC_SUPPORT_ALL);
+        const auto mask = s.publish(encode(device, effect, data), id);
+        if (id) return;
+        if (std::memcmp(&device, &desktop, sizeof device) == 0) {
+            if (mask && mask != s.supported) throw Error{USC_INVALID_DATA};
+            s.player.take_over(s.supported);
+        } else if (mask) {
+            if (!std::has_single_bit(mask)) throw Error{USC_INVALID_DATA};
+            s.player.take_over(mask);
+        }
     });
 }
 
@@ -634,11 +656,11 @@ USC_Result USC_CALL CreateChromaLinkEffect(int effect, const void* data, USC_Gui
 }
 
 USC_Result USC_CALL SetEffect(USC_Guid id) {
-    return invoke([=](Session& s) { s.stored("PUT", id); });
+    return invoke([=](Session& s) { s.stored(id, false); });
 }
 
 USC_Result USC_CALL DeleteEffect(USC_Guid id) {
-    return invoke([=](Session& s) { s.stored("DELETE", id); });
+    return invoke([=](Session& s) { s.stored(id, true); });
 }
 
 #ifndef _WIN32

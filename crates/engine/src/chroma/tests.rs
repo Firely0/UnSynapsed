@@ -106,6 +106,8 @@ fn native_bridge_end_to_end() {
             "--forwarding",
             "--timeline",
             "--legacy-effects",
+            "--mixed-host",
+            "--revision-host",
             "--layers",
         ] {
             let mut child = Command::new(&exe)

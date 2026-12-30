@@ -5,6 +5,7 @@ use crate::catalog::units::Unit;
 use crate::chroma::{self, Feed, Kind, Policy, Rules};
 use std::collections::{BTreeMap, BTreeSet};
 mod clips;
+pub(in crate::ui) use clips::native_limit;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -181,6 +182,67 @@ fn classes(mask: u8) -> String {
         .join(" · ")
 }
 
+fn session_details(ui: &mut Ui, app: &chroma::AppInfo) {
+    for (name, mask) in [
+        (tr("Registered devices"), app.requested),
+        (tr("Allowed devices"), app.allowed),
+        (tr("Available outputs"), app.available),
+        (tr("Controlling now"), app.controlling),
+    ] {
+        let labels = if mask == 0 {
+            tr("None").to_owned()
+        } else {
+            classes(mask)
+        };
+        caption(ui, format!("{name} · {labels}"));
+    }
+    if !app.models.is_empty() {
+        let models = app
+            .models
+            .iter()
+            .map(|model| crate::catalog::PRODUCTS[model].name)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        caption(ui, format!("{} · {models}", tr("Model overrides")));
+    }
+    if let Some(age) = app.last_frame_age {
+        caption(ui, trf!("Last accepted frame · {0} s ago", age.as_secs()));
+    } else {
+        caption(ui, tr("No frames received"));
+    }
+}
+
+fn session_row(ui: &mut Ui, app: &chroma::AppInfo) {
+    ui.horizontal_wrapped(|ui| {
+        let category = if app.game { tr("Game") } else { tr("App") };
+        caption(
+            ui,
+            format!(
+                "{} · {category}",
+                trf!("Session {0} · Rank {1}", app.session, app.rank)
+            ),
+        );
+        if app.foreground {
+            ui.colored_label(GREEN, tr("In focus"));
+        } else if app.focus_reported {
+            caption(ui, tr("In the background"));
+        } else {
+            caption(ui, tr("Focus not reported"));
+        }
+    });
+    if app.sending == 0 {
+        caption(ui, tr("Connected"));
+    } else {
+        caption(ui, trf!("Sending colors · {0}", classes(app.sending)));
+    }
+    if let Some(warning) = &app.warning {
+        ui.label(notice(warning.clone()));
+    }
+    CollapsingHeader::new(tr("Live lighting details"))
+        .id_salt(("chroma-session", app.session))
+        .show(ui, |ui| session_details(ui, app));
+}
+
 impl State {
     pub(super) fn library_card(&mut self, ui: &mut Ui, feed: Option<&Feed>) {
         self.clips.ui(ui, feed);
@@ -233,15 +295,9 @@ impl State {
         if ports.browser {
             caption(ui, tr("An approved website can use secure game lighting."));
         }
-        let mut active = BTreeMap::<String, (u8, u8, bool)>::new();
+        let mut active = BTreeMap::<String, Vec<chroma::AppInfo>>::new();
         for client in feed.applications() {
-            let row = active.entry(client.title.clone()).or_default();
-            row.0 |= client.requested;
-            row.1 |= client.sending;
-            row.2 |= client.foreground;
-            if let Some(warning) = client.warning {
-                ui.label(format!("{} · {}", client.title, notice(warning)));
-            }
+            active.entry(client.title.clone()).or_default().push(client);
         }
         if active.is_empty() {
             caption(ui, tr("Waiting for a compatible game on this computer."));
@@ -265,21 +321,16 @@ impl State {
             let prior = self.rules.get(name).copied().unwrap_or_default();
             let mut policy = prior;
             let connected = active.get(name);
-            let requested = connected.map_or(63, |c| c.0);
+            let requested = connected.map_or(63, |apps| {
+                apps.iter().fold(0, |mask, app| mask | app.requested)
+            });
             ui.push_id(("chroma-app", name), |ui| {
                 ui.separator();
                 ui.add(Label::new(RichText::new(name).strong()).wrap());
-                if let Some(&(_, sending, focused)) = connected {
-                    ui.horizontal_wrapped(|ui| {
-                        if focused {
-                            ui.colored_label(GREEN, tr("In focus"));
-                        }
-                        if sending != 0 {
-                            caption(ui, trf!("Sending colors · {0}", classes(sending)));
-                        } else {
-                            caption(ui, tr("Connected"));
-                        }
-                    });
+                if let Some(apps) = connected {
+                    for app in apps {
+                        session_row(ui, app);
+                    }
                 } else {
                     caption(ui, tr("Offline"));
                 }
@@ -330,6 +381,114 @@ mod tests {
             self.hardware
                 .sdk_physical(self.current, self.active, inventory, seen);
         }
+    }
+
+    #[test]
+    fn same_name_clients_are_separate_and_translated_even_on_a_narrow_panel() {
+        use crate::i18n::Language;
+        use serde_json::json;
+        with_server(|feed, discovery| {
+            let open = || {
+                let result = send(
+                    discovery,
+                    "POST",
+                    "/razer/chromasdk",
+                    &registration("Example", "game"),
+                );
+                result["sessionid"].as_u64().unwrap() as u16
+            };
+            let first = open();
+            let second = open();
+            send(
+                first,
+                "PUT",
+                "/chromasdk/heartbeat",
+                &json!({"foreground":true}),
+            );
+            send(
+                first,
+                "PUT",
+                "/chromasdk/devid=F85E7473-8F03-45B6-A16E-CE26CB8D2441",
+                &json!({"effect":"CHROMA_STATIC","param":7}),
+            );
+            let apps = feed.applications();
+            assert_eq!(apps.len(), 2);
+            assert!(apps[0].foreground && !apps[1].focus_reported);
+            assert_eq!(apps[0].models, [0x0227]);
+            let before = Language::current();
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(1.5);
+            for &lang in Language::ALL {
+                lang.activate();
+                crate::ui::configure_fonts(&ctx);
+                let frame = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 1850.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(254.);
+                        for app in &apps {
+                            session_row(ui, app);
+                            session_details(ui, app);
+                        }
+                    },
+                );
+                let labels = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => Some(&t.galley),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                for app in &apps {
+                    let label = trf!("Session {0} · Rank {1}", app.session, app.rank);
+                    assert!(
+                        labels.iter().any(|t| t.text().contains(&label)),
+                        "{lang:?} {label}"
+                    );
+                }
+                for name in [
+                    "Focus not reported",
+                    "In focus",
+                    "Registered devices",
+                    "Available outputs",
+                    "Controlling now",
+                    "Model overrides",
+                    "No frames received",
+                ] {
+                    assert!(
+                        labels.iter().any(|t| t.text().contains(tr(name))),
+                        "{lang:?} {name}"
+                    );
+                }
+                if lang == Language::German {
+                    assert!(labels.iter().any(|t| {
+                        t.text()
+                            .contains(&format!("Sitzung {} · Rang 1", apps[0].session))
+                    }));
+                }
+                assert!(
+                    labels
+                        .iter()
+                        .any(|t| t.text().contains(crate::catalog::PRODUCTS[&0x0227].name))
+                );
+                for text in labels {
+                    assert!(
+                        text.size().x <= 255.,
+                        "{lang:?} {:?} {}",
+                        text.size(),
+                        text.text()
+                    );
+                }
+            }
+            before.activate();
+            for port in [first, second] {
+                send(port, "DELETE", "/chromasdk", &Value::Null);
+            }
+        });
     }
 
     #[test]

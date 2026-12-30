@@ -14,6 +14,8 @@ enum Phase {
     Choose,
     Opening(Pending<crate::chroma::animation::Animation>),
     Reading(Pending<exchange::Review>),
+    Rendering(Pending<animation::Rendered>),
+    LargeClip(animation::Rendered),
     Writing(Pending<PathBuf>),
     Review(exchange::Review),
     Saved(PathBuf),
@@ -343,6 +345,9 @@ impl Transfer {
                 })
             }),
             Phase::Reading(job) => job.poll(ctx).map(|r| r.map(Phase::Review)),
+            Phase::Rendering(job) => job
+                .poll(ctx)
+                .map(|r| r.and_then(animation::Rendered::checked)),
             Phase::Writing(job) => job.poll(ctx).map(|r| {
                 r.map(|path| {
                     if self.animation.enabled {
@@ -433,6 +438,25 @@ impl App {
                     ui.spinner();
                     ui.label(tr("Reading lighting file…"));
                     close = command(ui, tr("Cancel")).clicked();
+                }
+                Phase::Rendering(_) => {
+                    ui.spinner();
+                    ui.label(tr("Saving…"));
+                    close = command(ui, tr("Cancel")).clicked();
+                }
+                Phase::LargeClip(rendered) => {
+                    ui.colored_label(
+                        Color32::from_rgb(243, 185, 101),
+                        crate::ui::game_lighting::native_limit(&rendered.clip),
+                    );
+                    if primary(ui, tr("Export"), true) {
+                        x.phase = rendered.write().unwrap_or_else(|e| {
+                            x.error = Some(format!("{e:#}"));
+                            Phase::Choose
+                        });
+                    } else {
+                        close = command(ui, tr("Cancel")).clicked();
+                    }
                 }
                 Phase::Writing(_) => {
                     ui.spinner();

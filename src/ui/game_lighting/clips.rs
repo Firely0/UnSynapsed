@@ -42,6 +42,15 @@ struct Selected {
     editor: Option<edit::Editor>,
     discard: bool,
 }
+
+pub(in crate::ui) fn native_limit(clip: &Animation) -> String {
+    trf!(
+        "This animation has {0} frames. The native game client supports up to {1}. You can still play and export it in UnSynapsed.",
+        clip.frame_count(),
+        crate::chroma::animation::NATIVE_MAX_FRAMES
+    )
+}
+
 impl Selected {
     fn new(name: String, clip: Arc<Animation>, saved: bool) -> Self {
         Self {
@@ -448,6 +457,9 @@ impl Manager {
                 }
                 Ok(false) => {}
                 Err(e) => self.feedback = Some(e.to_string()),
+            }
+            if !sel.clip.fits_native_player() {
+                ui.colored_label(Color32::from_rgb(243, 185, 101), native_limit(&sel.clip));
             }
             let mut close = false;
             let mut add = false;

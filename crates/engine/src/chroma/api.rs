@@ -26,6 +26,7 @@ pub(super) struct Session {
     feed: Feed,
     pub id: u64,
     kinds: BTreeSet<Kind>,
+    report_routing: bool,
     effects: BTreeMap<String, Effect>,
     effect_bytes: usize,
     pub last: Instant,
@@ -77,6 +78,7 @@ impl Session {
             feed: feed.clone(),
             id,
             kinds,
+            report_routing: info["unsynapsed_routing"].as_u64() == Some(1),
             effects: BTreeMap::new(),
             effect_bytes: 0,
             last: Instant::now(),
@@ -138,6 +140,7 @@ impl Session {
                     };
                     if let Some(client) = self.feed.state().clients.get_mut(&self.id) {
                         client.foreground = value;
+                        client.focus_reported = true;
                     }
                 }
                 self.tick += 1;
@@ -211,6 +214,22 @@ impl Session {
         )
     }
 
+    // The optional native client can have a running player for each
+    // canvas. Identify a successful publication by its logical routes,
+    // never by the currently attached or permitted physical devices.
+    fn publication(&self, applied: bool, effect: &Effect) -> Value {
+        if !applied {
+            return result(NOT_SUPPORTED);
+        }
+        if self.report_routing {
+            let mask = effect
+                .addresses()
+                .fold(0, |mask, address| mask | address.0.bit());
+            return json!({"result":0,"published_mask":mask});
+        }
+        result(0)
+    }
+
     fn draw(&mut self, path: &str, body: &Value, store: bool) -> Option<Value> {
         let endpoint = Endpoint::parse(path, &self.kinds)?;
         if matches!(endpoint, Endpoint::Device(_, [])) {
@@ -225,7 +244,7 @@ impl Session {
                 .clients
                 .get_mut(&self.id)?
                 .publish(&effect);
-            return Some(result(if applied { 0 } else { NOT_SUPPORTED }));
+            return Some(self.publication(applied, &effect));
         }
         let group = body.get("effects");
         if group.is_some()
@@ -288,23 +307,19 @@ impl Session {
         let client = feed.clients.get_mut(&self.id)?;
         let mut results = Vec::with_capacity(keys.len());
         for id in keys {
-            let code = if delete {
+            let reply = if delete {
                 if let Some(effect) = self.effects.remove(&id) {
                     self.effect_bytes -= effect.bytes();
-                    0
+                    result(0)
                 } else {
-                    NOT_FOUND
+                    result(NOT_FOUND)
                 }
             } else if let Some(effect) = self.effects.get(&id) {
-                if client.publish(effect) {
-                    0
-                } else {
-                    NOT_SUPPORTED
-                }
+                self.publication(client.publish(effect), effect)
             } else {
-                NOT_FOUND
+                result(NOT_FOUND)
             };
-            results.push(result(code));
+            results.push(reply);
         }
         if group.is_some() {
             Some(json!({"results":results}))

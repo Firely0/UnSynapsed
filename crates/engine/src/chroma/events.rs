@@ -268,6 +268,7 @@ impl Client {
         if !effect.publish(&mut self.frames) {
             return false;
         }
+        self.last_frame = Some(Instant::now());
         // A direct paint takes back its own canvases only. A partial
         // update remains underneath any event that is still playing.
         if !effect.partial() {
