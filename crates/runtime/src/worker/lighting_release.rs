@@ -76,7 +76,8 @@ impl Session {
     // Discovery includes sleeping children and devices that have never played
     // an effect. Only require a fresh identity for a real restoration or reset.
     fn has_local_lighting(&self, pid: u16) -> bool {
-        self.games.owns_pid(pid)
+        self.map_owns(pid)
+            || self.games.owns_pid(pid)
             || self.panels.active_pids().any(|p| p == pid)
             || self.adaptive.has_session(pid)
             || self.extra.has_power_rule(pid)
@@ -302,6 +303,7 @@ impl Session {
         // Stop automatic dimming and game overlays before the base player.
         // Each owned restoration checks current values and the original slot.
         observe(self.yield_game_pid(pid));
+        observe(self.release_map(pid));
         observe(self.extra.stop_power(pid));
         observe(self.adaptive.stop(Some(pid), &mut self.panels));
         observe(self.panels.stop(None, None, Some(pid)));

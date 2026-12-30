@@ -76,10 +76,10 @@ impl AssignmentSupport {
             let linked = can_link && assignments::usage(p, b).is_some();
             let local = (playback && route.is_some_and(|r| r.local()))
                 || (linked && assignments::supported(p))
-                || depth::available(p, b)
+                || depth::editable(p, b)
                 || [Port::Controller, Port::Joystick]
                     .iter()
-                    .any(|port| port.available(p, b));
+                    .any(|port| port.editable(p, b));
             if !device && !linked && !local {
                 if !b.assignment_allowed(p)
                     || !b.layer_editable(p, false)

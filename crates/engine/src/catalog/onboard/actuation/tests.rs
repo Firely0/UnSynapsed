@@ -100,6 +100,12 @@ impl Transport for Board {
                 out[2] = state.game_indicator.get();
             }
             (0, 0x82) => out.copy_from_slice(&state.data.borrow()[&(op, 0)]),
+            (0, 0x86) => {
+                assert_eq!(out, &[0; 3]);
+                if let Some(data) = state.data.borrow().get(&(op, 0)) {
+                    out.copy_from_slice(data);
+                }
+            }
             (0, 0x5a | 0xda | 0x5d | 0xdd) => {
                 let mut data = state.data.borrow_mut();
                 let current = data
@@ -275,6 +281,166 @@ fn delta() -> Tuning {
         continuous: Some(true),
         ..Default::default()
     }
+}
+
+#[test]
+fn preset_defaults_cover_every_switch_without_copying_bindings() -> Result<()> {
+    use presets::{Preset::*, Source, preview, sources};
+    let mut routes = 0;
+    for p in PRODUCTS.values() {
+        let options = sources(p, None, None);
+        if !rapid(p.pid) {
+            assert!(options.is_empty());
+            continue;
+        }
+        routes += 1;
+        let keys = keyset(p)?.values().map(|k| k.to_string()).collect();
+        let values = |preset| preview(p, &keys, Source::Preset(preset)).unwrap();
+        for &source in &options {
+            let patch = values(source);
+            assert_eq!(patch.keys.len(), keys.len());
+            assert_eq!(patch.continuous, Some(false));
+            patch.validate(p)?;
+        }
+        if p.pid == 0x02eb {
+            assert_eq!(options.len(), 8);
+            assert_eq!(sources(p, None, Some(3)), [Keymap(3)]);
+            assert!(sources(p, None, Some(9)).is_empty());
+            for (n, (point, depth, count)) in [
+                (20, 3, 0),
+                (12, 3, 4),
+                (8, 1, 27),
+                (20, 3, 27),
+                (20, 3, 0),
+                (20, 3, 0),
+                (20, 3, 0),
+                (20, 3, 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let patch = values(options[n]);
+                assert!(
+                    patch
+                        .keys
+                        .values()
+                        .all(|k| k.point == Some(point) && k.rapid.unwrap().up == depth)
+                );
+                assert_eq!(
+                    patch
+                        .keys
+                        .values()
+                        .filter(|k| k.rapid.unwrap().enabled)
+                        .count(),
+                    count
+                );
+            }
+            continue;
+        }
+        assert_eq!(values(Analog), values(Racing));
+        let fps = values(Fps);
+        assert_eq!(fps.keys["KEY_W"].point, Some(12));
+        assert_eq!(fps.keys["KEY_CAPS_LOCK"].point, Some(20));
+        assert_eq!(
+            fps.keys
+                .values()
+                .filter(|k| k.rapid.unwrap().enabled)
+                .count(),
+            4
+        );
+        assert!(!options.contains(&Niko) && !options.contains(&Sentinels));
+        if p.pid == 0x02d8 {
+            assert_eq!(options, [Fps, Analog, Racing, General]);
+            assert!(
+                values(General)
+                    .keys
+                    .values()
+                    .all(|k| k.point == Some(20) && !k.rapid.unwrap().enabled)
+            );
+        } else {
+            assert_eq!(options, [Factory, Fps, Analog, Racing, High]);
+            assert_eq!(values(High).keys["KEY_A"].point, Some(8));
+            assert!(
+                values(Factory)
+                    .keys
+                    .values()
+                    .all(|k| k.point == Some(20) && k.rapid.unwrap().enabled)
+            );
+        }
+    }
+    assert_eq!(routes, 14); // 13 models, including both Reclusa USB and receiver.
+    assert_eq!(
+        sources(&PRODUCTS[&0x02f5], None, None),
+        sources(&PRODUCTS[&0x02f4], None, None)
+    );
+    Ok(())
+}
+
+#[test]
+fn special_presets_follow_the_connected_edition_and_refuse_a_swap() -> Result<()> {
+    use presets::{Preset::*, Source, preview, sources};
+    let p = &PRODUCTS[&0x02d0];
+    let (mut link, state) = board(p.pid);
+    let keys = keyset(p)?.values().map(|k| k.to_string()).collect();
+    let edition = |id| state.data.borrow_mut().insert((6, 0), vec![1, id, 0]);
+    edition(130);
+    let first = Snapshot::load(&mut link)?;
+    let options = sources(p, Some(&first), None);
+    assert!(options.contains(&Niko) && !options.contains(&Sentinels));
+    let patch = preview(p, &keys, Source::Preset(Niko)).unwrap();
+    assert_eq!(patch.keys["KEY_A"].point, Some(12));
+    assert_eq!(patch.keys["KEY_B"].point, Some(15));
+    assert_eq!(patch.keys["KEY_SPACEBAR"].point, Some(20));
+    assert_eq!(patch.continuous, Some(true));
+    edition(131);
+    assert!(first.update(&mut link, patch).is_err());
+    assert!(state.writes.borrow().is_empty());
+    let second = Snapshot::load(&mut link)?;
+    let options = sources(p, Some(&second), None);
+    assert!(options.contains(&Sentinels) && !options.contains(&Niko));
+    let patch = preview(p, &keys, Source::Preset(Sentinels)).unwrap();
+    assert_eq!(patch.keys["KEY_W"].point, Some(4));
+    assert_eq!(patch.keys["KEY_A"].point, Some(3));
+    assert_eq!(patch.keys["KEY_Q"].point, Some(10));
+    assert_eq!(patch.keys["KEY_X"].point, Some(25));
+    assert_eq!(patch.keys["KEY_SPACEBAR"].point, Some(30));
+    assert_eq!(patch.continuous, Some(false));
+    assert!(!patch.keys["KEY_W"].rapid.unwrap().enabled);
+    assert!(patch.keys["KEY_Q"].rapid.unwrap().enabled);
+    Ok(())
+}
+
+#[test]
+fn partial_presets_and_saved_thresholds_only_touch_the_selected_switches() -> Result<()> {
+    use presets::{Preset, Source, preview};
+    let p = &PRODUCTS[&719];
+    let (mut link, state) = device();
+    let live = Snapshot::load(&mut link)?;
+    let keys = ["KEY_W".into(), "KEY_E".into()].into_iter().collect();
+    let patch = preview(p, &keys, Source::Preset(Preset::Fps)).unwrap();
+    assert_eq!(patch.continuous, None);
+    let mut source = patch.clone();
+    source.keys.remove("KEY_E");
+    let key = source.keys.get_mut("KEY_W").unwrap();
+    key.release = Some(13_579);
+    key.rapid.as_mut().unwrap().up = 6;
+    source.continuous = Some(true);
+    source.modtap = Some(true);
+    let delta = preview(p, &keys, Source::Saved(&source)).unwrap();
+    assert_eq!(
+        delta,
+        Tuning {
+            keys: source.keys.clone(),
+            ..Default::default()
+        }
+    );
+    let updated = live.update(&mut link, delta)?;
+    assert_eq!(updated.values.keys["KEY_E"], live.values.keys["KEY_E"]);
+    assert_eq!(updated.values.keys["KEY_W"], source.keys["KEY_W"]);
+    assert_eq!(updated.values.continuous, live.values.continuous);
+    assert_eq!(Snapshot::load(&mut link)?.values.keys, updated.values.keys);
+    assert_eq!(state.writes.borrow().len(), 2);
+    Ok(())
 }
 #[test]
 fn wired_keyboard_diagnostics_check_all_switch_batches_and_only_publish_counts() {

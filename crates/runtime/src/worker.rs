@@ -44,6 +44,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub mod keymaps;
+mod map_lights;
 pub mod profiles;
 #[cfg(any(test, feature = "test-support"))]
 pub mod script;
@@ -805,6 +806,7 @@ impl DeferredHybrid {
 }
 
 enum Message {
+    Keypad(crate::catalog::onboard::local::map_light::Watch),
     Request(Box<Request>),
     #[cfg(windows)]
     AfterHybrid(DeferredHybrid),
@@ -1425,7 +1427,21 @@ impl Worker {
                 {
                     d.cancel(&finish);
                 }
+                if !state.map_lights.is_empty()
+                    && pairing.is_none()
+                    && !power_blocked
+                    && matches!(received, Ok(Message::Wake) | Err(RecvTimeoutError::Timeout))
+                {
+                    state.update_maps(false, &send);
+                }
                 let received = match received {
+                    Ok(Message::Keypad(watch)) => {
+                        state.track_map(watch);
+                        if pairing.is_none() && !power_blocked {
+                            state.update_maps(false, &send);
+                        }
+                        continue;
+                    }
                     Ok(Message::Wake) => continue,
                     Ok(Message::CancelLighting(request)) => {
                         rejected(
@@ -1636,6 +1652,15 @@ impl Worker {
                         state.panels.interrupt_all_ambient();
                     }
                     state.end_keymap(&send);
+                    if !power_blocked
+                        && matches!(
+                            &received,
+                            Err(RecvTimeoutError::Disconnected)
+                                | Ok(Request { job: Job::Quit, .. })
+                        )
+                    {
+                        state.update_maps(true, &send);
+                    }
                     if matches!(
                         &received,
                         Err(RecvTimeoutError::Disconnected) | Ok(Request { job: Job::Quit, .. })
@@ -2378,6 +2403,7 @@ fn dedicated_lighting(
 
 #[derive(Default)]
 struct Session {
+    map_lights: BTreeMap<u16, map_lights::Light>,
     held_map: Option<keymaps::Temporary>,
     #[cfg(windows)]
     owners: crate::catalog::dynamic_lighting::Owners,

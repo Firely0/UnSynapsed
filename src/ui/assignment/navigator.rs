@@ -71,7 +71,7 @@ pub(in crate::ui) enum Tab {
     Wheel(bool),
 }
 impl Tab {
-    fn label(self) -> &'static str {
+    fn label(self, model: u16) -> &'static str {
         use ActionKind::*;
         match self {
             Self::Output(k) => match k {
@@ -82,6 +82,9 @@ impl Tab {
                 ProfileSlot => "Switch to Slot",
                 Media => "Multimedia",
                 MacroRepeat => "Macro",
+                Controller if model == crate::catalog::onboard::joystick::PID => {
+                    "Onboard controller"
+                }
                 Disabled => "Disable",
                 _ => k.label(),
             },
@@ -258,8 +261,9 @@ impl Drawer<'_> {
         let q = query.trim().to_lowercase();
         let mut results = vec![];
         for group in self.tabs() {
-            let group_match = tr(group.label()).to_lowercase().contains(&q)
-                || group.label().to_lowercase().contains(&q)
+            let label = group.label(self.model);
+            let group_match = tr(label).to_lowercase().contains(&q)
+                || label.to_lowercase().contains(&q)
                 || group
                     .category()
                     .to_lowercase()
@@ -281,7 +285,7 @@ impl Drawer<'_> {
                     });
                 }
             };
-            add(group.label().to_owned(), Pick::Tab(group));
+            add(label.to_owned(), Pick::Tab(group));
             if group == Tab::Output(MacroRepeat) && self.types.contains(&Shortcut) {
                 let option = Extra::DesktopMacro;
                 add(option.label().to_owned(), Pick::Tab(Tab::More(option)));
@@ -509,7 +513,7 @@ impl Drawer<'_> {
                     if nav.expanded {
                         let name = input_line(
                             ui,
-                            &crate::i18n::uppercase(tr(tab.label())),
+                            &crate::i18n::uppercase(tr(tab.label(self.model))),
                             12.,
                             r.width() - 51.,
                             color,
@@ -632,7 +636,7 @@ impl Navigator {
                             ui,
                             r.left_center() + vec2(12., 0.),
                             Align2::LEFT_CENTER,
-                            crate::i18n::uppercase(tr(row.group.label())),
+                            crate::i18n::uppercase(tr(row.group.label(drawer.model))),
                             11.,
                             SOFT,
                         );
@@ -659,7 +663,7 @@ impl Navigator {
                     let color = if selected { GREEN } else { INK };
                     let offset = if header { 12. } else { 24. };
                     let title = if header {
-                        crate::i18n::uppercase(tr(row.group.label()))
+                        crate::i18n::uppercase(tr(row.group.label(drawer.model)))
                     } else {
                         row.label.clone()
                     };
@@ -742,6 +746,39 @@ fn paint_mark(p: &Painter, tab: Tab, c: Pos2, color: Color32) {
             }
         }
     }
+}
+
+#[test]
+fn keypad_keeps_local_controller_curves_separate_from_single_onboard_actions() {
+    use crate::game_keys::pad::Port;
+    let p = &PRODUCTS[&crate::catalog::onboard::joystick::PID];
+    let menu = defaults::menu(p.model, "KEY_A");
+    let drawer = Drawer {
+        id: Id::new("keypad"),
+        title: "A",
+        current: Binding::new(ActionKind::Controller),
+        display_kind: ActionKind::Controller,
+        types: &[ActionKind::Controller],
+        model: p.model,
+        pid: p.pid,
+        menu,
+        local: false,
+        dynamic: true,
+        ports: [Some(Port::Controller), Some(Port::Joystick)],
+        wheel: None,
+        restore: true,
+    };
+    let onboard = Tab::Output(ActionKind::Controller);
+    let local = Tab::Pad(Port::Controller);
+    let tabs = drawer.tabs();
+    assert!(tabs.contains(&onboard) && tabs.contains(&local));
+    assert_ne!(onboard.label(p.model), local.label(p.model));
+    assert_eq!(onboard.label(0x1025), "Controller");
+    let found = drawer.results("onboard controller", &[]);
+    assert!(found.iter().all(|r| r.group == onboard));
+    assert!(found.iter().any(|r| {
+        matches!(&r.choice, Pick::Set(b, None) if b.kind == ActionKind::Controller && b.value == 32)
+    }));
 }
 
 #[test]

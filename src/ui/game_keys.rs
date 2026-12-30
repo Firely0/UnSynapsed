@@ -1660,7 +1660,11 @@ impl App {
                     .map(crate::bindings::key_name)
                     .collect::<Vec<_>>();
                 if !quiet.is_empty() {
-                    ui.colored_label(Color32::from_rgb(243,185,76),tr("Keyboard Input Passthrough is off. This also mutes ordinary keys on other keyboards while the game has focus."));
+                    ui.colored_label(Color32::from_rgb(243,185,76),if crate::game_input::device_scoped() {
+                        tr("Mutes ordinary keys on this device while the selected game has focus.")
+                    } else {
+                        tr("Keyboard Input Passthrough is off. This also mutes ordinary keys on other keyboards while the game has focus.")
+                    });
                     ui.collapsing(trf!("Show {0} additional muted keys", quiet.len()), |ui| {
                         ui.label(quiet.join("   "));
                     });

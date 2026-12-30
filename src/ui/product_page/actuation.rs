@@ -10,6 +10,7 @@ use table::priority::{GamingGate, GateRequest, GateStatus};
 mod behavior;
 mod gaming;
 pub(in crate::ui) mod pairs;
+mod presets;
 mod priority;
 
 fn live_only_hint(ui: &mut Ui) {
@@ -33,6 +34,7 @@ pub(in crate::ui) struct Switches {
     priority: priority::Editor,
     behavior: behavior::Editor,
     gaming: gaming::Editor,
+    preset: Option<presets::Choice>,
 }
 impl Switches {
     pub(super) fn gaming_map_filter(
@@ -882,9 +884,15 @@ impl App {
                     return;
                 }
                 state.keyboard(ui, p, &data, &mut self.boards);
+                if table::legacy(p.pid) {
+                    caption(ui, tr("Actuation is stored on the keyboard. Rapid Trigger runs in UnSynapsed over USB."));
+                } else if !crate::game_keys::depth::live(p) {
+                    caption(ui, tr("Switch settings are stored on the keyboard. Connect by USB to test key travel."));
+                }
                 let switches = state.controls(ui, p, &data, ready).map(|edit| change(&state.selected, p.model, &data, edit));
+                let preset = state.presets(ui, p, self.library.products.get(&p.model), ready);
                 let priority = state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gate);
-                next = switches.or(priority);
+                next = switches.or(preset).or(priority);
             });
         });
         if dismiss {

@@ -28,6 +28,7 @@ mod linux_input;
 mod listener;
 pub use diagnostic::special_input_diagnostic;
 pub(in crate::catalog) use listener::BladeInput;
+pub mod map_light;
 mod maps;
 pub mod mouse_shift;
 pub mod record_switch;
@@ -684,7 +685,9 @@ impl Session {
         self.worker.as_ref()?.is_finished().then(|| self.stop())
     }
     pub fn stop(&mut self) -> Result<()> {
-        self.state.cancel.store(true, Ordering::Release);
+        if !self.state.cancel.swap(true, Ordering::AcqRel) {
+            self.state.wake_map();
+        }
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
@@ -940,8 +943,7 @@ fn dispatch<S: player::Sink>(
                     presses[usize::from(!modifier)] |= bit;
                 } else {
                     p.event(i, &rule.program, false)?;
-                    ctl.active_map
-                        .store(p.active_map().into(), Ordering::Release);
+                    ctl.set_active_map(p.active_map());
                 }
             }
         }
@@ -960,8 +962,7 @@ fn dispatch<S: player::Sink>(
                 ) {
                     p.event(i, program, false)?;
                 }
-                ctl.active_map
-                    .store(p.active_map().into(), Ordering::Release);
+                ctl.set_active_map(p.active_map());
             }
         }
     }
@@ -995,6 +996,7 @@ fn run(
     let mut playback = Playback::default();
     let result = listen(pid, rules, eight, ctl, &mode, &mut device, &mut playback);
     ctl.playing.store(false, Ordering::Release);
+    ctl.wake_map();
     // Release playback keys before returning the device to normal use.
     let released = playback.player.as_mut().map_or(Ok(()), Player::release_all);
     ctl.active_map.store(0, Ordering::Release);
@@ -1222,6 +1224,7 @@ fn listen(
                 steps.activate();
             }
             ctl.playing.store(true, Ordering::Release);
+            ctl.wake_map();
         }
         if let Some(p) = player.as_mut() {
             ctl.advance_keymap(rules, p)?;

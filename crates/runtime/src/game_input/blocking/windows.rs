@@ -18,7 +18,8 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
-            VK_APPS, VK_F4, VK_F23, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SLEEP, VK_SPACE, VK_TAB,
+            VK_APPS, VK_CONTROL, VK_F4, VK_F23, VK_LWIN, VK_RWIN, VK_SHIFT, VK_SLEEP, VK_SPACE,
+            VK_TAB,
         },
         WindowsAndMessaging::*,
     },
@@ -80,6 +81,14 @@ pub(in crate::game_input) fn pressed_shortcuts(keys: Keys, down: impl Fn(u16) ->
 fn hybrid_flags(keys: Keys) -> u8 {
     u8::from(keys.tab) | (u8::from(keys.close) << 1)
 }
+
+// This desktop command can also come from an ordinary keyboard shortcut.
+// Do not consume user-defined F23 chords with extra modifiers.
+fn copilot(alt: bool, blocked: u8, down: impl Fn(u16) -> bool) -> bool {
+    !alt && !down(VK_CONTROL)
+        && down(VK_SHIFT)
+        && (blocked & 3 != 0 || down(VK_LWIN) || down(VK_RWIN))
+}
 fn hybrid_selection(code: u16, alt: bool, flags: u8) -> Option<(u8, bool)> {
     match code {
         VK_TAB => Some((8, alt && flags & 1 != 0)),
@@ -122,16 +131,10 @@ unsafe extern "system" fn shortcut(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         VK_F4 if keys.close => Some((16, alt)),
                         VK_SPACE if keys.space => Some((32, alt)),
                         VK_SLEEP if keys.sleep => Some((128, true)),
-                        VK_F23 if keys.copilot => {
-                            let modifier = crate::game_input::windows::down;
-                            Some((
-                                64,
-                                modifier(VK_SHIFT)
-                                    && (state.1.blocked & 3 != 0
-                                        || modifier(VK_LWIN)
-                                        || modifier(VK_RWIN)),
-                            ))
-                        }
+                        VK_F23 if keys.copilot => Some((
+                            64,
+                            copilot(alt, state.1.blocked, crate::game_input::windows::down),
+                        )),
                         _ => None,
                     }
                 };
@@ -323,6 +326,21 @@ impl Drop for Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copilot_requires_the_windows_shift_chord_even_if_windows_is_already_blocked() {
+        for win in [VK_LWIN, VK_RWIN] {
+            let held = |vk| vk == win || vk == VK_SHIFT;
+            assert!(copilot(false, 0, held));
+            assert!(!copilot(true, 0, held));
+            assert!(!copilot(false, 0, |vk| held(vk) || vk == VK_CONTROL));
+            assert!(!copilot(false, 0, |vk| vk == win));
+        }
+        for mask in [1, 2, 3] {
+            assert!(copilot(false, mask, |vk| vk == VK_SHIFT));
+            assert!(!copilot(false, mask, |_| false));
+        }
+        assert!(!copilot(false, 4, |vk| vk == VK_SHIFT));
+    }
     #[test]
     fn arming_during_a_held_key_always_passes_the_original_release() {
         for vk in [VK_TAB, VK_F4] {

@@ -116,9 +116,7 @@ pub struct Pair {
 }
 
 pub fn available(p: &Product, b: &Input) -> bool {
-    p.pid == p.model
-        && !p.bluetooth
-        && pad::supported(p.pid)
+    super::live(p)
         && sensor(p, b).is_some()
         && b.layer_editable(p, false)
         && defaults::menu(p.model, &b.id).is_some_and(|m| m.has("KEYBOARD_FUNCTION"))

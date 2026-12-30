@@ -276,8 +276,9 @@ impl Plan {
                     && match binding.kind {
                         ActionKind::DpiClutch => {
                             defaults::menu(p.model, &b.id).is_some_and(|m| m.offers(binding.kind))
-                                && onboard::spec(p.pid)
-                                    .is_some_and(|s| super::stored::supported(p, *s, assignment))
+                                && onboard::spec(p.pid).is_some_and(|s| {
+                                    super::stored::supported(p, *s, &b.id, assignment)
+                                })
                         }
                         ActionKind::Dpi
                         | ActionKind::DpiStage

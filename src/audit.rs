@@ -14,17 +14,18 @@ use serde_json::{Value, json};
 
 fn session_actions(p: &Product) -> Vec<&'static str> {
     let mut actions = p.separate_actions().to_vec();
-    if p.family != "Laptop" {
-        return actions;
-    }
-    if catalog::system::cooling::hyperboost::host_supported(p.pid) {
+    if p.family == "Laptop" && catalog::system::cooling::hyperboost::host_supported(p.pid) {
         actions.push(
             "HyperBoost (requires a compatible GPU, firmware, AC power and Laptop Cooling Pad)",
         );
     }
     #[cfg(any(windows, target_os = "linux"))]
     if crate::product::function_row::software_media(p) {
-        actions.push("Multimedia keys (F1–F11 shortcuts while UnSynapsed runs)");
+        actions.push(if p.family == "Keyboard" {
+            "Multimedia keys (F1–F10 shortcuts while UnSynapsed runs)"
+        } else {
+            "Multimedia keys (F1–F11 shortcuts while UnSynapsed runs)"
+        });
     }
     actions
 }
@@ -631,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn blade_sessions_describe_the_host_without_promising_hardware_fn_writes() {
+    fn desktop_sessions_describe_the_host_without_promising_hardware_fn_writes() {
         let mut boost = Vec::new();
         let mut media = 0;
         for p in PRODUCTS.values() {
@@ -640,7 +641,15 @@ mod tests {
                 boost.push(p.pid);
             }
             if actions.iter().any(|a| a.starts_with("Multimedia keys (")) {
-                assert_eq!(p.family, "Laptop");
+                if matches!(p.pid, 0x0277 | 0x027b) {
+                    assert!(
+                        actions
+                            .iter()
+                            .any(|a| a.starts_with("Multimedia keys (F1–F10"))
+                    );
+                } else {
+                    assert_eq!(p.family, "Laptop");
+                }
                 assert!(
                     p.controls
                         .iter()
@@ -652,7 +661,7 @@ mod tests {
         if cfg!(any(windows, target_os = "linux")) {
             boost.sort_unstable();
             assert_eq!(boost, [0x29f, 0x2b7, 0x2c6, 0x2e0]);
-            assert_eq!(media, 36);
+            assert_eq!(media, 38);
         } else {
             assert!(boost.is_empty() && media == 0);
         }

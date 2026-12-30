@@ -84,7 +84,10 @@ impl Editor {
     ) -> Filter {
         let mut delta = Filter::default();
         card(ui, |ui| {
-            heading(ui, tr("GAMING MODE SHORTCUTS"));
+            heading(
+                ui,
+                &format!("{} · {}", tr("GAMING MODE SHORTCUTS"), tr("On keyboard")),
+            );
             if let Some(e) = snapshot.and_then(|s| s.gaming_error.as_ref()) {
                 caption(ui, trf!("Unable to read Gaming Mode. {0}", notice(e)));
                 return;

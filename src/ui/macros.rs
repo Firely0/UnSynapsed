@@ -366,6 +366,7 @@ impl App {
         );
         let model = route(self.pid).model;
         lib.folders.record_new(&self.library, &lib.macros);
+        crate::game_input::quick::Keyboard::initialize_devices(&self.library, &mut lib);
         self.preserve_local_playback(&lib)?;
         lib.save(model, &self.library)?;
         self.install_library_edit(lib);

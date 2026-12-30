@@ -65,8 +65,9 @@ pub(in crate::ui) fn blocked(keys: Keys) -> String {
     keys.description()
         .split(", ")
         .map(|key| match key {
-            "Sleep (including dedicated Sleep keys)" => tr(key),
-            _ => key,
+            "Sleep (including dedicated Sleep keys)" => tr(key).to_owned(),
+            "Copilot" => format!("{} · Win + Shift + F23", tr("Copilot")),
+            _ => key.to_owned(),
         })
         .collect::<Vec<_>>()
         .join(", ")

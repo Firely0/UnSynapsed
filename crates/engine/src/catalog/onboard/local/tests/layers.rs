@@ -595,6 +595,12 @@ fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Resul
             steps: Some(maps::Steps::new(unit)),
             ..Default::default()
         });
+        let watch = session.watch_map(crate::wake::Wake::default());
+        assert_eq!(watch.is_some(), pid != 0x2eb);
+        if let Some(w) = &watch {
+            assert_eq!(w.unit(), unit);
+            assert_eq!(w.map(), Some(0));
+        }
         let ctl = &session.state;
         assert!(!session.can_step(unit));
         ctl.armed.store(1 << i, Ordering::Release);
@@ -633,6 +639,9 @@ fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Resul
             assert!(session.step_keymap(&lib, unit, Instant::now(), a));
             ctl.advance_keymap(&session.rules, &mut p)?;
             assert_eq!(session.keymap(), Some(want));
+            if let Some(w) = &watch {
+                assert_eq!(w.map(), Some(want));
+            }
             if a == CycleDown {
                 p.event(i, key, false)?;
                 p.event(i, key, true)?;
@@ -650,6 +659,9 @@ fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Resul
         assert_eq!(session.keymap(), Some(8));
         assert!(session.step_keymap(&lib, unit, Instant::now(), CycleUp));
         ctl.cancel.store(true, Ordering::Release);
+        if let Some(w) = &watch {
+            assert_eq!(w.map(), None);
+        }
         assert!(!session.can_step(unit));
         ctl.advance_keymap(&session.rules, &mut p)?;
         assert_eq!(session.keymap(), Some(8));
@@ -705,8 +717,8 @@ fn a_held_map_and_secondary_key_release_in_any_order() -> Result<()> {
                     let i = index(&rules, Trigger::Keypad(b));
                     player.event(i, &rules[i].program, down)?;
                 }
+                assert_eq!(player.active_map(), if down { 3 } else { 1 });
             }
-            assert_eq!(player.active_map(), 1);
             assert_eq!(*out.0.borrow(), [(11, true), (11, false)]);
             let i = index(&rules, Trigger::Keypad(1));
             player.event(i, &rules[i].program, true)?;

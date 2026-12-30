@@ -333,7 +333,16 @@ mod tests {
             usage: 104,
             mods: 0
         }));
-        for other in [Kind::Macro, Kind::Profile, Kind::Lighting] {
+        assert!(Kind::Productivity.accepts(f1));
+        assert!(Kind::Productivity.remote());
+        assert!(!Kind::Productivity.accepts(Chord { usage: 68, mods: 0 }));
+        assert!(!Kind::Productivity.accepts(Chord { usage: 58, mods: 1 }));
+        for other in [
+            Kind::Macro,
+            Kind::Profile,
+            Kind::Lighting,
+            Kind::Productivity,
+        ] {
             assert_ne!(Kind::Media.id(f1), other.id(f1));
         }
     }

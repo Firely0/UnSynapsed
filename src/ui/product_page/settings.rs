@@ -265,6 +265,24 @@ fn custom_panel(p: &Product, name: &str) -> bool {
         return true;
     }
     use crate::catalog::onboard::actuation::behavior;
+    // Bluetooth can still use software Snap Tap. Per-switch firmware tables
+    // and the USB travel stream do not follow a model's layout to that link.
+    if controller::travel_needs_usb(p)
+        && (name == "Wired Polling Rate"
+            || !crate::catalog::onboard::actuation::supported(p.pid)
+                && matches!(
+                    name,
+                    "Actuation"
+                        | "Rapid Trigger"
+                        | "Continuous Rapid Trigger"
+                        | "Snap Flex"
+                        | "Dual-Keypress Priority"
+                        | "Macro & Keystroke Interruption"
+                        | "Switch Dead-Zone"
+                ))
+    {
+        return true;
+    }
     if name == crate::game_input::quick::INPUT_PANEL
         && crate::game_input::quick::can_toggle_input(p)
     {
@@ -1722,17 +1740,36 @@ impl App {
                 let k = key(section, g.name, g.name);
                 let idx = usize::from(current.multimedia);
                 let choice = option_strip(ui, &labels.map(tr), idx);
-                caption(
-                    ui,
-                    tr(
-                        "Multimedia Keys registers F1–F11 without modifiers on all keyboards while UnSynapsed runs. Existing shortcuts take priority. Fn and F12 keep their normal behavior.",
-                    ),
-                );
+                let external = p.family == "Keyboard";
+                if external {
+                    caption(
+                        ui,
+                        tr(
+                            "Use Fn + Esc on the keyboard to switch rows if supported. Match the editor to the active row.",
+                        ),
+                    );
+                    if current.multimedia {
+                        caption(
+                            ui,
+                            tr(
+                                "Only enable shortcuts if the keyboard sends F1–F10. They apply to all keyboards while UnSynapsed runs and can open apps. Fn, F11 and F12 stay unchanged.",
+                            ),
+                        );
+                    }
+                } else {
+                    caption(
+                        ui,
+                        tr(
+                            "Multimedia Keys registers F1–F11 without modifiers on all keyboards while UnSynapsed runs. Existing shortcuts take priority. Fn and F12 keep their normal behavior.",
+                        ),
+                    );
+                }
                 if let Some(choice) = choice {
                     form.set(k.clone(), Preference::Choice(labels[choice].into()));
                     if self.save_completed_preferences(p, form, &[k])
                         && !self.product.preview
-                        && self.hardware.arrival(p.pid).is_some()
+                        && (!external || choice == 0)
+                        && (choice == 0 || self.media_connection(p.pid).is_some())
                         && let Some(s) = self.library.products.get(&p.model)
                     {
                         self.approve_media(p.pid, s.selected.clone(), choice == 1);
@@ -1742,12 +1779,16 @@ impl App {
                     && let Some(s) = self.library.products.get(&p.model)
                 {
                     let approved = self.media_approved(p.pid, &s.selected);
-                    if !approved && self.hardware.arrival(p.pid).is_none() {
+                    if !approved && self.media_connection(p.pid).is_none() {
                         caption(
                             ui,
-                            tr(
-                                "Could not identify the built-in controller. Refresh the device list.",
-                            ),
+                            if external {
+                                tr("Connect and wake the keyboard first.")
+                            } else {
+                                tr(
+                                    "Could not identify the built-in controller. Refresh the device list.",
+                                )
+                            },
                         );
                         return;
                     }
@@ -1783,9 +1824,13 @@ impl App {
             });
             caption(
                 ui,
-                tr(
-                    "The opposite layer keeps its assignments. Enable Local key playback for software media actions.",
-                ),
+                if p.model == 0x0277 {
+                    tr(
+                        "Use Fn + Esc on the keyboard to switch rows if supported. Match the editor to the active row.",
+                    )
+                } else {
+                    tr("This changes the editor layout only. Both layers keep their assignments.")
+                },
             );
             return;
         }
@@ -3485,6 +3530,31 @@ mod tests {
         assert!(app.pending.is_none() && form.draft.is_empty());
     }
 
+    #[test]
+    fn wireless_switch_panels_keep_only_the_current_routes() {
+        let app = App::workspace(&Context::default());
+        for pid in [0x02f5, 0x02f6] {
+            let p = &PRODUCTS[&pid];
+            assert!(controller::travel_needs_usb(p));
+            assert!(!controller::available(p));
+            let customize = groups(&app, p, "Customize");
+            for name in [
+                "Quick Remapping",
+                "Gamepad Tester",
+                "Gamepad Input Customization",
+                "Wired Polling Rate",
+            ] {
+                assert!(
+                    !customize.iter().any(|g| g.name == name),
+                    "{pid:04X} {name}"
+                );
+            }
+        }
+        let bt = groups(&app, &PRODUCTS[&0x02f6], "Actuation");
+        assert_eq!(bt.iter().map(|g| g.name).collect::<Vec<_>>(), ["Snap Tap"]);
+        assert!(controller::available(&PRODUCTS[&0x02f4]));
+        assert!(!controller::travel_needs_usb(&PRODUCTS[&0x02f4]));
+    }
     #[test]
     fn every_visible_settings_card_has_an_editor_or_an_os_action() {
         let ctx = Context::default();

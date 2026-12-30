@@ -68,11 +68,33 @@ impl Output {
     }
 
     pub fn media(&mut self, usage: u16, pressed: bool) -> Result<()> {
+        Self::consumer(
+            media_code(usage).context("Unsupported media control")?,
+            pressed,
+        )
+    }
+
+    pub(crate) fn desktop(key: crate::product::function_row::DesktopKey) -> Result<()> {
+        use crate::product::function_row::DesktopKey::*;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_BROWSER_REFRESH, VK_LAUNCH_APP1, VK_LAUNCH_APP2, VK_LAUNCH_MAIL,
+        };
+        let vk = match key {
+            Mail => VK_LAUNCH_MAIL,
+            Refresh => VK_BROWSER_REFRESH,
+            Calculator => VK_LAUNCH_APP2,
+            Computer => VK_LAUNCH_APP1,
+        };
+        Self::consumer(vk, true)?;
+        Self::consumer(vk, false).or_else(|_| Self::consumer(vk, false))
+    }
+
+    fn consumer(vk: u16, pressed: bool) -> Result<()> {
         Self::send(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: media_code(usage).context("Unsupported media control")?,
+                    wVk: vk,
                     dwFlags: KEYEVENTF_EXTENDEDKEY | if pressed { 0 } else { KEYEVENTF_KEYUP },
                     ..Default::default()
                 },

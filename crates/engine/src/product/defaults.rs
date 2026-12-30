@@ -258,6 +258,19 @@ pub fn stage_options(p: &Product) -> Vec<(u16, &'static str)> {
 }
 
 pub fn controller_name(p: &Product, v: u16) -> Option<&'static str> {
+    // The keypad profile engine writes a single controller code. Curves and
+    // extra keyboard output stay in the local switch-travel editor.
+    if p.pid == crate::catalog::onboard::joystick::PID {
+        return match v {
+            32..=41 | 44..=47 | 52 | 53 | 128..=135
+                if crate::catalog::onboard::spec(p.pid)
+                    .is_some_and(|s| s.feature("controllerGroup")) =>
+            {
+                input::controller_name(v, false)
+            }
+            _ => None,
+        };
+    }
     if p.family != "Gamepad"
         || !MODELS
             .get(&p.model)
@@ -302,7 +315,13 @@ pub fn allows_extra(p: &Product, id: &str, shift: bool, a: &Binding) -> bool {
                     .is_some_and(|r| r.local_layers(p.model) && !r.pulse())
         }
         ActionKind::Perfect180 => crate::catalog::turn::eligible(p, id, shift),
-        ActionKind::Controller => controller_name(p, a.value).is_some(),
+        ActionKind::Controller => {
+            controller_name(p, a.value).is_some()
+                && (p.family == "Gamepad"
+                    || (menu(p.model, id).is_some_and(|m| m.offers(a.kind))
+                        && a.mods == 0
+                        && a.count == 1))
+        }
         ActionKind::ScrollStage => stage_options(p).iter().any(|&(v, _)| a.value == v),
         ActionKind::WheelMode => has_wheel_mode(p),
         _ => true,

@@ -362,6 +362,7 @@ impl Session {
             } else {
                 self.catalog_lighting_scope(pid, None).and_then(|scope| {
                     scope.run(|| {
+                        self.pause_stripe(pid)?;
                         if nxp::known(pid) {
                             self.headset_lights.game(pid, paint, begin)
                         } else if kraken::game_candidate(pid) {

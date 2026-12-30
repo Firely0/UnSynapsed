@@ -14,6 +14,7 @@ pub mod gaming;
 mod legacy;
 pub mod magnetic;
 pub mod modtap;
+pub mod presets;
 pub mod priority;
 pub mod travel;
 use legacy::ASSIGNMENT;
@@ -714,6 +715,7 @@ pub struct Snapshot {
     pub snap_tap_gated: bool,
     driver: bool,
     map: Option<keymap::Address>,
+    edition: Option<u8>,
     pub values: Tuning,
     pub unavailable: BTreeMap<priority::Feature, String>,
     pub gaming_error: Option<String>,
@@ -774,6 +776,7 @@ impl Snapshot {
             snap_tap_gated: false,
             driver,
             map,
+            edition: presets::edition(l, id),
             values: Tuning::default(),
             unavailable: Default::default(),
             gaming_error: None,
@@ -817,6 +820,12 @@ impl Snapshot {
     }
     fn update(&self, l: &mut Link, delta: Tuning) -> Result<Self> {
         self.check(l)?;
+        if !delta.keys.is_empty() && self.edition.is_some() {
+            ensure!(
+                self.edition == presets::edition(l, self.slot.id),
+                "The keyboard changed"
+            );
+        }
         let plan = Plan::prepare(l, self.slot.id, &delta)?;
         let stale = "Another editor changed these switches. Read actuation again.";
         for packet in &plan.packets {

@@ -110,7 +110,10 @@ impl Script {
                 Message::Request(r) | Message::CancelLighting(r) => {
                     return Some((r.id, r.job, r.arrival));
                 }
-                Message::Wake | Message::EnableLighting(_) | Message::DeviceLighting(_) => continue,
+                Message::Wake
+                | Message::Keypad(_)
+                | Message::EnableLighting(_)
+                | Message::DeviceLighting(_) => continue,
                 Message::ReleaseLighting(..) => panic!("Unexpected lighting release"),
                 #[cfg(windows)]
                 Message::AfterHybrid(_) => panic!("Unexpected Hybrid handover"),

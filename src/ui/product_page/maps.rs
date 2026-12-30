@@ -18,7 +18,7 @@ enum Change {
 fn free(names: &BTreeMap<u8, String>) -> Option<u8> {
     (1..=8).find(|id| !names.contains_key(id))
 }
-fn update(p: &mut Profiles, op: Change) -> Result<()> {
+fn update(model: u16, p: &mut Profiles, op: Change) -> Result<()> {
     let previous = p.selected.clone();
     let bank = maps::member(p, &previous).map(|m| m.bank.clone());
     match op {
@@ -68,6 +68,7 @@ fn update(p: &mut Profiles, op: Change) -> Result<()> {
                 p.copy_active(name.clone(), false)
             } else {
                 p.entries.insert(name.clone(), Default::default());
+                crate::game_input::quick::Keyboard::initialize(model, p, &name);
                 p.selected = name.clone();
             }
             maps::attach(p, &name, Some(Member { bank: tag, id }))?;
@@ -250,7 +251,7 @@ impl App {
                 && !self.catalog_preview(p.pid)
                 && self.hardware.connected.contains(&p.pid);
             let mut next = self.library.clone();
-            if let Err(e) = update(next.products.entry(p.model).or_default(), change) {
+            if let Err(e) = update(p.model, next.products.entry(p.model).or_default(), change) {
                 self.info(format!("{e:#}"));
             } else if self.update_library(next) {
                 if select {
@@ -273,7 +274,11 @@ mod tests {
     #[test]
     fn linked_maps_survive_rename_and_occupied_numbers_are_guarded() -> Result<()> {
         let mut p = Profiles::default();
-        update(&mut p, Change::Create("New".into(), false))?;
+        let model = 0x02eb;
+        use crate::game_input::quick::Keyboard;
+        update(model, &mut p, Change::Create("New".into(), false))?;
+        assert!(!Keyboard::get(&p).override_mapped);
+        Keyboard::default().save(&mut p);
         p.entries.get_mut("Default").unwrap()[0].insert(
             "KEY_1".into(),
             Assignment {
@@ -283,14 +288,15 @@ mod tests {
         );
         p.copy_active("Renamed".into(), true);
         assert_eq!(maps::member(&p, "Renamed").unwrap().id, 2);
-        assert!(update(&mut p, Change::Leave).is_err());
+        assert!(update(model, &mut p, Change::Leave).is_err());
         assert!(maps::in_use(&p, "Renamed").unwrap().contains("KEY_1"));
         p.copy_active("Other".into(), false);
         assert!(maps::member(&p, "Other").is_none());
-        update(&mut p, Change::Select("Renamed".into()))?;
-        update(&mut p, Change::Create("More".into(), true))?;
+        update(model, &mut p, Change::Select("Renamed".into()))?;
+        update(model, &mut p, Change::Create("More".into(), true))?;
+        assert!(Keyboard::get(&p).override_mapped);
         assert_eq!(maps::member(&p, "More").unwrap().id, 3);
-        update(&mut p, Change::Leave)?;
+        update(model, &mut p, Change::Leave)?;
         assert!(p.entries.contains_key("More"));
         assert!(maps::member(&p, "More").is_none());
         Ok(())

@@ -69,7 +69,7 @@ pub(crate) fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) 
                     name: None,
                 })
                 .filter(|a| {
-                    supported(p, s, a)
+                    supported(p, s, &b.id, a)
                         || matches!(
                             a.binding.kind,
                             ActionKind::NativeDefault | ActionKind::Perfect180

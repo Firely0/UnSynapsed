@@ -96,6 +96,14 @@ pub fn available(p: &Product, b: &Input) -> bool {
         && sensor(p, b).is_some()
         && defaults::menu(p.model, &b.id).is_some_and(|menu| menu.has("DYNAMIC_KEY_STROKE"))
 }
+/// The saved switch table can be reachable over a receiver even though
+/// the separate stream of live key distances is only available over USB.
+pub fn live(p: &Product) -> bool {
+    p.pid == p.model && !p.bluetooth && pad::supported(p.pid)
+}
+pub fn editable(p: &Product, b: &Input) -> bool {
+    live(p) && available(p, b) && original(p, b).is_ok()
+}
 pub fn original(p: &Product, b: &Input) -> Result<u8> {
     ensure!(
         available(p, b)

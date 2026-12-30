@@ -2,6 +2,42 @@ use super::*;
 use crate::catalog::PRODUCTS;
 use serde_json::json;
 #[test]
+fn controller_menus_only_offer_playable_sources_for_the_current_connection() {
+    let mut wired = BTreeSet::new();
+    for p in PRODUCTS.values().filter(|p| supported(p.model)) {
+        let mut analog = 0;
+        for b in &p.layout().buttons {
+            for port in [Port::Controller, Port::Joystick] {
+                if !port.editable(p, b) || digital(p, b) {
+                    continue;
+                }
+                assert_eq!(p.pid, p.model);
+                assert!(!p.bluetooth);
+                assert!(depth::original(p, b).is_ok(), "{} {}", p.name, b.id);
+                assert!(!matches!(
+                    b.input.as_str(),
+                    "KEY_ESC" | "KEY_CAPS_LOCK" | "KEY_LEFT_SHIFT"
+                ));
+                analog += 1;
+            }
+            if depth::editable(p, b) {
+                assert!(depth::live(p) && depth::original(p, b).is_ok());
+            }
+        }
+        if analog > 0 {
+            wired.insert(p.pid);
+        }
+    }
+    for pid in [0x244, 0x266, 0x282, 0x2eb, 0x2f4] {
+        assert!(wired.contains(&pid), "{pid:04X}");
+    }
+    assert!(actuation::rapid(0x2f5));
+    for pid in [0x2f5, 0x2f6] {
+        assert!(!depth::live(&PRODUCTS[&pid]));
+        assert!(!wired.contains(&pid));
+    }
+}
+#[test]
 fn sensor_curves_match_the_factory_points() {
     for (model, x, y) in [(719, 13640, 86), (614, 22000, 85), (742, 9550, 86)] {
         let curve = Curve::preset(model, 0);

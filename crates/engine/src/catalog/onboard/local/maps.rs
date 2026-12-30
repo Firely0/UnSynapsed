@@ -15,6 +15,7 @@ use std::{collections::VecDeque, sync::OnceLock};
 pub(super) struct Steps {
     pub(super) unit: Unit,
     active: OnceLock<Instant>,
+    pub(super) wake: OnceLock<crate::wake::Wake>,
     pending: Mutex<VecDeque<(Instant, Action)>>,
 }
 impl Steps {
@@ -22,6 +23,7 @@ impl Steps {
         Self {
             unit,
             active: OnceLock::new(),
+            wake: OnceLock::new(),
             pending: Mutex::default(),
         }
     }
@@ -74,6 +76,18 @@ impl Session {
 }
 
 impl Control {
+    pub(super) fn wake_map(&self) {
+        if let Some(wake) = self.steps.as_ref().and_then(|s| s.wake.get()) {
+            wake.now();
+        }
+    }
+
+    pub(super) fn set_active_map(&self, id: u8) {
+        if self.active_map.swap(id.into(), Ordering::AcqRel) != u32::from(id) {
+            self.wake_map();
+        }
+    }
+
     pub(super) fn advance_keymap(
         &self,
         rules: &[Rule],
@@ -99,8 +113,7 @@ impl Control {
                 continue;
             }
             player.step(bank, action)?;
-            self.active_map
-                .store(player.active_map().into(), Ordering::Release);
+            self.set_active_map(player.active_map());
         }
         Ok(())
     }

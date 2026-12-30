@@ -95,8 +95,31 @@ pub fn multimedia(
     } else {
         LinuxOutput::X11(Box::new(desktop_output(&Program::Disabled)?))
     };
+    #[cfg(target_os = "linux")]
+    let desktop_key = |code: u16| {
+        let send = |down| match &output {
+            LinuxOutput::Portal(a) => a.key(code, down),
+            LinuxOutput::X11(x) => x.keyboard(Some(code), down),
+        };
+        send(true)?;
+        send(false).or_else(|_| send(false))
+    };
     match action {
         Media::Keyboard(_) => bail!("Unsupported media control"),
+        Media::Desktop(key) => {
+            #[cfg(windows)]
+            return output::Output::desktop(key);
+            #[cfg(target_os = "linux")]
+            {
+                use crate::product::function_row::DesktopKey::*;
+                desktop_key(match key {
+                    Mail => 155,
+                    Refresh => 173,
+                    Calculator => 140,
+                    Computer => 157,
+                })
+            }
+        }
         Media::Screen(up) => {
             #[cfg(windows)]
             return crate::catalog::system::screen::step_brightness(pid, up);
@@ -104,13 +127,7 @@ pub fn multimedia(
             {
                 // KEY_BRIGHTNESSUP / DOWN. Keep these out of arbitrary
                 // consumer-key bindings and the user macro vocabulary.
-                let code = if up { 225 } else { 224 };
-                let send = |down| match &output {
-                    LinuxOutput::Portal(a) => a.key(code, down),
-                    LinuxOutput::X11(x) => x.keyboard(Some(code), down),
-                };
-                send(true)?;
-                send(false)
+                desktop_key(if up { 225 } else { 224 })
             }
         }
         Media::Consumer(_) | Media::Project => {

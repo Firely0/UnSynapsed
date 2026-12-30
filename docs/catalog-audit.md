@@ -135,6 +135,8 @@ The connection field `windows_filter_inputs` lists the controls that require a p
 
 `report4_codes` lists device key codes for input events. They are unrelated to slot addresses. `onboard_tuning` lists additional settings available in the profile review, including compatible thumbstick assignment, orientation and switch response presets. `keymap_selection` identifies a connection that supports listing and switching existing [keypad keymaps](guide.md#keypad-keymaps).
 
+Local keymap indication uses live selector 0 only. The USB Tartarus V2 (`022B`) reads and verifies LEDs 12–14 independently. The USB Tartarus Pro (`0244`) must advertise region 11 and return a reproducible effect on that selector. Stored effects and custom frames are left alone. The newer keypad (`02EB`) has a separate map protocol.
+
 The controller editor also handles per-side deadzone, clutch, circularity and trigger settings where available. Seven models have both analog and digital triggers. Ten audio models expose device-specific button, roller or dial functions on 19 connections. These firmware controls do not require a local playback session.
 
 ## Products by family on Windows

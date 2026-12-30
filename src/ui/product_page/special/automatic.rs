@@ -224,6 +224,7 @@ impl App {
                 &self.local_approvals()[&pid].with_links(keys, mouse),
             ) {
                 Ok(Some(session)) => {
+                    self.worker.follow_keymap(&session);
                     self.playback.insert(pid, session);
                 }
                 Ok(None) => self.playback_failed(

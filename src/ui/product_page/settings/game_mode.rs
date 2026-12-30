@@ -449,6 +449,21 @@ fn hybrid_shortcut_preference(label: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+fn host_title(label: &str) -> String {
+    match label {
+        "Disable Windows Key" if cfg!(target_os = "macos") => tr("Command Key").into(),
+        "Disable Copilot Key" => format!("{} · Win + Shift + F23", tr("Copilot")),
+        "Disable FN + Z" | "Disable FN + U" => {
+            let letter = if label == "Disable FN + Z" { "Z" } else { "U" };
+            format!(
+                "Fn + {letter} · {}",
+                tr("Sleep (including dedicated Sleep keys)")
+            )
+        }
+        _ => tr(label.strip_prefix("Disable ").unwrap_or(label)).into(),
+    }
+}
+
 fn options(ui: &mut Ui, form: &mut Form, p: &Product, mode: Value, hybrid: bool) -> Keys {
     let mut keys = Keys::default();
     let mut group = |ui: &mut Ui| {
@@ -484,25 +499,17 @@ fn options(ui: &mut Ui, form: &mut Form, p: &Product, mode: Value, hybrid: bool)
             }
             if !heading_shown {
                 ui.separator();
-                caption(ui, tr("Disable shortcuts"));
+                caption(ui, format!("{} · {}", tr("Local"), tr("Disable shortcuts")));
                 heading_shown = true;
             }
-            let title = match label {
-                "Disable Windows Key" if cfg!(target_os = "macos") => "Command Key",
-                "Disable Copilot Key" => "Copilot",
-                "Disable FN + Z" => "Fn + Z (Sleep)",
-                "Disable FN + U" => "Fn + U (Sleep)",
-                _ => label.strip_prefix("Disable ").unwrap_or(label),
-            };
+            let title = host_title(label);
             if mandatory {
-                ui.push_id((model, label), |ui| {
-                    shortcut_row(ui, tr(title), &mut on, true)
-                });
+                ui.push_id((model, label), |ui| shortcut_row(ui, &title, &mut on, true));
                 continue;
             }
             if ui
                 .push_id((model, label), |ui| {
-                    shortcut_row(ui, tr(title), &mut on, false)
+                    shortcut_row(ui, &title, &mut on, false)
                 })
                 .inner
             {
@@ -1011,6 +1018,48 @@ impl App {
 #[cfg(test)]
 mod hybrid_ui_tests {
     use super::*;
+    #[test]
+    fn host_shortcuts_follow_each_boards_fields_without_reusing_firmware_controls() {
+        let mut sleep_models = std::collections::BTreeSet::new();
+        for p in crate::catalog::PRODUCTS.values() {
+            let labels = shortcut_labels(p);
+            for label in &labels {
+                assert!(!on_board(p.pid, label));
+                assert_ne!(*label, "Disable Xbox Key");
+                let mut keys = Keys::default();
+                assert!(keys.set(label, true));
+                #[cfg(not(windows))]
+                assert!(!keys.copilot);
+                #[cfg(windows)]
+                if keys.copilot {
+                    assert!(host_title(label).contains("Win + Shift + F23"));
+                }
+                if keys.sleep {
+                    sleep_models.insert(p.model);
+                    assert_eq!(
+                        *label,
+                        if p.model == 0x257 {
+                            "Disable FN + Z"
+                        } else {
+                            "Disable FN + U"
+                        }
+                    );
+                    assert!(
+                        host_title(label).contains(tr("Sleep (including dedicated Sleep keys)"))
+                    );
+                    assert!(!keys.tab && !keys.close && !keys.space);
+                }
+            }
+        }
+        if cfg!(target_os = "macos") {
+            assert!(sleep_models.is_empty());
+        } else {
+            assert_eq!(
+                sleep_models,
+                [0x257, 0x2d1, 0x2e3, 0x2e4, 0x2f4].into_iter().collect()
+            );
+        }
+    }
 
     #[cfg(windows)]
     fn shortcut_card(

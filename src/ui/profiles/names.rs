@@ -115,6 +115,7 @@ impl Group {
                     .context("This device no longer has a local profile.")?;
                 if op == Action::New {
                     set.entries.insert(name.into(), Default::default());
+                    crate::game_input::quick::Keyboard::initialize(m, set, name);
                 } else {
                     ensure!(
                         set.entries.contains_key(old),

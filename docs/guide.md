@@ -407,6 +407,8 @@ On Windows, start with **Customize > [Check Windows support](#windows-input-supp
 
 For a second layer in the same keymap, select **Standard**. Assign a key you can hold, such as **Key 20**, to **Hypershift** and choose **Save locally**. Select **Hypershift** under the diagram, edit another key or thumbstick direction and save it locally. Hold Key 20 to use the second assignment. Unchanged controls keep their Standard actions. To switch to a different keymap instead, use **Switch Keymap** on Standard.
 
+While a local keymap bank is playing, the Tartarus V2 can show maps 1–8 on its three indicators. The Tartarus Pro can use its light strip if it reports a reversible live color. Maps 1–8 use red, green, blue, yellow, magenta, cyan, white and off, in that order. A held keymap changes the indicators until you let go. Stopping playback restores the previous lights if the same keypad is still connected and the lights are unchanged. The active map stays visible in the app even when lighting control is off or unavailable.
+
 **Naga Hex V2 and Naga Chroma** · The numbered side pad has its own local layer. You can hold one side button to change what the others do. If you save only a second action, the ordinary press keeps the original number or punctuation. The pad still needs exclusive input access.
 
 **Tartarus V2 Pro** · The local layer covers the thumbstick. In 4-way mode you can hold one axis to shift the other. In 8-way mode each diagonal has its own action, so use **App Shortcuts > Hold Hypershift** or link a mouse to hold the layer.
@@ -458,6 +460,8 @@ If a save fails, read the button again before retrying. A timeout can leave a fu
 
 #### Other buttons and controls
 
+**Pro Type Ultra** · Try **Fn + Esc** first. On supported firmware this switches the physical row. Match **Customize > Function Key Primary** to the row you want to edit. For a keyboard still sending F-keys, Windows and Linux offer **Multimedia Keys > Enable multimedia shortcuts** over USB or the awake keyboard’s original receiver. Unmodified F1–F10 on all keyboards then control mute, volume down, volume up, mail, refresh, previous track, play/pause, next track, calculator and the file manager while UnSynapsed runs. The desktop decides how to handle each command. Fn and both brightness keys stay with the keyboard. Keep this option off if the physical row already sends media commands. Enable only one software row at a time.
+
 **Blade function row** · In **Customize > Function Key Primary**, recent Blades can switch the row in hardware. On older models with a software row, choosing **Multimedia Keys** on a connected laptop registers unmodified F1–F11 across keyboards on Windows or Linux while UnSynapsed runs. Use **Enable multimedia shortcuts** for an existing or imported selection. Use **Pause multimedia shortcuts** to stop or choose **Function Keys** to return to normal. Only the local choice authorizes shortcuts.
 
 F1–F3 control mute and volume. F4 sends Super+P for projection. F5–F7 control playback. F8 and F9 adjust the laptop display if the OS supports it. F10 and F11 adjust keyboard brightness when lighting management is enabled. Fn, F12 and modified combinations such as Alt+F4 keep their usual behavior. The software option cannot invert the physical Fn layer. Existing shortcuts take priority. Linked input sessions can temporarily take over. On Wayland, approve the shortcuts and playback in the desktop portals.
@@ -494,7 +498,27 @@ This option requires UnSynapsed to be running. It leaves onboard macros alone. K
 
 Keep UnSynapsed running. The device keeps its normal mapping outside the session. Import previews list both actions and their distances. If either action needs an unsupported output, the importer skips the pair. The two actions travel together in a local profile backup. Writing one switch setting to an older keyboard still stops if that would replace an independent second stage.
 
+### Controller input on analog keyboards and keypads
+
+Connect by USB for live switch travel. In **Customize**, use the controller diagram to assign a stick direction, trigger or button to an eligible key. Choose a game under **Local key playback** and leave UnSynapsed running for these local assignments.
+
+On a Tartarus V2 Pro, **Onboard controller** assigns a single controller action to a key on the selected layer. Save locally, then use **Onboard profiles** to review the slot and its active keymap before writing. For a custom response curve or simultaneous keyboard output, use **Controller** and local playback.
+
+Where available, **Gamepad Override** mutes the original keys mapped to controller inputs. Turn it off to keep typing with those keys. New Tartarus V2 Pro profiles start with both outputs enabled. Existing profiles keep their setting.
+
+Turning off **Keyboard Input Passthrough** also mutes other ordinary keys. Check the list under **Local key playback** first. These changes apply while the game has focus. Wayland limits them to the selected device. On Windows, macOS and X11, the same keys on other keyboards can also be muted.
+
+### Switch presets
+
+On keyboards and keypads with per-key Rapid Trigger, go to **Actuation**. Read the switches when connected, select the keys you want to change and expand **Switch presets**. Pick a built-in preset or a saved profile with switch settings. The preview groups keys with the same values. **Apply to selected keys** changes only the values in the preview. Your assignments stay in place, including when you choose **Analog WASD** or **Racing**. A saved profile can supply settings for just some of the selected keys.
+
+Continuous Rapid Trigger applies across the profile. It appears in the preview only when the selection and preset cover the whole switch table. The Tartarus V2 Pro uses the current keymap for its defaults. Special-edition presets require a matching keyboard read. **Reset actuation** remains a separate shortcut for a uniform distance with Rapid Trigger off.
+
 ### Gaming Mode combinations and Dual-Keypress Priority
+
+**On keyboard** indicates a device setting. On models with the Windows hardware preset, Windows and Menu are included. Alt+Tab and Alt+F4 use separate flags, including on compact keyboards. Alt+Space uses a device flag only on models with the extended table. Other shortcut options marked **Local** need a running session. Review which keyboards it covers before you start.
+
+Fn+U or Fn+Z can send Sleep, depending on the keyboard. Local blocking acts on the Sleep command and includes dedicated Sleep keys within the selected scope. It leaves ordinary U and Z alone. On Windows the Copilot option matches Win+Shift+F23, including the same combination typed manually. The Xbox key has no independent Gaming Mode switch.
 
 On the Huntsman V3 Tenkeyless 8KHz (`02E5`) and Huntsman V3 Pro Low-Profile Tenkeyless 8KHz (`02E6`), select onboard slot 1 and choose **Read switches**. Under **Customize**, choose up to three shortcuts for Gaming Mode to block. Under **Actuation**, choose **Dual-Keypress Priority** to edit the priority keys. The app verifies changes on the active keyboard and keeps the choices in the local profile. Saving an onboard profile excludes those two controls, even for slot 1. The review lists each exclusion.
 

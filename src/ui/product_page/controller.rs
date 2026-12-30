@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     game_input::quick::{Keyboard, Quick, can_toggle_input},
     game_keys::{
-        depth::{self, Mappings},
+        depth::Mappings,
         pad::{self, Control, Destination, Port},
     },
 };
@@ -191,16 +191,19 @@ pub(super) fn available(p: &Product) -> bool {
     p.layout()
         .buttons
         .iter()
-        .any(|b| Port::Controller.available(p, b))
+        .any(|b| Port::Controller.editable(p, b))
 }
 
+pub(super) fn travel_needs_usb(p: &Product) -> bool {
+    !crate::game_keys::depth::live(p) && pad::supported(p.model)
+}
 fn has_cards(p: &Product) -> bool {
     p.pid == p.model
         && !p.bluetooth
         && p.layout()
             .buttons
             .iter()
-            .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b))
+            .any(|b| Port::Controller.editable(p, b) && !pad::digital(p, b))
 }
 
 pub(super) fn card_names(p: &Product) -> Vec<&'static str> {
@@ -239,9 +242,6 @@ fn assigned(profile: Option<&Profiles>) -> BTreeMap<Control, String> {
             _ => None,
         })
         .collect()
-}
-fn accepts(p: &Product, b: &Input) -> bool {
-    Port::Controller.available(p, b) && (pad::digital(p, b) || depth::original(p, b).is_ok())
 }
 
 impl Page {
@@ -283,7 +283,7 @@ impl App {
                 ui.clip_rect().contains(*pos) && ui.ctx().layer_id_at(*pos) == Some(ui.layer_id())
             })
             .and_then(|pos| b.at(pos))
-            .filter(|&idx| accepts(p, &p.layout().buttons[idx]));
+            .filter(|&idx| Port::Controller.editable(p, &p.layout().buttons[idx]));
         if palette.dragging {
             if released {
                 palette.dragging = false;
@@ -320,7 +320,7 @@ impl App {
 
     pub(super) fn assign_control(&mut self, p: &Product, i: usize, control: Control) {
         let key = &p.layout().buttons[i];
-        if !accepts(p, key) {
+        if !Port::Controller.editable(p, key) {
             self.info(format!("Choose a key that supports {}.", control.label()));
             return;
         }
@@ -376,14 +376,7 @@ impl App {
     }
 
     pub(super) fn controller_connection_hint(&self, ui: &mut Ui, p: &Product) {
-        if self.product.shows_controller(p.pid)
-            && available(p)
-            && (p.pid != p.model || p.bluetooth)
-            && p.layout()
-                .buttons
-                .iter()
-                .any(|b| Port::Controller.available(p, b) && !pad::digital(p, b))
-        {
+        if self.product.shows_controller(p.pid) && travel_needs_usb(p) {
             caption(
                 ui,
                 tr("Connect by USB for quick remapping and live controller testing."),
@@ -401,7 +394,9 @@ impl App {
         }
         let mut edit = None;
         let set = self.library.products.get(&p.model);
-        let mut keys = set.map(Keyboard::get).unwrap_or_default();
+        let mut keys = set
+            .map(Keyboard::get)
+            .unwrap_or_else(|| Keyboard::initial(p.model));
         let was = keys;
         match name {
             "Quick Remapping" => {
@@ -456,6 +451,10 @@ impl App {
                         ui,
                         if keys.passthrough {
                             tr("Keep typing with the other keys during playback.")
+                        } else if crate::game_input::device_scoped() {
+                            tr(
+                                "Mutes ordinary keys on this device while the selected game has focus.",
+                            )
                         } else {
                             tr(
                                 "Mutes ordinary keys across keyboards while the selected game has focus. Escape and system shortcuts stay available.",
@@ -466,10 +465,11 @@ impl App {
                 }
                 ui.add_enabled_ui(keys.passthrough || !can_toggle_input(p), |ui| {
                     field_switch(ui, &mut keys.override_mapped, tr(Keyboard::OVERRIDE));
-                    caption(
-                        ui,
-                        tr("Suppress keyboard input for mapped controls during playback."),
-                    );
+                    caption(ui, if crate::game_input::device_scoped() {
+                        tr("Suppress keyboard input for mapped controls during playback.")
+                    } else {
+                        tr("During playback, matching keys on all keyboards are muted while the game has focus.")
+                    });
                 });
             }
             "Gamepad Tester" => {

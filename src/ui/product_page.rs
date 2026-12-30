@@ -2206,6 +2206,7 @@ impl App {
         }
         if crate::product::keymaps::supported(p.model)
             || controller::available(p)
+            || controller::travel_needs_usb(p)
             || (!oled_keyboard(p) && self.playback.contains_key(&p.pid))
         {
             let full = self.settings_page_width(p, "Customize", ui.available_width());
@@ -2914,7 +2915,17 @@ impl App {
             }
             ScrollStage => choice(ui, "scroll-stage", &stages, &mut action.value),
             Perfect180 => (),
-            Controller => choice(ui, "gamepad-output", &controller, &mut action.value),
+            Controller => {
+                choice(ui, "gamepad-output", &controller, &mut action.value);
+                if p.pid == crate::catalog::onboard::joystick::PID {
+                    caption(
+                        ui,
+                        tr(
+                            "The selected keymap stores one controller action per key. Use Controller for custom curves or keyboard passthrough.",
+                        ),
+                    );
+                }
+            }
             NativeDefault => caption(ui, tr(label(input::SPECIAL, action.value))),
             Profile if !navigation.is_empty() => {
                 choice(ui, "profile", &navigation, &mut action.value)
@@ -2992,11 +3003,11 @@ impl App {
         }
         let layer = self.product.layer;
         let dynamic = layer == 0
-            && (crate::game_keys::depth::available(p, input)
+            && (crate::game_keys::depth::editable(p, input)
                 || crate::game_keys::depth::stages::available(p, input));
         use crate::game_keys::pad::Port;
         let ports = [Port::Controller, Port::Joystick]
-            .map(|port| (layer == 0 && port.available(p, input)).then_some(port));
+            .map(|port| (layer == 0 && port.editable(p, input)).then_some(port));
         if dynamic && self.product.depth.is_some() {
             self.edit_strokes(ctx, p, input);
             return;

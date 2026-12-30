@@ -161,6 +161,7 @@ impl Session {
     /// Drop stale frames and dimming rules without writing a restoration
     /// over a new controller. Preserve every unrelated device.
     pub(super) fn retain_lighting(&mut self, ids: &[u16]) {
+        self.map_lights.retain(|pid, _| ids.contains(pid));
         let dedicated = self.live.has_ambient()
             || [Target::Mouse, Target::Dock]
                 .into_iter()
@@ -192,6 +193,7 @@ impl Session {
     }
     pub(super) fn manage_lighting(&mut self, enabled: bool) {
         if !enabled && !self.lighting_disabled {
+            self.map_lights.clear();
             // Drop ownership without using stop/restore. Another app may
             // already have written different colors or brightness.
             self.extra.forget_power_lighting();
@@ -380,6 +382,7 @@ impl Session {
             );
             // Bank::start pins the arrival, takes a fresh panel (including
             // the full slot identity) and compares it before the first SET.
+            self.pause_stripe(pid)?;
             return self.panels.start(&group, &self.radios, arrivals);
         }
         let target = out.dedicated().context("The lighting target changed.")?;
@@ -487,6 +490,7 @@ impl Session {
             self.require_app_lighting(panel.pid)?;
         }
         for panel in group.panels.values() {
+            self.pause_stripe(panel.pid)?;
             self.extra.stop_power(panel.pid)?;
             self.adaptive.release(panel.pid, &mut self.panels)?;
         }
@@ -635,6 +639,25 @@ impl Session {
             self.reset_lighting.remove(&(pid, unit));
         }
         self.yield_game_lights(job)?;
+        match job {
+            Job::Change(c)
+                if matches!(
+                    (c.pid, c.control),
+                    (0x022b, Control::ProfileLed { .. })
+                        | (
+                            0x0244,
+                            Control::Zone { zone: 11, .. } | Control::Effect { zone: 11, .. }
+                        )
+                ) =>
+            {
+                self.release_map(c.pid)?
+            }
+            Job::PowerLight(r) if r.action != crate::catalog::system::follow::Action::Stop => {
+                self.pause_stripe(r.pid)?
+            }
+            Job::QuickLighting(plan) if plan.pid == 0x0244 => self.release_map(plan.pid)?,
+            _ => {}
+        }
         let live_argb = match job {
             Job::Change(c) => self.panels.argb_live_levels(std::slice::from_ref(c)),
             Job::QuickLighting(plan) => self.panels.argb_live_levels(plan.live_edits()),
@@ -728,6 +751,7 @@ impl Session {
     pub(super) fn has_lighting_restorations(&self) -> bool {
         !self.lighting_disabled
             && (self.adaptive.has_sessions()
+                || self.map_lights.keys().any(|&pid| self.map_owns(pid))
                 || self.emote.showing_game()
                 || self.panels.tokens().next().is_some()
                 || self.games.active()
@@ -818,6 +842,7 @@ impl Session {
         );
         let result = dynamic_lighting::switch(pid, expected, || {
             self.yield_game_pid(pid)?;
+            self.release_map(pid)?;
             self.extra.stop_power(pid)?;
             self.adaptive.stop(Some(pid), &mut self.panels)?;
             self.panels.stop(None, None, Some(pid))

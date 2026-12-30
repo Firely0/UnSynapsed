@@ -382,6 +382,9 @@ impl Config {
         self.assignments.profiles.iter().any(|&(id, _)| id == pid)
     }
     pub fn warning(&self, mouse: bool) -> &'static str {
+        if self.travel.is_some() && !self.needs_filter() {
+            return "Controller output follows this device. Other keyboards stay active.";
+        }
         #[cfg(target_os = "linux")]
         if crate::foreground::LINUX_SESSION.wayland && self.needs_filter() {
             return "Wayland temporarily routes the selected Razer inputs through evdev and /dev/uinput while this program is focused. Other controls pass through.";

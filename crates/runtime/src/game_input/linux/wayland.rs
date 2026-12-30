@@ -217,6 +217,54 @@ impl Mappings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_override_and_typing_mask_stay_on_the_selected_keyboard() -> Result<()> {
+        use crate::game_input::quick::{Keyboard, Quick, can_toggle_input};
+
+        let p = crate::catalog::PRODUCTS
+            .values()
+            .find(|p| can_toggle_input(p) && Quick::Movement.available(p))
+            .expect("controller keyboard");
+        let unit = Unit::new(p.pid, b"controller", 1);
+        let mut profile = crate::product::Profiles::default();
+        Quick::Movement.set(p, &mut profile, true)?;
+        let config = Config::saved(p, Some(&profile))?;
+        let other = Unit::new(0x203, b"other", 1);
+        assert!(config.clone().for_wayland(p.pid, other, None).is_err());
+        let bound = config.for_wayland(p.pid, unit, None)?;
+        assert_eq!(
+            bound.wayland_inputs()?,
+            BTreeMap::from([(26, unit), (4, unit), (22, unit), (7, unit)])
+        );
+        Keyboard {
+            passthrough: false,
+            ..Default::default()
+        }
+        .save(&mut profile);
+        let muted = Config::saved(p, Some(&profile))?.for_wayland(p.pid, unit, None)?;
+        let keys = muted.wayland_inputs()?;
+        assert!(keys.len() > 4);
+        assert!(
+            keys.iter()
+                .all(|(&key, &source)| source == unit && crate::game_keys::pair_key(key))
+        );
+        assert!(muted.typing_mask().wayland_inputs()?.is_empty());
+        Keyboard {
+            passthrough: true,
+            override_mapped: false,
+        }
+        .save(&mut profile);
+        let passthrough = Config::saved(p, Some(&profile))?;
+        assert!(!passthrough.empty() && !passthrough.needs_filter());
+        assert!(
+            passthrough
+                .for_wayland(p.pid, unit, None)?
+                .wayland_inputs()?
+                .is_empty()
+        );
+        Ok(())
+    }
     #[test]
     fn analog_playback_requires_a_live_and_armed_switch_filter() {
         let owner = Arc::<AtomicBool>::default();

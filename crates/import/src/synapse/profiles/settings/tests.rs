@@ -2036,6 +2036,43 @@ fn basic_and_advanced_cycling_preserve_the_entire_active_table() {
 }
 
 #[test]
+fn gaming_sleep_import_uses_only_the_boards_own_fn_chord() {
+    use crate::product::preference_key;
+    for pid in [
+        0x0257, 0x02d1, 0x02e3, 0x02e4, 0x02f4, 0x02d0, 0x02cc, 0x02f0,
+    ] {
+        let label = match pid {
+            0x0257 => Some("Disable FN + Z"),
+            0x02d1 | 0x02e3 | 0x02e4 | 0x02f4 => Some("Disable FN + U"),
+            _ => None,
+        };
+        for on in [true, false] {
+            for data in [
+                json!({"gamingMode":{"state":1,"isFnSleepEnabled":on}}),
+                json!({"gamingMode":{"state":1,"isFnZDisabled":on,"isFnUDisabled":on}}),
+                json!({"gamingMode":{"state":1,"isFnZDisabled":!on,"isFnUDisabled":!on,"isFnSleepEnabled":on}}),
+            ] {
+                let imported = Settings::read(&PRODUCTS[&pid], &data);
+                for name in ["Disable FN + Z", "Disable FN + U"] {
+                    let got = ["Gaming mode", "Gaming Mode"]
+                        .into_iter()
+                        .find_map(|group| {
+                            imported
+                                .local
+                                .get(&preference_key("Customize", group, name))
+                        });
+                    assert_eq!(
+                        got,
+                        (Some(name) == label).then_some(&Preference::Toggle(on)),
+                        "{pid:04X} · {name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn gaming_modes_remain_distinct_on_a_keyboard_laptop_and_local_profile() {
     use crate::catalog::{Value as V, gaming};
     for pid in [515, 710, 689] {

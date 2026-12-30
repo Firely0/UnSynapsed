@@ -740,6 +740,7 @@ impl App {
                 self.keypad_arrival(p.pid),
             ) {
                 Ok(s) => {
+                    self.worker.follow_keymap(&s);
                     self.playback.insert(p.pid, s);
                 }
                 Err(e) => self.info(format!("{e:#}")),

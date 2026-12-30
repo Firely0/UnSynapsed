@@ -325,7 +325,7 @@ pub(super) fn physical(p: &Product, s: Spec, b: &Input) -> Option<u8> {
     }
 }
 
-pub(super) fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
+pub(super) fn supported(p: &Product, s: Spec, key: &str, a: &Assignment) -> bool {
     use ActionKind::*;
     let v = a.binding.value;
     match a.binding.kind {
@@ -355,7 +355,7 @@ pub(super) fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
         Profile => s.permits(v),
         ProfileSlot => s.navigation.contains('S') && (1..=u16::from(s.slots)).contains(&v),
         WheelMode | Controller | ScrollStage => {
-            crate::product::defaults::allows_extra(p, "", false, &a.binding)
+            crate::product::defaults::allows_extra(p, key, false, &a.binding)
         }
         Perfect180 | NativeDefault | LocalKeymap | MacroQueue | DpiStage | SavedSetting => false,
     }
@@ -415,7 +415,7 @@ fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
                 ) {
                     crate::product::defaults::allows_extra(p, &b.id, layer == 1, &a.binding)
                 } else {
-                    supported(p, s, a)
+                    supported(p, s, key, a)
                 },
                 "{} cannot store {} on {}",
                 p.name,

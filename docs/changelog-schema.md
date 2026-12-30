@@ -25,7 +25,7 @@ Each field in `targets` contains 1–32 distinct strings. An entry matches when 
 | `models` | Full [catalog names](../devices/catalog.tsv), up to 120 bytes each. ASCII case is ignored. |
 | `pids` | Four hexadecimal digits for each catalog connection ID. When models are supplied too, the IDs must cover exactly those models. |
 
-Use `linked-onboard-slots` for connections that can list multiple stored profiles, `wayland-game-input` for the Linux USB input routes in the catalog and `multimedia-row` for software F1–F11 shortcuts. Use `idle-lighting` for the display and idle controls shown by the editor.
+Use `linked-onboard-slots` for connections that can list multiple stored profiles, `wayland-game-input` for the Linux USB input routes in the catalog and `multimedia-row` for software function-row shortcuts. Use `idle-lighting` for the display and idle controls shown by the editor.
 
 For changes specific to desktop playback, use `software-snap-tap` to exclude firmware-only routes. Use `studio-lighting`, `game-lighting`, `ambient-lighting` or `sleep-lighting` for those features. A device with a brightness control may lack a compatible live lighting route. These filters check catalog eligibility. Device responses, display sharing and OS power notifications still determine what can run.
 
