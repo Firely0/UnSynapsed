@@ -31,6 +31,26 @@ fn rgb(v: &Value) -> Result<Rgb> {
         .context("Check the RGB color.")?;
     Ok([(n >> 16) as u8, (n >> 8) as u8, n as u8])
 }
+
+const TIDAL_SPEED: &str = "Tidal uses speed 10 for values outside 0–50.";
+
+// Studio 4 main.0b34ec4f.js modules 2904 and 6257 normalize the Tidal
+// speed and supply split and angle defaults on its JSON regions only.
+// Preserve explicit zeroes and an explicit duration in a custom file.
+fn tidal_speed(value: &Value, notes: &mut BTreeSet<String>) -> Result<u16> {
+    const INVALID: &str = "Check the effect speed, timing, width, gain and center point.";
+    let n = number(value)
+        .map(f64::from)
+        .or_else(|| value.as_f64())
+        .context(INVALID)?;
+    if !(0.0..=50.0).contains(&n) {
+        notes.insert(TIDAL_SPEED.into());
+        return Ok(Kind::Tidal.base_speed());
+    }
+    ensure!(n.fract() == 0., INVALID);
+    Ok(n as u16)
+}
+
 fn effect(name: &str) -> Result<Kind> {
     Ok(match name {
         "static" => Kind::Static,
@@ -140,9 +160,17 @@ fn params(l: &mut Layer, p: &Value, parent: &Value, notes: &mut BTreeSet<String>
     if let Some(n) = number(&p["duration"]) {
         l.motion.period = Some(n);
     }
-    if let Some(n) = number(&p["speed"]) {
-        l.motion.speed = Some(n.try_into()?);
+    let tidal = l.kind == Kind::Tidal;
+    let speed = if tidal && !p["speed"].is_null() {
+        Some(tidal_speed(&p["speed"], notes)?)
+    } else {
+        number(&p["speed"]).map(u16::try_from).transpose()?
+    };
+    if let Some(n) = speed {
+        l.motion.speed = Some(n);
         notes.insert("Travel speed uses the local canvas scale.".into());
+    } else if tidal && l.motion.period.is_none() {
+        l.motion.speed = Some(Kind::Tidal.base_speed());
     }
     if let Some(n) = number(&p["width"]) {
         l.motion.width = n.try_into()?;
@@ -150,12 +178,14 @@ fn params(l: &mut Layer, p: &Value, parent: &Value, notes: &mut BTreeSet<String>
     if let Some(n) = number(&p["pause"]) {
         l.motion.pause = n;
     }
-    l.motion.split = p["split"] == true;
+    l.motion.split = p["split"] == true || (tidal && p["split"].is_null());
     if let Some(n) = number(&p["density"]) {
         l.motion.density = n.try_into()?;
     }
     if let Some(n) = p["angle"].as_f64() {
         l.angle = (n.round().rem_euclid(360.)) as u16;
+    } else if tidal && p["angle"].is_null() {
+        l.angle = 160;
     }
     if l.kind == Kind::Audio {
         if let Some(n) = p["boost"].as_f64() {
@@ -655,19 +685,75 @@ mod tests {
         }
         Ok(())
     }
-    #[test]
-    fn studio_json_still_imports_tidal_with_its_two_colors() {
+    fn tidal(p: Value) -> Entry {
         let mut file = fixture();
         let id = layout::find(619, 1).unwrap().visible().next().unwrap().id;
         let layer = &mut file["profiles"][0]["layers"][0]["layers"][0];
         layer["name"] = json!("tidal");
         layer["regions"][0]["devices"][0]["leds"][0] = json!({"row":id/256,"col":id%256});
-        layer["regions"][0]["params"] = json!({"color":0x112233,"color2":0x446688,"speed":10});
-        let rows = parse(file.to_string().as_bytes()).unwrap();
-        let layer = &rows[0].data.as_ref().unwrap().layers[0];
+        layer["regions"][0]["params"] = p;
+        parse(file.to_string().as_bytes()).unwrap().remove(0)
+    }
+
+    #[test]
+    fn studio_json_still_imports_tidal_with_its_two_colors() {
+        let row = tidal(json!({"color":0x112233,"color2":0x446688,"speed":10}));
+        let layer = &row.data.as_ref().unwrap().layers[0];
         assert_eq!(layer.kind, Kind::Tidal);
         assert_eq!(layer.gradient(0), [17, 34, 51]);
         assert_eq!(layer.gradient(500), [68, 102, 136]);
+        assert_eq!(layer.angle, 160);
+        assert!(layer.motion.split);
+        assert_eq!(layer.period(), 4000);
+    }
+
+    #[test]
+    fn tidal_preserves_zero_values_and_reports_out_of_range_speed_before_selection() {
+        for (speed, expected, corrected) in [
+            (json!(0), 0, false),
+            (json!(50), 50, false),
+            (json!("15"), 15, false),
+            (json!(null), 10, false),
+            (json!(-1), 10, true),
+            (json!(51), 10, true),
+            (json!(65536), 10, true),
+        ] {
+            let row = tidal(
+                json!({"color":0x112233,"color2":0x446688,"speed":speed,"angle":0,"split":false}),
+            );
+            let layer = &row.data.as_ref().unwrap().layers[0];
+            assert_eq!(layer.motion.speed, Some(expected));
+            assert!(!layer.motion.split);
+            assert_eq!(layer.angle, 0);
+            assert_eq!(row.notes.contains(TIDAL_SPEED), corrected);
+            assert!(!corrected || !row.selected);
+        }
+        for speed in [json!({"value":40}), json!("bad"), json!(12.5)] {
+            let row = tidal(json!({"speed":speed,"color":0x00FF00}));
+            assert!(row.data.is_none() && !row.selected);
+        }
+    }
+
+    #[test]
+    fn tidal_keeps_custom_duration_trigger_and_direction_and_reviews_random_colors() {
+        let row = tidal(json!({
+            "color":0x00FF00,"color2":0x0000FF,"randomColor":true,"duration":570,
+            "counterclockwise":true,"playbackStart":"random","playbackEnd":"after","cycles":3
+        }));
+        assert!(!row.selected);
+        assert!(row.notes.contains(trigger::RANDOM_REVIEW));
+        assert!(row.notes.contains("Random colors use the stored colors."));
+        let timeline = row.data.unwrap();
+        let l = &timeline.layers[0];
+        assert!(l.reverse && l.motion.split);
+        assert_eq!(l.motion.trigger, Some(Trigger::Random));
+        assert_eq!(l.motion.speed, None);
+        assert_eq!(l.period(), 570);
+        assert_eq!(timeline.length, 1710);
+        assert_eq!(l.gradient(0), [0, 255, 0]);
+        assert_eq!(l.gradient(500), [0, 0, 255]);
+        assert!(l.progress(1709).is_some());
+        assert!(l.progress(1710).is_none());
     }
 
     #[test]

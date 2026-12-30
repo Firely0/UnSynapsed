@@ -769,11 +769,13 @@ fn unverified_xml_tidal_effect_does_not_hide_a_valid_layer() {
         "",
         &region(&item(KEYBOARD, &[1]), &format!("{RAMP}<Speed>10</Speed>")),
     );
+    const NOTE: &str =
+        "Skipped a layer. Studio cannot import Tidal from Synapse 3 XML. Add the layer manually.";
+    let skipped = single(KEYBOARD, &tidal);
+    assert!(skipped.data.is_none() && !skipped.selected);
+    assert!(skipped.notes.contains(NOTE));
     let e = single(KEYBOARD, &(solid(&[0]) + &tidal));
-    assert!(
-        e.notes
-            .contains("Skipped a layer. Unsupported Studio effect “tidal”.")
-    );
+    assert!(!e.selected && e.notes.contains(NOTE));
     let t = e.data.unwrap();
     assert_eq!(t.layers.len(), 1);
     assert_eq!(t.layers[0].kind, Kind::Static);

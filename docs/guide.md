@@ -1247,7 +1247,11 @@ Several drawings of the same model can have different positions and rotations in
 
 Timelines can run up to one hour. Studio keeps finite repeats from Synapse 3 and 4 and warns if they would take longer. Timelines or effect periods over five minutes require lighting backup version 6. An older desktop keeps the name of a linked long scene with an empty output.
 
-Check the trigger review for button-driven layers. A missing keyboard source leaves the trigger inactive. Synapse 3 Tidal layers, unknown trigger modes and selections without a matching device layout are skipped and shown in the review. Studio never extends a missing selection to all lights.
+Check the trigger review for button-driven layers. A missing keyboard source leaves the trigger inactive. Unknown trigger modes and selections without a matching device layout are skipped and shown in the review. Studio never extends a missing selection to all lights.
+
+Synapse 4 JSON keeps Tidal's two colors, split, angle and available center coordinates. Missing split and angle settings use **Split** on and 160°. Speed ranges from 0 to 50. Review lists any speed reset to 10. Travel uses the local canvas scale and random colors use the stored pair. Check motion with **Play preview**.
+
+Studio skips Tidal in Synapse 3 XML and keeps other compatible layers for review. To rebuild it, open the timeline or start a new one and choose **More effects > Tidal**. Select the lights and set the two colors, center and timing using your original scene as a reference.
 
 Keep the file under 16 MiB. For Synapse 3, each XML profile can be up to 4 MiB, with up to 16 MiB of XML in total. Export smaller packs if you have more than 256 files or resulting timelines.
 

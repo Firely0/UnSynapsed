@@ -309,9 +309,12 @@ fn layer<'a>(
         return Ok(());
     }
     let kind = effect(name)?;
-    // Module 2904 defines Tidal for Studio JSON only. Its Synapse 3
-    // converter has no mapping for the colors, timing or center.
-    ensure!(kind != Kind::Tidal, "Unsupported Studio effect “{name}”.");
+    // Neither Studio module 2904 nor the separate Synapse 3 account
+    // migration converter defines XML Tidal colors, timing or center.
+    ensure!(
+        kind != Kind::Tidal,
+        "Studio cannot import Tidal from Synapse 3 XML. Add the layer manually."
+    );
     let mut base = Layer::new(kind, draft.length);
     if let Some(title) = text(source, "Name")?.map(clean).filter(|s| !s.is_empty()) {
         base.name = title;

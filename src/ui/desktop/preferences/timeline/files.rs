@@ -639,6 +639,15 @@ mod tests {
             ]),
             selected: false,
         };
+        let mut tidal = Entry {
+            title: "Tide".into(),
+            data: None,
+            notes: BTreeSet::from([
+                "Skipped a layer. Studio cannot import Tidal from Synapse 3 XML. Add the layer manually.".into(),
+                "Tidal uses speed 10 for values outside 0–50.".into(),
+            ]),
+            selected: false,
+        };
         let ctx = Context::default();
         for &language in Language::ALL {
             language.activate();
@@ -655,6 +664,7 @@ mod tests {
             let frame = crate::ui::offscreen_frame(&ctx, input, |ui| {
                 review_entry(ui, &mut entry, &[]);
                 review_layers(ui, entry.data.as_ref().unwrap());
+                review_entry(ui, &mut tidal, &[]);
             });
             let visible = frame
                 .shapes
@@ -686,6 +696,11 @@ mod tests {
                     "Skipped a layer. {0}",
                     trf!("Unsupported Studio effect “{0}”.", "Save")
                 ),
+                trf!(
+                    "Skipped a layer. {0}",
+                    tr("Studio cannot import Tidal from Synapse 3 XML. Add the layer manually.")
+                ),
+                tr("Tidal uses speed 10 for values outside 0–50.").to_owned(),
                 format!("{} · Settings · {}", tr("Folder"), tr("Disabled")),
                 format!(
                     "Basilisk Ultimate · {} · {} 40%",
@@ -699,7 +714,7 @@ mod tests {
                     "{language:?} {expected} {visible:?}"
                 );
             }
-            assert!(!entry.selected);
+            assert!(!entry.selected && !tidal.selected);
         }
         Language::English.activate();
     }
