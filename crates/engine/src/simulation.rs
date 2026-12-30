@@ -874,6 +874,57 @@ fn delete_rechecks_known_references_after_the_confirmation_prompt() {
 }
 
 #[test]
+fn macro_storage_separates_recyclable_bytes_and_pins_dependencies_without_writing() -> Result<()> {
+    let mut l = intercept(|m, d| {
+        assert!(d[7] >= 128);
+        if d[6] == 6 {
+            assert!(matches!(d[7], 128 | 139 | 142));
+        }
+        full_inventory(m, d)?;
+        match (d[6], d[7]) {
+            (6, 142) => {
+                m.reply[14..18].copy_from_slice(&512u32.to_be_bytes());
+                m.reply[18..22].copy_from_slice(&2048u32.to_be_bytes());
+            }
+            (2, 140) if matches!(d[8], 0 | 2 | 5) && d[9] == 64 && d[10] == 1 => {
+                m.reply[11..18].copy_from_slice(&[3, 3, 0, 1, 1, 0, 0]);
+            }
+            _ => (),
+        }
+        m.reply[88] = checksum(&m.reply);
+        Ok(())
+    });
+    let report = l.macro_storage()?;
+    assert_eq!(report.memory.available, 512);
+    assert_eq!(report.memory.recyclable, Some(2048));
+    assert!(report.ids.is_empty());
+    assert_eq!(report.free_ids(), Some(99));
+    assert_eq!(report.references, Ok([(1, [0, 2, 5].into())].into()));
+    Ok(())
+}
+
+#[test]
+fn macro_storage_refuses_changed_capacity() {
+    let mut bytes = 512u32;
+    let mut l = intercept(move |m, d| {
+        assert!(d[7] >= 128);
+        full_inventory(m, d)?;
+        if d[6..8] == [6, 142] {
+            m.reply[14..18].copy_from_slice(&bytes.to_be_bytes());
+            bytes += 256;
+            m.reply[88] = checksum(&m.reply);
+        }
+        Ok(())
+    });
+    assert!(
+        l.macro_storage()
+            .unwrap_err()
+            .to_string()
+            .contains("inventory changed")
+    );
+}
+
+#[test]
 fn deleted_macro_is_not_reused_while_any_button_still_references_it() {
     let mut l = intercept(full_inventory);
     let seq = Sequence {

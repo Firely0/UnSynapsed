@@ -24,7 +24,9 @@ pub fn stored_address(p: &Product, input: &crate::product::Input) -> Option<u8> 
         .flatten()
 }
 pub use stored::{SlotEdit, exceeds_payload, validate_stored};
-pub(crate) use stored::{StoredKeys, reserved, review_profile, snapshot_keys, verify_key};
+pub(crate) use stored::{
+    StoredKeys, macro_references, reserved, review_profile, snapshot_keys, verify_key,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {

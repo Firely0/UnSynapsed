@@ -75,6 +75,7 @@ fn expand_double_clicks(events: Vec<Step>, rows: &mut Vec<usize>) -> Result<Vec<
 }
 
 impl Sequence {
+    pub const MAX_PLAYBACK_EVENTS: usize = MAX_EVENTS;
     pub const MAX_REPEATS: u32 = 99_999;
     pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 

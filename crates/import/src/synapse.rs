@@ -11,6 +11,7 @@ mod store;
 use crate::model::folders::Folders;
 mod editor_rows;
 mod multimedia;
+mod prepared;
 mod value;
 mod vendors;
 mod xml;
@@ -19,12 +20,13 @@ use crate::{
     model::{Library, Model},
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use prepared::Prepared;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-pub use xml::export::write as export_xml;
+pub use xml::export::{standalone as standalone_xml, write as export_xml};
 const STORE_PATH: &str =
     "Razer/RazerAppEngine/User Data/Default/IndexedDB/https_apps.razer.com_0.indexeddb.leveldb";
 
@@ -81,29 +83,30 @@ pub fn read_group(paths: &[PathBuf]) -> Result<Group> {
 }
 
 pub fn read_group_cancellable(paths: &[PathBuf], cancelled: impl Fn() -> bool) -> Result<Group> {
-    ensure!(!cancelled(), "Import cancelled");
+    Prepared::open(paths, &cancelled)?.read(cancelled)
+}
+
+fn read_prepared(mut selection: Prepared, cancelled: impl Fn() -> bool) -> Result<Group> {
     let mut warnings = vec![];
     let mut batch = batch::Batch::default();
     let mut xml = vec![];
     let mut engine = vec![];
-    let mut budget = 2 * store::LIMIT;
-    let paths = sources::expand(paths)?;
-    for path in &paths {
+    for (i, path) in selection.paths.iter().enumerate() {
         ensure!(!cancelled(), "Import cancelled");
-        ensure!(
-            paths.len() == 1 || !path.is_dir(),
-            "Import one Synapse database at a time"
-        );
         let mut folders = Folders::default();
-        let group = read_one(
-            path,
-            &mut batch,
-            &mut xml,
-            &mut engine,
-            &mut folders,
-            &mut warnings,
-            &mut budget,
-        )
+        let group = if let Some(share) = selection.shares.remove(&i) {
+            share.read(&mut batch, &mut folders, &mut warnings)
+        } else {
+            read_one(
+                path,
+                &mut batch,
+                &mut xml,
+                &mut engine,
+                &mut folders,
+                &mut warnings,
+                &mut selection.budget,
+            )
+        }
         .with_context(|| {
             format!(
                 "Could not import {}",
@@ -174,14 +177,6 @@ fn read_one(
         return mac_store::read(path, warnings);
     }
     let bytes = vendors::read(path, budget)?;
-    if path
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("synapse4"))
-    {
-        let (records, skipped) = profiles::package::macro_records(&bytes, warnings)?;
-        batch.skipped += skipped;
-        return review_records(batch, &records, folders, warnings);
-    }
     if bytes.starts_with(b"PK\x03\x04") {
         let mut entries = vec![];
         archive::read(path, &bytes, &mut entries, budget)?;

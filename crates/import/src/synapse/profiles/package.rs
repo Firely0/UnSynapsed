@@ -145,6 +145,7 @@ fn unpack_macros(
         for k in [
             "sourceScreen",
             "sourceScale",
+            "sourceOrigin",
             "playbackTiming",
             "legacyWheel",
         ] {
@@ -159,13 +160,26 @@ fn unpack_macros(
         };
         ensure!(rows.len() <= 100_000, "Too many editor rows");
         for row in rows {
-            if row["Type"] == 3 {
+            use super::super::editor_rows::natural;
+            use crate::bindings::motion::Space;
+            let kind = natural(&row["Type"]).ok();
+            if kind == Some(3) {
                 let mode = &m["macroEvents"][0]["recordProfile"]["mmtSetting"];
+                let space = match natural(mode).ok() {
+                    Some(1) => Space::Screen,
+                    Some(2) => Space::Window,
+                    Some(3) => Space::Start,
+                    _ if mode.is_null() => Space::Screen,
+                    _ => continue, // the decoder will report this row
+                };
                 options.movement = true;
                 options.assume_screen |= mode.is_null();
+                if !options.spaces.contains(&space) {
+                    options.spaces.push(space);
+                }
             }
-            if row["Type"] == 2
-                && matches!(row["MouseEvent"]["MouseButton"].as_i64(), Some(6 | 7))
+            if kind == Some(2)
+                && matches!(natural(&row["MouseEvent"]["MouseButton"]).ok(), Some(6 | 7))
                 && row["MouseEvent"]["State"].is_null()
             {
                 options.wheel = true;
@@ -177,11 +191,20 @@ fn unpack_macros(
     Ok((macros, names))
 }
 
+pub(in crate::synapse) fn suggest_display(options: &mut Options) {
+    if options.movement {
+        let view = super::super::xml::movement::Canvas::local();
+        options.target_screen = view.screen;
+        options.screen = view.screen.unwrap_or_default();
+        options.scale = view.scale;
+    }
+}
+
 // The Macro picker can recover macros from a share file without importing
 // profiles for the source device or applying any of their assignments.
 pub(in crate::synapse) fn macro_records(
     bytes: &[u8],
-    warnings: &mut Vec<String>,
+    options: &mut Options,
 ) -> Result<(Vec<Value>, usize)> {
     #[derive(Deserialize)]
     struct MacroFile {
@@ -189,20 +212,33 @@ pub(in crate::synapse) fn macro_records(
     }
     let doc: MacroFile = serde_json::from_slice(bytes)?;
     let count = doc.macros.len();
-    let mut options = Options::default();
-    let (mut macros, _) = unpack_macros(doc.macros, &mut options, false)?;
-    warnings.append(&mut options.warnings);
+    let (macros, _) = unpack_macros(doc.macros, options, false)?;
     if options.wheel {
-        warnings.push("Check wheel directions in the editor. The profile importer also offers the legacy wheel layout.".to_owned());
-    }
-    if options.movement {
-        warnings.push("Mouse movement uses this display’s dimensions. Use the profile importer to specify a different source display.".to_owned());
-    }
-    for m in &mut macros {
-        m["playbackTiming"] = Value::Bool(true);
+        options
+            .warnings
+            .push("Check wheel directions in the editor.".to_owned());
     }
     let skipped = count - macros.len();
     Ok((macros, skipped))
+}
+
+// Share envelopes contain editor rows. The author cannot force a custom
+// origin, wheel layout, conversion scale or generated compatibility timeline.
+pub(in crate::synapse) fn apply_choices(macros: &mut [Value], options: &Options) -> Result<()> {
+    for m in macros {
+        if options.movement {
+            ensure!(
+                options.valid_geometry(),
+                "Check the source screen size and scaling"
+            );
+            m["sourceScreen"] = serde_json::to_value(options.screen)?;
+            m["sourceScale"] = Value::from(options.scale);
+            m["sourceOrigin"] = serde_json::to_value(options.source_origin)?;
+        }
+        m["legacyWheel"] = Value::Bool(options.legacy);
+        m["playbackTiming"] = Value::Bool(options.timing);
+    }
+    Ok(())
 }
 
 impl Package {
@@ -266,12 +302,7 @@ impl Package {
             "No readable profiles. {}",
             options.warnings.join("\n")
         );
-        if options.movement {
-            let view = super::super::xml::movement::Canvas::local();
-            options.screen = view.screen.unwrap_or_default();
-            options.scale = view.scale;
-        }
-        options.timing = true;
+        suggest_display(options);
         Ok(Self { profiles, macros })
     }
     pub fn merge(
@@ -295,19 +326,7 @@ impl Package {
             });
         }
         ensure!(!records.is_empty(), "Select at least one profile");
-        for m in &mut self.macros {
-            if options.movement {
-                ensure!(
-                    options.screen.iter().all(|n| (1..=131072).contains(n))
-                        && (0.25..=8.).contains(&options.scale),
-                    "Check the source screen size and scaling"
-                );
-                m["sourceScreen"] = serde_json::to_value(options.screen)?;
-                m["sourceScale"] = Value::from(options.scale);
-            }
-            m["legacyWheel"] = Value::Bool(options.legacy);
-            m["playbackTiming"] = Value::Bool(options.timing);
-        }
+        apply_choices(&mut self.macros, options)?;
         let mut batch = Batch::new(lib, choices);
         let pid = options.model;
         if matches!(pid, WIRED | DOCK) {

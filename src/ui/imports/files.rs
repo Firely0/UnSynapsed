@@ -213,33 +213,7 @@ impl Picker {
         }
         if vendor && o.rows.iter().any(|p| !p.assignments.is_empty()) {
             ui.separator();
-            ui.checkbox(&mut o.timing,tr("Include Synapse playback delays")).on_hover_text(tr("Include short pauses added during playback, even when absent from the visible rows."));
-            if o.wheel {
-                ui.checkbox(&mut o.legacy, tr("Use older wheel codes (6 up, 7 down)"))
-                    .on_hover_text(tr(
-                        "Use when vertical scroll steps appear as horizontal tilt.",
-                    ));
-            }
-            if o.movement {
-                ui.label(tr("Original screen size and scale"));
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(DragValue::new(&mut o.screen[0]).range(1..=131072));
-                    ui.label("×");
-                    ui.add(DragValue::new(&mut o.screen[1]).range(1..=131072));
-                    ui.add(
-                        DragValue::new(&mut o.scale)
-                            .speed(0.01)
-                            .range(0.25..=8.)
-                            .suffix("×"),
-                    );
-                });
-                if o.assume_screen {
-                    caption(
-                        ui,
-                        tr("Mouse movements with no recording mode use screen coordinates."),
-                    );
-                }
-            }
+            macro_files::options(ui, o);
         }
         for message in &o.warnings {
             ui.colored_label(Color32::LIGHT_RED, notice(message));
@@ -286,7 +260,7 @@ impl Picker {
                     let selected = o.rows.iter().filter(|p| p.enabled).count();
                     ok = selected > 0
                         && (!self.exporting || selected <= crate::profile_file::MAX_PROFILES)
-                        && (!o.movement || o.screen.iter().all(|n| *n > 0))
+                        && o.valid_geometry()
                         && (!self.exporting || !self.path.trim().is_empty())
                         && confirmed(file, &self.confirmations);
                 }

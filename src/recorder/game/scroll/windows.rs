@@ -33,13 +33,15 @@ impl Wheel {
         ACTIVE.with(|v| *v.borrow_mut() = Some((window.clone(), Turns::default())));
         Ok(Self(h))
     }
-    pub fn take(&mut self) -> Result<Vec<Step>> {
+    pub fn take(&mut self) -> Result<Vec<Pulse>> {
+        // SAFETY: no pointers. Same wrapping millisecond clock as MSLLHOOKSTRUCT.time.
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
         ACTIVE.with(|v| {
             v.borrow_mut()
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("Wheel recording stopped."))?
                 .1
-                .take()
+                .take(Some(now))
         })
     }
 }
@@ -65,13 +67,14 @@ unsafe extern "system" fn on_scroll(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                 && window.focused()
             {
                 // SAFETY: Windows supplies this structure only for the
-                // duration of the callback. Only use the signed wheel delta.
+                // duration of the callback. Only use wheel delta and time.
                 let e = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
                 if e.flags & LLMHF_INJECTED == 0 {
                     queue.add(
                         message == WM_MOUSEHWHEEL,
                         i64::from((e.mouseData >> 16) as i16),
                         120,
+                        e.time,
                     );
                 }
             }

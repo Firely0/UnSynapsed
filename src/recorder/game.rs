@@ -1,6 +1,6 @@
 //! One visible, explicitly armed game take. A function key starts the timer
 //! only in the chosen foreground game. A change of window ends the take.
-use super::{Movement, Recorder, Step, egui};
+use super::{End, Movement, Recorder, Step, egui};
 use crate::i18n::trf;
 use crate::{controls::State, foreground::Target, hotkeys::Chord, pointer::Geometry};
 use anyhow::{Context, Result, ensure};
@@ -144,6 +144,26 @@ impl Take {
             && now.saturating_duration_since(self.start) < TIMEOUT
             && (self.window.is_none() || self.window.as_ref() == window)
     }
+    fn check(&self, r: &mut Recorder, window: Option<&Target>, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.start);
+        r.started_ms = Some(0);
+        r.clock(if self.active() {
+            elapsed.saturating_sub(self.delay).as_millis() as u64
+        } else {
+            0
+        });
+        if self.ready(window, now) {
+            return true;
+        }
+        r.outcome.reason = if self.done {
+            End::Shortcut
+        } else if elapsed >= TIMEOUT {
+            End::Timeout
+        } else {
+            End::Focus
+        };
+        false
+    }
     fn read(&mut self) -> Result<State> {
         #[cfg(target_os = "linux")]
         if crate::foreground::LINUX_SESSION.wayland {
@@ -160,11 +180,13 @@ impl Take {
                     self.record_wheel,
                 )?);
             }
-            return w.input.as_ref().context("Game window closed")?.sample(
-                |horizontal, delta, tick| {
-                    w.wheel.add(horizontal, delta, tick);
-                },
-            );
+            return w
+                .input
+                .as_ref()
+                .context("Game window closed")?
+                .sample_timed(|horizontal, delta, unit, at| {
+                    w.wheel.add(horizontal, delta, unit, at);
+                });
         }
         if self.record_wheel && self.scroll.is_none() {
             self.scroll = Some(scroll::Input::open(
@@ -173,10 +195,10 @@ impl Take {
         }
         crate::controls::read(&self.keys, true)
     }
-    fn pulses(&mut self) -> Result<Vec<Step>> {
+    fn pulses(&mut self) -> Result<Vec<scroll::Pulse>> {
         #[cfg(target_os = "linux")]
         if let Some(w) = &mut self.wayland {
-            return w.wheel.take();
+            return w.wheel.take(None);
         }
         self.scroll
             .as_mut()
@@ -190,9 +212,9 @@ impl Take {
     ) -> Result<bool> {
         let now = Instant::now();
         if !self.active() {
-            return Ok(self.ready(None, now));
+            return Ok(self.check(r, None, now));
         }
-        if !self.ready(crate::foreground::target().as_ref(), now) {
+        if !self.check(r, crate::foreground::target().as_ref(), now) {
             return Ok(false);
         }
         let elapsed = now.duration_since(self.start);
@@ -228,23 +250,29 @@ impl Take {
             }
         };
         let state = self.read()?;
-        if !self.ready(crate::foreground::target().as_ref(), Instant::now()) {
+        if !self.check(r, crate::foreground::target().as_ref(), Instant::now()) {
             return Ok(false);
         }
-        r.now_ms = now.duration_since(self.start).as_millis() as u64;
-        if !self.append(r, steps, tracking, state, geometry)? {
-            return Ok(false);
-        }
-        if self.record_wheel {
+        if self.record_wheel && !state.cancel {
             let pulses = self.pulses()?;
             if !pulses.is_empty()
-                && (!self.ready(crate::foreground::target().as_ref(), Instant::now())
-                    || !pulses.into_iter().all(|s| r.push(steps, s)))
+                && (!self.check(r, crate::foreground::target().as_ref(), Instant::now())
+                    || !Self::detents(r, steps, pulses))
             {
                 return Ok(false);
             }
         }
-        Ok(true)
+        self.append(r, steps, tracking, state, geometry)
+    }
+
+    fn detents(r: &mut Recorder, steps: &mut Vec<Step>, pulses: Vec<scroll::Pulse>) -> bool {
+        let now = r.now_ms;
+        let accepted = pulses.into_iter().all(|pulse| {
+            r.clock(now.saturating_sub(pulse.age));
+            r.push(steps, pulse.step)
+        });
+        r.clock(now);
+        accepted
     }
     fn append(
         &mut self,
@@ -255,9 +283,25 @@ impl Take {
         geometry: Option<Geometry>,
     ) -> Result<bool> {
         if state.cancel {
+            r.outcome.reason = End::Escape;
             return Ok(false);
         }
         if let Some(g) = geometry {
+            #[cfg(target_os = "linux")]
+            let [ox, oy] = g.origin;
+            #[cfg(not(target_os = "linux"))]
+            let [ox, oy] = [0, 0];
+            let screen = egui::Rect::from_min_size(
+                egui::pos2(ox as f32, oy as f32),
+                egui::vec2(g.screen[0] as f32, g.screen[1] as f32),
+            );
+            if r.display
+                .replace((screen, 1.))
+                .is_some_and(|(previous, _)| previous != screen)
+            {
+                r.outcome.reason = End::Display;
+                return Ok(false);
+            }
             let [x, y] = g.cursor;
             let p = egui::pos2(x as f32, y as f32);
             let [left, top, width, height] = match tracking {
@@ -344,15 +388,25 @@ mod tests {
         assert!(!take.sources_ready(|u, _| u == replacement));
         let w = take.wayland.as_mut().unwrap();
         assert!(w.input.is_none());
-        w.wheel.add(true, 60, 120);
-        w.wheel.add(false, 2, 1);
-        w.wheel.add(true, 60, 120);
+        use scroll::Pulse;
+        w.wheel.add(true, 60, 120, 9);
+        w.wheel.add(false, 2, 1, 22);
+        w.wheel.add(true, 60, 120, 25);
         assert_eq!(
             take.pulses().unwrap(),
             vec![
-                Step::Wheel(true),
-                Step::Wheel(true),
-                Step::HorizontalWheel(true)
+                Pulse {
+                    step: Step::Wheel(true),
+                    age: 3
+                },
+                Pulse {
+                    step: Step::Wheel(true),
+                    age: 3
+                },
+                Pulse {
+                    step: Step::HorizontalWheel(true),
+                    age: 0
+                }
             ]
         );
     }
@@ -429,6 +483,65 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn multiple_game_detents_keep_their_intervals_and_never_precede_the_last_key() {
+        use scroll::Pulse;
+        let mut r = Recorder::default();
+        let mut steps = vec![];
+        r.clock(120);
+        assert!(r.key(4, true, &mut steps));
+        r.clock(200);
+        assert!(Take::detents(
+            &mut r,
+            &mut steps,
+            vec![
+                Pulse {
+                    step: Step::Wheel(true),
+                    age: 155
+                },
+                Pulse {
+                    step: Step::Wheel(false),
+                    age: 34
+                },
+                Pulse {
+                    step: Step::HorizontalWheel(true),
+                    age: 15
+                }
+            ]
+        ));
+        assert!(r.key(4, false, &mut steps));
+        assert_eq!(
+            steps,
+            [
+                Step::Down(4),
+                Step::Wheel(true),
+                Step::Delay(46),
+                Step::Wheel(false),
+                Step::Delay(19),
+                Step::HorizontalWheel(true),
+                Step::Delay(15),
+                Step::Up(4),
+            ]
+        );
+    }
+
+    #[test]
+    fn game_stop_reports_distinguish_timeout_window_change_and_shortcut() {
+        let mut t = take();
+        let mut r = Recorder::default();
+        let at = t.start;
+        assert!(!t.check(&mut r, None, at + TIMEOUT));
+        assert_eq!(r.outcome.reason, End::Timeout);
+        t.trigger(Some((target(1), at)));
+        let now = t.start + t.delay + Duration::from_millis(123);
+        assert!(!t.check(&mut r, Some(&target(2)), now));
+        assert_eq!(r.outcome.reason, End::Focus);
+        assert_eq!(r.outcome.elapsed, 123);
+        t.trigger(None);
+        assert!(!t.check(&mut r, Some(&target(1)), now));
+        assert_eq!(r.outcome.reason, End::Shortcut);
+    }
+
     #[test]
     fn game_movements_keep_the_initial_position_as_the_origin() -> Result<()> {
         let mut t = take();

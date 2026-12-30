@@ -1,6 +1,27 @@
 //! Allocate only unused IDs, after explicit approval. Catalog devices never
 //! inherit the dedicated mouse's erase or recovery paths.
 use super::*;
+use crate::device::{MacroMemory, MacroStorage};
+
+pub(crate) fn macro_bank(pid: u16) -> bool {
+    spec(pid).is_some_and(|s| matches!(s.protocol, "rz25" | "oled") && s.allows_macro_bindings())
+}
+
+/// Use exactly the route, directory and button scan used for allocation.
+/// This snapshot is for display only and cannot authorize a later upload.
+pub(crate) fn storage(l: &mut Link) -> Result<MacroStorage> {
+    let spec = supported(l)?;
+    ensure!(macro_bank(l.pid), "No stored macros on this device");
+    let before = inspect(l)?;
+    ensure!(
+        !before.driver,
+        "Macro storage checks require standalone mode."
+    );
+    let slots = before.slots.keys().copied().collect::<Vec<_>>();
+    let report = l.storage_snapshot(|l| buttons::macro_references(l, spec.tx, &slots))?;
+    before.recheck(l)?;
+    Ok(report)
+}
 
 impl Sequence {
     /// Resolve nested calls before checking the device. A mouse movement
@@ -88,7 +109,8 @@ impl Plan {
     }
 
     fn capacity(&self, l: &mut Link) -> Result<u16> {
-        let (limit, free) = l.flash_space()?;
+        let space = l.flash_space()?;
+        let limit = space.limit;
         ensure!(
             self.ids.len() + self.pending.len() <= usize::from(limit).min(512),
             "Not enough macro slots"
@@ -96,9 +118,9 @@ impl Plan {
         let mut needed = 0usize;
         for m in self.pending.values() {
             let data = m.encode()?;
-            needed += 256 + data.len().div_ceil(256) * 256;
+            needed += MacroMemory::allocation(data.len());
         }
-        ensure!(needed <= free, "Not enough free macro memory");
+        space.require(needed)?;
         Ok(limit)
     }
 
@@ -134,9 +156,10 @@ impl Plan {
                     "Macro slots changed after review"
                 );
                 let (bytes, count) = seq.encode_and_count()?;
-                let (current, left) = l.flash_space()?;
+                let current = l.flash_space()?;
                 ensure!(
-                    current == limit && left >= 256 + bytes.len().div_ceil(256) * 256,
+                    current.limit == limit
+                        && current.available >= MacroMemory::allocation(bytes.len()),
                     "Available memory changed"
                 );
                 check(l)?;

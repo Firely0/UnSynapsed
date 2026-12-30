@@ -3,6 +3,7 @@
 use super::*;
 mod files;
 mod libraries;
+mod macro_files;
 mod review;
 mod selection;
 use crate::{model::recovery::Recovery, synapse};
@@ -103,16 +104,17 @@ impl Source {
 impl Input {
     fn start(self, library: &Library, model: &'static Model) -> Dialog {
         let before = library.clone();
-        reading(move |cancel| {
-            self.read_cancellable(before, model, cancel)
-                .map(Box::new)
-                .map(Transfer::Checked)
-        })
+        reading(move |cancel| self.read_cancellable(before, model, cancel))
     }
 
     #[cfg(test)]
     fn read(self, before: Library, model: &'static Model) -> Result<Change> {
-        self.read_cancellable(before, model, &AtomicBool::new(false))
+        let cancel = AtomicBool::new(false);
+        match self.read_cancellable(before, model, &cancel)? {
+            Transfer::Checked(change) => Ok(*change),
+            Transfer::MacroOptions(files) => files.read(&cancel),
+            _ => unreachable!(),
+        }
     }
 
     fn read_cancellable(
@@ -120,31 +122,32 @@ impl Input {
         before: Library,
         model: &'static Model,
         cancel: &AtomicBool,
-    ) -> Result<Change> {
+    ) -> Result<Transfer> {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Import cancelled");
-        match self {
-            Self::Macros(paths) => Change::read(
-                before,
-                model,
-                Data::Macros(synapse::read_group_cancellable(&paths, || {
-                    cancel.load(Ordering::Relaxed)
-                })?),
-                None,
-            ),
+        let change = match self {
+            Self::Macros(paths) => {
+                let mut files = Box::new(macro_files::Picker::open(&paths, before, model, cancel)?);
+                if files.needs_review() {
+                    return Ok(Transfer::MacroOptions(files));
+                }
+                files.read(cancel)?
+            }
             Self::Database(dir, product) => {
                 anyhow::ensure!(
                     database_folder(&dir),
                     "Use the full path to the folder that contains CURRENT."
                 );
-                Change::database(before, model, &dir, product, true, false)
+                Change::database(before, model, &dir, product, true, false)?
             }
-        }
+        };
+        Ok(Transfer::Checked(Box::new(change)))
     }
 }
 
 enum Transfer {
     Folder(Option<u16>),
     File(Box<files::Picker>),
+    MacroOptions(Box<macro_files::Picker>),
     Checked(Box<Change>),
     Written(PathBuf),
     Accepted(Box<Change>),
@@ -164,6 +167,7 @@ enum Phase {
 
 enum Dialog {
     Profiles(Box<files::Picker>),
+    MacroOptions(Box<macro_files::Picker>),
     Confirm(Box<Change>),
     Written(PathBuf),
     Folder {
@@ -238,6 +242,7 @@ impl Dialog {
                     .inner;
             }
             Dialog::Profiles(p) => return p.show(ui),
+            Dialog::MacroOptions(p) => return p.show(ui),
             Dialog::Confirm(change) => {
                 let unchanged = !change.pending() && change.before == change.after;
                 if unchanged {
@@ -476,10 +481,7 @@ impl App {
             let model = route(self.pid).model;
             self.imports.dialog = Some(reading(move |cancel| {
                 match source.resolve(|| synapse::default_store().ok()) {
-                    Ok(input) => input
-                        .read_cancellable(before, model, cancel)
-                        .map(Box::new)
-                        .map(Transfer::Checked),
+                    Ok(input) => input.read_cancellable(before, model, cancel),
                     Err(product) => Ok(Transfer::Folder(product)),
                 }
             }));
@@ -522,6 +524,7 @@ impl App {
                 browser: Default::default(),
             }),
             Transfer::File(picker) => Some(Dialog::Profiles(picker)),
+            Transfer::MacroOptions(files) => Some(Dialog::MacroOptions(files)),
             Transfer::Written(path) => Some(Dialog::Written(path)),
             Transfer::Checked(change) => Some(Dialog::Confirm(change)),
             Transfer::Preview(recovery) => {
@@ -673,6 +676,13 @@ impl App {
             }));
         } else if !writing && (close || (!title && modal.should_close())) {
             // Process Cancel before a concurrently completed read can start saving.
+            ctx.request_repaint();
+        } else if modal.inner == Action::CheckFile
+            && let Dialog::MacroOptions(picker) = dialog
+        {
+            self.imports.dialog = Some(reading(move |cancel| {
+                picker.read(cancel).map(Box::new).map(Transfer::Checked)
+            }));
             ctx.request_repaint();
         } else if let Dialog::Profiles(picker) = dialog {
             if modal.inner != Action::Wait {

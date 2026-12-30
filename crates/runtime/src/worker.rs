@@ -138,6 +138,7 @@ pub enum Job {
     Wheel(u16, Option<Box<crate::wheel::Change>>),
     Open(u16),
     ReadSlots(u16),
+    ReadMacroStorage(u16),
     ExportOnboard(u16, u8),
     ReviewOnboard(Box<OnboardRequest>),
     StoreOnboard(Box<OnboardReview>),
@@ -325,6 +326,7 @@ pub enum Reply {
     PowerChanged(u16, Vec<(crate::catalog::Control, crate::catalog::Value)>),
     LightingRule(u16, Result<bool, String>),
     Slots(u16, Result<Vec<Slot>, String>),
+    MacroStorage(u16, Result<Box<crate::device::MacroStorage>, String>),
     Switched(Result<profiles::Switched, String>),
     Dock(Result<crate::pairing::Inventory, String>),
     ReleasedRadio(crate::catalog::units::Unit, u16),
@@ -544,7 +546,10 @@ impl Job {
     // but cannot change the gaming profile or consume its transition barrier.
     pub fn profile_pid(&self) -> Option<u16> {
         match self {
-            Self::ReadSlots(_) | Self::Firmware(_) | Self::Controller(..) => None,
+            Self::ReadSlots(_)
+            | Self::ReadMacroStorage(_)
+            | Self::Firmware(_)
+            | Self::Controller(..) => None,
             _ => self.arrival_pid(),
         }
     }
@@ -554,7 +559,9 @@ impl Job {
         match self {
             Self::Switch(s) => Some(s.pid),
             Self::Activate(s, _) => Some(s.pid),
-            Self::ReadKeys(pid, _) | Self::ReadSlots(pid) => Some(*pid),
+            Self::ReadKeys(pid, _) | Self::ReadSlots(pid) | Self::ReadMacroStorage(pid) => {
+                Some(*pid)
+            }
             Self::Firmware(target) => Some(target.transport()),
             Self::LiveButtons(s) => Some(s.plan.pid),
             Self::ActivateButtons(s) => Some(s.plan().pid),
@@ -2263,6 +2270,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         }),
         Job::Backlight(r) => Reply::Backlight(r.pid, Err(reason)),
         Job::ReadSlots(pid) => Reply::Slots(pid, Err(reason)),
+        Job::ReadMacroStorage(pid) => Reply::MacroStorage(pid, Err(reason)),
         Job::Switch(_) => Reply::Switched(Err(reason)),
         Job::Scene(..) | Job::StartupScene(..) | Job::StopScene(..) => Reply::Scene(Err(reason)),
         #[cfg(windows)]
@@ -2576,7 +2584,7 @@ impl Session {
             // Keyboard shortcuts, like linked and manual DPI changes, must
             // never adopt a different mouse that appeared after dispatch.
             Job::Sensitivity(_) | Job::Button(_, _, Some(_)) => false,
-            Job::ActivateButtons(_) | Job::ReadSlots(_) => false,
+            Job::ActivateButtons(_) | Job::ReadSlots(_) | Job::ReadMacroStorage(_) => false,
             #[cfg(windows)]
             Job::LightingOwner(..) => false,
             #[cfg(windows)]
@@ -3150,6 +3158,14 @@ impl Session {
                 return Ok(Reply::Slots(
                     pid,
                     self.read_slots(pid).map_err(|e| device_error(e, status)),
+                ));
+            }
+            Job::ReadMacroStorage(pid) => {
+                return Ok(Reply::MacroStorage(
+                    pid,
+                    self.read_macro_storage(pid)
+                        .map(Box::new)
+                        .map_err(|e| device_error(e, status)),
                 ));
             }
             Job::Switch(ticket) => {

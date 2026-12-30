@@ -8,6 +8,42 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton};
 
 const LIMIT: usize = 8192;
 
+// Message and scroll timestamps can wrap. A future or stale timestamp
+// cannot justify moving an action outside the current take.
+fn age_ms(now: u32, posted: u32) -> u64 {
+    u64::try_from(now.wrapping_sub(posted) as i32).unwrap_or_default()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum End {
+    #[default]
+    Manual,
+    Escape,
+    Shortcut,
+    Focus,
+    Display,
+    Capacity,
+    Overflow,
+    Timeout,
+    Failed(String),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Outcome {
+    pub reason: End,
+    pub released: bool,
+    pub shortened: bool,
+    pub elapsed: u64,
+}
+
+impl Outcome {
+    pub fn complete(&self) -> bool {
+        matches!(self.reason, End::Manual | End::Escape | End::Shortcut)
+            && !self.shortened
+            && !self.released
+    }
+}
+
 /// Absolute events can be stored onboard. Foreground and start-point events
 /// retain their reference frame for the local player.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -101,6 +137,7 @@ fn recording_events(i: &egui::InputState) -> Vec<Event> {
             }
             Some(e.clone())
         })
+        .take(LIMIT + 1)
         .collect()
 }
 
@@ -161,6 +198,10 @@ fn editor_events(events: Vec<Event>) -> Vec<Input> {
 
 #[derive(Default)]
 pub struct Recorder {
+    pub(crate) outcome: Outcome,
+    started_ms: Option<u64>,
+    display: Option<(egui::Rect, f32)>,
+    wheel_lines: [f32; 2],
     shortcut: Option<crate::hotkeys::Chord>,
     take_start: usize,
     ignore_mods: u8,
@@ -197,6 +238,17 @@ impl Recorder {
     pub(crate) fn shortcut(&self) -> Option<crate::hotkeys::Chord> {
         self.shortcut
     }
+    pub(crate) fn clock(&mut self, ms: u64) {
+        let start = *self.started_ms.get_or_insert(ms);
+        self.now_ms = ms.max(start).max(self.last_ms.unwrap_or_default());
+        self.outcome.elapsed = self.now_ms.saturating_sub(start);
+    }
+
+    pub(crate) fn end(&mut self, steps: &mut Vec<Step>, reason: End) -> bool {
+        self.outcome.reason = reason;
+        self.stop(steps)
+    }
+
     // If the shortcut chord arrived across several frames, only erase
     // trailing modifier presses that haven't contributed to a recorded action.
     fn finish_shortcut(&mut self, steps: &mut Vec<Step>, mods: u8) -> bool {
@@ -213,7 +265,7 @@ impl Recorder {
                 steps.pop();
             }
         }
-        self.stop(steps)
+        self.end(steps, End::Shortcut)
     }
 
     // Reserve space to release every held input, even in a very large frame.
@@ -245,9 +297,17 @@ impl Recorder {
             2 * releases
         };
         if steps.len() + usize::from(wait.is_some()) + 1 + reserve > LIMIT {
+            self.outcome.reason = End::Capacity;
             return false;
         }
         if let Some(ms) = wait {
+            if ms == 60000
+                && self
+                    .last_ms
+                    .is_some_and(|at| self.now_ms.saturating_sub(at) > 60000)
+            {
+                self.outcome.shortened = true;
+            }
             steps.push(Step::Delay(ms));
         }
         steps.push(step);
@@ -276,6 +336,7 @@ impl Recorder {
         (0..8).all(|i| self.key(224 + i, (mask & !ignored) & (1 << i) != 0, steps))
     }
     pub(crate) fn stop(&mut self, steps: &mut Vec<Step>) -> bool {
+        self.outcome.released |= !self.down.is_empty() || self.buttons != 0;
         while let Some(&k) = self.down.last() {
             // Capacity was reserved when we accepted the original press.
             if !self.key(k, false, steps) {
@@ -320,6 +381,27 @@ impl Recorder {
         self.push(steps, step)
     }
 
+    fn wheel(&mut self, steps: &mut Vec<Step>, horizontal: bool, delta: f32, lines: bool) -> bool {
+        if !delta.is_finite() || delta == 0. {
+            return true;
+        }
+        let count = if lines {
+            let remainder = &mut self.wheel_lines[usize::from(horizontal)];
+            let total = *remainder + delta;
+            *remainder = total.fract();
+            total.trunc() as i32
+        } else {
+            // A pixel gesture has no device-independent detent size.
+            if delta > 0. { 1 } else { -1 }
+        };
+        let action = if horizontal {
+            Step::HorizontalWheel(count > 0)
+        } else {
+            Step::Wheel(count > 0)
+        };
+        (0..count.unsigned_abs()).all(|_| self.push(steps, action.clone()))
+    }
+
     pub fn capture(
         &mut self,
         ctx: &egui::Context,
@@ -335,20 +417,60 @@ impl Recorder {
                 tracking.area(i),
             )
         });
-        self.now_ms = (time * 1000.).round() as u64;
-        if !focus || steps.len() >= LIMIT || events.contains(&Event::WindowFocused(false)) {
-            return self.stop(steps);
+        let frame = (time * 1000.).round() as u64;
+        let starting = self.started_ms.is_none();
+        self.clock(frame);
+        if !focus || events.contains(&Event::WindowFocused(false)) {
+            return self.end(steps, End::Focus);
         }
-        let fallback = |events| (editor_events(events), modifier_bits(mods));
+        if steps.len() >= LIMIT {
+            return self.end(steps, End::Capacity);
+        }
+        if events.len() > LIMIT {
+            return self.end(steps, End::Overflow);
+        }
+        if tracking != Movement::Off {
+            let Some(area) = area.filter(|a| a.is_finite() && a.is_positive()) else {
+                return self.end(steps, End::Display);
+            };
+            let display = (area, ctx.pixels_per_point());
+            if self
+                .display
+                .replace(display)
+                .is_some_and(|previous| previous != display)
+            {
+                return self.end(steps, End::Display);
+            }
+        }
+        let fallback = |events| {
+            (
+                editor_events(events)
+                    .into_iter()
+                    .map(|e| (e, frame))
+                    .collect::<Vec<_>>(),
+                modifier_bits(mods),
+            )
+        };
         #[cfg(windows)]
-        let (events, mods) = match windows::recording(ctx) {
-            Some(batch) if batch.overflow => return self.stop(steps),
-            Some(batch) => batch.interleave(events, self.shortcut),
+        let (mut events, mods) = match windows::recording(ctx) {
+            Some(batch) if batch.overflow => return self.end(steps, End::Overflow),
+            Some(batch) => batch.interleave(events, self.shortcut, frame),
             None => fallback(events),
         };
         #[cfg(not(windows))]
-        let (events, mods) = fallback(events);
-        for e in events {
+        let (mut events, mods) = fallback(events);
+        // A missing timestamp (initial modifiers, a synthetic editor
+        // event) must not move an earlier action past the next native one.
+        let mut next = frame;
+        for (_, at) in events.iter_mut().rev() {
+            next = next.min(*at);
+            *at = next;
+        }
+        if starting {
+            self.started_ms = Some(next);
+        }
+        for (e, at) in events {
+            self.clock(at);
             let e = match e {
                 Input::Key {
                     code,
@@ -362,10 +484,10 @@ impl Recorder {
                     {
                         return self.finish_shortcut(steps, mods);
                     }
-                    if (code == 41 && pressed)
-                        || !self.modifiers(mods, steps)
-                        || !self.key(code, pressed, steps)
-                    {
+                    if code == 41 && pressed {
+                        return self.end(steps, End::Escape);
+                    }
+                    if !self.modifiers(mods, steps) || !self.key(code, pressed, steps) {
                         return self.stop(steps);
                     }
                     continue;
@@ -408,16 +530,18 @@ impl Recorder {
                     self.buttons = mask;
                     true
                 }
-                Event::MouseWheel { delta, .. } => {
-                    (delta.y == 0. || self.push(steps, Step::Wheel(delta.y > 0.)))
-                        && (delta.x == 0. || self.push(steps, Step::HorizontalWheel(delta.x < 0.)))
+                Event::MouseWheel { unit, delta, .. } => {
+                    let lines = unit == egui::MouseWheelUnit::Line;
+                    self.wheel(steps, false, delta.y, lines)
+                        && self.wheel(steps, true, -delta.x, lines)
                 }
                 _ => true,
             };
             if !accepted || steps.len() >= LIMIT {
-                return self.stop(steps);
+                return self.end(steps, End::Capacity);
             }
         }
+        self.clock(frame);
         if !self.modifiers(mods, steps) {
             return self.stop(steps);
         }
@@ -557,6 +681,8 @@ mod tests {
         ));
         assert_eq!(steps, [Delay(44), Down(4), Up(4)]);
         assert!(rec.down.is_empty());
+        assert_eq!(rec.outcome.reason, End::Shortcut);
+        assert!(rec.outcome.complete());
     }
     #[test]
     fn captures_shortcuts_in_one_frame_and_stops_at_escape() {
@@ -633,6 +759,60 @@ mod tests {
                 Buttons(0)
             ]
         );
+        assert_eq!(r.outcome.reason, End::Focus);
+        assert_eq!(r.outcome.elapsed, 187);
+        assert!(r.outcome.released);
+        assert!(!r.outcome.complete());
+    }
+    #[test]
+    fn wheel_lines_preserve_fractional_and_simultaneous_directions_but_bound_extremes() {
+        let mut r = Recorder::new(3);
+        let mut steps = vec![];
+        for (horizontal, delta) in [(false, 0.25), (true, -0.5), (false, 1.75), (true, -0.5)] {
+            assert!(r.wheel(&mut steps, horizontal, delta, true));
+        }
+        assert_eq!(steps, [Wheel(true), Wheel(true), HorizontalWheel(false)]);
+        assert!(r.wheel(&mut steps, true, 25., false));
+        assert_eq!(steps.last(), Some(&HorizontalWheel(true)));
+        assert!(!r.wheel(&mut steps, false, f32::MAX, true));
+        assert_eq!(steps.len(), LIMIT);
+        assert_eq!(r.outcome.reason, End::Capacity);
+    }
+
+    #[test]
+    fn repeated_stops_preserve_held_release_and_overflow_reports() {
+        let mut r = Recorder::default();
+        let mut steps = Vec::new();
+        assert!(frame(&mut r, &mut steps, vec![click(true)], 0.1));
+        assert!(!frame(
+            &mut r,
+            &mut steps,
+            vec![click(false); LIMIT + 1],
+            0.2
+        ));
+        r.stop(&mut steps);
+        assert_eq!(steps, [Buttons(1), Delay(100), Buttons(0)]);
+        assert_eq!(r.outcome.reason, End::Overflow);
+        assert!(r.outcome.released);
+        assert!(!r.outcome.complete());
+    }
+    #[test]
+    fn a_long_idle_gap_keeps_actual_duration_when_the_editor_delay_is_capped() {
+        let mut r = Recorder::default();
+        let mut steps = vec![];
+        assert!(frame(&mut r, &mut steps, vec![click(true)], 3.));
+        assert!(frame(&mut r, &mut steps, vec![click(false)], 64.25));
+        assert!(!frame(
+            &mut r,
+            &mut steps,
+            vec![key(Key::Escape, true, Modifiers::NONE)],
+            65.
+        ));
+        assert_eq!(steps, [Buttons(1), Delay(60000), Buttons(0)]);
+        assert_eq!(r.outcome.reason, End::Escape);
+        assert_eq!(r.outcome.elapsed, 62000);
+        assert!(r.outcome.shortened);
+        assert!(!r.outcome.complete());
     }
     #[test]
     fn recording_limit_reserves_releases_for_each_timing_mode() {
@@ -660,6 +840,8 @@ mod tests {
             assert!(r.down.is_empty());
             assert_eq!(r.buttons, 0);
             assert!(seq.steps.len() <= LIMIT);
+            assert_eq!(r.outcome.reason, End::Capacity);
+            assert!(!r.outcome.complete());
             seq.encode().unwrap();
         }
     }

@@ -1963,25 +1963,27 @@ fn linked_slot_reads_pin_the_same_transport_without_claiming_a_profile_change() 
         let unit = crate::catalog::units::Unit::new(master, b"physical", 1);
         let mut session = Session::default();
         session.usb.push(master);
-        session.arrivals.insert(master, unit);
         if pid != master {
             session.radios.insert(pid, master);
         }
-        let mut req = Request {
-            id: RequestId(1),
-            job: Job::ReadSlots(pid),
-            arrival: None,
-        };
-        assert_eq!(req.job.arrival_pid(), Some(pid));
-        assert_eq!(req.job.profile_pid(), None);
-        assert!(!session.current_request(&req));
-        req.arrival = Some(unit);
-        assert!(session.current_request(&req));
-        session.arrivals.insert(
-            master,
-            crate::catalog::units::Unit::new(master, b"physical", 2),
-        );
-        assert!(!session.current_request(&req));
+        for job in [Job::ReadSlots(pid), Job::ReadMacroStorage(pid)] {
+            session.arrivals.insert(master, unit);
+            let mut req = Request {
+                id: RequestId(1),
+                job,
+                arrival: None,
+            };
+            assert_eq!(req.job.arrival_pid(), Some(pid));
+            assert_eq!(req.job.profile_pid(), None);
+            assert!(!session.current_request(&req));
+            req.arrival = Some(unit);
+            assert!(session.current_request(&req));
+            session.arrivals.insert(
+                master,
+                crate::catalog::units::Unit::new(master, b"physical", 2),
+            );
+            assert!(!session.current_request(&req));
+        }
     }
 }
 

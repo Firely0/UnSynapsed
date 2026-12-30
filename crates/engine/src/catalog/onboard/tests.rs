@@ -23,6 +23,39 @@ fn table_matches_the_complete_model_catalog() {
 use crate::bindings::SLOTS;
 
 #[test]
+fn macro_storage_uses_only_confirmed_catalog_routes_and_never_changes_mode() -> Result<()> {
+    use crate::device::MacroStorage;
+    let mut supported = BTreeSet::new();
+    for p in PRODUCTS.values() {
+        if p.dedicated() {
+            continue;
+        }
+        let expected = spec(p.pid).is_some_and(|s| s.allows_macro_bindings());
+        assert_eq!(MacroStorage::supported(p.pid), expected, "{:04x}", p.pid);
+        if expected {
+            supported.insert(p.model);
+        }
+    }
+    assert_eq!(supported.len(), 75);
+    for pid in [0x0228, 0x02b3, 0x02b4, 0x00a7] {
+        let (mut link, state) = device(pid);
+        assert!(link.macro_storage().is_err());
+        assert!(state.borrow().writes.is_empty());
+        state.borrow_mut().driver = false;
+        state
+            .borrow_mut()
+            .keys
+            .insert([1, 64, 1], vec![3, 3, 0, 7, 1, 0, 0]);
+        let report = link.macro_storage()?;
+        assert_eq!(report.memory.available, 65536);
+        assert_eq!(report.references, Ok([(7, [1].into())].into()), "{pid:04x}");
+        assert_eq!(report.free_ids(), Some(99));
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn reclusa_x_mini_keeps_fixed_controls_without_exposing_profile_storage() {
     let pid = 0x2e3;
     let limits = MODELS[&pid];

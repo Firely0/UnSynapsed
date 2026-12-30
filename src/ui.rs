@@ -597,7 +597,7 @@ impl App {
         let preparing = matches!(job, Job::PrepareDelete(_));
         let reviewing = matches!(job, Job::ReviewOnboard(_) | Job::ExportOnboard(..));
         let storing = matches!(job, Job::StoreOnboard(_));
-        let scan = matches!(job, Job::Upload(..))
+        let scan = matches!(job, Job::Upload(..) | Job::ReadMacroStorage(_))
             || matches!(&job, Job::Apply(_, _, local) if !local.is_empty());
         let importing = matches!(job, Job::Import(_));
         let inspect = if let Job::Inspect(pid) = &job {
@@ -816,6 +816,7 @@ impl App {
         self.scan = None;
         self.online = false;
         self.editor.loading = false;
+        self.editor.storage = None;
         let reason = "Device worker stopped. Reopen UnSynapsed to reconnect.";
         self.firmware.stopped(reason);
         self.hardware.receiver_slots.clear();
@@ -1172,6 +1173,11 @@ impl App {
                 Reply::Scene(result) => self.scene_result(result),
                 Reply::SceneTokens(tokens) => self.studio.tokens(&tokens),
                 Reply::Slots(pid, result) => self.linked_slots_read(pid, result),
+                Reply::MacroStorage(pid, result) => {
+                    if completed {
+                        self.macro_storage_read(pid, result);
+                    }
+                }
                 Reply::Switched(result) => self.switched(result),
                 Reply::ObservedDpi(change) => self.notify_dpi(change.pid, change.slot, change.dpi),
                 Reply::CalibrateKeys(pid, result) => self.switch_calibration_reply(pid, result),
@@ -2550,7 +2556,6 @@ impl App {
                 });
             });
             if !recording {
-                self.recorder = None;
                 self.finish_recording();
                 root.ctx().request_repaint()
             }

@@ -447,7 +447,10 @@ unsafe extern "system" fn callback(
     restart: usize,
 ) -> LRESULT {
     match msg {
-        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+        | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN
+        | WM_RBUTTONDBLCLK | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP
+        | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
             if let Some(state) = lookup(hwnd)
                 && !state.menu_open.get()
                 && state.keys.try_borrow().is_ok_and(|keys| keys.armed())

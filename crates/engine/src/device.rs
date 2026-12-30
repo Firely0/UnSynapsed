@@ -1,7 +1,7 @@
 pub mod feedback;
 pub use feedback::{Difference, SaveResult};
 mod flash;
-pub use flash::DeleteTicket;
+pub use flash::{DeleteTicket, MacroMemory, MacroStorage};
 mod lights;
 mod local;
 pub use local::LocalState;

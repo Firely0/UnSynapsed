@@ -21,6 +21,7 @@ mod properties;
 mod record_options;
 mod recording;
 mod routes;
+mod storage;
 mod switches;
 mod updates;
 use crate::bindings::parts::{self, Layout as MacroLayout};
@@ -165,6 +166,8 @@ pub(super) struct Editor {
     files: file_browser::Browser,
     path: String,
     report: String,
+    xml_review: Option<Box<export::Review>>,
+    pub(super) storage: Option<storage::Request>,
     updates: updates::Changes,
     pub(super) onboard: Option<u16>,
     pub(super) loading: bool,
@@ -832,6 +835,10 @@ impl App {
                 ui.set_width((ctx.content_rect().width() - 84.).clamp(270., 495.));
                 heading(ui, tr("Import & export macros"));
                 ScrollArea::vertical().max_height((ctx.content_rect().height() - 155.).max(145.)).auto_shrink([false, true]).show(ui, |ui| {
+                    if self.editor.xml_review.is_some() {
+                        self.xml_confirmation(ui);
+                        return;
+                    }
                     ui.label(tr("Review an installed macro library"));
                     if let Some(source) = self.editor.libraries.choose(ui, None) {
                         self.editor.files.close();
@@ -882,10 +889,12 @@ impl App {
             if !self.editor.import_open {
                 self.editor.files.close();
                 self.editor.libraries = Default::default();
+                self.editor.xml_review = None;
             }
         }
     }
     pub(super) fn open_files(&mut self) {
+        self.editor.xml_review = None;
         self.editor.import_open = true;
     }
     pub(super) fn macro_header(&mut self, ui: &mut Ui, o: Pos2) {
@@ -1016,7 +1025,13 @@ impl App {
             }
         }
         let right = ui.max_rect().right_top();
-        if self.online {
+        if self.online
+            || self
+                .hardware
+                .connected
+                .iter()
+                .any(|&pid| self.storage_request(pid).is_some())
+        {
             self.onboard_menu(ui, right);
         }
         self.artwork
@@ -1044,12 +1059,16 @@ impl App {
             .show(|ui| {
                 ui.set_width(320.);
                 overline(ui, tr("ONBOARD MEMORY"));
+                self.storage_controls(ui);
+                if !self.online {
+                    return;
+                }
                 if self.snap.ids.is_empty() {
                     caption(ui, tr("No readable macros on the connected mouse."));
                 }
                 let mut read = None;
                 let mut remove = None;
-                ScrollArea::vertical().max_height(380.).show(ui, |ui| {
+                ScrollArea::vertical().max_height(300.).show(ui, |ui| {
                     for &id in &self.snap.ids {
                         ui.horizontal_wrapped(|ui| {
                             if ui
@@ -1709,11 +1728,21 @@ impl App {
             }
         }
     }
-    pub(super) fn finish_recording(&mut self) {
+    pub(super) fn finish_recording(&mut self) -> bool {
+        let outcome = if let Some(mut recorder) = self.recorder.take() {
+            recorder.stop(&mut self.seq.steps);
+            recorder.outcome
+        } else {
+            Default::default()
+        };
+        self.editor.record_at = None;
         let start = self.editor.record_start.min(self.seq.steps.len());
         if start == self.seq.steps.len() {
-            self.msg = "Recording stopped. No new events.".into();
-            return;
+            self.msg = recording::status(&outcome, 0);
+            if !outcome.complete() {
+                self.info(self.msg.clone());
+            }
+            return false;
         }
         let mut take = self.seq.steps.split_off(start);
         crate::bindings::motion::collect(&mut take, 0, false);
@@ -1729,12 +1758,25 @@ impl App {
         }
         match self.editor.insert_take(&mut self.seq, take) {
             Ok(n) => {
-                self.msg = format!("Recorded {n} events · Save to keep this take locally");
+                self.msg = recording::status(&outcome, n);
+                if !outcome.complete() {
+                    self.info(self.msg.clone());
+                    return false;
+                }
                 if self.editor.record.bind_after_record && self.editor.pending.is_none() && n > 0 {
                     self.editor.pending = Some(Intent::AssignTake);
                 }
+                n > 0
             }
-            Err(e) => self.info(e.to_string()),
+            Err(e) => {
+                let mut error = notice(e.to_string());
+                if !outcome.complete() {
+                    error.push('\n');
+                    error.push_str(&recording::status(&outcome, 0));
+                }
+                self.info(error);
+                false
+            }
         }
     }
 }

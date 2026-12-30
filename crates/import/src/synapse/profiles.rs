@@ -1270,6 +1270,138 @@ mod tests {
     }
 
     #[test]
+    fn share_files_keep_independent_editor_choices_and_review_the_exact_bytes() -> Result<()> {
+        use crate::bindings::Step::*;
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("one.synapse4");
+        let second = dir.path().join("two.SYNAPSE4");
+        for (path, name) in [(&first, "One"), (&second, "Two")] {
+            let record = envelope(
+                name,
+                json!({
+                    "guid":"m", "playbackTiming":true, "legacyWheel":true,
+                    "macroEvents":[
+                        {"Type":4,"Text":"Hello"},
+                        {"Type":1,"KeyEvent":{"Makecode":13}},
+                        {"Type":"2","MouseEvent":{"MouseButton":"7"}},
+                        {"Type":2,"MouseEvent":{"MouseButton":6,"State":0}}
+                    ]
+                }),
+            )?;
+            std::fs::write(path, serde_json::to_vec(&json!({"macros":[record]}))?)?;
+        }
+        let mut staged = crate::synapse::Prepared::open(&[first.clone(), second], || false)?;
+        assert_eq!(staged.shares().len(), 2);
+        for (path, options) in staged.shares() {
+            assert!(!options.timing && !options.legacy && options.wheel);
+            if path == first {
+                options.timing = true;
+                options.legacy = true;
+            }
+        }
+        std::fs::write(first, "changed after review")?;
+        let group = staged.read(|| false)?;
+        assert_eq!(
+            group.drafts[0].steps,
+            [
+                Text("Hello".into()),
+                Delay(500),
+                Down(40),
+                Up(40),
+                Wheel(false),
+                HorizontalWheel(false),
+                Delay(20),
+            ]
+        );
+        assert_eq!(
+            group.drafts[1].steps,
+            [
+                Text("Hello".into()),
+                Down(40),
+                Up(40),
+                HorizontalWheel(true),
+                HorizontalWheel(false),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn source_monitor_origin_and_scale_affect_only_their_own_spaces() -> Result<()> {
+        use crate::bindings::{Step::*, motion::Space};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gesture.synapse4");
+        let mut gestures = Vec::new();
+        for (n, (name, x, y)) in [
+            ("Screen", -1920, -1080),
+            ("Window", 0, 0),
+            ("Start", -24, 12),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            gestures.push(envelope(
+                name,
+                json!({
+                    "guid":name, "sourceOrigin":[500,500], "sourceScale":4.0,
+                    "macroEvents":[
+                        {"Type":"actionBar","recordProfile":{"mmtSetting":n+1}},
+                        {"Type":3,"MouseEvent":{"Buffer":[
+                            {"x":x,"y":y,"time":12},{"x":x+960,"y":y+540,"time":9}
+                        ]}}
+                    ]
+                }),
+            )?);
+        }
+        std::fs::write(&path, serde_json::to_vec(&json!({"macros":gestures}))?)?;
+        let read = |origin, scale| -> Result<Vec<crate::bindings::Sequence>> {
+            let mut prepared =
+                crate::synapse::Prepared::open(std::slice::from_ref(&path), || false)?;
+            let (_, options) = prepared.shares().next().unwrap();
+            assert_eq!(options.spaces, [Space::Screen, Space::Window, Space::Start]);
+            assert_eq!(options.source_origin, [0, 0]);
+            options.source_origin = origin;
+            options.screen = [1920, 1080];
+            options.scale = scale;
+            Ok(prepared.read(|| false)?.drafts)
+        };
+        let normal = read([-1920, -1080], 1.0)?;
+        let zoomed = read([-1920, -1080], 1.5)?;
+        assert_eq!(normal[..2], zoomed[..2]);
+        let events = |i: usize, group: &[crate::bindings::Sequence]| {
+            let [Path(stroke)] = group[i].steps.as_slice() else {
+                panic!()
+            };
+            stroke.events().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events(0, &normal),
+            [Cursor(0, 0), Delay(12), Cursor(32768, 32768), Delay(9)]
+        );
+        assert_eq!(
+            events(1, &normal),
+            [
+                Foreground(0, 0),
+                Delay(12),
+                Foreground(32768, 32768),
+                Delay(9)
+            ]
+        );
+        assert_eq!(
+            events(2, &normal),
+            [Offset(-24, 12), Delay(12), Offset(936, 552), Delay(9)]
+        );
+        assert_eq!(
+            events(2, &zoomed),
+            [Offset(-16, 8), Delay(12), Offset(624, 368), Delay(9)]
+        );
+        assert!(read([0, 0], 1.0)?.iter().all(|seq| seq.name != "Screen"));
+        assert!(read([i32::MIN, 0], 1.0).is_err());
+        assert!(read([0, 0], f64::NAN).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn share_macro_review_counts_broken_envelopes_missing_rows_and_failed_callers() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("selection.synapse4");
@@ -1362,6 +1494,7 @@ mod tests {
         };
         let mut file = load(&doc)?;
         assert!(file.options.wheel);
+        assert!(!file.options.timing);
         // Opening the same share file in Macro is independent of the device
         // catalog and never requires importing its profiles.
         let mut macro_doc = doc.clone();
@@ -1371,11 +1504,16 @@ mod tests {
         let just_macros = crate::synapse::read_group(std::slice::from_ref(&path))?;
         assert_eq!(just_macros.drafts.len(), 1);
         assert_eq!(just_macros.drafts[0].name, "Jump");
+        assert_eq!(
+            just_macros.drafts[0].steps,
+            [Down(4), Up(4), HorizontalWheel(false)]
+        );
         assert!(just_macros.warnings.iter().any(|s| s.contains("wheel")));
         macro_doc["macros"][0]["hash"] = json!("invalid");
         std::fs::write(&path, serde_json::to_vec(&macro_doc)?)?;
         assert!(crate::synapse::read_group(std::slice::from_ref(&path)).is_err());
         file.options.legacy = true;
+        file.options.timing = true;
         let model = route(DOCK).model;
         let (mut lib, _) = file.merge(&Library::default(), model)?;
         use crate::bindings::Step::*;
@@ -1390,6 +1528,7 @@ mod tests {
         let choices = reuse::Choices([("Jump".into(), "Saved".into())].into());
         let mut package = load(&doc)?;
         package.options.legacy = true;
+        package.options.timing = true;
         let (reused, _) = package.merge_selected(&alias, model, &choices)?;
         assert_eq!(reused.macros, alias.macros);
         assert_eq!(reused.profiles[0].macro_names[&65], "Saved");
@@ -1399,6 +1538,7 @@ mod tests {
         lib.profiles[0].tracking_standard = Some(100);
         let mut again = load(&doc)?;
         again.options.legacy = true;
+        again.options.timing = true;
         assert_eq!(again.merge(&lib, model)?.0, lib);
         doc["macros"][0]["hash"] = json!("invalid");
         let missing = load(&doc)?;

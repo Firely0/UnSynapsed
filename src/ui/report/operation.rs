@@ -314,13 +314,17 @@ impl Request {
             Job::Upload(..) => (Mouse(app.pid), "store onboard macro"),
             Job::PrepareDelete(_) => (Mouse(app.pid), "review onboard macro removal"),
             Job::Delete(_) => (Mouse(app.pid), "remove onboard macro"),
-            Job::ReadSlots(pid) => (
+            Job::ReadSlots(pid) | Job::ReadMacroStorage(pid) => (
                 if matches!(*pid, WIRED | DONGLE | DOCK) {
                     Mouse(*pid)
                 } else {
                     Catalog(*pid)
                 },
-                "onboard profiles",
+                if matches!(job, Job::ReadMacroStorage(_)) {
+                    "read onboard macro storage"
+                } else {
+                    "onboard profiles"
+                },
             ),
             Job::ExportOnboard(pid, _) => (Mouse(*pid), "export onboard profile"),
             Job::Sensitivity(r) => (
@@ -653,6 +657,7 @@ impl Completed {
                 completed.export(warnings);
             }
             Reply::Slots(id, result) if *id == pid => completed.check(result),
+            Reply::MacroStorage(id, result) if *id == pid => completed.check(result),
             Reply::Memory(id, result) if *id == pid => completed.check(result),
             Reply::Dock(Ok(slots)) if slots.receiver == pid && !slots.known() => {
                 completed.result = Outcome::Unavailable;

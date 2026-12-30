@@ -810,13 +810,21 @@ impl StoredKeys {
 /// Reserve even dangling macro IDs before allocating new macros. An unknown
 /// function may reference storage that looks free in the macro directory.
 pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> {
+    Ok(macro_references(link, tx, slots)?.into_keys().collect())
+}
+
+pub(crate) fn macro_references(
+    link: &mut Link,
+    tx: u8,
+    slots: &[u8],
+) -> Result<BTreeMap<u16, BTreeSet<u8>>> {
     let p = PRODUCTS.get(&link.pid).context("Unknown device")?;
     let s = *spec(link.pid).context("No profile storage")?;
     let route = Route::new(p, s)?;
     route.check(link, tx)?;
     ensure!(s.feature("macroGroup"), "No stored macros on this device");
     let ids = route.inventory(link)?;
-    let mut reserved = BTreeSet::new();
+    let mut reserved = BTreeMap::<u16, BTreeSet<u8>>::new();
     for slot in std::iter::once(0).chain(slots.iter().copied().filter(|&slot| slot != 0)) {
         ensure!(slot <= s.slots, "Invalid profile number");
         for &id in &ids {
@@ -833,7 +841,7 @@ pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet
                             n != 0,
                             "Invalid macro reference on input {id} in slot {slot}"
                         );
-                        reserved.insert(n);
+                        reserved.entry(n).or_default().insert(slot);
                     }
                     // Known non-macro functions include keyboard-only media,
                     // lighting, controller, and system keys.

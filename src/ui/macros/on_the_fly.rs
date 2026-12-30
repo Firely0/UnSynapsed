@@ -137,18 +137,25 @@ impl App {
         let (Some(mut a), Some(mut r)) = (self.editor.armed.take(), self.recorder.take()) else {
             return;
         };
-        let (now, cancel) = root.input(|i| {
+        let (now, focus_lost, escape) = root.input(|i| {
             (
                 i.time,
                 !i.focused
-                    || i.key_pressed(Key::Escape)
                     || i.viewport().close_requested()
                     || i.viewport().minimized == Some(true)
                     || i.events.contains(&Event::WindowFocused(false)),
+                i.key_pressed(Key::Escape),
             )
         });
-        if cancel || now - a.started.unwrap_or(a.since) > 120. {
-            self.msg = "On-the-fly recording canceled.".into();
+        if focus_lost || escape || now - a.started.unwrap_or(a.since) >= 120. {
+            let reason = if focus_lost {
+                tr("Window lost focus.")
+            } else if escape {
+                "Esc"
+            } else {
+                tr("Two-minute limit reached.")
+            };
+            self.msg = trf!("Recording canceled. {0}", reason);
             return;
         }
         if !self.hardware.connected.contains(&a.input.pid) {
@@ -167,6 +174,9 @@ impl App {
         let done = hit && a.started.is_some_and(|t| now - t >= 0.12);
         if hit && a.started.is_none() {
             a.started = Some(now);
+        }
+        if a.started.is_some() {
+            r.clock((now * 1000.).round() as u64);
         }
         let mut abort = false;
         CentralPanel::default().show(root, |ui| {
@@ -203,9 +213,15 @@ impl App {
         }
         let capture = a.started.is_some() && !hit && !done;
         if done || capture && !r.capture(root.ctx(), &mut a.events, Movement::Off) {
+            if done {
+                r.outcome.reason = crate::recorder::End::Shortcut;
+            }
             r.stop(&mut a.events);
             if a.events.is_empty() {
-                self.msg = "Recording stopped. No new events.".into();
+                self.msg = recording::status(&r.outcome, 0);
+                if !r.outcome.complete() {
+                    self.info(self.msg.clone());
+                }
                 return;
             }
             let product = &PRODUCTS[&a.input.pid];
@@ -215,9 +231,10 @@ impl App {
             self.editor.record_start = 0;
             self.seq.steps = a.events;
             let timing = std::mem::replace(&mut self.editor.record.timing, 0);
-            self.finish_recording();
+            self.recorder = Some(r);
+            let complete = self.finish_recording();
             self.editor.record.timing = timing;
-            if !self.seq.steps.is_empty() {
+            if complete && !self.seq.steps.is_empty() {
                 self.editor.take_target = Some(Target {
                     pid: a.input.pid,
                     usage: None,

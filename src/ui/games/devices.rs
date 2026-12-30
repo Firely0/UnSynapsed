@@ -33,6 +33,10 @@ pub(in crate::ui) struct Source {
 }
 
 impl Source {
+    pub(in crate::ui) fn confirmed_usb(self) -> bool {
+        self.unit.is_some_and(|u| !u.bluetooth) && !matches!(self.child, Some((_, None)))
+    }
+
     pub(in crate::ui) fn capture(app: &App, model: u16, endpoint: u16) -> Self {
         let unit = app.hardware.arrival(endpoint);
         let radio = ROUTES

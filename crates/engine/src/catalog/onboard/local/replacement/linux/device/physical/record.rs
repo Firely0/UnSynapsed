@@ -127,7 +127,7 @@ struct Input {
 }
 
 impl Input {
-    fn sample(&self, turns: &mut impl FnMut(bool, i64, i64)) -> Result<State> {
+    fn sample(&self, turns: &mut impl FnMut(bool, i64, i64, u32)) -> Result<State> {
         let fd = self.file.as_raw_fd();
         let mut bits: Bits = [0; size_of::<Bits>()];
         // SAFETY: EVIOCGKEY fills our fixed-size bitmap. Project it immediately.
@@ -138,7 +138,7 @@ impl Input {
         self.turns(turns)?;
         Ok(state)
     }
-    fn turns(&self, turns: &mut impl FnMut(bool, i64, i64)) -> Result<()> {
+    fn turns(&self, turns: &mut impl FnMut(bool, i64, i64, u32)) -> Result<()> {
         if self.channel.wheel != 0 {
             read_events(self.file.as_raw_fd(), |e| {
                 ensure!(
@@ -154,6 +154,9 @@ impl Input {
                         } else {
                             1
                         },
+                        (e.time.tv_sec as u32)
+                            .wrapping_mul(1000)
+                            .wrapping_add((e.time.tv_usec / 1000) as u32),
                     );
                 }
                 Ok(())
@@ -191,7 +194,7 @@ impl VerticalWheel {
     pub(crate) fn read(&self) -> Result<i64> {
         let mut delta = 0;
         self.0
-            .turns(&mut |_, value, divisor| delta += value * (120 / divisor))?;
+            .turns(&mut |_, value, divisor, _| delta += value * (120 / divisor))?;
         Ok(delta)
     }
 }
@@ -277,6 +280,12 @@ impl Sampler {
     }
 
     pub fn sample(&self, mut turns: impl FnMut(bool, i64, i64)) -> Result<State> {
+        self.sample_timed(|horizontal, value, unit, _| turns(horizontal, value, unit))
+    }
+
+    /// Read the same selected controls and report the kernel's timestamp
+    /// for each enabled wheel turn in wrapping milliseconds.
+    pub fn sample_timed(&self, mut turns: impl FnMut(bool, i64, i64, u32)) -> Result<State> {
         ensure!(self.window.focused(), "The game window changed.");
         let mut state = State::default();
         for input in &self.keyboards {

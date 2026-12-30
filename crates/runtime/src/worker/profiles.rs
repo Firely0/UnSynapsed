@@ -205,6 +205,19 @@ fn supported_rule(p: &Profile, route: Route, limit: u16) -> bool {
 }
 
 impl Session {
+    pub(super) fn read_macro_storage(&mut self, pid: u16) -> Result<crate::device::MacroStorage> {
+        ensure!(
+            crate::device::MacroStorage::supported(pid),
+            "No stored macros on this device"
+        );
+        if matches!(pid, WIRED | DONGLE | DOCK) {
+            let link = self.link.as_mut().context("Connect the mouse first")?;
+            ensure!(link.pid == pid, "Mouse connection changed");
+            return link.macro_storage();
+        }
+        crate::pairing::radio::controls(pid, &self.radios)?.macro_storage()
+    }
+
     // A directory read must not open an editor, release a local profile,
     // toggle driver mode, or read/upload the contents of any macro.
     pub(super) fn read_slots(&mut self, pid: u16) -> Result<Vec<Slot>> {

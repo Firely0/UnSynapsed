@@ -168,17 +168,18 @@ impl Sequence {
         }))
     }
 
-    pub(super) fn append_call(
-        &self,
-        parent: &[Step],
-        at: usize,
-        out: &mut Vec<Step>,
-    ) -> Result<()> {
+    /// Inline one verified call after the caller's preceding steps. Share
+    /// mouse mask and media ownership rules between playback and export.
+    pub fn append_call(&self, parent: &[Step], at: usize, out: &mut Vec<Step>) -> Result<()> {
+        ensure!(
+            matches!(parent.get(at), Some(Step::Macro(name)) if name == &self.name),
+            "Missing nested macro"
+        );
         let row = at + 1;
         let steps = super::parts::call_body(parent, at, &self.steps)
             .with_context(|| format!("Macro “{}” on row {row}", self.name))?;
         ensure!(
-            steps.len() <= MAX_EVENTS - out.len(),
+            out.len() <= MAX_EVENTS && steps.len() <= MAX_EVENTS - out.len(),
             "Row {row} · Use at most 8192 events"
         );
         // Mouse reports describe a full mask. Preserve a button already

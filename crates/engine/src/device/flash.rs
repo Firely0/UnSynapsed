@@ -1,6 +1,8 @@
 //! Onboard macro reads, uploads and conservative recovery of failed writes.
 use super::*;
 use std::collections::BTreeSet;
+mod storage;
+pub use storage::{MacroMemory, MacroStorage};
 
 // Keep the original header and bytes out of user-facing messages. Neither
 // the numeric slot nor the displayed name identifies an onboard macro.
@@ -25,7 +27,7 @@ impl fmt::Debug for DeleteTicket {
 const MAX_MACROS: usize = 512;
 
 fn space_for(data: &[u8]) -> usize {
-    256 + data.len().div_ceil(256) * 256
+    MacroMemory::allocation(data.len())
 }
 
 // Use the requested layer. The device may echo an unrelated, earlier write.
@@ -154,14 +156,6 @@ impl Link {
         Ok(self.upload_batch(&[seq], slot)?[0])
     }
 
-    pub(crate) fn flash_space(&mut self) -> Result<(u16, usize)> {
-        let mem = cmd::FLASH_SPACE.read(self, 14, &[])?;
-        Ok((
-            word(&mem, 0)?,
-            u32::from_be_bytes(number(&mem, 6)?) as usize,
-        ))
-    }
-
     // Plan every allocation before writing. Recheck flash usage and the active
     // profile just before each allocation, but scan the six button maps once.
     pub(super) fn upload_batch(&mut self, seqs: &[&Sequence], slot: u8) -> Result<Vec<u16>> {
@@ -173,8 +167,9 @@ impl Link {
             .map(|seq| seq.encode_and_count())
             .collect::<Result<Vec<_>>>()?;
         let mut required: usize = payloads.iter().map(|(data, _)| space_for(data)).sum();
-        let (limit, free) = self.flash_space()?;
-        ensure!(free >= required, "Not enough free macro memory");
+        let space = self.flash_space()?;
+        let limit = space.limit;
+        space.require(required)?;
         let mut existing = self.macro_ids()?.into_iter().collect::<BTreeSet<_>>();
         ensure!(
             existing.len() + seqs.len() <= MAX_MACROS.min(usize::from(limit)),
@@ -191,9 +186,9 @@ impl Link {
         );
         for ((&seq, (data, count)), &id) in seqs.iter().zip(&payloads).zip(&planned) {
             self.verify()?;
-            let (current_limit, free) = self.flash_space()?;
+            let current = self.flash_space()?;
             ensure!(
-                limit == current_limit && free >= required,
+                limit == current.limit && current.available >= required,
                 "Macro memory changed. Refresh before uploading"
             );
             ensure!(
@@ -351,10 +346,14 @@ impl Link {
     /// requested layers must still stabilize. Never reuse this permissive
     /// scan as evidence that an automatic deletion is safe.
     pub fn reserved_macro_ids(&mut self) -> Result<BTreeSet<u16>> {
+        Ok(self.macro_references()?.into_keys().collect())
+    }
+
+    fn macro_references(&mut self) -> Result<BTreeMap<u16, BTreeSet<u8>>> {
         self.verify()?;
         let active = self.slot()?;
         let keys = self.all_buttons()?;
-        let mut reserved = BTreeSet::new();
+        let mut reserved = BTreeMap::<u16, BTreeSet<u8>>::new();
         for slot in 0..=5 {
             let mut pending = BTreeMap::new();
             for pass in 0..4 {
@@ -377,7 +376,7 @@ impl Link {
                         if kind.is_macro() {
                             let id = word(&report, 2)?;
                             ensure!(id != 0, "Invalid macro slot on button {button}");
-                            reserved.insert(id);
+                            reserved.entry(id).or_default().insert(slot);
                         }
                         if pending.insert(key, report) == Some(report) {
                             pending.remove(&key);

@@ -93,6 +93,9 @@ pub struct Options {
     pub legacy: bool,
     pub movement: bool,
     pub assume_screen: bool,
+    pub spaces: Vec<crate::bindings::motion::Space>,
+    pub source_origin: [i32; 2],
+    pub target_screen: Option<[i32; 2]>,
     pub screen: [i32; 2],
     pub scale: f64,
     pub timing: bool,
@@ -100,6 +103,17 @@ pub struct Options {
     pub include_turn_paths: bool,
 }
 impl Options {
+    pub fn valid_geometry(&self) -> bool {
+        !self.movement
+            || ((0.25..=8.).contains(&self.scale)
+                && self
+                    .source_origin
+                    .iter()
+                    .all(|n| (-131072..=131072).contains(n))
+                && (self.spaces == [crate::bindings::motion::Space::Start]
+                    || self.screen.iter().all(|n| (1..=131072).contains(n))))
+    }
+
     pub fn include_bank(&mut self, bank: &str) {
         for row in &mut self.rows {
             if !row.enabled && row.member.as_ref().is_some_and(|m| m.bank == bank) {

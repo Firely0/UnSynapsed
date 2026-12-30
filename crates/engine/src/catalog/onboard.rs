@@ -26,6 +26,7 @@ pub mod local;
 mod macros;
 pub use macros::ButtonUpload;
 pub(super) use macros::Plan as MacroPlan;
+pub(crate) use macros::{macro_bank, storage};
 pub mod output;
 pub mod pod;
 pub mod reports;
