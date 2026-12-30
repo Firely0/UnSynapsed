@@ -24,7 +24,7 @@ pub struct Session {
 }
 
 impl Session {
-    /// Only call on the light worker, after the user starts an override.
+    /// Call off the UI thread, after the user authorizes an active session.
     pub fn open(wake: crate::wake::Wake) -> Result<Self> {
         ensure!(!crate::TEST_SUPPORT, UNAVAILABLE);
         #[cfg(any(windows, target_os = "macos"))]

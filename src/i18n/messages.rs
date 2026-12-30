@@ -995,14 +995,16 @@ mod tests {
             let path = "C:/Games/雪_ON.chroma";
             assert!(trf!("Saved to {0}", path).contains(path));
             assert!(trf!("Source channels · {0}", 8).contains('8'));
-            assert_eq!(
-                notice("Game haptics stopped. Haptic device disconnected."),
-                trf!(
-                    "Game haptics stopped. {0}",
-                    tr("Haptic device disconnected.")
-                ),
-                "{lang:?}"
-            );
+            for reason in [
+                "Haptic device disconnected.",
+                "Could not verify an unlocked desktop session.",
+            ] {
+                assert_eq!(
+                    notice(format!("Game haptics stopped. {reason}")),
+                    trf!("Game haptics stopped. {0}", tr(reason)),
+                    "{lang:?}"
+                );
+            }
             for reason in [
                 "Playback is too loud. Lower the volume.",
                 "Haptic intensity changed. Read the levels again.",

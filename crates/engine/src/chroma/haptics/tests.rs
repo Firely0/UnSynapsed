@@ -42,7 +42,7 @@ fn setup() -> (Feed, Session, Session, Library) {
 }
 
 fn due(connection: &Connection, now: Instant) -> Pulse {
-    let Work::Pulse(step) = connection.next(now) else {
+    let Work::Pulse(step) = connection.next(|| now) else {
         panic!("expected a pending zone");
     };
     step
@@ -78,20 +78,20 @@ fn opt_in_is_specific_to_a_live_native_game_session_and_a_single_seat() {
     assert_eq!(event(&mut a, "Brake_Chroma"), 1168);
     assert_eq!(event(&mut a, "Other;fallback=Brake"), 1168);
     assert_eq!(event(&mut a, "Brake;hotkeys=Q"), 1168);
-    assert!(matches!(route.next(Instant::now()), Work::Waiting));
+    assert!(matches!(route.next(Instant::now), Work::Waiting));
     assert_eq!(event(&mut a, "Brake"), 0);
     assert_eq!(event(&mut a, "Release"), 0);
-    assert!(matches!(route.next(Instant::now()), Work::Waiting));
+    assert!(matches!(route.next(Instant::now), Work::Waiting));
     assert_eq!(event(&mut a, "Brake"), 0);
     a.close();
-    assert!(matches!(route.next(Instant::now()), Work::Closed));
+    assert!(matches!(route.next(Instant::now), Work::Closed));
     assert!(request(a.id).is_err());
     let current = request(b.id).unwrap();
     drop(route);
     assert_eq!(event(&mut b, "Heal_Haptic"), 0);
     assert_eq!(due(&current, Instant::now()).zone, Zone::RightLeg);
     drop(permit);
-    assert!(matches!(current.next(Instant::now()), Work::Closed));
+    assert!(matches!(current.next(Instant::now), Work::Closed));
 }
 
 #[test]
@@ -114,22 +114,22 @@ fn competing_registrations_and_repeated_events_never_queue_behind_a_takeover() {
     let first = due(&route, at(0));
     send(a.id, "Brake", 15);
     assert_eq!(activity(), Activity::Duplicate);
-    assert!(route.commit(first, Activity::Sent, at(45)));
-    assert!(!route.commit(first, Activity::Sent, at(45)));
+    assert!(route.commit(first, Activity::Sent, || at(45)));
+    assert!(!route.commit(first, Activity::Sent, || at(45)));
     send(b.id, "Heal_Haptic", 90);
     assert_eq!(activity(), Activity::Priority);
     send(b.id, "", 120);
-    assert!(matches!(route.next(at(544)), Work::Waiting));
+    assert!(matches!(route.next(|| at(544)), Work::Waiting));
     let second = due(&route, at(545));
     assert_eq!(second.zone, Zone::LeftLeg);
     send(b.id, "Hit", 550);
-    assert!(!route.commit(second, Activity::Sent, at(555)));
+    assert!(!route.commit(second, Activity::Sent, || at(555)));
     let third = due(&route, at(565));
     assert_eq!(third.zone, Zone::LowerBack);
     send(a.id, "Brake", 570);
     assert_eq!(activity(), Activity::Priority);
-    assert!(route.commit(third, Activity::Sent, at(580)));
-    assert!(matches!(route.next(at(1700)), Work::Waiting));
+    assert!(route.commit(third, Activity::Sent, || at(580)));
+    assert!(matches!(route.next(|| at(1700)), Work::Waiting));
 }
 
 #[test]
@@ -149,18 +149,22 @@ fn loss_of_focus_timeout_pause_and_shutdown_cancel_outstanding_steps() {
         s.command("PUT", "/chromasdk/heartbeat", &json!({"foreground":v}));
     };
     assert_eq!(event(&mut a, "Brake"), 0);
-    assert!(matches!(route.next(Instant::now()), Work::Waiting));
+    assert!(matches!(route.next(Instant::now), Work::Waiting));
     focus(&mut a, true);
     assert_eq!(event(&mut a, "Brake"), 0);
     let step = due(&route, Instant::now());
     focus(&mut a, false);
     focus(&mut a, true);
-    assert!(!route.commit(step, Activity::Sent, Instant::now()));
-    assert!(matches!(route.next(Instant::now()), Work::Waiting));
+    assert!(!route.commit(step, Activity::Sent, Instant::now));
+    assert!(matches!(route.next(Instant::now), Work::Waiting));
     let at = Instant::now();
     assert!(feed.state().haptic_event(a.id, "Brake", at));
     let step = due(&route, at);
-    assert!(!route.commit(step, Activity::Sent, at + Duration::from_millis(251)));
+    assert!(!route.commit(step, Activity::Sent, || {
+        // The age includes waiting for another caller to finish.
+        assert!(feed.0.try_lock().is_err());
+        at + Duration::from_millis(251)
+    }));
     assert_eq!(
         feed.haptic_status(library.unit()).unwrap().activity,
         Activity::Late
@@ -184,16 +188,68 @@ fn loss_of_focus_timeout_pause_and_shutdown_cancel_outstanding_steps() {
         )]
         .into(),
     );
-    assert!(matches!(route.next(Instant::now()), Work::Closed));
+    assert!(matches!(route.next(Instant::now), Work::Closed));
     assert!(request(a.id).is_err());
     feed.configure(Inventory::default(), &Default::default());
     let next = request(a.id).unwrap();
     assert!(matches!(
-        next.next(Instant::now() + SESSION_LIMIT),
+        next.next(|| Instant::now() + SESSION_LIMIT),
         Work::Closed
     ));
     feed.state().listening = false;
-    assert!(matches!(next.next(Instant::now()), Work::Closed));
+    assert!(matches!(next.next(Instant::now), Work::Closed));
+}
+
+#[test]
+fn a_late_heartbeat_requires_a_new_event_even_when_unknown_focus_is_allowed() {
+    for allow in [false, true] {
+        let (feed, mut game, _b, library) = setup();
+        let permit = Arc::new(());
+        let route = feed
+            .enroll(
+                &library,
+                BTreeSet::from([game.id]),
+                allow,
+                Arc::downgrade(&permit),
+            )
+            .unwrap();
+        let focus = |s: &mut Session| {
+            s.command("PUT", "/chromasdk/heartbeat", &json!({"foreground":true}));
+        };
+        let stale = || {
+            feed.applications()
+                .iter()
+                .find(|app| app.title == "Racer")
+                .unwrap()
+                .haptic_focus_expired
+        };
+        focus(&mut game);
+        assert_eq!(event(&mut game, "Brake"), 0);
+        let step = due(&route, Instant::now());
+        // The focus report expires while a pulse is being checked. A
+        // renewal arrives before the worker can observe that interruption.
+        {
+            let mut state = feed.state();
+            let client = state.clients.get_mut(&game.id).unwrap();
+            let now = Instant::now();
+            client.last_focus = Some(now - FOCUS_FRESH);
+            assert!(!client.haptic_focus_expired(now - Duration::from_millis(1)));
+            assert!(client.haptic_focus_expired(now));
+        }
+        assert!(stale());
+        focus(&mut game);
+        assert!(!stale());
+        assert!(!route.commit(step, Activity::Sent, Instant::now));
+        assert_eq!(
+            feed.haptic_status(library.unit()).unwrap().activity,
+            Activity::Stopped
+        );
+        assert!(matches!(route.next(Instant::now), Work::Waiting));
+        assert_eq!(event(&mut game, "Brake"), 0);
+        let next = due(&route, Instant::now());
+        focus(&mut game);
+        assert!(route.commit(next, Activity::Sent, Instant::now));
+    }
 }
 
 #[test]
@@ -212,11 +268,11 @@ fn session_expiry_and_the_empty_native_event_stop_only_the_senders_haptics() {
     assert_eq!(event(&mut a, "Brake"), 0);
     let step = due(&route, Instant::now());
     assert_eq!(event(&mut a, ""), 0);
-    assert!(!route.commit(step, Activity::Sent, Instant::now()));
+    assert!(!route.commit(step, Activity::Sent, Instant::now));
     assert!(feed.snapshot().active());
     assert_eq!(event(&mut a, "Brake"), 0);
     a.last -= Duration::from_secs(16);
     assert_eq!(event(&mut a, "Brake"), 1168);
-    assert!(matches!(route.next(Instant::now()), Work::Closed));
+    assert!(matches!(route.next(Instant::now), Work::Closed));
     assert!(!feed.snapshot().active());
 }

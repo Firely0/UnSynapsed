@@ -6,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FOCUS_FRESH: Duration = Duration::from_millis(3500);
 const STEP_WINDOW: Duration = Duration::from_millis(250);
 const CUE_LIMIT: Duration = Duration::from_secs(6);
 
@@ -25,10 +24,7 @@ impl Grant {
         if !client.focus_reported {
             self.allow_unknown_focus
         } else {
-            client.foreground
-                && client
-                    .last_focus
-                    .is_some_and(|last| now.saturating_duration_since(last) < FOCUS_FRESH)
+            client.foreground && !client.haptic_focus_expired(now)
         }
     }
 

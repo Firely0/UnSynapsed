@@ -4,7 +4,7 @@ mod library;
 mod scheduler;
 #[cfg(test)]
 mod tests;
-use super::{Feed, State};
+use super::{Client, Feed, State};
 use crate::catalog::{freyja::Zone, units::Unit};
 use anyhow::{Result, ensure};
 pub use library::{
@@ -18,6 +18,16 @@ use std::{
 };
 
 const SESSION_LIMIT: Duration = Duration::from_secs(15 * 60);
+const FOCUS_FRESH: Duration = Duration::from_millis(3500);
+
+impl Client {
+    pub(super) fn haptic_focus_expired(&self, now: Instant) -> bool {
+        self.focus_reported
+            && self
+                .last_focus
+                .is_none_or(|last| now.saturating_duration_since(last) >= FOCUS_FRESH)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Activity {
@@ -203,8 +213,9 @@ impl State {
 }
 
 impl Connection {
-    pub(crate) fn next(&self, now: Instant) -> Work {
+    pub(crate) fn next(&self, clock: impl FnOnce() -> Instant) -> Work {
         let mut state = self.feed.state();
+        let now = clock();
         let State {
             listening,
             haptics,
@@ -220,11 +231,17 @@ impl Connection {
         grant.next(now, clients)
     }
 
-    // GETs may have taken time. Check focus, the deadline, cancellation
-    // and the exact step again just before committing it. Neither the
-    // scheduler nor the feed lock ever performs I/O.
-    pub(crate) fn commit(&self, step: Pulse, activity: Activity, now: Instant) -> bool {
+    // Check scope and time after entering the feed. Both the USB reads
+    // and waiting for the lock can outlast the pulse or focus report.
+    // Never do I/O with the feed locked.
+    pub(crate) fn commit(
+        &self,
+        step: Pulse,
+        activity: Activity,
+        clock: impl FnOnce() -> Instant,
+    ) -> bool {
         let mut state = self.feed.state();
+        let now = clock();
         let State {
             listening,
             haptics,

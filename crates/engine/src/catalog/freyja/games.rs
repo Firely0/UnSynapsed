@@ -4,6 +4,7 @@
 mod tests;
 use super::{
     Action, GAP, Owner, PRODUCTS, Playback, Player, Purpose, Request, SAMPLE, Value, accessory,
+    ownership::Desktop,
 };
 use crate::{
     catalog::units::{self, Scope, Unit},
@@ -42,17 +43,21 @@ impl Playback {
 
 pub(super) struct Game {
     connection: Connection,
+    desktop: Desktop,
     pub(super) owner: Arc<Owner>,
     pub(super) next: Instant,
 }
 
 impl Game {
-    pub(super) fn new(connection: Connection, owner: Arc<Owner>) -> Self {
-        Self {
+    pub(super) fn new(connection: Connection, owner: Arc<Owner>) -> Result<Self> {
+        let desktop = Desktop::open()?;
+        ensure!(owner.valid(), "Haptic request cancelled.");
+        Ok(Self {
             connection,
+            desktop,
             owner,
             next: Instant::now(),
-        }
+        })
     }
 }
 
@@ -108,14 +113,15 @@ impl Player {
                 && units::accepts(unit.pid, || Some(unit)),
             "Haptic device disconnected."
         );
-        let now = Instant::now();
-        if now >= game.next {
-            game.next = now + SAMPLE;
-            match game.connection.next(now) {
+        if Instant::now() >= game.next {
+            game.desktop.check()?;
+            game.next = Instant::now() + SAMPLE;
+            match game.connection.next(Instant::now) {
                 Work::Closed => return Ok(()),
                 Work::Waiting => {}
-                Work::Pulse(step) => Scope::Device(unit)
-                    .run(|| self.send_step(&game.connection, step, now, identify))?,
+                Work::Pulse(step) => {
+                    Scope::Device(unit).run(|| self.send_step(&game, step, identify))?
+                }
             }
         }
         self.game = Some(game);
@@ -124,13 +130,13 @@ impl Player {
 
     fn send_step(
         &mut self,
-        connection: &Connection,
+        game: &Game,
         step: Pulse,
-        now: Instant,
         identify: impl Fn(u16) -> Result<Unit>,
     ) -> Result<()> {
-        if !self.reserve(now) {
-            connection.commit(step, Activity::TooFast, now);
+        let connection = &game.connection;
+        if !self.reserve(Instant::now()) {
+            connection.commit(step, Activity::TooFast, Instant::now);
             return Ok(());
         }
         let unit = connection.unit;
@@ -153,9 +159,10 @@ impl Player {
             Activity::Sent
         };
         ensure!(identify(pid)? == unit, "Haptic device disconnected.");
-        let when = Instant::now();
-        if connection.commit(step, result, when) {
-            self.committed(when);
+        let send = connection.commit(step, result, Instant::now);
+        game.desktop.check()?;
+        if send && game.owner.valid() {
+            self.committed(Instant::now());
             link.freyja_pulse(step.zone)?;
         }
         Ok(())

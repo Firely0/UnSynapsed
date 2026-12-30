@@ -236,6 +236,38 @@ fn changed_intensity_muted_regions_and_manual_cancellation_cannot_fire() {
 }
 
 #[test]
+fn desktop_loss_ends_game_haptics_even_during_the_intensity_checks() {
+    use std::sync::atomic::Ordering;
+    for pid in [PID, SOMA, PRO] {
+        for during_read in [false, true] {
+            with_seat(pid, |rig| {
+                let Desktop::Simulated(active) = &rig.player.game.as_ref().unwrap().desktop;
+                let active = active.clone();
+                let result = if during_read {
+                    rig.cue();
+                    rig.report(2, 67, |_, unit| {
+                        active.store(false, Ordering::Release);
+                        unit
+                    })
+                } else {
+                    active.store(false, Ordering::Release);
+                    rig.no_io(rig.unit, false)
+                };
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Could not verify an unlocked desktop session."
+                );
+                active.store(true, Ordering::Release);
+                rig.no_io(rig.unit, false).unwrap();
+                assert!(!rig.ui.game_active() && !rig.player.playing_game());
+                assert!(rig.feed.haptic_status(rig.unit).is_none());
+                assert_eq!(rig.sent.get(), 0);
+            });
+        }
+    }
+}
+
+#[test]
 fn a_manual_change_on_the_same_seat_releases_the_game_before_another_read() {
     with_seat(PID, |rig| {
         rig.cue();

@@ -350,7 +350,9 @@ fn select_sessions(
             }
             caption(
                 ui,
-                if app.foreground {
+                if app.haptic_focus_expired {
+                    tr("Game focus required")
+                } else if app.foreground {
                     tr("In focus")
                 } else if app.focus_reported {
                     tr("In the background")

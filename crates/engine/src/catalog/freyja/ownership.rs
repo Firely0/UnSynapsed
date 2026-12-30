@@ -32,6 +32,44 @@ impl Owner {
     }
 }
 
+// The seat worker must independently verify the same unlocked desktop
+// before dispatch. A game can continue sending events behind a lock screen,
+// and a power transition may occur during the intensity reads.
+const LOCKED: &str = "Could not verify an unlocked desktop session.";
+
+pub(super) enum Desktop {
+    #[cfg(not(any(test, feature = "test-support")))]
+    Live(crate::desktop::Session),
+    #[cfg(any(test, feature = "test-support"))]
+    Simulated(Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl Desktop {
+    pub(super) fn open() -> Result<Self> {
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            crate::desktop::Session::open(crate::wake::Wake::default())
+                .map(Self::Live)
+                .map_err(|_| anyhow::anyhow!(LOCKED))
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            Ok(Self::Simulated(Arc::new(true.into())))
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        let active = match self {
+            #[cfg(not(any(test, feature = "test-support")))]
+            Self::Live(session) => session.ended().is_none(),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Simulated(active) => active.load(std::sync::atomic::Ordering::Acquire),
+        };
+        ensure!(active, LOCKED);
+        Ok(())
+    }
+}
+
 type Seats = Mutex<Vec<Weak<Owner>>>;
 
 fn register(seats: &Seats, owner: &Arc<Owner>) -> Result<()> {

@@ -298,7 +298,7 @@ impl Player {
                     connection.unit.pid == request.pid,
                     "Haptic device disconnected."
                 );
-                self.game = Some(games::Game::new(connection, owner));
+                self.game = Some(games::Game::new(connection, owner)?);
                 return Ok("Game haptics enabled.");
             }
             Action::Impact(target, source) => {

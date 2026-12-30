@@ -147,10 +147,13 @@ impl Session {
                     };
                     let mut state = self.feed.state();
                     if let Some(client) = state.clients.get_mut(&self.id) {
+                        // A late renewal can qualify new events, but never a
+                        // pulse pending when the previous report expired.
+                        let expired = client.haptic_focus_expired(now);
                         client.foreground = value;
                         client.focus_reported = true;
                         client.last_focus = Some(now);
-                        if !value {
+                        if !value || expired {
                             state.cancel_haptics(self.id);
                         }
                     }

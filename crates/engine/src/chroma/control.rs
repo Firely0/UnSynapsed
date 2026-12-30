@@ -77,6 +77,8 @@ pub struct AppInfo {
     /// Only this host's opt-in, native REST game registrations qualify.
     /// Session eligibility is independent of the user's playback grant.
     pub haptic_source: bool,
+    /// A previously reported focus has expired for haptic playback.
+    pub haptic_focus_expired: bool,
     /// Eligible for a separate foreground grant on the desktop.
     pub reactive_source: bool,
     pub warning: Option<String>,
@@ -242,6 +244,7 @@ impl Feed {
                     foreground: c.foreground,
                     focus_reported: c.focus_reported,
                     haptic_source: c.haptic_source,
+                    haptic_focus_expired: c.haptic_source && c.haptic_focus_expired(now),
                     reactive_source: c.reactive.eligible,
                     warning: c.warning.clone(),
                 }

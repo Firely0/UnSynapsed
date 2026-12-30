@@ -95,8 +95,13 @@ fn game_selection_never_grants_playback_on_open_or_transfers_to_a_new_session() 
         let names = recent(&feed.applications(), &[]);
         assert_eq!(names, [("Save".into(), "Turn_Haptic".into())].into());
         assert!(recent(&feed.applications(), &[cue()]).is_empty());
-        let apps = feed.applications();
+        let mut apps = feed.applications();
         let current = apps[0].session;
+        // An old positive report is still visible in the lighting list,
+        // but the seat editor must show that it needs a fresh report.
+        apps[0].focus_reported = true;
+        apps[0].foreground = true;
+        apps[0].haptic_focus_expired = true;
         for &lang in Language::ALL {
             lang.activate();
             crate::ui::configure_fonts(&ctx);
@@ -112,6 +117,8 @@ fn game_selection_never_grants_playback_on_open_or_transfers_to_a_new_session() 
             });
             assert!(selection.is_empty() && !allow);
             assert!(labels.iter().any(|s| s.contains("Save")));
+            assert!(labels.iter().any(|s| s == tr("Game focus required")));
+            assert!(!labels.iter().any(|s| s == tr("In focus")));
         }
         selection.insert(current);
         allow = true;

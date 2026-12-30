@@ -3,7 +3,7 @@
 //! listener. No signal queue, auto-start, waveform input or gain changes.
 use super::{
     Action, Owner, PRODUCTS, Playback, Player, Purpose, Request, SAMPLE, Value, Zone, accessory,
-    supported,
+    ownership::Desktop, supported,
 };
 use crate::{
     catalog::units::{self, Scope, Unit},
@@ -54,39 +54,6 @@ pub(super) struct Impact {
     source: ImpactSource,
     desktop: Desktop,
     consumed: Option<Instant>,
-}
-
-// The meter also observes desktop loss. Check the same login on the
-// seat worker to cover a power transition during the USB reads.
-enum Desktop {
-    #[cfg(not(any(test, feature = "test-support")))]
-    Live(crate::desktop::Session),
-    #[cfg(any(test, feature = "test-support"))]
-    Simulated(Arc<std::sync::atomic::AtomicBool>),
-}
-
-impl Desktop {
-    fn open() -> Result<Self> {
-        #[cfg(not(any(test, feature = "test-support")))]
-        {
-            crate::desktop::Session::open(crate::wake::Wake::default()).map(Self::Live)
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            Ok(Self::Simulated(Arc::new(true.into())))
-        }
-    }
-
-    fn check(&self) -> Result<()> {
-        let active = match self {
-            #[cfg(not(any(test, feature = "test-support")))]
-            Self::Live(session) => session.ended().is_none(),
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Simulated(active) => active.load(std::sync::atomic::Ordering::Acquire),
-        };
-        ensure!(active, "Could not verify an unlocked desktop session.");
-        Ok(())
-    }
 }
 
 impl Impact {
