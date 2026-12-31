@@ -207,32 +207,37 @@ async function share(btn,pid) {
   }
 }
 function notes(model,p) {
-  const entries=[];
+  const entries=[], specs=[];
+  if(p.usb) specs.push("USB ID "+p.usb);
+  if(p.dpi&&!p.paired) specs.push("Up to "+p.dpi.toLocaleString("en-US")+" DPI");
+  if(p.resize) specs.push("Adjustable stage count");
+  if(p.rates?.length&&!p.paired) specs.push("Polling "+p.rates.join(" / ")+" Hz");
+  if(p.zones?.length) specs.push("Lighting zones • "+p.zones.join(", "));
+  if(p.imports) specs.push("Profile import");
+  if(p.local) specs.push("Local playback for "+p.local.join(", "));
+  if(p.dial) specs.push("Dial presets include "+p.dial.join(", "));
+  if(specs.length) entries.push(specs.join(" · "));
   if(p.pc) entries.push((p.kinds.some(k=>k==="Xbox"||k==="PlayStation")?
     "Switch to PC mode and select ":"For device settings select ")+p.pc.join(" or ")+".");
   if(p.features.some(f=>f.startsWith("Linked Games ("))) entries.push("Linked mappings need UnSynapsed running and the linked app in focus. Input counts can overlap.");
-  if(p.usb) entries.push("USB ID "+p.usb);
   if(p.components) entries.push("Related USB component "+(p.components.length===1?"ID ":"IDs ")+p.components.join(", ")+". Controls require the separate 1532:"+p.pid+" connection.");
-  if(p.dpi&&!p.paired) entries.push("Up to "+p.dpi.toLocaleString("en-US")+" DPI");
-  if(p.resize) entries.push("Adjustable stage count");
-  if(p.rates?.length&&!p.paired) entries.push("Polling "+p.rates.join(" / ")+" Hz");
-  if(p.zones?.length) entries.push("Lighting zones • "+p.zones.join(", "));
-  if(p.imports) entries.push("Profile import");
-  if(p.local) entries.push("Local playback for "+p.local.join(", "));
   const linuxInput=p.variants.find(v=>v.os==="linux")?.gameInput;
   if(p.mouseInputs) {
     const buttons=p.desktop ? "thumb buttons" : "inputs";
-    entries.push("Use Buttons on this mouse for "+p.mouseInputs+" "+buttons+". Only the selected mouse triggers these actions. Keep UnSynapsed running and the selected app in focus.");
-    entries.push("Windows keeps the original input and adds your action. "+(p.variants.some(v=>v.mouseWayland)
+    const setup=p.switch123 ? " Set the switch underneath to 123." : "";
+    entries.push("For the "+p.mouseInputs+" "+buttons+", choose “Buttons on this mouse”."+setup+" Keep UnSynapsed running and the selected app in focus.");
+    entries.push("Only this mouse triggers these actions. Windows keeps the original input and adds your action. "+(p.variants.some(v=>v.mouseWayland)
       ? "Wayland can replace it with access to the matching USB inputs and uinput. On macOS and X11 you can only edit these mappings."
       : "On macOS and Linux you can only edit these mappings."));
-    if(p.switch123) entries.push("Set the switch underneath the mouse to 123 for the thumb buttons.");
   }
-  if(p.desktop) entries.push("Local mappings for "+p.desktop+" desktop inputs need UnSynapsed running and the linked app in focus. On Windows, macOS and X11, another device sending the same input can also trigger them.");
+  if(p.desktop) {
+    const scope=p.mouseInputs ? "The other "+p.desktop+" inputs use ordinary desktop mappings." :
+      "Local mappings for "+p.desktop+" desktop inputs need UnSynapsed running and the linked app in focus.";
+    entries.push(scope+" On Windows, macOS and X11, another device sending the same input can also trigger them.");
+  }
   if(linuxInput==="usb-or-x11") entries.push("On Linux, linked game input works on X11 or Wayland. Wayland needs focus tracking, access to the selected USB input and permission to use uinput.");
-  if(linuxInput==="bluetooth-or-x11") entries.push("On Linux, linked game input works on X11 or Wayland. On Wayland scan the paired Bluetooth device first. Allow focus tracking, access to the matching input and permission to use uinput.");
+  if(linuxInput==="bluetooth-or-x11") entries.push("On Linux, linked game input works on X11 or Wayland. On Wayland, scan the paired Bluetooth device first. Allow focus tracking, access to the matching input and permission to use uinput.");
   if(linuxInput==="x11") entries.push("On Linux, linked game input for this connection requires X11.");
-  if(p.dial) entries.push("Dial presets include "+p.dial.join(", "));
   if(p.variants.some(v=>v.os==="windows" && v.driver)) entries.push("Some remaps require a Windows filter driver to block the original action.");
   if(p.ack?.length) entries.push("Cannot verify changes by reading back "+p.ack.join(", ")+".");
   if(p.fixedReceiver) entries.push("Also available through receiver "+p.fixedReceiver+" when this device is awake. Its USB cable takes priority.");
@@ -292,8 +297,7 @@ function detail(m,p) {
   top.append(el("code","",p.panel || "ID "+p.pid),copy);
   block.append(top);
   block.append(supportRows(p));
-  const facts=notes(m,p);
-  if(facts.length) block.append(el("p","notes",facts.join("   ·   ")));
+  for(const note of notes(m,p)) block.append(el("p","notes",note));
   for(const child of p.children || []) block.append(related(child.pid, child.name, " ("+child.pid+")"));
   if(p.storage && m.memory) {
     const mem=m.memory;
