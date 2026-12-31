@@ -3340,6 +3340,7 @@
   "Fixed RPM": "Sabit devir",
   "Fixed fan control is unavailable for this mode": "Bu modda sabit fan hızı kullanılamıyor",
   "Fixed input": "Sabit giriş",
+  "Flash the scroll wheel below this battery level (%)": "Pil seviyesi bu değerin altına düştüğünde kaydırma tekerleği yanıp sönsün (%)",
   "Flash this section white three times": "Bu bölümü üç kez beyaz renkte yanıp söndür",
   "Flash verification failed": "Flash bellek doğrulanamadı",
   "Flat": "Düz",

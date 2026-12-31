@@ -3340,6 +3340,7 @@
   "Fixed RPM": "Фиксированные обороты",
   "Fixed fan control is unavailable for this mode": "В этом режиме нельзя задать фиксированную скорость вентилятора",
   "Fixed input": "Фиксированный ввод",
+  "Flash the scroll wheel below this battery level (%)": "Мигание колеса прокрутки при уровне заряда ниже порога (%)",
   "Flash this section white three times": "Трижды мигнуть белым на этой секции",
   "Flash verification failed": "Не удалось проверить флеш-память",
   "Flat": "Ровный",

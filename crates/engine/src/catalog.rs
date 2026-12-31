@@ -362,6 +362,13 @@ impl Value {
         }
     }
 
+    pub fn display_for(self, pid: u16) -> String {
+        if let Self::Threshold(raw) = self {
+            return format!("{}% battery", power::threshold_percent_for(pid, raw));
+        }
+        self.display()
+    }
+
     pub fn display(self) -> String {
         match self {
             Self::SmartDimming(on, level) => {
@@ -2663,8 +2670,8 @@ impl Control {
             bail!(
                 "{} returned {} after requesting {}. Refresh to check the device.",
                 self.label(),
-                actual.display(),
-                new.display()
+                actual.display_for(l.pid),
+                new.display_for(l.pid)
             );
         }
         ensure!(actual == new, "Device did not confirm the new value");

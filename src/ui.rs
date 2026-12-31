@@ -3108,8 +3108,8 @@ impl App {
                     notice(c.control.label()),
                     crate::catalog::PRODUCTS[&c.pid].name,
                     notice(crate::catalog::PRODUCTS[&c.pid].connection_id()),
-                    hardware::control_value(c.previous),
-                    hardware::control_value(c.next)
+                    hardware::reading(c.pid, c.control, c.previous),
+                    hardware::reading(c.pid, c.control, c.next)
                 ),
                 Job::Upload(m, _) => trf!(
                     "Save “{0}” into a new macro slot on the mouse? Existing macros are retained.",

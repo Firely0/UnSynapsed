@@ -1004,7 +1004,7 @@ fn same_threshold(pid: u16, want: u8, have: u8) -> bool {
     use super::power::*;
     writable_threshold(pid, want)
         && readable_threshold(pid, have)
-        && threshold_raw(pid, threshold_percent(have).into()) == Some(want)
+        && threshold_raw(pid, threshold_percent_for(pid, have).into()) == Some(want)
 }
 
 fn difference(pid: u16, control: Control, live: Value, target: Value) -> Result<Option<Value>> {

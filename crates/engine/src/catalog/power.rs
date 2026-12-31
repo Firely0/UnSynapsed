@@ -395,10 +395,19 @@ pub(super) fn check_threshold_rate(link: &mut Link, readings: &[(Control, Value)
     Ok(())
 }
 
+// Synapse 2, Naga Epic Chroma, ManagePower.xml (SLIDER_POWER_FLASHSCROLL).
+// This is a scroll-wheel warning, not a low-power operating mode.
+pub fn wheel_warning(pid: u16) -> bool {
+    matches!(pid, 0x003e | 0x003f)
+}
+
 /// Get the profile's percentage grid. A range in the settings registry does
 /// not itself enable hardware access. Devices with no documented grid retain
 /// the original limited raw-byte control.
 pub fn threshold_grid(pid: u16) -> Option<(u8, u8, u8)> {
+    if wheel_warning(pid) {
+        return Some((5, 25, 5));
+    }
     let model = PRODUCTS.get(&pid)?.model;
     let field = crate::panels::for_tab(model, "Power")
         .iter()
@@ -419,24 +428,43 @@ pub fn threshold_raw(pid: u16, n: u16) -> Option<u8> {
     if !(min..=max).contains(&level) || !(level - min).is_multiple_of(step) {
         return None;
     }
-    Some((n * 255).div_ceil(100) as u8)
+    // Legacy counter endpoints are 0x0C (5%) and 0x3F (25%).
+    // See razer_chroma_misc_set_low_battery_threshold in OpenRazer.
+    let scaled = n * 255;
+    Some(if wheel_warning(pid) {
+        scaled / 100
+    } else {
+        scaled.div_ceil(100)
+    } as u8)
 }
 
 pub fn threshold_percent(raw: u8) -> u8 {
     (u16::from(raw) * 100 / 255) as u8
 }
 
+pub fn threshold_percent_for(pid: u16, raw: u8) -> u8 {
+    if wheel_warning(pid) {
+        // A legacy byte is truncated on SET. Report the closest percent,
+        // including values between the original five slider stops.
+        ((u16::from(raw) * 100 + 127) / 255) as u8
+    } else {
+        threshold_percent(raw)
+    }
+}
+
 pub fn readable_threshold(pid: u16, raw: u8) -> bool {
     match threshold_grid(pid) {
         Some((3, 10, 1)) => (7..=26).contains(&raw),
+        Some((5, 25, 5)) | None => (12..=63).contains(&raw),
         // Accept pre-migration firmware values (5% was sometimes written as 12).
         Some(_) => raw >= 12,
-        None => (12..=63).contains(&raw),
     }
 }
 
 pub fn writable_threshold(pid: u16, raw: u8) -> bool {
-    if threshold_grid(pid).is_none() {
+    // Retain valid older profiles verbatim. Switching profiles must not
+    // silently round an existing device value to a different slider stop.
+    if wheel_warning(pid) || threshold_grid(pid).is_none() {
         return readable_threshold(pid, raw);
     }
     threshold_raw(pid, threshold_percent(raw).into()) == Some(raw)
@@ -861,6 +889,48 @@ mod tests {
     }
 
     #[test]
+    fn epic_chroma_flash_warning_uses_the_original_five_stops() -> Result<()> {
+        for pid in [0x003e, 0x003f] {
+            assert_eq!(threshold_grid(pid), Some((5, 25, 5)));
+            assert!(!short_timeouts(pid));
+            assert!(valid_timeout(pid, 60) && valid_timeout(pid, 900));
+            assert!(!valid_timeout(pid, 10_800));
+            let c = Control::Threshold(BASE);
+            assert!(PRODUCTS[&pid].controls.contains(&c));
+            for (percent, raw) in [(5, 12), (10, 25), (15, 38), (20, 51), (25, 63)] {
+                assert_eq!(threshold_raw(pid, percent), Some(raw));
+                let mouse = Mouse {
+                    raw: 13,
+                    ..Default::default()
+                };
+                let packets = mouse.packets.clone();
+                c.change(
+                    &mut mouse.link(pid),
+                    Value::Threshold(13),
+                    Value::Threshold(raw),
+                )?;
+                assert_eq!(
+                    &*packets.borrow(),
+                    &[[BASE, 0x81, 0], [BASE, 1, raw], [BASE, 0x81, 0]]
+                );
+            }
+            for n in [4, 9, 24, 26, 100, 256] {
+                assert_eq!(threshold_raw(pid, n), None);
+            }
+            // Preserve off-grid bytes saved by the older editor. Never
+            // expand the legacy firmware limits to the modern 100% range.
+            for raw in 0..=255 {
+                assert_eq!(readable_threshold(pid, raw), (12..=63).contains(&raw));
+                assert_eq!(
+                    saved_threshold(pid, raw),
+                    (12..=63).contains(&raw).then_some(raw)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn all_registered_threshold_grids_round_trip() {
         for p in PRODUCTS.values() {
             let Some((min, max, step)) = threshold_grid(p.pid) else {
@@ -870,7 +940,7 @@ mod tests {
                 let raw = threshold_raw(p.pid, n.into());
                 if (n - min).is_multiple_of(step) {
                     let raw = raw.unwrap();
-                    assert_eq!(threshold_percent(raw), n);
+                    assert_eq!(threshold_percent_for(p.pid, raw), n);
                     assert!(readable_threshold(p.pid, raw));
                     assert!(writable_threshold(p.pid, raw));
                 } else {

@@ -3340,6 +3340,7 @@
   "Fixed RPM": "固定转速",
   "Fixed fan control is unavailable for this mode": "此模式下无法设置固定风扇转速",
   "Fixed input": "固定输入",
+  "Flash the scroll wheel below this battery level (%)": "电量低于以下值时闪烁滚轮灯 (%)",
   "Flash this section white three times": "让此区段闪烁三次白光",
   "Flash verification failed": "闪存验证失败",
   "Flat": "平坦",

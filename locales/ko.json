@@ -3340,6 +3340,7 @@
   "Fixed RPM": "고정 RPM",
   "Fixed fan control is unavailable for this mode": "이 모드에서는 팬 속도를 고정할 수 없습니다",
   "Fixed input": "고정 입력",
+  "Flash the scroll wheel below this battery level (%)": "배터리 잔량이 다음 값보다 낮을 때 스크롤 휠 깜박임(%)",
   "Flash this section white three times": "이 구간을 흰색으로 세 번 깜박이기",
   "Flash verification failed": "플래시 메모리 확인 실패",
   "Flat": "플랫",

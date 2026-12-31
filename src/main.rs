@@ -332,7 +332,7 @@ fn main() -> eframe::Result {
                                 s.display()
                             )
                         }
-                        Ok(n) => n.display(),
+                        Ok(n) => n.display_for(pid),
                         Err(e) => e,
                     };
                     println!("{name}  {value}");

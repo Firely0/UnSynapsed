@@ -3340,6 +3340,7 @@
   "Fixed RPM": "Stałe obroty",
   "Fixed fan control is unavailable for this mode": "W tym trybie nie można ustawić stałej prędkości wentylatora",
   "Fixed input": "Stałe wejście",
+  "Flash the scroll wheel below this battery level (%)": "Migaj kółkiem przewijania, gdy poziom baterii spadnie poniżej progu (%)",
   "Flash this section white three times": "Mignij trzy razy na biało w tej sekcji",
   "Flash verification failed": "Weryfikacja pamięci flash nie powiodła się",
   "Flat": "Płaski",

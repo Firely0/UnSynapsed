@@ -3340,6 +3340,7 @@
   "Fixed RPM": "Feste Drehzahl",
   "Fixed fan control is unavailable for this mode": "Eine feste Lüfterdrehzahl ist in diesem Modus nicht verfügbar",
   "Fixed input": "Feste Eingabe",
+  "Flash the scroll wheel below this battery level (%)": "Mausrad bei einem Akkustand unter diesem Wert blinken lassen (%)",
   "Flash this section white three times": "Diesen Abschnitt dreimal weiß blinken lassen",
   "Flash verification failed": "Flash-Speicherprüfung fehlgeschlagen",
   "Flat": "Linear",

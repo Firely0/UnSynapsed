@@ -2146,7 +2146,7 @@ impl App {
                             value_editor(ui, pid, *c, draft, &mut options, editor_options.for_control(*c, header));
                         }
                         if !power_card && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
-                            caption(ui, threshold_status(None, stored));
+                            caption(ui, threshold_status(pid, None, stored));
                         }
                         if let Some(hz) = unavailable {
                             caption(ui, trf!("Saved in this profile · {0} Hz. Connect a compatible receiver to use this rate.", hz));
@@ -2612,7 +2612,7 @@ impl App {
                 if let Value::Threshold(level) = *old
                     && (!power_card || !menu) {
                     // Keep this below the slider so starting a drag cannot move the rail.
-                    caption(ui, threshold_status(Some(level), stored));
+                    caption(ui, threshold_status(pid, Some(level), stored));
                 }
                 if let Some(hz) = unavailable {
                     caption(ui, trf!("Saved in this profile · {0} Hz. Unavailable on this connection.", hz));
@@ -2653,7 +2653,7 @@ impl App {
                 };
                 let differs = |v: Value| *old != v
                     && match (*old, v) {
-                        (Value::Threshold(a), Value::Threshold(b)) => power::threshold_percent(a) != power::threshold_percent(b),
+                        (Value::Threshold(a), Value::Threshold(b)) => power::threshold_percent_for(pid, a) != power::threshold_percent_for(pid, b),
                         (Value::Dynamic(a), Value::Dynamic(b)) => !a.matches(b),
                         (Value::Picture(a), Value::Picture(b)) => !a.same(b),
                         (Value::Framing(a), Value::Framing(b)) => a.axes != b.axes,
@@ -3254,8 +3254,10 @@ fn unavailable_rate(pid: u16, c: Control, saved: Option<Value>, limit: u16) -> O
 fn profile_threshold(pid: u16, raw: u8) -> Option<u8> {
     if power::writable_threshold(pid, raw) {
         Some(raw)
+    } else if !power::readable_threshold(pid, raw) {
+        None
     } else {
-        power::threshold_raw(pid, power::threshold_percent(raw).into())
+        power::threshold_raw(pid, power::threshold_percent_for(pid, raw).into())
     }
 }
 
@@ -3273,6 +3275,9 @@ fn power_description(pid: u16, c: Control) -> Option<&'static str> {
     match c {
         Control::Sleep(_) | Control::BluetoothMouseSleep if !power::short_timeouts(pid) => {
             Some(tr("Enter sleep mode if idle for (minutes)"))
+        }
+        Control::Threshold(_) if power::wheel_warning(pid) => {
+            Some(tr("Flash the scroll wheel below this battery level (%)"))
         }
         Control::Threshold(_) | Control::BluetoothThreshold
             if power::threshold_grid(pid).is_some() =>
@@ -3479,6 +3484,7 @@ fn profile_menu(
             && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold)
         {
             details.push(threshold_status(
+                pid,
                 live.and_then(|v| match v {
                     Value::Threshold(n) => Some(n),
                     _ => None,
@@ -3615,6 +3621,7 @@ fn profile_menu(
                     caption(
                         ui,
                         threshold_status(
+                            pid,
                             live.and_then(|v| match v {
                                 Value::Threshold(n) => Some(n),
                                 _ => None,
@@ -3784,26 +3791,18 @@ pub(super) fn control_title(pid: u16, c: Control) -> &'static str {
     }
 }
 
-fn threshold_status(live: Option<u8>, stored: Option<Value>) -> String {
+fn threshold_status(pid: u16, live: Option<u8>, stored: Option<Value>) -> String {
+    let percent = |v| power::threshold_percent_for(pid, v);
     let device = live.map_or_else(
         || tr("Device value unknown").to_owned(),
-        |v| trf!("On device {0}%", power::threshold_percent(v)),
+        |v| trf!("On device {0}%", percent(v)),
     );
     match stored {
-        Some(Value::Threshold(v))
-            if live.map(power::threshold_percent) == Some(power::threshold_percent(v)) =>
-        {
-            trf!(
-                "On device and in this profile · {0}%",
-                power::threshold_percent(v)
-            )
+        Some(Value::Threshold(v)) if live.map(percent) == Some(percent(v)) => {
+            trf!("On device and in this profile · {0}%", percent(v))
         }
         Some(Value::Threshold(v)) => {
-            trf!(
-                "{0} · Saved in this profile {1}%",
-                device,
-                power::threshold_percent(v)
-            )
+            trf!("{0} · Saved in this profile {1}%", device, percent(v))
         }
         _ if live.is_none() => trf!("{0} · Local draft only", device),
         _ => trf!("{0} · No saved value", device),
@@ -3811,6 +3810,9 @@ fn threshold_status(live: Option<u8>, stored: Option<Value>) -> String {
 }
 
 pub(super) fn reading(pid: u16, c: Control, value: Value) -> String {
+    if let Value::Threshold(raw) = value {
+        return trf!("{0}% battery", power::threshold_percent_for(pid, raw));
+    }
     if let (Control::Camera(p), Value::Optics(d)) = (c, value) {
         return camera::label(p, d);
     }
@@ -5723,7 +5725,7 @@ fn value_editor(
         }
         (_, Value::Threshold(level)) => {
             if let Some((min, max, step)) = power::threshold_grid(pid) {
-                let mut percent = power::threshold_percent(*level).clamp(min, max);
+                let mut percent = power::threshold_percent_for(pid, *level).clamp(min, max);
                 if threshold_percent_fields(ui, &mut percent, min, max, step)
                     && let Some(raw) = power::threshold_raw(pid, percent.into())
                 {
@@ -6588,6 +6590,54 @@ mod tests {
     }
 
     #[test]
+    fn epic_chroma_alert_has_five_percent_endpoints_and_preserves_old_profiles() {
+        let control = Control::Threshold(0xff);
+        for pid in [0x003e, 0x003f] {
+            let ctx = Context::default();
+            style::configure(&ctx);
+            assert_eq!(
+                power_description(pid, control),
+                Some("Flash the scroll wheel below this battery level (%)")
+            );
+            for raw in 0..=255 {
+                assert_eq!(
+                    profile_threshold(pid, raw),
+                    (12..=63).contains(&raw).then_some(raw)
+                );
+            }
+            for raw in [12, 13, 17, 63] {
+                let expected = Value::Threshold(raw);
+                let mut draft = expected;
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(240.);
+                    value_editor(
+                        ui,
+                        pid,
+                        control,
+                        &mut draft,
+                        &mut StageOptions::default(),
+                        EditorOptions::default(),
+                    );
+                });
+                assert_eq!(draft, expected);
+                for label in ["5%", "25%"] {
+                    assert!(
+                        frame.shapes.iter().any(|item| {
+                            matches!(&item.shape, Shape::Text(t) if t.galley.text() == label)
+                        }),
+                        "{pid:04x}: {label}"
+                    );
+                }
+            }
+            assert_eq!(reading(pid, control, Value::Threshold(63)), "25% battery");
+            assert_eq!(
+                threshold_status(pid, Some(12), Some(Value::Threshold(63))),
+                "On device 5% · Saved in this profile 25%"
+            );
+        }
+    }
+
+    #[test]
     fn pro_click_family_uses_shared_power_controls_without_changing_readbacks() {
         for pid in [0xc7, 0xc8, 0xd0, 0xd1] {
             assert!(power::short_timeouts(pid));
@@ -7024,7 +7074,7 @@ mod tests {
         assert_eq!(saved[&key], Value::Threshold(13));
         assert_eq!(editor_settings(&profiles, &PRODUCTS[&0xab]), saved);
         assert_eq!(
-            threshold_status(Some(77), Some(saved[&key])),
+            threshold_status(p.pid, Some(77), Some(saved[&key])),
             "On device 30% · Saved in this profile 5%"
         );
         let mut browser = Browser::default();
@@ -7555,7 +7605,7 @@ mod tests {
         assert_eq!(saved, Value::Threshold(13));
         assert!(crate::catalog::saved::accepts(pid, &key, saved));
         assert_eq!(
-            threshold_status(Some(14), Some(saved)),
+            threshold_status(pid, Some(14), Some(saved)),
             "On device and in this profile · 5%"
         );
     }

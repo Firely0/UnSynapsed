@@ -137,10 +137,10 @@ impl Receipt {
             } => {
                 let (requested, reported) = match (requested, actual) {
                     (Value::Threshold(a), Value::Threshold(b))
-                        if crate::catalog::power::threshold_percent(a)
-                            == crate::catalog::power::threshold_percent(b) =>
+                        if crate::catalog::power::threshold_percent_for(pid, a)
+                            == crate::catalog::power::threshold_percent_for(pid, b) =>
                     {
-                        // The slider truncates to whole percentages.
+                        // Distinct raw bytes can display the same percentage.
                         let exact =
                             |n| format!("{} ({n}/255)", reading(control, Value::Threshold(n)));
                         (exact(a), exact(b))

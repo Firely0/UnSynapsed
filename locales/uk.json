@@ -3340,6 +3340,7 @@
   "Fixed RPM": "Сталі оберти",
   "Fixed fan control is unavailable for this mode": "У цьому режимі не можна задати фіксовану швидкість вентилятора",
   "Fixed input": "Фіксований ввід",
+  "Flash the scroll wheel below this battery level (%)": "Блимати коліщатком прокручування, коли заряд нижчий за цей рівень (%)",
   "Flash this section white three times": "Тричі блимнути білим у цій секції",
   "Flash verification failed": "Не вдалося перевірити флешпам’ять",
   "Flat": "Рівний",

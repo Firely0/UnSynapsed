@@ -204,6 +204,7 @@ The app verifies the same connection, edition, brightness and mode before attemp
 
 ### Other device families
 
+- **Naga Epic Chroma** on the cable or original dock flashes its scroll wheel for a low battery. Choose 5%, 10%, 15%, 20% or 25% in **Power**. Older profiles keep their original threshold until you change it.
 - **Naga Epic Chroma** can report 10,800 seconds (180 minutes) even though the [Synapse 2 slider](https://dl.razerzone.com/master-guides/NagaEpicChroma/NagaEpicChromaOMG-ENG.pdf#page=24) runs from 1 to 15. UnSynapsed labels this as a device reading after two matching replies. The actual time before the mouse sleeps is unknown. Reconnecting leaves it alone. You can set 1–15 minutes, but you cannot use the editor to put the unusual value back.
 - **Blade Pro (2014) and DeathStalker Ultimate** have ten programmable [Switchblade keys and an LCD trackpad](switchblade.md). Key assignments run locally. Open **Display** to send key icons or a trackpad image.
 - **Turret** for Xbox One (0904) and Gears of War 5 (0A21) use one receiver for the mouse and keyboard. Wake each to see its own controls, battery level and charging status. Connecting one by cable leaves the other on the receiver. To check an Xbox One kit without writing settings, use `UnSynapsed --read-controls 0075 --via 0904` for the mouse and `UnSynapsed --read-controls 023E --via 0904` for the keyboard. **BlackWidow V4 Low-profile HyperSpeed** and **Joro** have battery readings over USB and their receivers. If the reading is missing, wake the device and select **Refresh**.

@@ -3340,6 +3340,7 @@
   "Fixed RPM": "Régime fixe",
   "Fixed fan control is unavailable for this mode": "La vitesse fixe des ventilateurs n’est pas disponible dans ce mode",
   "Fixed input": "Entrée non modifiable",
+  "Flash the scroll wheel below this battery level (%)": "Faire clignoter la molette sous ce niveau de batterie (%)",
   "Flash this section white three times": "Faire clignoter cette section trois fois en blanc",
   "Flash verification failed": "Échec de la vérification de la mémoire flash",
   "Flat": "Neutre",

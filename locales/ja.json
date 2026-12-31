@@ -3340,6 +3340,7 @@
   "Fixed RPM": "回転数を固定",
   "Fixed fan control is unavailable for this mode": "このモードではファン回転数を固定できません",
   "Fixed input": "固定入力",
+  "Flash the scroll wheel below this battery level (%)": "バッテリー残量が次の値を下回ったらスクロールホイールを点滅させる（%）",
   "Flash this section white three times": "この区間を白色で 3 回点滅させる",
   "Flash verification failed": "フラッシュメモリの検証に失敗しました",
   "Flat": "フラット",

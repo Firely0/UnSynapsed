@@ -3340,6 +3340,7 @@
   "Fixed RPM": "รอบต่อนาทีคงที่",
   "Fixed fan control is unavailable for this mode": "โหมดนี้ไม่รองรับการตั้งความเร็วพัดลมคงที่",
   "Fixed input": "อินพุตคงที่",
+  "Flash the scroll wheel below this battery level (%)": "ให้ล้อเลื่อนกะพริบเมื่อระดับแบตเตอรี่ต่ำกว่าค่านี้ (%)",
   "Flash this section white three times": "ให้ส่วนนี้กะพริบสีขาวสามครั้ง",
   "Flash verification failed": "ตรวจสอบหน่วยความจำแฟลชไม่สำเร็จ",
   "Flat": "ราบเรียบ",
