@@ -3,7 +3,7 @@
 //! While the opted-in sleep rule owns a zone, use the same reversible
 //! live effect as the editor. Firmware can still take over after USB sleep.
 use super::{BTreeMap, Link, Owner, Result, SleepCheck, Zone, cmd, ensure};
-use crate::{device::effect_data, model::*};
+use crate::{device::effect_data, link::DeviceStatus, model::*};
 
 struct Channel {
     original: Light,
@@ -14,13 +14,17 @@ struct Channel {
 enum Mask {
     Clear,
     Attempted,
+    Rejected,
     Confirmed,
     Replaced,
 }
 
 impl Channel {
-    fn masked(&self) -> bool {
-        matches!(self.mask, Mask::Attempted | Mask::Confirmed)
+    fn pending_restore(&self) -> bool {
+        matches!(
+            self.mask,
+            Mask::Attempted | Mask::Rejected | Mask::Confirmed
+        )
     }
 }
 
@@ -57,10 +61,10 @@ impl Effects {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.channels.values().any(Channel::masked)
+        self.channels.values().any(Channel::pending_restore)
     }
     pub(super) fn owns(&self, id: u8) -> bool {
-        self.channels.get(&id).is_some_and(Channel::masked)
+        self.channels.get(&id).is_some_and(Channel::pending_restore)
     }
 
     // The monitor can stay off longer than the receiver takes to wake.
@@ -126,17 +130,25 @@ impl Effects {
                 effect: 0,
                 ..current
             };
-            let _ = send(l, id, off);
+            // A refusal leaves only the brightness change to undo.
+            // Record it before the GET, which can itself time out. Status
+            // 4 is a timeout and the original SET may still take effect.
+            if let Err(error) = send(l, id, off)
+                && let Some(status) = error.downcast_ref::<DeviceStatus>()
+                && matches!(status.code_for(l.pid), Some(3 | 5))
+            {
+                c.mask = Mask::Rejected;
+            }
             let Ok((after, raw)) = l.read_light_raw(id, 0) else {
                 return;
             };
-            // Even if a later reading says Off, a different live
-            // color or level is evidence that control changed hands.
-            if raw != 0 || !(after.matches_effect(&off) || after.matches_effect(&current)) {
+            // An Off reading after a rejected SET belongs to someone else.
+            let ours = c.mask != Mask::Rejected && after.matches_effect(&off);
+            if raw != 0 || !(ours || after.matches_effect(&current)) {
                 c.mask = Mask::Replaced;
                 return;
             }
-            if !after.matches_effect(&off) {
+            if !ours {
                 return;
             }
             c.mask = Mask::Confirmed;
@@ -152,17 +164,17 @@ impl Effects {
             c.mask != Mask::Replaced,
             "Zone {id} was changed by another controller"
         );
-        if !c.masked() {
+        if !c.pending_restore() {
             return Ok(());
         }
         let (current, raw) = l.read_light_raw(id, 0)?;
         // Retire before any SET. An uncertain reply never authorizes a
         // second restore, even if stop() follows immediately.
-        c.mask = Mask::Clear;
+        let mask = std::mem::replace(&mut c.mask, Mask::Clear);
         ensure!(raw == level, "Zone {id} was changed by another controller");
         if !current.matches_effect(&c.original) {
             ensure!(
-                current.effect == 0 && unchanged(l, id, current, level),
+                mask != Mask::Rejected && current.effect == 0 && unchanged(l, id, current, level),
                 "Zone {id} was changed by another controller"
             );
             if level != 0 {

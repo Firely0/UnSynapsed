@@ -361,6 +361,103 @@ fn simulate(change: Change) -> Result<ResultLog> {
 }
 
 #[test]
+fn a_rejected_sleep_effect_cannot_claim_a_later_off() -> Result<()> {
+    use std::cell::Cell;
+
+    let blue = Light {
+        effect: 1,
+        rgb: [2, 8, 252],
+        ..Default::default()
+    };
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Other {
+        Unchanged,
+        OffBeforeRead,
+        OffWithNoRead,
+        OffOnWake,
+    }
+    // Status 4 is a timeout. A delayed Off can still be ours in that case.
+    for (status, other) in [
+        (5, Other::OffOnWake),
+        (3, Other::OffOnWake),
+        (5, Other::Unchanged),
+        (4, Other::OffOnWake),
+        (5, Other::OffWithNoRead),
+        (3, Other::OffBeforeRead),
+    ] {
+        let wake = Rc::new(Cell::new(false));
+        let waking = wake.clone();
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let seen = writes.clone();
+        let mut initial = Some(crate::device::effect_data(0, 4, blue));
+        let mut pending = false;
+        let mut link = intercept(move |dev, d| {
+            if let Some(effect) = initial.take() {
+                dev.values.insert((MOUSE, 15, 2, vec![0, 4]), effect);
+            }
+            if pending && (waking.get() || other == Other::OffBeforeRead) {
+                if other != Other::Unchanged {
+                    dev.values
+                        .insert((MOUSE, 15, 2, vec![0, 4]), vec![0, 4, 0, 0, 0, 0]);
+                }
+                pending = false;
+            }
+            if pending && other == Other::OffWithNoRead && d[6..8] == [15, 0x82] {
+                anyhow::bail!("No readback");
+            }
+            if d[7] < 128 {
+                assert_eq!((d[1], d[6], d[8]), (MOUSE, 15, 0));
+                seen.borrow_mut().push((d[7], d[9], d[10]));
+                if d[7] == 2 && d[10] == 0 {
+                    assert_eq!(&d[8..8 + usize::from(d[5])], &[0, 4, 0, 0, 0, 0]);
+                    pending = true;
+                    dev.reply = response(d, &[]);
+                    dev.reply[0] = status;
+                    return Ok(());
+                }
+            }
+            dev.send(d)?;
+            if d[6..8] == [0, 0xbb] {
+                dev.reply = response(d, &[1]);
+            }
+            Ok(())
+        });
+        let mut rules = Lighting::default();
+        rules.enable(
+            &mut link,
+            &Profile {
+                target: Target::Mouse,
+                options: LightOptions {
+                    sleep_off: true,
+                    ..Default::default()
+                },
+                lights: [(4, blue), (5, Light { effect: 0, ..blue })].into(),
+                ..Default::default()
+            },
+        )?;
+        rules.power_event(&mut link, PowerEvent::Sleep, |_, _| Ok(()))?;
+        let check = rules.before_sleep().unwrap();
+        assert_eq!(
+            (check.zero_levels, check.attempted, check.confirmed),
+            (2, 1, 0)
+        );
+        wake.set(true);
+        let result = rules.power_event(&mut link, PowerEvent::Wake, |_, _| Ok(()));
+        let mut expected = vec![(4, 4, 0), (4, 5, 0), (2, 4, 0)];
+        if status == 4 {
+            expected.push((2, 4, 1));
+        }
+        if status == 4 || other == Other::Unchanged {
+            expected.push((4, 4, 100));
+        }
+        expected.push((4, 5, 100));
+        assert_eq!(*writes.borrow(), expected, "status {status}, {other:?}");
+        assert_eq!(result.is_err(), other != Other::Unchanged && status != 4);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_competing_color_after_the_mask_cannot_make_a_later_off_ours() -> Result<()> {
     let log = simulate(Change::ColorAfterMaskAndOff)?;
     assert_eq!(log.writes, [(4, 4, 0), (2, 4, 0)]);
