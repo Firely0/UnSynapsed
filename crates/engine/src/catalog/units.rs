@@ -212,6 +212,8 @@ fn partition(
 // the physical arrival for single devices as well as numbered editors.
 #[derive(Default)]
 pub struct Discovery {
+    /// A missing Bluetooth unit cannot retire its owner until a successful scan.
+    pub bluetooth_unavailable: bool,
     pub usb: Vec<u16>,
     pub units: Vec<Unit>,
     pub arrivals: BTreeMap<u16, Unit>,
@@ -275,12 +277,12 @@ fn classify_usb(usb: &mut Vec<u16>, physical: &[Unit], inventory: bool) {
         );
     } else {
         usb.retain(|&pid| super::components::reference(pid).is_none());
-        // Linux can expose an input HID interface before a paired scan
+        // Linux can expose a HID interface before a paired scan
         // and after the GATT service disappears. Keep that identification
         // in --inventory without offering an editor on the HID ID alone.
         #[cfg(target_os = "linux")]
         usb.retain(|&pid| {
-            !super::ble::wayland_input(pid) || physical.iter().any(|u| u.bluetooth && u.pid == pid)
+            !super::ble::known(pid) || physical.iter().any(|u| u.bluetooth && u.pid == pid)
         });
     }
     include_usb_presence(usb, physical);
@@ -297,7 +299,7 @@ pub(crate) fn inventory() -> Result<Vec<u16>> {
 fn usb_ids(inventory: bool) -> Result<Vec<u16>> {
     let (mut usb, bluetooth) = crate::link::connected_with_bluetooth()?;
     let mut physical = physical().unwrap_or_default();
-    physical.extend(bluetooth);
+    physical.extend(bluetooth.unwrap_or_default());
     classify_usb(&mut usb, &physical, inventory);
     Ok(usb)
 }
@@ -323,29 +325,42 @@ pub fn discover() -> Result<Discovery> {
         }
         Scope::Primary(split) => {
             // Use the same Bluetooth observation for PIDs and physical units.
-            let (mut usb, bluetooth) =
-                Scope::Unfiltered.run(crate::link::connected_with_bluetooth)?;
-            let mut physical = physical()?;
-            physical.extend(bluetooth);
-            classify_usb(&mut usb, &physical, false);
+            let (usb, bluetooth) = Scope::Unfiltered.run(crate::link::connected_with_bluetooth)?;
+            let physical = physical()?;
             let saved = library_root().ok().map(|p| p.join("devices"));
             let mut pinned = split
                 .write()
                 .map_err(|_| anyhow::anyhow!("USB inventory unavailable"))?;
-            let units = partition(&mut usb, &physical, &mut pinned, |u| {
+            Ok(primary(usb, physical, bluetooth, &mut pinned, |u| {
                 saved
                     .as_ref()
                     .is_some_and(|dir| dir.join(u.folder()).is_dir())
-            });
-            let mut found = Discovery {
-                usb,
-                units,
-                ..Default::default()
-            };
-            found.track(&physical);
-            Ok(found)
+            }))
         }
     }
+}
+
+fn primary(
+    mut usb: Vec<u16>,
+    mut physical: Vec<Unit>,
+    bluetooth: Result<Vec<Unit>>,
+    pinned: &mut BTreeSet<u16>,
+    saved: impl Fn(Unit) -> bool,
+) -> Discovery {
+    // Never republish a cached arrival. A BlueZ failure must not conceal
+    // changes on USB, including replacements with the same product ID.
+    let bluetooth_unavailable = bluetooth.is_err();
+    physical.extend(bluetooth.unwrap_or_default());
+    classify_usb(&mut usb, &physical, false);
+    let units = partition(&mut usb, &physical, pinned, saved);
+    let mut found = Discovery {
+        bluetooth_unavailable,
+        usb,
+        units,
+        ..Default::default()
+    };
+    found.track(&physical);
+    found
 }
 
 #[cfg(target_os = "linux")]
@@ -636,6 +651,54 @@ mod tests {
             assert_eq!(online, other);
         }
         assert_eq!(count, 40);
+    }
+
+    #[test]
+    fn bluetooth_outage_never_freezes_usb_arrivals_or_publishes_cached_peers() {
+        let mut pinned = BTreeSet::new();
+        let first = Unit::paired(0x025b, b"first");
+        let second = Unit::paired(first.pid, b"second");
+        let receiver = Unit::new(0x00e8, b"receiver", 1);
+        let cable = |arrival| Unit::new(0x025a, b"port", arrival);
+        let display = 0x1400;
+        let before = primary(
+            vec![receiver.pid, cable(1).pid, first.pid, display],
+            vec![receiver, cable(1)],
+            Ok(vec![first, second]),
+            &mut pinned,
+            |_| false,
+        );
+        assert_eq!(before.units.len(), 2);
+        assert_eq!(before.arrivals[&receiver.pid], receiver);
+        assert!(!before.bluetooth_unavailable);
+
+        let mut native = vec![cable(2).pid, display];
+        // A Linux HID interface can outlive its corresponding GATT service.
+        if cfg!(target_os = "linux") {
+            native.extend([first.pid, 0x0530, 0x0566, 0x0f2d]);
+        }
+        let during = primary(
+            native,
+            vec![cable(2)],
+            Err(anyhow::anyhow!("BlueZ timed out")),
+            &mut pinned,
+            |_| false,
+        );
+        assert!(during.bluetooth_unavailable);
+        assert_eq!(during.usb, [cable(2).pid, display]);
+        assert!(during.units.is_empty());
+        assert_eq!(during.arrivals, [(cable(2).pid, cable(2))].into());
+
+        let after = primary(
+            vec![first.pid, receiver.pid],
+            vec![receiver],
+            Ok(vec![first]),
+            &mut pinned,
+            |_| false,
+        );
+        assert!(!after.bluetooth_unavailable);
+        assert_eq!(after.units, [first]);
+        assert_eq!(after.usb, [receiver.pid]);
     }
 
     #[test]

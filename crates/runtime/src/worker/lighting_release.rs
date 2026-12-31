@@ -178,6 +178,7 @@ impl Session {
         // A cached PID is not permission to reopen a newly arrived device.
         let fresh = if unsynapsed_engine::TEST_SUPPORT {
             units::Discovery {
+                bluetooth_unavailable: self.bluetooth_unavailable,
                 usb: self.usb.clone(),
                 arrivals: self.arrivals.clone(),
                 units: self.units.clone(),

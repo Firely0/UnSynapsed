@@ -485,6 +485,31 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_outage_ends_even_when_the_next_scan_has_no_peers() {
+        let mut session = Session {
+            last_scan: Some(Instant::now()),
+            ..Default::default()
+        };
+        for unavailable in [true, false] {
+            session.last_presence = Some(Instant::now() - PRESENCE_INTERVAL);
+            let update = session
+                .check_presence(
+                    || {
+                        Ok(Discovery {
+                            bluetooth_unavailable: unavailable,
+                            ..Default::default()
+                        })
+                    },
+                    || true,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(update.bluetooth_unavailable, unavailable);
+            assert!(update.usb.is_empty() && update.units.is_empty());
+        }
+    }
+
+    #[test]
     fn queued_command_postpones_wake_probe_without_losing_the_next_change() {
         let mut session = Session {
             last_presence: Some(Instant::now() - PRESENCE_INTERVAL),

@@ -227,6 +227,8 @@ impl Assignment {
 }
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Inventory {
+    pub bluetooth_unavailable: bool,
+    pub headset_warning: Option<String>,
     #[cfg(target_os = "linux")]
     pub raptors: crate::catalog::display::Ports,
     #[cfg(windows)]
@@ -2706,6 +2708,7 @@ struct Session {
     mouse_wake: discovery::MouseWake,
     failed_mouse_read: Option<(discovery::MouseConnection, Instant)>,
     bluetooth_power: crate::catalog::ble::BatteryPoll,
+    bluetooth_unavailable: bool,
     units: Vec<crate::catalog::units::Unit>,
     arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
     usb: Vec<u16>,
@@ -3151,7 +3154,8 @@ impl Session {
         };
         // Process an actual removal or replacement before any queued edits.
         // Postpone optional retries when another worker request has arrived.
-        let required = self.units != found.units
+        let required = self.bluetooth_unavailable != found.bluetooth_unavailable
+            || self.units != found.units
             || self.arrivals != found.arrivals
             || self.needs_scan(&found.usb);
         if !required && self.link.is_some() {
@@ -3220,7 +3224,18 @@ impl Session {
         found: crate::catalog::units::Discovery,
         waiting: impl FnMut() -> bool,
     ) -> Inventory {
+        // A partial inventory will retire unnumbered connections. Give
+        // only an existing player a chance to verify and release itself
+        // before removing its route. Never publish it as a fresh arrival.
+        let headset_warning = if found.bluetooth_unavailable {
+            self.release_unverified_headset()
+                .err()
+                .map(|e| format!("{e:#}"))
+        } else {
+            None
+        };
         let usb = found.usb;
+        self.bluetooth_unavailable = found.bluetooth_unavailable;
         self.units = found.units;
         let previous = std::mem::replace(&mut self.arrivals, found.arrivals);
         self.live.invalidate();
@@ -3447,6 +3462,8 @@ impl Session {
         self.panels
             .dock_levels(&self.arrivals, &self.units, &radios, &battery);
         let inventory = Inventory {
+            bluetooth_unavailable: self.bluetooth_unavailable,
+            headset_warning,
             #[cfg(target_os = "linux")]
             raptors: self.raptors.clone(),
             #[cfg(windows)]

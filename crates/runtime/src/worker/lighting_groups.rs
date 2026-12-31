@@ -123,6 +123,21 @@ impl Session {
             && self.usb.iter().filter(|&&pid| pid == unit.pid).count() == 1
     }
 
+    pub(super) fn release_unverified_headset(&mut self) -> Result<()> {
+        if !self.panels.has_headset() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.arrivals
+                .values()
+                .any(|&unit| self.paired_headset(unit) && self.panels.headset_playing(unit)),
+            "Check headset lighting again."
+        );
+        // Player::stop rechecks the original live subscription, identity,
+        // stream mode and baseline. The previous arrival alone is insufficient.
+        self.lighting_request(|s| s.panels.stop_headset())
+    }
+
     pub(super) fn check_headset(&self, unit: Unit) -> Result<()> {
         anyhow::ensure!(
             self.paired_headset(unit) && self.device_lighting_allowed(unit.pid),

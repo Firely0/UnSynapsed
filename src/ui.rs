@@ -1510,7 +1510,17 @@ impl App {
                         self.devices.paired_checks.clear();
                     }
                     if let Ok(scan) = &result {
-                        if paired_scan && explicit {
+                        self.devices.bluetooth_unavailable = scan.bluetooth_unavailable;
+                        if scan.bluetooth_unavailable {
+                            self.devices.paired_checks.clear();
+                            if let Some(warning) = &scan.headset_warning {
+                                self.info(warning);
+                            }
+                            if paired_scan && explicit {
+                                self.devices.paired_error =
+                                    Some("Bluetooth service unavailable".into());
+                            }
+                        } else if paired_scan && explicit {
                             self.devices.paired_checks = scan
                                 .units
                                 .iter()

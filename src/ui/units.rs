@@ -77,6 +77,7 @@ pub(super) struct Navigation {
     // once. Ordinary inventories carry no permission to scan Bluetooth.
     pub(super) paired_scan: Option<RequestId>,
     pub(super) paired_checks: Vec<Unit>,
+    pub(super) bluetooth_unavailable: bool,
     // USB and background inventories can update the general device message.
     pub(super) paired_error: Option<String>,
     pub(super) desktop_unavailable: bool,
@@ -528,11 +529,26 @@ impl Window {
         let setup = self.foreground(|app| app.welcome.is_some());
         let mut other_features = Vec::new();
         let root_available = self.main.inventory_available();
+        let bluetooth_unavailable = self.main.devices.bluetooth_unavailable;
         let paired_checks = std::mem::take(&mut self.main.devices.paired_checks);
         let units = &self.main.hardware.units;
         let active = self.active;
         let mut retired_taps = Vec::new();
         self.peers.retain(|unit, app| {
+            // Keep the original worker, but publish no cards or editable
+            // profile rows from a previous Bluetooth observation.
+            if unit.bluetooth && bluetooth_unavailable {
+                app.devices.detached = true;
+                if Some(*unit) != active {
+                    Scope::Device(*unit).run(|| app.replies());
+                }
+                if app.hardware.connected.contains(&unit.pid) {
+                    app.hardware
+                        .refresh(Err("Bluetooth service unavailable".into()), false);
+                    app.recheck_catalog_inventory();
+                }
+                return true;
+            }
             let keep = Some(*unit) == active || units.contains(unit);
             if !keep {
                 Scope::Device(*unit).run(|| {
@@ -598,6 +614,17 @@ impl Window {
             }
             if recheck {
                 Scope::Device(unit).run(|| app.recheck_paired(unit));
+            } else if unit.bluetooth
+                && root_available
+                && app.devices.detached
+                && app.hardware.inventory_failed()
+                && app.hardware.arrival(unit.pid) == Some(unit)
+                && !app.stopped
+                && !app.closing
+            {
+                // The dashboard recovered. Check this worker's existing
+                // subscription without granting another paired scan.
+                Scope::Device(unit).run(|| app.discover());
             }
             app.devices.detached = !root_available;
             if app.inventory_available() {
@@ -1243,6 +1270,78 @@ mod tests {
         app.hardware.inventory_current = true;
         window.peers.insert(unit, app);
         peer
+    }
+
+    #[test]
+    fn bluetooth_outage_keeps_editors_but_only_publishes_verified_connections() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, primary) = Worker::scripted();
+        window.main.worker = worker;
+        let first = Unit::paired(0x025b, b"first");
+        let second = Unit::paired(first.pid, b"second");
+        let receiver = Unit::new(DONGLE, b"receiver", 1);
+        let peer = offline_editor(&mut window, &ctx, first);
+        let twin = offline_editor(&mut window, &ctx, second);
+        let _other = offline_editor(&mut window, &ctx, receiver);
+        let cable = |arrival| Unit::new(0x025a, b"cable", arrival);
+        let connected = Inventory {
+            usb: vec![first.pid],
+            arrivals: [(first.pid, first)].into(),
+            ..Default::default()
+        };
+        peer.deliver(None, Reply::Products(Ok(connected.clone()), false));
+        let observe = |window: &mut Window, units, bluetooth_unavailable, arrival| {
+            let usb = cable(arrival);
+            let scan = Inventory {
+                bluetooth_unavailable,
+                usb: vec![usb.pid],
+                arrivals: [(usb.pid, usb)].into(),
+                units,
+                ..Default::default()
+            };
+            primary.deliver(None, Reply::Products(Ok(scan), false));
+            window.main.replies();
+            window.synchronize(&ctx, false);
+        };
+        observe(&mut window, vec![first, second, receiver], false, 1);
+        assert_eq!(
+            window.peers[&first].hardware.profile_connection(0x025a),
+            Some(first.pid)
+        );
+        for arrival in [2, 3] {
+            observe(&mut window, vec![], true, arrival);
+            assert!(window.main.inventory_available());
+            assert_eq!(window.main.hardware.arrival(0x025a), Some(cable(arrival)));
+            assert!(!window.peers.contains_key(&receiver));
+            assert!(window.peers.contains_key(&second));
+            assert!(window.main.devices.cards.is_empty());
+            let held = &window.peers[&first];
+            assert!(!held.inventory_available());
+            assert!(held.hardware.connected.is_empty());
+            assert!(held.local_endpoints().next().is_none());
+            assert!(peer.next_request().is_none());
+        }
+        observe(&mut window, vec![first, second], false, 3);
+        assert!(
+            twin.next_request().is_none(),
+            "No new scan for an offline worker"
+        );
+        let Some((id, Job::Discover, _)) = peer.next_request() else {
+            panic!("Expected a check on the original worker");
+        };
+        assert!(!window.peers[&first].inventory_available());
+        peer.deliver(Some(id), Reply::Products(Ok(connected), true));
+        window.synchronize(&ctx, false);
+        assert!(window.peers[&first].inventory_available());
+        assert_eq!(
+            window.peers[&first].hardware.profile_connection(0x025a),
+            Some(first.pid)
+        );
+        assert!(peer.next_request().is_none());
+        observe(&mut window, vec![first], false, 3);
+        assert!(!window.peers.contains_key(&second));
     }
 
     #[test]

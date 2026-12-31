@@ -207,6 +207,38 @@ fn paired_scan_cannot_redistribute_a_live_headset_before_its_restore() -> Result
 }
 
 #[test]
+fn bluetooth_outage_releases_only_the_original_verified_player() -> Result<()> {
+    let _guard = scenes::install_device_lighting(Default::default());
+    for pid in IDS {
+        let unit = Monitor::paired(pid);
+        for event in ["same", "other", "handoff", "revoked"] {
+            let mut state = paired(unit);
+            let monitor = Monitor::start(&mut state.panels, pid)?;
+            let mut expected = monitor.writes();
+            match event {
+                "same" => expected.push(RESTORE.to_vec()),
+                "other" => {
+                    state.arrivals.insert(pid, Unit::paired(pid, b"another"));
+                }
+                "handoff" => monitor.handoff(),
+                "revoked" => state.lighting_revoked.store(true, Ordering::Release),
+                _ => unreachable!(),
+            }
+            let update = state.scan_usb(crate::catalog::units::Discovery {
+                bluetooth_unavailable: true,
+                ..Default::default()
+            });
+            assert!(update.bluetooth_unavailable);
+            assert_eq!(update.headset_warning.is_none(), event == "same");
+            assert!(update.usb.is_empty() && update.arrivals.is_empty());
+            assert!(!state.panels.has_headset());
+            assert_eq!(monitor.writes(), expected, "{pid:04X} {event}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stop_brightness_and_global_release_restore_only_the_current_owned_headset() -> Result<()> {
     for pid in IDS {
         for action in 0..9 {
