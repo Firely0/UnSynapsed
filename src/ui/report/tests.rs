@@ -184,8 +184,22 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
         .receiver_slots
         .insert(DOCK, reading.pairing.unwrap());
     app.online = true;
+    app.hardware.plates.insert(DOCK, 12);
     app.recheck_device_context();
     assert!(report(&app, WIRED).contains("Mouse before suspend"));
+    assert!(!report(&app, WIRED).contains("Operation = read assignments"));
+
+    // A dormant scan has no plate. Remember the last known value across
+    // that gap, but discard the receipt on a confirmed replacement.
+    app.hardware.plates.remove(&DOCK);
+    app.recheck_device_context();
+    assert!(app.report.before_sleep.is_some());
+    app.hardware.plates.insert(DOCK, 6);
+    app.recheck_device_context();
+    assert!(app.report.before_sleep.is_none());
+
+    app.remember_dock_sleep(Some((unit, reading)));
+    assert!(app.dock_sleep_report().is_some());
     app.hardware
         .receiver_slots
         .insert(DOCK, directory([2, 0, 255, 255, 1, 0, DONGLE as u8]));

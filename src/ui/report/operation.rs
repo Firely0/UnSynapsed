@@ -290,14 +290,18 @@ impl App {
     // A result cannot become current again just because a slot number or
     // a cached arrival reappears. An already-open preview remains frozen.
     pub(in crate::ui) fn recheck_device_context(&mut self) {
-        if self
-            .report
-            .before_sleep
-            .as_ref()
-            .is_some_and(|(scope, check)| self.dock_sleep_scope(check).as_ref() != Some(scope))
-        {
-            self.report.before_sleep = None;
-        }
+        self.report.before_sleep =
+            self.report
+                .before_sleep
+                .take()
+                .and_then(|(mut saved, check)| {
+                    let mut current = self.dock_sleep_scope(&check)?;
+                    // A sleeping sensor can omit the plate. Keep the last known
+                    // plate only for this historical receipt, never for live work.
+                    saved.plate = saved.plate.or(current.plate);
+                    current.plate = current.plate.or(saved.plate);
+                    (saved == current).then_some((saved, check))
+                });
         self.recheck_saves();
         self.recheck_catalog_inventory();
         self.recheck_profile_readings();
