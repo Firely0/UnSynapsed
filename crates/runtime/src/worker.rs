@@ -2834,6 +2834,10 @@ impl Session {
             }
         } else if !self.current_request(&request) {
             "The device reconnected. Read the settings again."
+        } else if matches!(request.job, Job::ScanBluetooth) && self.panels.has_headset() {
+            // A second copy of the same model moves both to numbered editors.
+            // Keep the original owner until the sample or scene has handed back.
+            "Stop Bluetooth headset lighting before scanning again."
         } else if (power.0 || self.adaptive.power_preparing())
             && self.interrupts_sleep(&request.job)
         {

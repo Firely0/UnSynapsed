@@ -156,6 +156,40 @@ fn queued_color_tests_and_playback_recheck_arrival_power_permission_and_editor()
 }
 
 #[test]
+fn paired_scan_cannot_redistribute_a_live_headset_before_its_restore() -> Result<()> {
+    let _guard = scenes::install_device_lighting(Default::default());
+    for pid in IDS {
+        let unit = Monitor::paired(pid);
+        let mut state = paired(unit);
+        let monitor = Monitor::start(&mut state.panels, pid)?;
+        let request = || Request {
+            id: RequestId(91),
+            arrival: None,
+            job: Job::ScanBluetooth,
+        };
+        let rejected = std::cell::Cell::new(false);
+        let before = monitor.writes();
+        let scan = state.preflight(request(), (false, 0), &|id, reply| {
+            assert_eq!(id, RequestId(91));
+            assert!(matches!(reply, Reply::Error(reason)
+                if reason == "Stop Bluetooth headset lighting before scanning again."));
+            rejected.set(true);
+        });
+        assert!(scan.is_none() && rejected.get());
+        assert!(state.panels.headset_playing(unit));
+        assert_eq!(monitor.writes(), before);
+        state.stop_group(17, Some(Output::Product(pid)))?;
+        assert_eq!(monitor.writes().last().unwrap(), &RESTORE);
+        assert!(
+            state
+                .preflight(request(), (false, 0), &|_, _| unreachable!())
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn stop_brightness_and_global_release_restore_only_the_current_owned_headset() -> Result<()> {
     for pid in IDS {
         for action in 0..9 {

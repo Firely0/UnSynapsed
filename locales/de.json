@@ -8895,6 +8895,7 @@
   "Stop Ambient on the other devices before changing the idle setting.": "Vor dem Ändern der Inaktivitätseinstellung den Umgebungseffekt auf den anderen Geräten stoppen.",
   "Stop Ambient when the desktop is idle": "Umgebungseffekt bei Inaktivität des Desktops stoppen",
   "Stop Audio Meter": "Audiopegelanzeige stoppen",
+  "Stop Bluetooth headset lighting before scanning again.": "Beende die Beleuchtung des Bluetooth-Headsets vor der erneuten Suche.",
   "Stop Hue Entertainment before installing.": "Beenden Sie Hue Entertainment vor der Installation.",
   "Stop HyperBoost": "HyperBoost beenden",
   "Stop HyperBoost before changing cooling pad settings.": "Beende HyperBoost, bevor du die Einstellungen des Kühlpads änderst.",

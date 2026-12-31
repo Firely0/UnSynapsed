@@ -8895,6 +8895,7 @@
   "Stop Ambient on the other devices before changing the idle setting.": "หยุดเอฟเฟกต์แสงรอบข้างในอุปกรณ์อื่นก่อนเปลี่ยนการตั้งค่าเมื่อไม่ได้ใช้งาน",
   "Stop Ambient when the desktop is idle": "หยุดเอฟเฟกต์แสงรอบข้างเมื่อไม่ได้ใช้งานเดสก์ท็อป",
   "Stop Audio Meter": "หยุดมาตรวัดระดับเสียง",
+  "Stop Bluetooth headset lighting before scanning again.": "หยุดไฟเอฟเฟกต์ของชุดหูฟัง Bluetooth ก่อนสแกนอีกครั้ง",
   "Stop Hue Entertainment before installing.": "หยุด Hue Entertainment ก่อนติดตั้ง",
   "Stop HyperBoost": "หยุด HyperBoost",
   "Stop HyperBoost before changing cooling pad settings.": "หยุด HyperBoost ก่อนเปลี่ยนการตั้งค่าแท่นระบายความร้อน",
