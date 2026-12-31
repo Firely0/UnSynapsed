@@ -36,7 +36,7 @@ pub(super) fn read(device: Protocol<'_>, control: Control) -> Result<Value> {
     }
 }
 
-pub(super) fn apply(device: Protocol<'_>, c: Change) -> Result<()> {
+pub(super) fn apply(device: Protocol<'_>, c: Change, slot: Option<u8>) -> Result<()> {
     ensure!(
         c.pid == device.pid && c.next != c.previous,
         "Invalid Bluetooth setting"
@@ -56,6 +56,7 @@ pub(super) fn apply(device: Protocol<'_>, c: Change) -> Result<()> {
         read(device, c.control)? == c.previous,
         "Bluetooth device or value changed"
     );
+    super::accessory::check_slot(device, slot)?;
     device.set([5, op, 0, 0], payload, || Ok(()))?;
     ensure!(
         read(device, c.control)? == c.next,
@@ -102,6 +103,32 @@ mod tests {
     }
 
     #[test]
+    fn paired_mouse_restore_checks_the_slot_just_before_writing() {
+        for pid in [0x92, 0xa9, 0xe9] {
+            for slot in [0, 1, 2, 5, 6] {
+                let io = Script::default();
+                let device = Protocol { io: &io, pid };
+                io.reply(&[13]);
+                io.reply(&[slot]);
+                if slot == 2 {
+                    io.reply(&[26]);
+                    io.reply(&[26]);
+                }
+                let result = apply(device, threshold(pid), Some(2));
+                assert_eq!(result.is_ok(), slot == 2, "{pid:04X} {slot} {result:?}");
+                assert!(io.replies.borrow().is_empty());
+                let sent = packets(&io);
+                assert_eq!(sent[1], [0, 0, 0, 3, 0x82, 0, 0]);
+                if slot == 2 {
+                    assert_eq!(sent[2], [1, 0, 0, 5, 2, 0, 0]);
+                } else {
+                    assert_eq!(sent.len(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sleep_and_threshold_commands_match_each_mouse_service() -> Result<()> {
         // GATT IDs in the product manifests with getTimeToSleep and
         // setTimeToSleep. Only editors with a critical-level field get 05/02.
@@ -133,7 +160,7 @@ mod tests {
             io.reply(&[44, 1]);
             io.reply(&[]);
             io.reply(&[88, 2]);
-            apply(device, sleep(pid))?;
+            apply(device, sleep(pid), None)?;
             assert_eq!(
                 packets(&io),
                 [
@@ -145,14 +172,14 @@ mod tests {
             );
             io.sends.borrow_mut().clear();
             if !critical {
-                assert!(apply(device, threshold(pid)).is_err());
+                assert!(apply(device, threshold(pid), None).is_err());
                 assert!(io.sends.borrow().is_empty());
                 continue;
             }
             io.reply(&[13]);
             io.reply(&[26]);
             io.reply(&[26]);
-            apply(device, threshold(pid))?;
+            apply(device, threshold(pid), None)?;
             assert_eq!(
                 packets(&io),
                 [
@@ -187,22 +214,22 @@ mod tests {
                 ..threshold(pid)
             },
         ] {
-            assert!(apply(device, c).is_err());
+            assert!(apply(device, c, None).is_err());
         }
         assert!(io.sends.borrow().is_empty());
         for r in [&[60][..], &[0, 0], &[60, 0], &[1, 44]] {
             io.reply(r);
-            assert!(apply(device, sleep(pid)).is_err());
+            assert!(apply(device, sleep(pid), None).is_err());
         }
         // An oversized header fails immediately, without waiting for a body.
         io.replies
             .borrow_mut()
             .push_back(vec![0xff, 3, 0, 0, 0, 0, 0, 2]);
-        assert!(apply(device, sleep(pid)).is_err());
+        assert!(apply(device, sleep(pid), None).is_err());
         assert!(io.sends.borrow().iter().all(|f| f.len() == 8 && f[1] == 0));
         assert!(io.replies.borrow().is_empty());
         let before = io.sends.borrow().len();
-        assert!(apply(device, threshold(pid)).is_err());
+        assert!(apply(device, threshold(pid), None).is_err());
         assert_eq!(io.sends.borrow().len(), before);
 
         // Validate thresholds on a fresh stream, never after an orphaned header.
@@ -210,7 +237,7 @@ mod tests {
         let device = Protocol { io: &io, pid };
         for r in [0, 12, 26] {
             io.reply(&[r]);
-            assert!(apply(device, threshold(pid)).is_err());
+            assert!(apply(device, threshold(pid), None).is_err());
         }
         assert!(io.sends.borrow().iter().all(|f| f.len() == 8 && f[1] == 0));
         assert!(io.replies.borrow().is_empty());
@@ -231,7 +258,7 @@ mod tests {
                 io.reply(a);
                 io.reply(&[13]);
             }
-            assert!(apply(Protocol { io: &io, pid: 0xa9 }, threshold(0xa9)).is_err());
+            assert!(apply(Protocol { io: &io, pid: 0xa9 }, threshold(0xa9), None).is_err());
             assert_eq!(
                 io.sends
                     .borrow()

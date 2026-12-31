@@ -143,7 +143,7 @@ impl Capabilities {
         Ok(value)
     }
 
-    pub fn apply(self, io: &dyn Channel, change: Change) -> Result<()> {
+    pub fn apply(self, io: &dyn Channel, change: Change, slot: Option<u8>) -> Result<()> {
         let Control::BluetoothEffect { zone, .. } = change.control else {
             bail!("Invalid Bluetooth setting")
         };
@@ -165,6 +165,7 @@ impl Capabilities {
         );
 
         let data = presets::data(PROFILE, zone, change.next)?;
+        super::accessory::check_slot(Protocol { io, pid: self.pid }, slot)?;
         Protocol { io, pid: self.pid }.set([0x10, 3, PROFILE, zone], &data[2..], || {
             scenes::require_device_management(self.pid)
         })?;

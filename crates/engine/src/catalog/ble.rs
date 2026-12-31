@@ -69,6 +69,42 @@ mod service;
 
 type Shared = (Rc<Connection>, service::Reservation);
 
+/// Each successful write consumes its editor. Keep the first subscription
+/// and its reservation until the last readback, even without a slot number.
+#[derive(Default)]
+pub(super) struct RestoreConnection(Option<Shared>);
+
+impl RestoreConnection {
+    pub(super) fn hold(&mut self, editor: &super::Session, unit: Unit) -> Result<()> {
+        let Some(super::SpecialSession::Bluetooth(panel)) = &editor.1 else {
+            anyhow::bail!("Read Bluetooth controls again");
+        };
+        let io = &panel.connection;
+        ensure!(
+            panel.pid == unit.pid && io.stream().unit.get() == Some(unit),
+            "Bluetooth connection changed. Stop playback and scan again."
+        );
+        current(io)?;
+        hold_subscription(&mut self.0, io, || panel.service.enter())
+    }
+}
+
+fn hold_subscription<T, R>(
+    held: &mut Option<(Rc<T>, R)>,
+    io: &Rc<T>,
+    reserve: impl FnOnce() -> Result<R>,
+) -> Result<()> {
+    if let Some((first, _)) = held {
+        ensure!(
+            Rc::ptr_eq(first, io),
+            "Bluetooth connection changed. Stop playback and scan again."
+        );
+    } else {
+        *held = Some((Rc::clone(io), reserve()?));
+    }
+    Ok(())
+}
+
 pub(super) const KITTY_V3: u16 = 0x05aa;
 pub const PRO_TYPE: u16 = lighting::WHITE;
 
@@ -540,10 +576,28 @@ pub(super) fn open(p: &Product) -> Result<(Session, Readings)> {
     ))
 }
 impl Session {
+    pub(super) fn profile_directory(&self) -> Result<(u8, u8, Vec<u8>)> {
+        let _limit = deadline::operation();
+        let _access = self.service.enter()?;
+        let capacity = profile_capacity(self.pid).context("No Bluetooth profile support")?;
+        current(&self.connection)?;
+        self.connection.recheck(Family::Rz30)?;
+        let directory = accessory::profiles(
+            Protocol {
+                io: self.connection.as_ref(),
+                pid: self.pid,
+            },
+            capacity,
+        )?;
+        current(&self.connection)?;
+        Ok(directory)
+    }
+
     pub(super) fn apply(
         self,
         c: Change,
         evidence: &mut Option<super::WriteEvidence>,
+        slot: Option<u8>,
     ) -> Result<()> {
         let _limit = deadline::operation();
         if matches!(c.control, Control::BluetoothEq(_)) {
@@ -575,7 +629,7 @@ impl Session {
             c.control,
             Control::BluetoothMouseSleep | Control::BluetoothThreshold
         ) {
-            return mouse::apply(Protocol { io, pid }, c);
+            return mouse::apply(Protocol { io, pid }, c, slot);
         }
         if matches!(c.control, Control::BluetoothStages { .. }) {
             return self
@@ -587,7 +641,7 @@ impl Session {
             return self
                 .lighting
                 .context("Read Bluetooth controls again")?
-                .apply(io, c);
+                .apply(io, c, slot);
         }
         ensure!(
             read(io, pid, c.control)? == c.previous,

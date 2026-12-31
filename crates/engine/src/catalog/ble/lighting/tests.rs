@@ -49,6 +49,32 @@ fn keyboard() -> (Capabilities, Change) {
 }
 
 #[test]
+fn paired_keyboard_restore_rechecks_the_slot_after_reading_the_effect() -> Result<()> {
+    for slot in [0, 1, 5, 6, 7] {
+        let (mut cap, mut change) = keyboard();
+        cap.pid = 0x02f6;
+        change.pid = cap.pid;
+        let io = Script::default();
+        io.active(WHITE_ON);
+        io.reply(&[slot]);
+        if slot == 6 {
+            io.reply(&[]);
+            io.active(WHITE_PULSE);
+        }
+        assert_eq!(cap.apply(&io, change, Some(6)).is_ok(), slot == 6);
+        assert!(io.replies.borrow().is_empty());
+        assert_eq!(io.write_headers(), usize::from(slot == 6));
+        let sent = io.sends.borrow();
+        assert_eq!(&sent[3][4..], &[3, 0x82, 0, 0]);
+        if slot == 6 {
+            // Storage flag and region are independent of the user's active slot.
+            assert_eq!(&sent[4][4..], &[0x10, 3, 1, 0]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn only_explicit_aliases_get_preset_controls_and_each_read_uses_its_live_mask() -> Result<()> {
     let candidates = PRODUCTS
         .values()
@@ -118,7 +144,7 @@ fn only_explicit_aliases_get_preset_controls_and_each_read_uses_its_live_mask() 
             cap(WHITE_ON);
             io.reply(if zone == 27 { WHITE_PULSE } else { &[] });
             cap(WHITE_PULSE);
-            caps.apply(&io, change)?;
+            caps.apply(&io, change, None)?;
             assert!(io.replies.borrow().is_empty());
             let sent = io.sends.borrow();
             assert_eq!(sent.len(), 8);
@@ -159,7 +185,7 @@ fn only_reported_strip_channels_can_be_addressed() {
         previous: ON,
         next: Value::Effect(3, [0; 3]),
     };
-    assert!(cap.apply(&io, change).is_err());
+    assert!(cap.apply(&io, change, None).is_err());
     assert_eq!(io.write_headers(), 0);
 }
 
@@ -206,7 +232,7 @@ fn missing_or_malformed_capabilities_cannot_enable_a_write() {
     ] {
         let io = Script::default();
         io.active(payload);
-        assert!(cap.apply(&io, change).is_err());
+        assert!(cap.apply(&io, change, None).is_err());
         assert_eq!(io.write_headers(), 0);
     }
     let io = Script::default();
@@ -230,7 +256,7 @@ fn missing_or_malformed_capabilities_cannot_enable_a_write() {
             ..change
         },
     ] {
-        assert!(cap.apply(&io, altered).is_err());
+        assert!(cap.apply(&io, altered, None).is_err());
     }
     assert!(io.sends.borrow().is_empty());
     assert!(!supports(WHITE, BASE, Value::Effect(1, [255, 0, 0])));
@@ -249,12 +275,12 @@ fn a_changed_capability_lost_reply_or_lighting_handoff_stops_the_transfer() {
     let (cap, change) = keyboard();
     let io = Script::default();
     io.probe(&[5], &[1, 3]);
-    assert!(cap.apply(&io, change).is_err());
+    assert!(cap.apply(&io, change, None).is_err());
     assert_eq!(io.write_headers(), 0);
 
     let io = Script::default();
     io.active(WHITE_ON);
-    assert!(cap.apply(&io, change).is_err());
+    assert!(cap.apply(&io, change, None).is_err());
     assert_eq!(io.write_headers(), 1);
     assert_eq!(io.sends.borrow().last().unwrap(), WHITE_PULSE);
 
@@ -265,7 +291,7 @@ fn a_changed_capability_lost_reply_or_lighting_handoff_stops_the_transfer() {
             ..Default::default()
         };
         io.active(WHITE_ON);
-        assert!(scenes::with_management(&blocked, || cap.apply(&io, change)).is_err());
+        assert!(scenes::with_management(&blocked, || cap.apply(&io, change, None)).is_err());
         assert_eq!(io.write_headers(), usize::from(interrupted));
         assert!(!io.sends.borrow().iter().any(|p| p == WHITE_PULSE));
     }
@@ -278,7 +304,7 @@ fn a_changed_capability_lost_reply_or_lighting_handoff_stops_the_transfer() {
         io.active(WHITE_ON);
         io.replies.borrow_mut().push_back(ack);
         io.active(WHITE_ON);
-        assert!(cap.apply(&io, change).is_err());
+        assert!(cap.apply(&io, change, None).is_err());
         assert_eq!(io.write_headers(), 1);
     }
 }

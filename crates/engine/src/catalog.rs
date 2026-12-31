@@ -3443,7 +3443,21 @@ impl Session {
         c: Change,
         evidence: &mut Option<WriteEvidence>,
     ) -> Result<()> {
+        self.apply_checked(c, evidence, None)
+    }
+    fn apply_checked(
+        &mut self,
+        c: Change,
+        evidence: &mut Option<WriteEvidence>,
+        slot: Option<&crate::model::Slot>,
+    ) -> Result<()> {
         *evidence = None;
+        if let Some(key) = slot {
+            ensure!(
+                self.observed_key().as_ref() == Some(key),
+                "Profile changed before restoring settings"
+            );
+        }
         let _lighting = if c.control.device_lighting() {
             scenes::require_device_management(c.pid)?;
             Some(scenes::device_target(c.pid))
@@ -3469,7 +3483,7 @@ impl Session {
                 #[cfg(not(target_os = "macos"))]
                 SpecialSession::Asrock(s) => s.apply(c),
                 SpecialSession::Stream(s) => s.apply(c),
-                SpecialSession::Bluetooth(s) => s.apply(c, evidence),
+                SpecialSession::Bluetooth(s) => s.apply(c, evidence, slot.map(|key| key.id)),
                 SpecialSession::Microphone(s) => s.apply(c),
                 SpecialSession::Sound(s) => s.apply(c),
                 SpecialSession::Nxp(s) => s.apply(c),

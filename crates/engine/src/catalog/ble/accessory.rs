@@ -128,6 +128,19 @@ pub(super) fn active_profile(chan: Protocol<'_>) -> Result<u8> {
     Ok(slot)
 }
 
+// Check again after the last value/capability read and before sending the
+// first fragment. The slot is an approval boundary, never a wire address.
+pub(super) fn check_slot(chan: Protocol<'_>, expected: Option<u8>) -> Result<()> {
+    if let Some(id) = expected {
+        ensure!(
+            super::profile_capacity(chan.pid).is_some_and(|limit| (1..=limit).contains(&id))
+                && active_profile(chan)? == id,
+            "Profile changed before restoring settings"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn profiles(chan: Protocol<'_>, limit: u8) -> Result<(u8, u8, Vec<u8>)> {
     let [capacity] = chan.get([3, 0x89, 0, 0], 1)?[..] else {
         bail!("Missing Bluetooth profile capacity")

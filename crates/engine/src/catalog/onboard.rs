@@ -939,34 +939,35 @@ pub enum Response {
 pub fn bluetooth(pid: u16) -> bool {
     super::ble::supports_profiles(pid)
 }
+fn wireless_inventory(pid: u16, capacity: u8, active: u8, ids: Vec<u8>) -> Result<Inventory> {
+    let slots = ids
+        .iter()
+        .map(|&id| (id, format!("Profile {id}")))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        capacity == MODELS[&PRODUCTS[&pid].model].slots
+            && slots.contains_key(&active)
+            && slots.len() == ids.len()
+            && ids.iter().all(|id| (1..=capacity).contains(id)),
+        "Invalid Bluetooth profile list"
+    );
+    Ok(Inventory {
+        pid,
+        capacity,
+        active,
+        slots,
+        driver: false,
+        short_mode: false,
+        padded_directory: None,
+        identities: BTreeMap::new(),
+        receiver: None,
+    })
+}
+
 fn wireless(pid: u16, request: Request) -> Result<Response> {
-    let inventory = |capacity, active, ids: Vec<u8>| -> Result<Inventory> {
-        let slots = ids
-            .iter()
-            .map(|&id| (id, format!("Profile {id}")))
-            .collect::<BTreeMap<_, _>>();
-        ensure!(
-            capacity == MODELS[&PRODUCTS[&pid].model].slots
-                && slots.contains_key(&active)
-                && slots.len() == ids.len()
-                && ids.iter().all(|id| (1..=capacity).contains(id)),
-            "Invalid Bluetooth profile list"
-        );
-        Ok(Inventory {
-            pid,
-            capacity,
-            active,
-            slots,
-            driver: false,
-            short_mode: false,
-            padded_directory: None,
-            identities: BTreeMap::new(),
-            receiver: None,
-        })
-    };
     let read = || {
         let (capacity, active, ids) = super::ble::profiles(pid)?;
-        inventory(capacity, active, ids)
+        wireless_inventory(pid, capacity, active, ids)
     };
     match request {
         Request::Inspect(_) => Ok(Response::Inventory(read()?)),
@@ -977,7 +978,7 @@ fn wireless(pid: u16, request: Request) -> Result<Response> {
             // Compare the same fresh snapshot used to authorize the write.
             super::ble::activate_profile(pid, id, |capacity, active, ids| {
                 ensure!(
-                    inv == inventory(capacity, active, ids)?,
+                    inv == wireless_inventory(pid, capacity, active, ids)?,
                     "Bluetooth profiles changed. Refresh and retry."
                 );
                 Ok(())
@@ -1004,6 +1005,13 @@ impl super::Session {
         Some((pid, slot, self.3.as_ref().map(|r| r.key.clone())))
     }
     pub fn observed_key(&mut self) -> Option<crate::model::Slot> {
+        if let Some(super::SpecialSession::Bluetooth(s)) = &self.1 {
+            let (capacity, active, ids) = s.profile_directory().ok()?;
+            return wireless_inventory(s.pid, capacity, active, ids)
+                .ok()?
+                .key(active)
+                .ok();
+        }
         let (_, slot) = self.observed()?;
         active_key(&mut self.0.as_mut()?.0, slot)
             .ok()

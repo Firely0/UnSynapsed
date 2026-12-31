@@ -821,14 +821,9 @@ impl Request {
             let mut session = Session::default();
             let p = &PRODUCTS[&unit.pid];
             let selected = self.fields.iter().map(|&(c, _)| c).collect::<Vec<_>>();
+            let mut connection = super::ble::RestoreConnection::default();
             let count = self.run(unavailable, |edit| {
                 if let Some(change) = edit {
-                    if let Some(key) = &slot {
-                        ensure!(
-                            session.observed_key().as_ref() == Some(key),
-                            "Profile changed before restoring settings"
-                        );
-                    }
                     // A mixed restore may include unrelated buttons, audio
                     // or polling settings. Bind only the lighting operation
                     // to the permission that was active when it started.
@@ -836,10 +831,10 @@ impl Request {
                         let flag = lighting.context(scenes::MANAGEMENT_DISABLED)?;
                         scenes::with_management(flag, || {
                             scenes::require_management()?;
-                            session.apply(change)
+                            session.apply_checked(change, &mut None, slot.as_ref())
                         })?;
                     } else {
-                        session.apply(change)?;
+                        session.apply_checked(change, &mut None, slot.as_ref())?;
                     }
                 }
                 // Avnera needs two feature transactions per field. Do not
@@ -850,6 +845,9 @@ impl Request {
                     return Ok(rows);
                 }
                 let rows = session.read_via(unit.pid, routes)?;
+                if unit.bluetooth {
+                    connection.hold(&session, unit)?;
+                }
                 if let Some(key) = &slot {
                     let observed = if edit.is_none()
                         && passive_dpi.is_some_and(|pair| reading(&rows, pair.0) == Some(pair))

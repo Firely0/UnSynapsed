@@ -281,6 +281,30 @@ fn reject_unrelated_and_incomplete_notifications() {
 }
 
 #[test]
+fn bluetooth_restore_keeps_the_first_subscription_even_on_the_same_path() -> Result<()> {
+    let mut held = None;
+    let first = Rc::new(Unit::paired(0x0f2d, b"same strip"));
+    let weak = Rc::downgrade(&first);
+    let lock = service::Service::path("simulated multi-port restoration");
+    let available = || {
+        std::thread::spawn(move || lock.enter().is_ok())
+            .join()
+            .unwrap()
+    };
+    hold_subscription(&mut held, &first, || lock.enter())?;
+    drop(first);
+    assert!(!available());
+    let original = weak.upgrade().unwrap();
+    hold_subscription(&mut held, &original, || unreachable!())?;
+    let replacement = Rc::new(*original);
+    assert!(hold_subscription(&mut held, &replacement, || unreachable!()).is_err());
+    drop(original);
+    drop(held);
+    assert!(available() && weak.upgrade().is_none());
+    Ok(())
+}
+
+#[test]
 fn bluetooth_profiles_require_an_explicit_route_and_verified_identity() {
     let supported: Vec<_> = super::super::PRODUCTS
         .keys()

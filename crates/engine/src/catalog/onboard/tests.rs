@@ -1,5 +1,24 @@
 use super::*;
 #[test]
+fn paired_profile_keys_keep_the_exact_directory_checked_during_selection() -> Result<()> {
+    for &pid in PRODUCTS.keys().filter(|&&id| bluetooth(id)) {
+        let capacity = MODELS[&PRODUCTS[&pid].model].slots;
+        for active in 1..=capacity {
+            let ids = (1..=capacity).collect::<Vec<_>>();
+            let inv = wireless_inventory(pid, capacity, active, ids.clone())?;
+            assert_eq!(
+                inv.key(inv.active)?,
+                crate::model::Slot::named(active, &format!("Profile {active}"))
+            );
+            assert!(wireless_inventory(pid, capacity, active, vec![]).is_err());
+            assert!(wireless_inventory(pid, capacity, active, vec![active, active]).is_err());
+            assert!(wireless_inventory(pid, capacity + 1, active, ids).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn table_matches_the_complete_model_catalog() {
     assert_eq!(MODELS.len(), 336);
     for &model in crate::product::LAYOUTS.keys() {

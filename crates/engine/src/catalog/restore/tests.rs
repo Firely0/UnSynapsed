@@ -497,6 +497,70 @@ fn headset_restore_scope_excludes_mixer_privacy_and_source_controls() {
     assert_eq!(haptic, [0x51a, 0x52c, 0x52d, 0x533, 0x567, 0x568, 0x59f]);
 }
 #[test]
+fn bluetooth_profile_edits_require_the_reviewed_slot_and_confirmed_setting() -> Result<()> {
+    for (pid, id, control, previous, next) in [
+        (
+            0xe9,
+            2,
+            Control::BluetoothThreshold,
+            Value::Threshold(13),
+            Value::Threshold(26),
+        ),
+        (
+            0x2f6,
+            6,
+            Control::BluetoothEffect { zone: 0, mask: 6 },
+            Value::Effect(1, [255; 3]),
+            Value::Effect(2, [255; 3]),
+        ),
+    ] {
+        let unit = Unit::paired(pid, b"profile approval");
+        let slot = Slot::named(id, &format!("Profile {id}"));
+        let change = Change {
+            pid,
+            control,
+            previous,
+            next,
+        };
+        let review = || Edit::new(unit, "Home".into(), change).unwrap();
+        assert!(review().pin(None).is_none());
+        let mut book = Book::new();
+        let confirm = |book: &mut Book, value| {
+            review()
+                .pin(Some(slot.clone()))
+                .unwrap()
+                .confirm(&vec![(control, Ok(value))], book);
+        };
+        confirm(&mut book, previous);
+        assert!(book.is_empty());
+        confirm(&mut book, next);
+        let saved = &book[&unit.folder()].profiles["Home"];
+        let key = setting_key(control);
+        assert!(Request::new(unit, saved, Some(&[(key.clone(), previous)].into())).is_none());
+        let request = Request::new(unit, saved, Some(&[(key, next)].into())).unwrap();
+        assert_eq!(request.slot.as_ref(), Some(&slot));
+        assert_eq!(
+            request.run(
+                |_| false,
+                |edit| {
+                    if let Some(actual) = edit {
+                        assert_eq!(
+                            (actual.pid, actual.control, actual.next),
+                            (pid, control, next)
+                        );
+                        Ok(vec![(control, Ok(next))])
+                    } else {
+                        Ok(vec![(control, Ok(previous))])
+                    }
+                }
+            )?,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn bluetooth_brightness_follows_the_profile_after_a_scan_and_requires_the_same_scale() -> Result<()>
 {
     use super::super::saved::accepts;
