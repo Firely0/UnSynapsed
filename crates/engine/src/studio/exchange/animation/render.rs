@@ -161,8 +161,15 @@ fn boundaries(t: &Timeline) -> Result<(Vec<u32>, bool)> {
                 && layer.ambient_average.is_none(),
             LIVE
         );
-        cuts.extend([layer.start, layer.end]);
-        if layer.kind == Kind::Static && layer.motion.cycles == 0 {
+        // The last repeat can finish between sample ticks, long before
+        // the clip ends. Preserve the actual transition even at a reduced rate.
+        let period = layer.period();
+        let end = layer
+            .motion
+            .finite_duration(period)
+            .map_or(layer.end, |span| (layer.start + span).min(layer.end));
+        cuts.extend([layer.start, end]);
+        if layer.kind == Kind::Static {
             continue;
         }
         // A gradient with adjacent holds, as emitted by the importer,
@@ -170,15 +177,15 @@ fn boundaries(t: &Timeline) -> Result<(Vec<u32>, bool)> {
         let stops = layer.stops.iter().collect::<Vec<_>>();
         if layer.kind == Kind::Gradient
             && !layer.reverse
-            && layer.period() == 1000
-            && layer.end - layer.start <= 1000
+            && period == 1000
+            && end - layer.start <= 1000
             && stops
                 .windows(2)
                 .all(|p| p[0].1 == p[1].1 || p[1].0 - p[0].0 == 1)
         {
             for pair in stops.windows(2) {
                 let time = layer.start + u32::from(*pair[1].0);
-                if time < layer.end && pair[0].1 != pair[1].1 {
+                if time < end && pair[0].1 != pair[1].1 {
                     cuts.insert(time);
                 }
             }

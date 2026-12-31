@@ -117,7 +117,7 @@ A library can hold up to 128 clips and 64 MiB of decoded data. Individual files 
 
 **Chroma Studio** can also import an animation as an editable timeline on a matching layout and export a supported timeline to a `.chroma` file. Studio accepts up to 32 layers and one hour. Use the event library for clips that need more layers. Keep your original Studio backup to preserve layers, names and target choices. The animation format stores colors and timing for one canvas.
 
-Studio samples animated layers at up to 30 frames per second. For a long export, the dialog warns if the frame or file size limit will reduce the rate. Studio preserves layer boundaries and the total duration. Separate color changes by at least 33 ms.
+Studio samples animated layers at up to 30 frames per second. For a long export, the dialog warns if the frame or file size limit will reduce the rate. Studio preserves layer boundaries and the total duration. If a layer finishes its last repeat early, the exported animation keeps that stop time, including the final pause. Separate color changes by at least 33 ms.
 
 Built-in [WYVRN lighting events](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/) use local color interpretations. Key prompts and cooldowns affect lighting only. They do not monitor or press keys. Haptic-only events do not produce an RGB effect.
 

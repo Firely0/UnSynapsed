@@ -51,6 +51,12 @@ impl Default for Motion {
     }
 }
 impl Motion {
+    // A stationary effect has no advancing cycle clock. For a moving
+    // effect the final pause belongs to the last repeat, just as in preview.
+    pub(super) fn finite_duration(&self, period: u32) -> Option<u32> {
+        (self.cycles != 0 && period != 0).then(|| (period + self.pause) * u32::from(self.cycles))
+    }
+
     pub fn audio_gain(&self) -> u16 {
         self.gain
             .saturating_add(self.extra_gain.unwrap_or_default())
@@ -156,10 +162,14 @@ impl Layer {
             return Some(0.);
         }
         let elapsed = ms.saturating_sub(self.start);
-        let total = period + self.motion.pause;
-        if self.motion.cycles != 0 && elapsed / total >= u32::from(self.motion.cycles) {
+        if self
+            .motion
+            .finite_duration(period)
+            .is_some_and(|end| elapsed >= end)
+        {
             return None;
         }
+        let total = period + self.motion.pause;
         let offset = if self.motion.trigger == Some(Trigger::Random) {
             self.random_phase.unwrap_or(total / 3) % total
         } else {

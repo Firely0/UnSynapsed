@@ -557,13 +557,6 @@ fn scene(
             })
             .collect();
     }
-    // A repeat belongs to its region. Preserve the original cycle period
-    // before extending clips to the end of the longest finite animation.
-    for l in &mut *layers {
-        if l.motion.cycles > 1 && l.motion.period.is_none() && l.motion.speed.is_none() {
-            l.motion.period = Some(l.period());
-        }
-    }
     let duration = layers
         .iter()
         .map(|l| (l.period() + l.motion.pause) * u32::from(l.motion.cycles.max(1)))
@@ -574,6 +567,15 @@ fn scene(
     }
     draft.length = duration.clamp(100, MAX_LENGTH);
     for l in layers {
+        // Keep even a single finite cycle at its original duration when
+        // another region extends the scene. Continuous clips can stretch.
+        if l.end != draft.length
+            && l.motion.cycles != 0
+            && l.motion.period.is_none()
+            && l.motion.speed.is_none()
+        {
+            l.motion.period = Some(l.period());
+        }
         l.end = draft.length;
     }
     Ok(draft)
@@ -646,6 +648,43 @@ mod tests {
             assert_eq!(t.layers[0].period(), duration);
             assert!(t.layers[0].progress(length - 1).is_some());
         }
+    }
+
+    #[test]
+    fn a_single_implicit_cycle_ends_before_a_longer_region() {
+        let mut file = fixture();
+        let layer = &mut file["profiles"][0]["layers"][0]["layers"][0];
+        layer["name"] = json!("breathing");
+        let mut cells = layout::find(619, 1).unwrap().visible();
+        let mut region = |params: Value| {
+            let cell = cells.next().unwrap();
+            json!({"params":params,"devices":[{"id":"a","leds":[{
+                "row":cell.id/256,"col":cell.id%256
+            }]}]})
+        };
+        layer["regions"] = json!([
+            region(json!({"color":0x00ff00,"playbackEnd":"after","cycles":1})),
+            region(json!({"color":0xff0000,"duration":9000})),
+            region(json!({"color":0x0000ff,"playbackEnd":"never"}))
+        ]);
+        let t = parse(file.to_string().as_bytes())
+            .unwrap()
+            .remove(0)
+            .data
+            .unwrap();
+        assert_eq!(t.length, 9000);
+        assert_eq!(t.layers.len(), 3);
+        let once = t.layers.iter().find(|l| l.motion.cycles == 1).unwrap();
+        let implicit = Timeline::default().length;
+        assert_eq!(once.period(), implicit);
+        assert!(once.progress(implicit - 1).is_some());
+        assert!(once.progress(implicit).is_none());
+        assert!(
+            t.layers
+                .iter()
+                .filter(|l| l.motion.cycles == 0)
+                .all(|l| l.period() == 9000)
+        );
     }
 
     #[test]
