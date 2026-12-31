@@ -913,11 +913,7 @@ impl Motion {
 }
 
 fn check_slot(scope: &mut crate::brightness::Scope<'_>, profile: &Profile) -> Result<()> {
-    if let Some(wanted) = scope.slot {
-        ensure!(profile.id() == Some(wanted), "Lighting profile changed");
-    }
-    scope.slot = profile.id();
-    Ok(())
+    scope.observe(profile.slot(), None)
 }
 
 fn brightness(
@@ -981,6 +977,11 @@ fn brightness(
         }
         level.last = raw;
         level.update(l, profile, target)?;
+        // A replacement profile can report the same level. Never use
+        // its readback to commit this gesture or roll back over it.
+        profile
+            .check(l, true)
+            .inspect_err(|_| level.relinquished = true)?;
         level.normal = next;
         Ok(())
     });
@@ -1980,6 +1981,7 @@ mod tests {
             pid: 0xf2c,
             slot: None,
             turns: &turns,
+            origin: Default::default(),
         };
         assert_eq!(
             rules.brightness(&mut bank, &Default::default(), &mut memory, scope)?,

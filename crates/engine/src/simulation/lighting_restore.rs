@@ -176,12 +176,13 @@ fn after_wake(studio: bool, change: Change, next: Next) -> Result<(bool, usize)>
         live.invalidate();
         let mut turns = crate::brightness::Turns::default();
         turns.push(crate::catalog::backlight::Action::Toggle);
-        let result = live.brightness_slot(&mut link, 2).and_then(|slot| {
-            let scope = crate::brightness::Scope {
-                pid: DOCK,
-                slot: Some(slot),
-                turns: &turns,
-            };
+        let mut scope = crate::brightness::Scope {
+            pid: DOCK,
+            slot: Some(2),
+            turns: &turns,
+            origin: Default::default(),
+        };
+        let result = live.brightness_slot(&mut link, &mut scope).and_then(|_| {
             live.brightness(
                 &mut link,
                 Target::Mouse,
@@ -244,5 +245,105 @@ fn brightness_before_the_next_frame_still_requires_the_same_receiver_and_bank() 
         }
     }
     assert!(changes.is_empty(), "{changes:?}");
+    Ok(())
+}
+
+// The dock's independent lighting rules do not own a mouse profile.
+// The dial gesture, however, was accepted for a specific mouse and bank.
+fn dial_on_dock(studio: bool, swap: Option<bool>) -> Result<(bool, usize)> {
+    let armed = Rc::new(Cell::new(false));
+    let active = armed.clone();
+    let writes = Rc::new(Cell::new(0));
+    let output = writes.clone();
+    let mut replaced = false;
+    let mut link = game_dock(move |d| {
+        if active.get() {
+            if d[7] < 128 {
+                assert_eq!((d[1], d[6], d[7], d[8], d[9]), (BASE, 15, 4, 0, DOCK_ZONE));
+                output.set(output.get() + 1);
+            }
+            if d[6] == 15
+                && d[9] == DOCK_ZONE
+                && matches!((swap, d[7]), (Some(false), 0x84) | (Some(true), 4))
+            {
+                replaced = true;
+            }
+        }
+        (
+            [2, 1, 0, DONGLE as u8, 0, 255, 255],
+            Slot {
+                id: 2,
+                label: "Work".into(),
+                identity: Some([if replaced { 9 } else { 7 }; 16]),
+            },
+        )
+    })?;
+    let mut live = LiveEffects::default();
+    let light = Light {
+        effect: 1,
+        level: 61,
+        rgb: [11, 22, 33],
+        ..Default::default()
+    };
+    if studio {
+        live.preview(
+            &mut link,
+            Request {
+                pid: DOCK,
+                slot: 2,
+                token: 15,
+                start: Instant::now(),
+                replacing: BTreeMap::new(),
+                targets: [(Target::Dock, Program::Preset(light))].into(),
+            },
+            None,
+        )?;
+    } else {
+        let local = Profile {
+            target: Target::Dock,
+            lights: [(DOCK_ZONE, light)].into(),
+            ..Default::default()
+        };
+        live.start_with_local_zones(&mut link, &local, None, 1 << DOCK_ZONE)?;
+    }
+    let mut turns = crate::brightness::Turns::default();
+    turns.push(crate::catalog::backlight::Action::Toggle);
+    let mut scope = crate::brightness::Scope {
+        pid: DOCK,
+        slot: Some(2),
+        turns: &turns,
+        origin: Default::default(),
+    };
+    let rules = Lighting::default();
+    live.tick(&mut link, None, &rules)?;
+    live.brightness_slot(&mut link, &mut scope)?;
+    armed.set(true);
+    let result = live.brightness(
+        &mut link,
+        Target::Dock,
+        None,
+        scope,
+        &mut Default::default(),
+    );
+    // A cached frame must not carry the old dial level to the next bank.
+    assert_eq!(live.tick(&mut link, None, &rules).is_err(), swap.is_some());
+    assert_eq!(live.has_sessions(), swap.is_none());
+    Ok((matches!(result, Ok(Some(0))), writes.get()))
+}
+
+#[test]
+fn brightness_burst_pins_the_dock_player_when_it_takes_a_level_from_the_mouse_profile() -> Result<()>
+{
+    let mut wrong = vec![];
+    for studio in [true, false] {
+        assert_eq!(dial_on_dock(studio, None)?, (true, 1));
+        for after_set in [false, true] {
+            let result = dial_on_dock(studio, Some(after_set))?;
+            if result != (false, usize::from(after_set)) {
+                wrong.push((studio, after_set, result));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
     Ok(())
 }

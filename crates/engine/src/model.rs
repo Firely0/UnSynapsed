@@ -472,11 +472,11 @@ impl Slot {
     /// The first bank can be a built-in default without a UUID. Number
     /// and label alone cannot pin a replaceable named bank for later writes.
     pub fn identifies_bank(&self) -> bool {
-        self.id == 1
-            || (self.id != 0
-                && self
-                    .identity
-                    .is_some_and(|id| id != [0; 16] && id != [u8::MAX; 16]))
+        self.id == 1 || self.stable_identity().is_some()
+    }
+    pub fn stable_identity(&self) -> Option<[u8; 16]> {
+        self.identity
+            .filter(|&id| self.id != 0 && id != [0; 16] && id != [u8::MAX; 16])
     }
     pub fn matches(&self, actual: &Self) -> bool {
         self.id == actual.id

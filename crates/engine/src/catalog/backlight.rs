@@ -133,12 +133,28 @@ pub struct Request {
     pub pid: u16,
     pub action: Action,
     pub expected: Option<u8>,
+    pub identity: Option<[u8; 16]>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Bank {
+    id: u8,
+    identity: [u8; 16],
+}
+impl Bank {
+    pub(super) fn check(self, l: &mut Link) -> Result<()> {
+        ensure!(
+            onboard::polling_key(l, self.id)?.stable_identity() == Some(self.identity),
+            "Profile changed. Refresh the keyboard."
+        );
+        Ok(())
+    }
 }
 #[derive(Default)]
 pub struct Memory(BTreeMap<(u16, Option<u8>), Remembered>);
 
 struct Remembered {
     unit: units::Unit,
+    bank: Option<Bank>,
     control: Control,
     source: Option<Source>,
     level: u8,
@@ -201,6 +217,11 @@ impl Memory {
         if let (Some(active), Some(expected)) = (slot, r.expected) {
             ensure!(expected == active, "Profile changed. Refresh the keyboard.");
         }
+        // Only multi-bank devices with a previously observed stable ID
+        // need a header. Preserve the slot-only and single-level routes.
+        let bank = slot
+            .zip(r.identity)
+            .map(|(id, identity)| Bank { id, identity });
         let c = match route {
             Route::Level(c) => c,
             Route::Reported(tx) => zone(&regions(l, tx)?)?,
@@ -213,25 +234,34 @@ impl Memory {
         let old = self
             .0
             .get(&key)
-            .filter(|old| old.unit == unit && old.control == c && old.source == source)
+            .filter(|old| {
+                old.unit == unit && old.bank == bank && old.control == c && old.source == source
+            })
             .map(|old| old.level);
         let next = r.action.target(stops(r.pid), before, old);
         onboard::guard(l, slot)?;
+        if let Some(bank) = bank {
+            bank.check(l)?;
+        }
         if before != next {
             c.change_from(
                 l,
                 Value::Brightness(before),
                 Value::Brightness(next),
                 slot,
-                None,
+                bank.map(super::EditReview::Backlight),
                 &mut None,
             )?;
             onboard::guard(l, slot)?;
+            if let Some(bank) = bank {
+                bank.check(l)?;
+            }
             if next == 0 {
                 self.0.insert(
                     key,
                     Remembered {
                         unit,
+                        bank,
                         control: c,
                         source,
                         level: before,
@@ -361,6 +391,7 @@ mod tests {
             pid: unit.pid,
             action,
             expected: None,
+            identity: None,
         };
         let result = units::Scope::Device(unit).run(|| {
             with_control_links(vec![link], || memory.apply(request, &radio::Routes::new()))

@@ -280,7 +280,21 @@ pub fn dimming_mouse(
 
 /// BlackWidow Elite. Selector zero keeps reporting 100% independently
 /// of the adjustable backlight in the active profile.
-pub fn keyboard(slot: u8, mut level: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+pub fn keyboard(slot: u8, level: u8, observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+    keyboard_level(slot, slot, level, observe)
+}
+
+/// Same keyboard and bank, with selector zero for global live brightness.
+pub fn live_keyboard(slot: u8, level: u8, observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
+    keyboard_level(slot, 0, level, observe)
+}
+
+fn keyboard_level(
+    slot: u8,
+    selector: u8,
+    mut level: u8,
+    mut observe: impl FnMut(&[u8; 90]) + 'static,
+) -> Link {
     let key = Slot {
         id: slot,
         label: "Work".into(),
@@ -295,9 +309,9 @@ pub fn keyboard(slot: u8, mut level: u8, mut observe: impl FnMut(&[u8; 90]) + 's
             (0, 0x84) => vec![0, 0],
             (3, 0x80) => vec![d[8], d[9], 0],
             (15, 0x80) => vec![5, 0, 3, 6, 22],
-            (15, 0x84) => vec![d[8], d[9], if d[8] == 0 { 255 } else { level }],
+            (15, 0x84) => vec![d[8], d[9], if d[8] == selector { level } else { 255 }],
             (15, 4) => {
-                assert_eq!([d[1], d[8], d[9]], [0x1f, slot, 5]);
+                assert_eq!([d[1], d[8], d[9]], [0x1f, selector, 5]);
                 level = d[10];
                 d[8..11].to_vec()
             }

@@ -562,6 +562,17 @@ impl Control {
         before: Value,
         target: Value,
     ) -> Result<()> {
+        self.write_at_reviewed(l, slot, before, target, None)
+    }
+
+    pub(super) fn write_at_reviewed(
+        self,
+        l: &mut Link,
+        slot: u8,
+        before: Value,
+        target: Value,
+        bank: Option<super::backlight::Bank>,
+    ) -> Result<()> {
         ensure!(
             slot != 0 || matches!(self, Self::Zone { .. } | Self::Effect { .. }),
             "Missing profile selector"
@@ -597,6 +608,9 @@ impl Control {
                         tx == 0x3f && trinity_brightness(l, slot)? == before,
                         "Trinity lighting changed. Read the profile again"
                     );
+                }
+                if let Some(bank) = bank {
+                    bank.check(l)?;
                 }
                 l.request(tx, 15, 4, 3, &[slot, zone, raw])?;
             }

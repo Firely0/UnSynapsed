@@ -1553,6 +1553,11 @@ pub fn can_resize_stages(pid: u16) -> bool {
     stages::can_resize(pid)
 }
 
+enum EditReview {
+    Dimming(smart_dimming::Review),
+    Backlight(backlight::Bank),
+}
+
 impl Control {
     pub fn live_only_for(self, pid: u16) -> bool {
         self.live_only()
@@ -2289,7 +2294,7 @@ impl Control {
         old: Value,
         new: Value,
         reviewed: Option<u8>,
-        review: Option<smart_dimming::Review>,
+        review: Option<EditReview>,
         evidence: &mut Option<WriteEvidence>,
     ) -> Result<()> {
         // One field per confirmation. Never retry an ambiguous write.
@@ -2304,8 +2309,9 @@ impl Control {
             // The editor supplies the original GET. A direct one-shot
             // operation captures and verifies its own current bank.
             let review = match review {
-                Some(review) => review,
+                Some(EditReview::Dimming(review)) => review,
                 None => smart_dimming::Review::read(l)?.0,
+                Some(EditReview::Backlight(_)) => bail!("Read controls first"),
             };
             return review.change(l, old, new);
         }
@@ -2451,6 +2457,17 @@ impl Control {
         }
         if self.original_receiver_only() {
             receiver_leds::check(l, self)?;
+        }
+        let bank = match review {
+            Some(EditReview::Backlight(bank)) => Some(bank),
+            _ => None,
+        };
+        // Check the shortcut's bank after the last level read. A reported
+        // zone also has a geometry GET inside write_at, so check it there.
+        if let Some(bank) = bank
+            && !matches!(self, Self::Zone { .. })
+        {
+            bank.check(l)?;
         }
         match (self, new) {
             (Self::Sound(sound::Setting::Cosplay), v) if l.pid == 0x5b6 => {
@@ -2599,7 +2616,9 @@ impl Control {
                     self.set_fast(l, selector, hz)?;
                 }
             }
-            (Self::Effect { .. } | Self::Zone { .. }, _) => self.write_at(l, 0, old, new)?,
+            (Self::Effect { .. } | Self::Zone { .. }, _) => {
+                self.write_at_reviewed(l, 0, old, new, bank)?
+            }
             (
                 Self::Brightness {
                     tx,
@@ -3501,8 +3520,14 @@ impl Session {
             );
         }
         *evidence = None;
-        c.control
-            .change_from(&mut l, c.previous, c.next, slot, review, evidence)
+        c.control.change_from(
+            &mut l,
+            c.previous,
+            c.next,
+            slot,
+            review.map(EditReview::Dimming),
+            evidence,
+        )
     }
 }
 
@@ -7686,6 +7711,7 @@ mod tests {
                 pid,
                 action: Action::Toggle,
                 expected: Some(reviewed),
+                identity: None,
             };
             let unit = units::Unit::new(pid, b"keyboard", 1);
             let outcome = units::Scope::Device(unit).run(|| {

@@ -902,6 +902,7 @@ mod tests {
                     pid: panel.pid,
                     slot: None,
                     turns: &turns,
+                    origin: Default::default(),
                 };
                 bank.0.insert(target, player);
                 for level in [0, 100] {

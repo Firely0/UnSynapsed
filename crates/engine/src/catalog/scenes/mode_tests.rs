@@ -1896,6 +1896,7 @@ fn dim(bank: &mut Bank, pid: u16, slot: Option<u8>) -> Result<u8> {
             pid,
             slot,
             turns: &turns,
+            origin: Default::default(),
         },
     )
 }

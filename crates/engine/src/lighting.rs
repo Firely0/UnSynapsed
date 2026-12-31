@@ -315,7 +315,7 @@ impl Lighting {
         &mut self,
         l: &mut Link,
         t: Target,
-        scope: crate::brightness::Scope<'_>,
+        mut scope: crate::brightness::Scope<'_>,
         memory: &mut crate::brightness::Memory,
     ) -> Result<u8> {
         let slot = scope.slot.context("Check the active mouse profile")?;
@@ -330,14 +330,16 @@ impl Lighting {
             _ => anyhow::bail!("Wrong lighting connection"),
         };
         let mut rule = self.active.get_mut(&t);
-        let owner = match rule.as_ref() {
+        let mut owner = match rule.as_ref() {
             Some(r) => r.owner.clone(),
             None => Owner::capture(l, t)?,
         };
-        ensure!(
-            owner.bank.as_ref().is_none_or(|key| key.id == slot),
-            "Mouse profile changed"
-        );
+        // A queued dial gesture addresses both outputs for one profile.
+        // Keep independent dock sleep rules independent of mouse banks.
+        if owner.bank.is_none() {
+            owner.bank = Some(l.mouse_key(slot)?);
+        }
+        scope.observe(owner.bank.as_ref(), owner.dock)?;
         let mut base = Vec::new();
         for &id in &ids {
             let raw = read(l, id)?;

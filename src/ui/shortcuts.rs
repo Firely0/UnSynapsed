@@ -1097,6 +1097,12 @@ impl App {
                         pid,
                         action,
                         expected,
+                        identity: self
+                            .switching
+                            .identities
+                            .get(&pid)
+                            .filter(|key| Some(key.id) == expected)
+                            .and_then(Slot::stable_identity),
                     }));
                 }
                 return;

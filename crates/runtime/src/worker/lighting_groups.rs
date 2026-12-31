@@ -1000,11 +1000,10 @@ impl Session {
         &mut self,
         request: crate::brightness::Request,
     ) -> crate::brightness::Report {
-        use crate::brightness::{Report, Scope};
+        use crate::brightness::Report;
         use crate::catalog::PRODUCTS;
         use anyhow::ensure;
         let mut report = Report::default();
-        let turns = &request.turns;
         if let Some((pid, expected, unit)) = request.targets.dedicated {
             let Some(connection) = ROUTES.iter().find(|r| r.id == pid) else {
                 report.errors.push("Unknown lighting connection".to_owned());
@@ -1020,14 +1019,10 @@ impl Session {
                 let result = (|| {
                     self.dedicated_lighting_source(pid, Some(unit))?;
                     let l = self.link.as_mut().context("Mouse disconnected")?;
-                    let slot = self.live.brightness_slot(l, expected)?;
+                    let mut scope = request.scope(connection.pid, unit, Some(expected));
+                    self.live.brightness_slot(l, &mut scope)?;
                     self.games.stop_target(target);
                     self.live.stop_game(l, target)?;
-                    let scope = Scope {
-                        pid: connection.pid,
-                        slot: Some(slot),
-                        turns,
-                    };
                     if let Some(n) =
                         self.live
                             .brightness(l, target, self.power.0, scope, &mut self.global)?
@@ -1047,7 +1042,7 @@ impl Session {
             }
         }
         let managed = self.extra.power_status();
-        for (pid, (unit, slot)) in request.targets.products {
+        for (&pid, &(unit, slot)) in &request.targets.products {
             if !self.device_lighting_allowed(pid) {
                 continue;
             }
@@ -1064,7 +1059,7 @@ impl Session {
                         &mut self.panels,
                         &self.radios,
                         &mut self.global,
-                        Scope { pid, slot, turns },
+                        request.scope(pid, unit, slot),
                     )
                 })
             })();
@@ -1082,6 +1077,7 @@ mod tests {
     use super::*;
     use crate::brightness::{Request, Targets, Turns};
     mod buttons;
+    mod dial;
     mod games;
     mod headsets;
     mod power;

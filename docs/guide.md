@@ -1450,6 +1450,8 @@ In the global shortcut editor, open the action list and type part of a device, p
 
 To switch a profile or lighting from a laptop keyboard or a Stream Deck, open **App Shortcuts → Global shortcuts → Add shortcut**. Choose an unused combination such as Ctrl+Shift+F10 and select an available onboard profile, lighting scene or brightness action. For a profile, **Switch lighting** lets the same shortcut change the scene too. Save it, then set a Stream Deck **Hotkey** to that same combination. Keep UnSynapsed running.
 
+After wake or a reconnect, wait for the intended device and active profile to appear before using a brightness shortcut or dial. A pending change can be skipped if the connection, receiver pairing or profile changes. When a device reports a new profile ID in the same slot, that profile won't inherit the previous profile's toggle level. Check the current brightness before using the shortcut again.
+
 With a compatible Blade 16 and a powered Laptop Cooling Pad, [check and enable pad shortcuts](cooling.md#cycling-pad-modes-from-a-blade) to cycle the six ordinary fan modes from a keyboard.
 
 To include Aether lights, start override and color lighting on each lamp first. Edit a global **All compatible devices**, cycle lighting or global brightness shortcut. Under **Wi-Fi lights**, check the individual lights you want to follow it. Review the scene and available outputs, then choose **Save**. A button, dial or headset stand using that same shortcut will also include those lights. The choice lasts only for the current override. Editing the shortcut or its Studio timeline clears it. For a cycle, review the lights again after any timeline change. Turning off **Manage device lighting** globally clears the choices too.

@@ -399,6 +399,7 @@ mod tests {
             pid: l.pid,
             slot: Some(slot),
             turns: &turns,
+            origin: Default::default(),
         };
         live.brightness(&mut l, Target::Mouse, None, scope, &mut memory)?;
         assert_eq!(l.read_light_raw(first, 0)?.1, 0);
@@ -477,6 +478,7 @@ mod tests {
             pid: l.pid,
             slot: Some(l.slot().unwrap()),
             turns: &turns,
+            origin: Default::default(),
         };
         let on = l.read_light_raw(DOCK_ZONE, 0).unwrap();
         assert_eq!(

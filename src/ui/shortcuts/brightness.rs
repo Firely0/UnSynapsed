@@ -73,9 +73,28 @@ impl App {
                     crate::catalog::dynamic_lighting::blocked(&self.hardware.owners, pid).is_none()
                 })
         });
+        let mut identities = BTreeMap::new();
+        let mut remember = |pid, slot, key: Option<Slot>| {
+            if let Some(key) = key.filter(|k| Some(k.id) == slot && k.stable_identity().is_some()) {
+                identities.insert(pid, key);
+            }
+        };
+        for (&pid, &(_, slot)) in &products {
+            remember(pid, slot, self.switching.identities.get(&pid).cloned());
+        }
+        let mut dock = None;
+        if let Some((id, slot, _)) = dedicated {
+            let pid = route(id).pid;
+            remember(pid, Some(slot), self.current_mouse_slot());
+            if route(id).paired().is_some() {
+                dock = self.hardware.receiver_slots.get(&pid).copied();
+            }
+        }
         Targets {
             dedicated,
             products,
+            identities,
+            dock,
         }
     }
 
@@ -141,6 +160,49 @@ impl App {
 mod tests {
     use super::*;
     use crate::catalog::units::Unit;
+
+    #[test]
+    fn brightness_burst_binds_each_observed_profile_and_shared_dock() {
+        let mut app = App::workspace(&Context::default());
+        let keyboard = 0x026c;
+        app.online = true;
+        app.snap.slot = 2;
+        app.pid = DOCK;
+        for pid in [DOCK, keyboard] {
+            app.hardware.connected.push(pid);
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"device", 1));
+        }
+        let bank = |byte| Slot {
+            id: 2,
+            label: "Work".into(),
+            identity: Some([byte; 16]),
+        };
+        let directory = |slots| {
+            let mut dock = unsynapsed_engine::simulation::dock(slots);
+            crate::pairing::Inventory::read(&mut dock).unwrap()
+        };
+        let mouse = route(DOCK).paired().unwrap() as u8;
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, directory([2, 1, 0, mouse, 0, 255, 255]));
+        app.snap.named_slot = Some(bank(7));
+        app.switching.observe(keyboard, 2, Some(bank(8)));
+        let before = app.brightness_targets();
+        assert!(before.dedicated.is_some() && before.products.contains_key(&keyboard));
+        app.snap.named_slot = Some(bank(9));
+        assert_ne!(app.brightness_targets(), before);
+        app.snap.named_slot = Some(bank(7));
+        app.switching.observe(keyboard, 2, Some(bank(9)));
+        assert_ne!(app.brightness_targets(), before);
+        app.switching.observe(keyboard, 2, Some(bank(8)));
+        assert_eq!(app.brightness_targets(), before);
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, directory([2, 0, 255, 255, 1, 0, mouse]));
+        assert_ne!(app.brightness_targets(), before);
+    }
 
     #[test]
     fn queued_dedicated_brightness_cannot_follow_the_same_pid_after_replug() {

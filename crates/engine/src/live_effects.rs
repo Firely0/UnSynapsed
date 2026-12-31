@@ -213,6 +213,7 @@ impl Zone {
                 level == raw && next.matches_device(&actual),
                 "Zone {id} did not confirm live brightness"
             );
+            verify(l)?;
         } else {
             // Only the effect register changed. The next write still checks
             // both registers for an intervening controller, including on exit.
@@ -246,6 +247,21 @@ impl Scene {
     }
     fn dock(&self) -> Option<Inventory> {
         self.owner.as_ref()?.dock
+    }
+    fn dial(&mut self, l: &mut Link, scope: &mut crate::brightness::Scope<'_>) -> Result<()> {
+        ensure!(scope.slot == Some(self.slot), "Live effect profile changed");
+        if let Some(key) = self.key() {
+            return scope.observe(Some(key), self.dock());
+        }
+        // Local dock scenes can start without a mouse bank. Once a dial
+        // adjusts the player, its level belongs to that gesture's profile.
+        // Carry this check through rollback and subsequent frames as well.
+        let key = l.mouse_key(self.slot)?;
+        scope.observe(Some(&key), self.dock())?;
+        if key.stable_identity().is_some() {
+            self.slot_key = Some(key);
+        }
+        Ok(())
     }
     fn check_slot(&self, l: &mut Link, slot: u8, full: bool) -> Result<()> {
         self.check_connection(l)?;
@@ -446,12 +462,18 @@ impl LiveEffects {
 
     /// Check the actual link before a dial gesture. Both outputs share its
     /// slot. A stale queued gesture cannot interrupt a newer valid preview.
-    pub fn brightness_slot(&mut self, l: &mut Link, expected: u8) -> Result<u8> {
-        let slot = self
+    pub fn brightness_slot(
+        &mut self,
+        l: &mut Link,
+        scope: &mut crate::brightness::Scope<'_>,
+    ) -> Result<u8> {
+        // A late change can reject the gesture after its final readback.
+        // Renew all player checks before displaying another frame.
+        self.invalidate();
+        let (slot, dock) = self
             .verify_live(l)
-            .and_then(|()| l.slot())
+            .and_then(|dock| Ok((l.slot()?, dock)))
             .inspect_err(|_| {
-                self.invalidate();
                 self.interrupt_ambient(None, None);
             })?;
         for (_, scene) in self.previews.values_mut() {
@@ -459,7 +481,13 @@ impl LiveEffects {
                 scene.interrupt_ambient();
             }
         }
-        ensure!(slot == expected, "Active mouse profile changed");
+        ensure!(Some(slot) == scope.slot, "Active mouse profile changed");
+        let key = l.mouse_key(slot)?;
+        ensure!(
+            key.identifies_bank() && l.slot()? == slot,
+            "Active mouse profile changed"
+        );
+        scope.observe(Some(&key), dock)?;
         Ok(slot)
     }
 
@@ -468,13 +496,13 @@ impl LiveEffects {
         l: &mut Link,
         target: Target,
         battery: Option<u8>,
-        scope: crate::brightness::Scope<'_>,
+        mut scope: crate::brightness::Scope<'_>,
         memory: &mut crate::brightness::Memory,
     ) -> Result<Option<u8>> {
         use crate::brightness::{level, percent};
         let active = scope.slot.context("Check the lighting profile")?;
         let (token, s) = if let Some((token, s)) = self.previews.get_mut(&target) {
-            ensure!(s.slot == active, "Scene profile changed");
+            s.dial(l, &mut scope)?;
             let program = s.program.as_ref().context("No playing scene")?;
             if !matches!(program, Program::Zones(_)) {
                 let channel = if target == Target::Dock { 254 } else { 255 };
@@ -504,11 +532,11 @@ impl LiveEffects {
             }
             (*token, s)
         } else if let Some(s) = self.scenes.get_mut(&target) {
+            s.dial(l, &mut scope)?;
             (0, s)
         } else {
             return Ok(None);
         };
-        ensure!(s.slot == active, "Live effect profile changed");
         let levels = s
             .zones
             .iter()
@@ -554,9 +582,10 @@ impl LiveEffects {
         Ok((l.slot()?, verify))
     }
 
-    fn verify_live(&self, l: &mut Link) -> Result<()> {
+    fn verify_live(&self, l: &mut Link) -> Result<Option<Inventory>> {
         if l.pid != DOCK {
-            return l.verify();
+            l.verify()?;
+            return Ok(None);
         }
         let current = Inventory::read_for_scan(l)?;
         self.check_dock(&current)?;
@@ -564,7 +593,8 @@ impl LiveEffects {
             current.status(DONGLE) == Status::Awake,
             "Dock has no matching awake mouse. Check pairing and wake the mouse"
         );
-        l.verify_sensor()
+        l.verify_sensor()?;
+        Ok(Some(current))
     }
 
     fn check_dock(&self, current: &Inventory) -> Result<()> {

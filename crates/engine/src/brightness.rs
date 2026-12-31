@@ -1,7 +1,12 @@
 //! Global Chroma gestures operate on each endpoint's *own* live level.
 //! Keep raw values for toggles, including levels between percentage stops.
 //! This state is volatile, scoped by connection, slot and playing scene.
-use crate::{catalog::backlight::Action, studio::Program};
+use crate::{
+    catalog::{backlight::Action, units::Unit},
+    model::Slot,
+    pairing::Inventory,
+    studio::Program,
+};
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 
@@ -58,7 +63,27 @@ pub fn percent(raw: u8) -> u8 {
 }
 
 type Channel = (u16, Option<u8>, u8);
-type Remembered = (Option<u64>, u8);
+type Remembered = (Option<u64>, u8, Origin);
+
+/// A dial burst can outlive a USB reconnect or a replacement of the
+/// profile at the very same number. Keep this evidence in memory only.
+#[derive(Clone, Copy, Default)]
+pub struct Origin {
+    unit: Option<Unit>,
+    bank: Option<[u8; 16]>,
+    dock: Option<Inventory>,
+}
+impl Origin {
+    fn same(self, other: Self) -> bool {
+        self.unit == other.unit
+            && self.bank == other.bank
+            && match (self.dock, other.dock) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_pairing(&b),
+                _ => false,
+            }
+    }
+}
 #[derive(Default)]
 pub struct Memory(BTreeMap<Channel, Remembered>);
 #[derive(Clone, Copy)]
@@ -66,6 +91,32 @@ pub struct Scope<'a> {
     pub pid: u16,
     pub slot: Option<u8>,
     pub turns: &'a Turns,
+    pub origin: Origin,
+}
+
+impl Scope<'_> {
+    pub(crate) fn observe(&mut self, bank: Option<&Slot>, dock: Option<Inventory>) -> Result<()> {
+        let id = bank.map(|k| k.id);
+        let identity = bank.and_then(Slot::stable_identity);
+        ensure!(
+            self.slot.is_none_or(|expected| id == Some(expected))
+                && self
+                    .origin
+                    .bank
+                    .is_none_or(|expected| identity == Some(expected)),
+            "Lighting profile changed"
+        );
+        ensure!(
+            self.origin
+                .dock
+                .is_none_or(|expected| dock.is_some_and(|d| expected.same_pairing(&d))),
+            "Receiver pairings changed. Check the receiver again."
+        );
+        self.slot = id;
+        self.origin.bank = identity;
+        self.origin.dock = dock;
+        Ok(())
+    }
 }
 impl Memory {
     pub fn retain(&mut self, ids: &[u16]) {
@@ -98,7 +149,7 @@ impl Memory {
             let old = self
                 .0
                 .get(&key)
-                .filter(|(token, _)| *token == scene)
+                .filter(|(token, _, owner)| *token == scene && owner.same(scope.origin))
                 .map(|t| t.1);
             let (next, remember) = scope.turns.step(before, old);
             changes.push((id, before, next));
@@ -122,7 +173,7 @@ impl Memory {
         }
         for (key, value) in cache {
             if let Some(v) = value {
-                self.0.insert(key, (scene, v));
+                self.0.insert(key, (scene, v, scope.origin));
             } else {
                 self.0.remove(&key);
             }
@@ -155,6 +206,53 @@ mod tests {
     use super::*;
     use Action::*;
     #[test]
+    fn a_reused_profile_number_or_arrival_cannot_inherit_an_old_toggle() -> Result<()> {
+        let mut turns = Turns::default();
+        turns.push(Toggle);
+        let unit = Unit::new(809, b"keyboard", 1);
+        let original = Origin {
+            unit: Some(unit),
+            bank: Some([3; 16]),
+            dock: None,
+        };
+        let s = Scope {
+            pid: 809,
+            slot: Some(2),
+            turns: &turns,
+            origin: original,
+        };
+        for (origin, expected) in [
+            (original, 87),
+            (
+                Origin {
+                    bank: Some([5; 16]),
+                    ..original
+                },
+                255,
+            ),
+            (
+                Origin {
+                    unit: Some(Unit::new(809, b"keyboard", 2)),
+                    ..original
+                },
+                255,
+            ),
+            (
+                Origin {
+                    bank: None,
+                    ..original
+                },
+                255,
+            ),
+        ] {
+            let mut memory = Memory::default();
+            let off = memory.adjust(s, None, &[(6, 87)], |_, _, _| Ok(()))?;
+            let levels = memory.adjust(Scope { origin, ..s }, None, &off, |_, _, _| Ok(()))?;
+            assert_eq!(levels, [(6, expected)]);
+        }
+        Ok(())
+    }
+    #[test]
     fn dial_events_move_one_point_and_restore_exact_levels() {
         let mut turns = Turns::default();
         turns.push(Up);
@@ -168,6 +266,7 @@ mod tests {
             pid: 809,
             slot: Some(2),
             turns: &t,
+            origin: Default::default(),
         };
         let set = |_: u8, _: u8, _: u8| Ok(());
         let before = [(6, 25), (4, 139)];
@@ -197,6 +296,7 @@ mod tests {
             pid: 2,
             slot: None,
             turns: &t,
+            origin: Default::default(),
         };
         let mut raw = [7, 13];
         let r = m.adjust(s, None, &[(0, 7), (1, 13)], |id, old, next| {
@@ -239,8 +339,10 @@ impl Program {
 /// never add a newly connected device to an already accepted gesture.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Targets {
-    pub dedicated: Option<(u16, u8, crate::catalog::units::Unit)>,
-    pub products: BTreeMap<u16, (crate::catalog::units::Unit, Option<u8>)>,
+    pub dedicated: Option<(u16, u8, Unit)>,
+    pub products: BTreeMap<u16, (Unit, Option<u8>)>,
+    pub identities: BTreeMap<u16, Slot>,
+    pub dock: Option<Inventory>,
 }
 impl Targets {
     pub fn is_empty(&self) -> bool {
@@ -251,6 +353,25 @@ impl Targets {
 pub struct Request {
     pub targets: Targets,
     pub turns: Turns,
+}
+impl Request {
+    pub fn scope(&self, pid: u16, unit: Unit, slot: Option<u8>) -> Scope<'_> {
+        let key = self
+            .targets
+            .identities
+            .get(&pid)
+            .filter(|key| Some(key.id) == slot);
+        Scope {
+            pid,
+            slot,
+            turns: &self.turns,
+            origin: Origin {
+                unit: Some(unit),
+                bank: key.and_then(Slot::stable_identity),
+                dock: self.targets.dock.filter(|d| d.receiver == pid),
+            },
+        }
+    }
 }
 #[derive(Default)]
 pub struct Report {

@@ -232,6 +232,7 @@ fn keyboard_shortcuts_pin_the_direct_or_paired_usb_arrival() {
                 pid,
                 action: backlight::Action::Up,
                 expected: None,
+                identity: None,
             });
             assert_eq!(job.arrival_pid(), Some(pid));
             assert_eq!(job.lighting_pid(None), Some(pid));
@@ -280,6 +281,7 @@ fn opt_out_during_shortcut_read_cancels_the_toggle() -> Result<()> {
         pid: KEYBOARD,
         action: backlight::Action::Toggle,
         expected: Some(2),
+        identity: None,
     });
     state.before_lighting_change(&job)?;
     let reply = on_unit(Some(unit), || {
