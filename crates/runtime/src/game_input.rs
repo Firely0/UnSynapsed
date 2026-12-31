@@ -7,6 +7,7 @@ use crate::{
     foreground::Target,
     game_keys::{Pairs, depth, pad, pair_key, response},
     input_mode,
+    pairing::radio::InputSource,
     product::Profiles,
 };
 use anyhow::{Result, ensure};
@@ -51,15 +52,6 @@ pub fn device_scoped() -> bool {
     {
         false
     }
-}
-
-/// Review the actual connection even for an ordinary keyboard mapping.
-/// The arrival protects running sessions. Only its persistent identity and
-/// optional child slot enter the local approval digest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InputSource {
-    arrival: crate::catalog::units::Unit,
-    child: Option<(u16, usize, u8)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -694,12 +686,13 @@ impl Session {
             return None;
         }
         let (pid, pair) = self.config.live_dpi?;
+        let source = *self.config.connections.get(&pid)?;
         let (target, _) = self.active.as_ref()?;
         if self.dpi_lease.is_some() {
             return None;
         }
         let lease = std::sync::Arc::new(());
-        let trigger = Trigger::Focus(target.clone(), std::sync::Arc::downgrade(&lease));
+        let trigger = Trigger::Focus(target.clone(), std::sync::Arc::downgrade(&lease), source);
         self.dpi_lease = Some(lease);
         Some(Request {
             sensor: Sensor::new(pid)?,
@@ -721,8 +714,9 @@ impl Session {
         }
         let (target, _) = self.active.as_ref()?;
         let plan = self.config.live_buttons.as_ref()?.clone();
+        let source = *self.config.connections.get(&plan.pid)?;
         let lease = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let focus = Some((target.clone(), std::sync::Arc::downgrade(&lease)));
+        let focus = Some((target.clone(), std::sync::Arc::downgrade(&lease), source));
         self.button_lease = Some(lease);
         Some(crate::catalog::buttons::live::Request { plan, focus })
     }

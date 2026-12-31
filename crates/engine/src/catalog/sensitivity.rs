@@ -447,7 +447,11 @@ pub enum Trigger {
         i32,
         i32,
     ),
-    Focus(crate::foreground::Target, std::sync::Weak<()>),
+    Focus(
+        crate::foreground::Target,
+        std::sync::Weak<()>,
+        radio::InputSource,
+    ),
 }
 impl Trigger {
     fn registered(&self) -> bool {
@@ -474,7 +478,7 @@ impl Trigger {
                 // A cancelled hold must not pass a delayed OS key query.
                 Ok(alive.load(Acquire) && key.pressed()? && alive.load(Acquire))
             }
-            Self::Focus(target, lease) => Ok(lease.upgrade().is_some() && target.focused()),
+            Self::Focus(target, lease, _) => Ok(lease.upgrade().is_some() && target.focused()),
         }
     }
 }
@@ -602,7 +606,9 @@ impl Request {
                 "The sensitivity gesture ended."
             );
         }
-        let link = if self.sensor.dedicated {
+        let link = if let Trigger::Focus(_, _, source) = &self.trigger {
+            source.open(self.sensor.pid, routes)?
+        } else if self.sensor.dedicated {
             radio::dedicated(self.sensor.pid, routes)?
         } else {
             radio::controls(self.sensor.pid, routes)?
@@ -860,6 +866,10 @@ mod tests {
                 window: 0,
             },
             std::sync::Arc::downgrade(&owner),
+            radio::InputSource {
+                arrival: crate::catalog::units::Unit::new(0xa8, b"mouse", 1),
+                child: None,
+            },
         );
         drop(owner);
         assert!(!trigger.pressed()?);
@@ -1240,6 +1250,10 @@ mod tests {
                     window: 0,
                 },
                 Default::default(),
+                radio::InputSource {
+                    arrival: crate::catalog::units::Unit::new(pid, b"mouse", 1),
+                    child: None,
+                },
             ),
             expected: Some(1),
             expected_key: Some(crate::model::Slot::named(1, "Default")),

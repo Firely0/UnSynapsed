@@ -1334,6 +1334,9 @@ mod tests {
         Ok(())
     }
     fn numbered_plate(output: u16) -> Result<Config> {
+        numbered_plate_for(0xa7, output)
+    }
+    fn numbered_plate_for(pid: u16, output: u16) -> Result<Config> {
         let mut set = Profiles::default();
         let layers = set.entries.get_mut(&set.selected).unwrap();
         layers[0].insert(
@@ -1342,7 +1345,7 @@ mod tests {
         );
         layers[1].insert("side-2-KEY_3".into(), assigned(ActionKind::Disabled, 0));
         Config::linked(
-            &PRODUCTS[&0xa7],
+            &PRODUCTS[&pid],
             &set,
             &[],
             Sources {
@@ -1391,6 +1394,11 @@ mod tests {
     fn simulated_link(path: &str) -> Result<Session> {
         let mut config = numbered_plate(33)?;
         config.live_dpi = Some((0xa7, [1600; 2]));
+        config.bind_input(
+            0xa7,
+            crate::catalog::units::Unit::new(0xa7, b"mouse", 1),
+            None,
+        )?;
         Ok(Session {
             pid: 0xa7,
             game: "Game".into(),
@@ -1418,8 +1426,8 @@ mod tests {
             },
             None,
         ));
-        let (_, buttons) = link.local_buttons().unwrap().focus.unwrap();
-        let crate::catalog::sensitivity::Trigger::Focus(_, dpi) =
+        let (_, buttons, _) = link.local_buttons().unwrap().focus.unwrap();
+        let crate::catalog::sensitivity::Trigger::Focus(_, dpi, _) =
             link.local_sensitivity(None).unwrap().trigger
         else {
             panic!()
@@ -1448,7 +1456,7 @@ mod tests {
             },
             Some(super::super::windows::Guard::failed_release()),
         ));
-        let (_, buttons) = link.local_buttons().unwrap().focus.unwrap();
+        let (_, buttons, _) = link.local_buttons().unwrap().focus.unwrap();
         assert_eq!(
             link.suspend_desktop().unwrap_err().to_string(),
             "Failed release"
@@ -1506,8 +1514,8 @@ mod tests {
                 },
                 None,
             ));
-            let (_, buttons) = links[from].local_buttons().unwrap().focus.unwrap();
-            let crate::catalog::sensitivity::Trigger::Focus(_, dpi) =
+            let (_, buttons, _) = links[from].local_buttons().unwrap().focus.unwrap();
+            let crate::catalog::sensitivity::Trigger::Focus(_, dpi, _) =
                 links[from].local_sensitivity(None).unwrap().trigger
             else {
                 panic!()
@@ -1538,7 +1546,7 @@ mod tests {
                 },
                 None,
             ));
-            let (_, previous) = links[0].local_buttons().unwrap().focus.unwrap();
+            let (_, previous, _) = links[0].local_buttons().unwrap().focus.unwrap();
             for _ in 0..3 {
                 assert_eq!(Session::select_link(&mut links, path)?, None);
                 assert!(previous.upgrade().is_none());
@@ -1550,6 +1558,44 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn focused_mouse_requests_keep_their_source_in_a_keyboard_session() -> Result<()> {
+        use crate::{
+            catalog::sensitivity::Trigger, catalog::units::Unit, model::DOCK, pairing::Inventory,
+        };
+        let mut s = simulated_link("example")?;
+        s.pid = 0x203;
+        let mut keys = Profiles::default();
+        keys.entries.get_mut(&keys.selected).unwrap()[0]
+            .insert("KEY_A".into(), assigned(ActionKind::Disabled, 0));
+        let mut board = Config::linked(&PRODUCTS[&s.pid], &keys, &[], Sources::default())?;
+        board.bind_input(s.pid, Unit::new(s.pid, b"board", 1), None)?;
+        let mouse = 0xa8;
+        let mut config = numbered_plate_for(mouse, 33)?;
+        config.live_dpi = Some((mouse, [1600; 2]));
+        s.config = board.with_mouse(config)?;
+        s.active = Some((
+            Target {
+                app: "example".into(),
+                window: 1,
+            },
+            None,
+        ));
+        assert!(s.local_buttons().is_none() && s.local_sensitivity(None).is_none());
+        let mut receiver = crate::simulation::dock([2, 1, 2, 0x5c, 1, 0, 0xa8]);
+        let slots = Inventory::read(&mut receiver)?;
+        let arrival = Unit::new(DOCK, b"receiver", 2);
+        s.config.bind_input(mouse, arrival, Some((mouse, &slots)))?;
+        let (_, _, buttons) = s.local_buttons().unwrap().focus.unwrap();
+        let Trigger::Focus(_, _, dpi) = s.local_sensitivity(None).unwrap().trigger else {
+            panic!()
+        };
+        assert_eq!(buttons, dpi);
+        assert_eq!(dpi.arrival, arrival);
+        assert_eq!(dpi.child, Some((mouse, 1, 2)));
+        Ok(())
+    }
+
+    #[test]
     fn focus_grants_one_button_and_dpi_lease_until_release() -> Result<()> {
         let mut s = simulated_link("example")?;
         let target = Target {
@@ -1558,9 +1604,9 @@ mod tests {
         };
         assert!(s.local_buttons().is_none());
         s.active = Some((target.clone(), None));
-        let (owner, buttons) = s.local_buttons().unwrap().focus.unwrap();
+        let (owner, buttons, _) = s.local_buttons().unwrap().focus.unwrap();
         assert_eq!(owner, target);
-        let crate::catalog::sensitivity::Trigger::Focus(_, dpi) =
+        let crate::catalog::sensitivity::Trigger::Focus(_, dpi, _) =
             s.local_sensitivity(None).unwrap().trigger
         else {
             panic!()
@@ -1571,12 +1617,12 @@ mod tests {
             .upgrade()
             .unwrap()
             .store(false, std::sync::atomic::Ordering::Release);
-        let (_, refocused) = s.local_buttons().unwrap().focus.unwrap();
+        let (_, refocused, _) = s.local_buttons().unwrap().focus.unwrap();
         assert!(refocused.upgrade().is_some() && buttons.upgrade().is_none());
         s.release_focus()?;
         assert!(refocused.upgrade().is_none() && dpi.upgrade().is_none());
         s.active = Some((target, None));
-        let (_, next) = s.local_buttons().unwrap().focus.unwrap();
+        let (_, next, _) = s.local_buttons().unwrap().focus.unwrap();
         assert!(next.upgrade().is_some() && buttons.upgrade().is_none());
         s.stop()?;
         assert!(next.upgrade().is_none());

@@ -832,7 +832,16 @@ fn v2_expired_game_lease_cannot_authorize_a_write_after_the_layer_check() -> Res
         app: "mock".into(),
         window: 0,
     };
-    let mut active = Active::overlay(link, Some(1), Some(6), Some((game, std::sync::Weak::new())))?;
+    let source = radio::InputSource {
+        arrival: crate::catalog::units::Unit::new(link.pid, b"mouse", 1),
+        child: None,
+    };
+    let mut active = Active::overlay(
+        link,
+        Some(1),
+        Some(6),
+        Some((game, std::sync::Weak::new(), source)),
+    )?;
     let mut keys = request()?.plan.keys;
     keys.retain(|k| k.id == 81);
     active.write(keys, &[])?;

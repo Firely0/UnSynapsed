@@ -5,6 +5,8 @@ use super::*;
 use crate::catalog::units::{self, Scope, Unit};
 use crate::link::Transport;
 use std::collections::{BTreeMap, BTreeSet};
+mod input;
+pub use input::InputSource;
 
 pub type Routes = BTreeMap<u16, u16>;
 
@@ -174,7 +176,7 @@ fn diagnostic_on(pid: u16, mut receiver: Link) -> Result<(Link, String)> {
         slots == Inventory::read(&mut receiver)?,
         "Receiver pairing changed during read."
     );
-    let link = Radio::from_inventory(receiver, pid, slots)?;
+    let link = Radio::from_inventory(receiver, pid, slots, false)?;
     Ok((
         link,
         format!("Receiver firmware  {firmware}\nPaired devices  {devices}"),
@@ -186,14 +188,15 @@ struct Radio {
     pid: u16,
     checked: Instant,
     attached: Inventory,
+    pin_slot: bool,
     shared: bool,
 }
 impl Radio {
     fn attach(mut receiver: Link, pid: u16) -> Result<Link> {
         let slots = Inventory::read(&mut receiver)?;
-        Self::from_inventory(receiver, pid, slots)
+        Self::from_inventory(receiver, pid, slots, false)
     }
-    fn from_inventory(receiver: Link, pid: u16, slots: Inventory) -> Result<Link> {
+    fn from_inventory(receiver: Link, pid: u16, slots: Inventory, pin_slot: bool) -> Result<Link> {
         ensure!(
             receiver.pid == slots.receiver
                 && receiver.pid != pid
@@ -207,6 +210,7 @@ impl Radio {
                 pid,
                 checked: Instant::now(),
                 attached: slots,
+                pin_slot,
                 shared: slots.devices().count() > 1,
             }),
         })
@@ -217,7 +221,8 @@ impl Radio {
             self.attached.unchanged(&list)?;
         }
         ensure!(
-            list.status(self.pid) == Status::Awake,
+            list.status(self.pid) == Status::Awake
+                && (!self.pin_slot || self.attached.same_awake_child(&list, self.pid)),
             "Paired device changed or went to sleep. Refresh the receiver."
         );
         self.shared = list.devices().count() > 1;
@@ -557,6 +562,87 @@ mod tests {
         fn recv(&mut self) -> Result<[u8; 90]> {
             Ok(self.1)
         }
+    }
+
+    #[test]
+    fn focused_input_checks_the_reviewed_slot_on_open_and_before_restore() -> Result<()> {
+        // A catalog mouse, the dedicated dock, a single-record dock and a
+        // shared original keyboard receiver all use the same review rule.
+        for (receiver, pid, child, before, after) in [
+            (
+                DOCK,
+                0xa8,
+                0xa8,
+                [2, 1, 0, 0xa8, 1, 2, 0x5c],
+                [2, 1, 2, 0x5c, 1, 0, 0xa8],
+            ),
+            (
+                DOCK,
+                DOCK,
+                DONGLE,
+                [2, 0, 255, 255, 1, 0, 0xe8],
+                [2, 1, 0, 0xe8, 0, 255, 255],
+            ),
+            (
+                DOCK,
+                DOCK,
+                DONGLE,
+                [1, 1, 0, 0xe8, 0, 0, 0],
+                [2, 1, 0, 0xe8, 0, 255, 255],
+            ),
+            (
+                DOCK_PRO,
+                0xa8,
+                0xa8,
+                [1, 1, 0, 0xa8, 0, 0, 0],
+                [2, 1, 0, 0xa8, 0, 255, 255],
+            ),
+            (
+                0x025c,
+                0xa8,
+                0xa8,
+                [2, 1, 2, 0x5c, 1, 0, 0xa8],
+                [2, 1, 0, 0xa8, 1, 2, 0x5c],
+            ),
+        ] {
+            let device = Rc::new(RefCell::new(Device {
+                slots: before,
+                original: original::host(receiver).then_some(receiver),
+                ..Default::default()
+            }));
+            let open = || Link {
+                pid: receiver,
+                io: Box::new(Fake(device.clone(), [0; 90])),
+            };
+            let snapshot = Inventory::read_for_scan(&mut open())?;
+            let (slot, count) = snapshot.awake_slot(child).unwrap();
+            let source = InputSource {
+                arrival: Unit::new(receiver, b"dock", 1),
+                child: Some((child, slot, count)),
+            };
+            let routes = if pid == DOCK {
+                Routes::new()
+            } else {
+                Routes::from([(pid, receiver)])
+            };
+            assert!(source.current(pid, &routes, &BTreeMap::from([(receiver, snapshot)])));
+            device.borrow_mut().slots = after;
+            assert!(source.attach(open(), pid).is_err());
+            assert!(device.borrow().forwarded.is_empty());
+
+            device.borrow_mut().slots = before;
+            let mut link = source.attach(open(), pid)?;
+            if before[6] == 0x5c {
+                device.borrow_mut().slots[4] = 0; // Only the other child slept.
+            }
+            let set = |link: &mut Link| link.set(4, 5, 7, &[0, 3, 32, 3, 32, 0, 0]);
+            set(&mut link)?;
+            assert_eq!(device.borrow().forwarded, [(MOUSE, 4, 5)]);
+            device.borrow_mut().slots = after;
+            assert!(set(&mut link).is_err());
+            assert_eq!(device.borrow().forwarded, [(MOUSE, 4, 5)]);
+        }
+        Ok(())
     }
 
     #[test]

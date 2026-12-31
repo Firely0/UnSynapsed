@@ -337,6 +337,7 @@ impl Plan {
 type Focus = (
     crate::foreground::Target,
     std::sync::Weak<std::sync::atomic::AtomicBool>,
+    radio::InputSource,
 );
 /// Only these fixed labels may leave the editor in a copied support
 /// report. The error chain itself can contain macro and profile names.
@@ -460,7 +461,7 @@ impl Active {
     pub fn release_focus(mut self) -> Result<()> {
         let focus = self.focus.take();
         self.restore()?;
-        if let Some((_, lease)) = focus
+        if let Some((_, lease, _)) = focus
             && let Some(active) = lease.upgrade()
         {
             active.store(false, std::sync::atomic::Ordering::Release);
@@ -470,7 +471,7 @@ impl Active {
     pub fn current(&self) -> bool {
         self.focus
             .as_ref()
-            .is_none_or(|(target, lease)| lease.upgrade().is_some() && target.focused())
+            .is_none_or(|(target, lease, _)| lease.upgrade().is_some() && target.focused())
     }
     fn guard(&mut self) -> Result<()> {
         self.route.check(&self.link)?;
@@ -657,7 +658,11 @@ impl Request {
         routes: &radio::Routes,
         profiles: &mut BTreeMap<u16, Applied>,
     ) -> Result<Option<Active>> {
-        let link = radio::controls(self.plan.pid, routes).context(Step::Open)?;
+        let link = match &self.focus {
+            Some((_, _, source)) => source.open(self.plan.pid, routes),
+            None => radio::controls(self.plan.pid, routes),
+        }
+        .context(Step::Open)?;
         self.apply_on(link, profiles)
     }
     pub(super) fn apply_on(

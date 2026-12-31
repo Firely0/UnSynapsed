@@ -2786,6 +2786,20 @@ impl Session {
             .map(|result| Reply::ControllerPulse(tag, result.map_err(|e| format!("{e:#}"))))
     }
     fn on_arrival(&self, job: &Job, unit: crate::catalog::units::Unit) -> bool {
+        let focused = match job {
+            Job::Sensitivity(sensitivity::Request {
+                sensor,
+                trigger: sensitivity::Trigger::Focus(_, _, source),
+                ..
+            }) => Some((sensor.pid, source)),
+            Job::LiveButtons(r) => r.focus.as_ref().map(|(_, _, source)| (r.plan.pid, source)),
+            _ => None,
+        };
+        if let Some((pid, source)) = focused
+            && (source.arrival != unit || !source.current(pid, &self.radios, &self.receiver_slots))
+        {
+            return false;
+        }
         let mouse = match job {
             Job::Sensitivity(r) => Some((
                 r.sensor.pid,
@@ -6227,7 +6241,14 @@ mod delivery_tests {
                 preflight(
                     make(
                         Action::Clutch([400; 2]),
-                        Trigger::Focus(focus, Arc::downgrade(&owner))
+                        Trigger::Focus(
+                            focus,
+                            Arc::downgrade(&owner),
+                            crate::pairing::radio::InputSource {
+                                arrival: unit,
+                                child: None
+                            }
+                        )
                     ),
                     power
                 )
@@ -6295,6 +6316,79 @@ mod delivery_tests {
     }
 
     #[test]
+    fn queued_game_overrides_require_the_reviewed_child_slot() -> Result<()> {
+        use crate::catalog::{PRODUCTS, units::Unit};
+        use crate::product::{Assignment, Layers};
+        let mouse = 0xa8;
+        let dock = Unit::new(DOCK, b"receiver", 1);
+        let mut state = Session::default();
+        state.radios.insert(mouse, DOCK);
+        state.arrivals.insert(DOCK, dock);
+        let target = foreground::Target {
+            app: "example".into(),
+            window: 0,
+        };
+        let mut layers = Layers::default();
+        layers[0].insert(
+            "side-2-KEY_2".into(),
+            Assignment {
+                binding: Binding::new(ActionKind::Disabled),
+                name: None,
+            },
+        );
+        let plan = side_buttons::Plan::for_profile(&PRODUCTS[&mouse], &layers, Some(6))?.unwrap();
+        let inventory =
+            |slots| crate::pairing::Inventory::read(&mut crate::simulation::dock(slots));
+        let first = inventory([2, 1, 0, 0xa8, 1, 2, 0x5c])?;
+        let source = crate::pairing::radio::InputSource {
+            arrival: dock,
+            child: Some((mouse, 0, 2)),
+        };
+        for job in [
+            Job::LiveButtons(side_buttons::Request {
+                plan,
+                focus: Some((target.clone(), Default::default(), source)),
+            }),
+            Job::Sensitivity(sensitivity::Request {
+                sensor: sensitivity::Sensor::new(mouse).unwrap(),
+                action: sensitivity::Action::Clutch([800; 2]),
+                trigger: sensitivity::Trigger::Focus(target.clone(), Default::default(), source),
+                expected: Some(1),
+                expected_key: None,
+                power_generation: 0,
+            }),
+        ] {
+            let mut request = Request {
+                id: RequestId(1),
+                job,
+                arrival: Some(dock),
+            };
+            state.receiver_slots.insert(DOCK, first);
+            state.arrivals.insert(DOCK, dock);
+            assert!(state.current_request(&request));
+            for (slots, allowed) in [
+                ([2, 1, 0, 0xa8, 0, 2, 0x5c], true),
+                ([2, 1, 2, 0x5c, 1, 0, 0xa8], false),
+                ([2, 0, 0, 0xa8, 1, 2, 0x5c], false),
+                ([2, 1, 0, 0xcd, 1, 2, 0x5c], false),
+            ] {
+                state.receiver_slots.insert(DOCK, inventory(slots)?);
+                assert_eq!(state.current_request(&request), allowed, "{slots:?}");
+            }
+            state.receiver_slots.clear();
+            assert!(!state.current_request(&request));
+            // Even if a new inventory replaced both cached inputs, it cannot
+            // replace the unit that was part of the foreground approval.
+            let next = Unit::new(DOCK, b"receiver", 2);
+            state.receiver_slots.insert(DOCK, first);
+            state.arrivals.insert(DOCK, next);
+            request.arrival = Some(next);
+            assert!(!state.current_request(&request));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn linked_input_requires_the_queued_mouse_or_receiver_arrival() -> Result<()> {
         use crate::catalog::{PRODUCTS, buttons, units::Unit};
         use crate::product::{Assignment, Layers};
@@ -6312,9 +6406,14 @@ mod delivery_tests {
             },
         );
         let plan = side_buttons::Plan::for_profile(&PRODUCTS[&pid], &layers, Some(6))?.unwrap();
+        let direct = Unit::new(pid, b"mouse", 1);
+        let source = crate::pairing::radio::InputSource {
+            arrival: direct,
+            child: None,
+        };
         let buttons = Job::LiveButtons(side_buttons::Request {
             plan,
-            focus: Some((target.clone(), Default::default())),
+            focus: Some((target.clone(), Default::default(), source)),
         });
         let dpi = |action, trigger| {
             Job::Sensitivity(sensitivity::Request {
@@ -6342,7 +6441,7 @@ mod delivery_tests {
                     power_generation: 0,
                 }),
             ),
-            dpi(clutch, Trigger::Focus(target, Default::default())),
+            dpi(clutch, Trigger::Focus(target, Default::default(), source)),
             dpi(clutch, Trigger::Key(104)),
             dpi(Action::Increase, Trigger::Key(105)),
             dpi(
@@ -6358,7 +6457,6 @@ mod delivery_tests {
                 arrival: None,
             };
             assert_eq!(request.job.profile_pid(), Some(pid));
-            let direct = Unit::new(pid, b"mouse", 1);
             if matches!(request.job, Job::Sensitivity(_) | Job::Button(..)) {
                 for wrong in [
                     Unit::paired(pid, b"paired"),
@@ -6388,7 +6486,15 @@ mod delivery_tests {
                 state.arrivals.insert(master, receiver);
                 assert!(!state.current_request(&request));
                 request.arrival = Some(receiver);
-                assert_eq!(state.current_request(&request), !wheel);
+                let focused = matches!(
+                    &request.job,
+                    Job::LiveButtons(_)
+                        | Job::Sensitivity(sensitivity::Request {
+                            trigger: Trigger::Focus(..),
+                            ..
+                        })
+                );
+                assert_eq!(state.current_request(&request), !wheel && !focused);
                 for peer in [[0, 2, 0x5c], [1, 2, 0x5c], [0, 255, 255]] {
                     let [awake, hi, lo] = peer;
                     let mut link = crate::simulation::dock([2, 1, 0, 0xa8, awake, hi, lo]);
@@ -6396,7 +6502,10 @@ mod delivery_tests {
                     state
                         .receiver_slots
                         .insert(master, crate::pairing::Inventory::read(&mut link)?);
-                    assert_eq!(state.current_request(&request), !wheel || hi == 255);
+                    assert_eq!(
+                        state.current_request(&request),
+                        !focused && (!wheel || hi == 255)
+                    );
                 }
                 state
                     .arrivals
