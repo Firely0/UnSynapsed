@@ -24,16 +24,32 @@ pub(super) fn adapter(id: &str) -> bool {
             }))
 }
 
+const CONTROL: &str = "VID_1B1C&PID_0A97&MI_04&COL01";
+
+fn control_node(id: &str) -> bool {
+    let mut fields = id.split('\\');
+    fields.next().is_some_and(|s| s.eq_ignore_ascii_case("HID"))
+        && fields
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case(CONTROL))
+        && fields.next().is_some_and(|s| !s.is_empty())
+        && fields.next().is_none()
+}
+
 fn control_path(path: &str) -> bool {
-    let Some(hardware) = path.split('#').nth(1) else {
-        return false;
-    };
-    let has = |token: &str| {
-        hardware
-            .split('&')
-            .any(|field| field.eq_ignore_ascii_case(token))
-    };
-    has("mi_04") && has("col01")
+    path.split('#')
+        .nth(1)
+        .is_some_and(|s| s.eq_ignore_ascii_case(CONTROL))
+}
+
+// Resolve a single currently present interface. Multiple matches or an
+// unresolved container never authorize a command.
+fn control_for(paths: &[(String, [u8; 16])], container: [u8; 16]) -> Option<&str> {
+    let mut matches = paths
+        .iter()
+        .filter(|(path, id)| *id == container && control_path(path));
+    let (path, _) = matches.next()?;
+    matches.next().is_none().then_some(path)
 }
 
 fn request(child: u8, property: u8) -> [u8; 64] {
@@ -107,14 +123,33 @@ fn requested_containers<'a>(
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use crate::catalog::devnode::interface_container;
+    use crate::catalog::{devnode::interface_container, usb_windows};
     use hidapi::{DeviceInfo, HidApi, HidDevice};
-    use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+    use std::{collections::BTreeMap, ffi::CString, sync::Mutex, time::Duration};
+    use windows_sys::core::GUID;
 
-    static PROBE: Mutex<()> = Mutex::new(());
+    // HidApi::new walks all HID collections on Windows. Keep only the
+    // initialized context, never a device handle, path or previous result.
+    static PROBE: Mutex<Option<HidApi>> = Mutex::new(None);
+
+    fn interfaces() -> anyhow::Result<Vec<(String, [u8; 16])>> {
+        const HID: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
+        let mut paths = Vec::new();
+        for id in usb_windows::nodes("HID")?
+            .into_iter()
+            .filter(|id| control_node(id))
+        {
+            for path in usb_windows::paths_for(&HID, &id)? {
+                let container = interface_container(&path)?;
+                paths.push((path, container));
+            }
+        }
+        Ok(paths)
+    }
 
     fn control(d: &DeviceInfo) -> bool {
-        d.vendor_id() == 0x1b1c
+        !matches!(d.bus_type(), hidapi::BusType::Bluetooth)
+            && d.vendor_id() == 0x1b1c
             && d.product_id() == 0x0a97
             && d.usage_page() == 0xff42
             && matches!(d.interface_number(), -1 | 4)
@@ -170,30 +205,36 @@ mod windows {
         None
     }
 
-    fn probe(api: &HidApi, container: [u8; 16], current: &impl Fn() -> bool) -> Availability {
-        let mut candidates = api.device_list().filter(|d| {
-            control(d)
-                && d.path()
-                    .to_str()
-                    .ok()
-                    .and_then(|path| interface_container(path).ok())
-                    == Some(container)
-        });
-        let Some(info) = candidates.next() else {
+    fn probe(
+        context: &mut Option<HidApi>,
+        path: &str,
+        container: [u8; 16],
+        current: &impl Fn() -> bool,
+    ) -> Availability {
+        let Ok(name) = CString::new(path) else {
             return Availability::Unknown;
         };
-        if candidates.next().is_some() {
-            return Availability::Unknown;
+        if context.is_none() {
+            let Ok(mut api) = HidApi::new() else {
+                return Availability::Unknown;
+            };
+            if api.reset_devices().is_err() {
+                return Availability::Unknown;
+            }
+            *context = Some(api);
         }
-        let Ok(device) = info.open_device(api) else {
+        let Some(api) = context.as_ref().filter(|_| current()) else {
             return Availability::Unknown;
         };
-        if info
-            .path()
-            .to_str()
-            .ok()
-            .and_then(|p| interface_container(p).ok())
-            != Some(container)
+        let Ok(device) = api.open_path(&name) else {
+            return Availability::Unknown;
+        };
+        let Ok(info) = device.get_device_info() else {
+            return Availability::Unknown;
+        };
+        if !control(&info)
+            || !info.path().to_bytes().eq_ignore_ascii_case(path.as_bytes())
+            || interface_container(path).ok() != Some(container)
         {
             return Availability::Unknown;
         }
@@ -212,19 +253,25 @@ mod windows {
         if targets.peek().is_none() || crate::TEST_SUPPORT || !current() {
             return out;
         }
-        let Ok(_guard) = PROBE.lock() else { return out };
+        let Ok(mut context) = PROBE.lock() else {
+            return out;
+        };
         if !current() {
             return out;
         }
-        let Ok(api) = HidApi::new() else { return out };
+        let Ok(paths) = interfaces() else { return out };
         let mut cache = BTreeMap::new();
         for (key, container) in targets {
             if !current() {
                 break;
             }
-            let state = *cache
-                .entry(container)
-                .or_insert_with(|| probe(&api, container, current));
+            let state =
+                *cache
+                    .entry(container)
+                    .or_insert_with(|| match control_for(&paths, container) {
+                        Some(path) => probe(&mut context, path, container, current),
+                        None => Availability::Unknown,
+                    });
             out.insert(key, state);
         }
         out
@@ -273,6 +320,26 @@ mod tests {
         ] {
             assert!(!control_path(invalid));
         }
+    }
+
+    #[test]
+    fn only_a_unique_present_control_for_the_audio_container_is_eligible() {
+        assert!(control_node(r"HID\vid_1b1c&pid_0a97&mi_04&col01\instance"));
+        for other in [
+            r"USB\VID_1B1C&PID_0A97&MI_04&COL01\other",
+            r"HID\VID_1B1C&PID_0A97&MI_04&COL02\other",
+            r"HID\VID_1B1C&PID_0A98&MI_04&COL01\other",
+            r"HID\VID_1B1C&PID_0A97&MI_04&COL01\",
+        ] {
+            assert!(!control_node(other));
+        }
+        let a = r"\\?\hid#vid_1b1c&pid_0a97&mi_04&col01#one";
+        let b = r"\\?\hid#vid_1b1c&pid_0a97&mi_04&col01#two";
+        let mut paths = vec![(a.to_string(), [1; 16]), (b.to_string(), [2; 16])];
+        assert_eq!(control_for(&paths, [2; 16]), Some(b));
+        assert!(control_for(&paths, [3; 16]).is_none());
+        paths[1].1 = [1; 16];
+        assert!(control_for(&paths, [1; 16]).is_none());
     }
 
     #[test]
