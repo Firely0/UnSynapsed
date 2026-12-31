@@ -3,7 +3,7 @@
 //! requests to that one Windows receiver, never change its settings.
 use super::*;
 use crate::catalog::{
-    audio_presence,
+    PRODUCTS, audio_presence,
     levels::{
         Flow,
         outputs::{
@@ -58,6 +58,18 @@ impl Drop for Pending {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+fn combine_modes(states: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut result = Some(false);
+    for state in states {
+        match state {
+            Some(true) => return Some(true),
+            None => result = None,
+            Some(false) => {}
+        }
+    }
+    result
 }
 
 fn selected_receivers(rules: &ModeRules<'_>) -> BTreeSet<Key> {
@@ -360,10 +372,40 @@ impl App {
             .filter(|unit| unit.pid == pid && !unit.bluetooth)
     }
 
+    // Identical keyboards get separate workers and disappear from the
+    // primary USB list. Read each through its own current arrival. A
+    // detached editor can stay open, but must not keep a session alive.
+    fn audio_gaming_mode(&self, peers: &BTreeMap<Unit, Box<App>>) -> Option<bool> {
+        if !self.inventory_available() || !self.hardware.inventory_current || self.switching_busy()
+        {
+            return None;
+        }
+        let numbered = self
+            .hardware
+            .units
+            .iter()
+            .filter(|unit| {
+                PRODUCTS.get(&unit.pid).is_some_and(|p| {
+                    crate::catalog::gaming::control(p).is_some()
+                        || crate::catalog::gaming::software(p)
+                })
+            })
+            .map(|unit| {
+                peers
+                    .get(unit)
+                    .filter(|a| {
+                        a.devices.current.is_some_and(|(u, _)| u == *unit)
+                            && a.hardware.arrival(unit.pid) == Some(*unit)
+                    })
+                    .and_then(|a| a.editor_gaming_mode())
+            });
+        combine_modes(std::iter::once(self.editor_gaming_mode()).chain(numbered))
+    }
+
     // A configured preference is not proof of Gaming Mode. Use the existing
     // worker watch and only confirmed, scoped samples or an active block session.
-    fn audio_gaming_mode(&self) -> Option<bool> {
-        use crate::catalog::{PRODUCTS, gaming, onboard};
+    fn editor_gaming_mode(&self) -> Option<bool> {
+        use crate::catalog::{gaming, onboard};
         if !self.inventory_available() || !self.hardware.inventory_current || self.switching_busy()
         {
             return None;
@@ -420,7 +462,12 @@ impl App {
             || self.confirmation.is_some()
     }
 
-    pub(super) fn poll_automatic_audio(&mut self, ctx: &Context, window_ready: bool) {
+    pub(super) fn poll_automatic_audio(
+        &mut self,
+        ctx: &Context,
+        window_ready: bool,
+        peers: &BTreeMap<Unit, Box<App>>,
+    ) {
         if self.devices.current.is_some()
             || self.closing
             || self.exit_after_io
@@ -454,7 +501,7 @@ impl App {
         let gaming = gaming_playback.active() || gaming_capture.active();
         let mode = if gaming && allowed {
             ctx.request_repaint_after(Duration::from_millis(500));
-            self.audio_gaming_mode()
+            self.audio_gaming_mode(peers)
         } else {
             None
         };
@@ -1406,6 +1453,44 @@ mod tests {
         settings.gaming_enabled = Some(true);
         assert_eq!(settings.gaming_rules()[0].order, vec![first]);
         assert!(settings.gaming_rules()[0].active());
+    }
+
+    #[test]
+    fn gaming_audio_checks_numbered_keyboards_without_trusting_a_detached_editor() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.hardware.inventory_current = true;
+        let mut peers = BTreeMap::new();
+        let pid = PRODUCTS
+            .values()
+            .find(|p| !p.bluetooth && crate::catalog::gaming::control(p).is_some())
+            .unwrap()
+            .pid;
+        let first = Unit::new(pid, b"keyboard one", 1);
+        let second = Unit::new(pid, b"keyboard two", 2);
+
+        assert_eq!(app.audio_gaming_mode(&peers), Some(false));
+        app.hardware.units.extend([first, second]);
+        // A missing secondary inventory or missing indicator is unknown.
+        assert_eq!(app.audio_gaming_mode(&peers), None);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut peer = Box::new(App::workspace(&ctx));
+            peer.devices.current = Some((unit, i + 1));
+            peer.hardware.inventory_current = true;
+            peer.hardware.connected.push(pid);
+            peer.hardware.arrivals.insert(pid, unit);
+            peers.insert(unit, peer);
+        }
+        assert_eq!(app.audio_gaming_mode(&peers), None);
+        app.hardware.units.clear();
+        assert_eq!(app.audio_gaming_mode(&peers), Some(false));
+        for (states, expected) in [
+            ([None, Some(false), Some(true)], Some(true)),
+            ([Some(false), None, Some(false)], None),
+            ([Some(false); 3], Some(false)),
+        ] {
+            assert_eq!(combine_modes(states.into_iter()), expected);
+        }
     }
 
     #[test]
