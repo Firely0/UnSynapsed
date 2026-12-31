@@ -146,6 +146,45 @@ impl App {
             .filter(|r| r.request.device == device && r.request.current(self))
     }
 
+    // Current worker rules and a previous suspend are separate observations.
+    fn dock_sleep_lines(&self) -> [String; 2] {
+        let active = |target| {
+            if self.snap.rules.get(&target).is_some_and(|r| r.sleep_off) {
+                "on"
+            } else {
+                "off"
+            }
+        };
+        let rules = format!(
+            "Sleep rules now = mouse {}, dock {}",
+            active(Target::Mouse),
+            active(Target::Dock)
+        );
+        let Some(check) = self.dock_sleep_report() else {
+            return [
+                rules,
+                "Suspend check = no verified reading for this connection and profile".into(),
+            ];
+        };
+        let levels = match check.zero_levels {
+            Some(1) => "1 zone at zero brightness".into(),
+            Some(n) => format!("{n} zones at zero brightness"),
+            None => "final brightness unconfirmed".into(),
+        };
+        let reading = format!(
+            "Mouse before suspend = {}, {levels}, effects checked {}, attempted {}, confirmed off {}",
+            if check.charging {
+                "docked or charging"
+            } else {
+                "charging unconfirmed"
+            },
+            check.checked,
+            check.attempted,
+            check.confirmed
+        );
+        [rules, reading]
+    }
+
     #[cfg(test)]
     pub(in crate::ui) fn catalog_report_text(&self, pid: u16) -> String {
         self.report_lines(Some(self.catalog_device(pid))).join("\n")
@@ -231,17 +270,10 @@ impl App {
             let slot = unit
                 .filter(|_| !switching)
                 .and_then(|_| self.report_slot(device));
-            lines.push(format!("Active slot = {}", number(slot)));
-            if device == Device::Mouse(DOCK)
-                && !switching
-                && let Some(check) = self.dock_sleep_report()
-            {
-                lines.push(format!(
-                    "Mouse before suspend = {}, {} zones at zero brightness, effects checked {}, attempted {}, confirmed off {}",
-                    if check.charging { "docked or charging" } else { "charging unconfirmed" },
-                    check.zero_levels, check.checked, check.attempted, check.confirmed
-                ));
+            if device == Device::Mouse(DOCK) && slot.is_some() {
+                lines.extend(self.dock_sleep_lines());
             }
+            lines.push(format!("Active slot = {}", number(slot)));
             if matches!(device, Device::Catalog(_))
                 && !switching
                 && unit.is_some()

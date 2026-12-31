@@ -118,9 +118,21 @@ impl App {
     // still reports the exact same physical slots. Keep only this historical
     // reading through that transition. Reports for active operations retain
     // the stricter awake-device checks below.
-    fn dock_sleep_scope(&self, check: &unsynapsed_engine::lighting::SleepCheck) -> Option<Scope> {
+    fn dock_sleep_scope(
+        &self,
+        check: &unsynapsed_engine::lighting::SleepCheck,
+        previous_plate: Option<u8>,
+    ) -> Option<Scope> {
         let key = self.snap.active_key()?;
-        if self.pid != DOCK || !check.matches(&key, self.hardware.receiver_slots.get(&DOCK)?) {
+        // A scan during resume may have the same USB arrival but no
+        // directory yet. Only retain the worker's historical reading in
+        // that gap. Display still requires a fresh, awake child below.
+        let slots = self
+            .hardware
+            .receiver_slots
+            .get(&DOCK)
+            .or(check.pairing.as_ref())?;
+        if self.pid != DOCK || !check.matches(&key, slots) {
             return None;
         }
         Some(Scope {
@@ -130,7 +142,7 @@ impl App {
             slot: Some(key.id),
             identity: Some(key),
             profile: self.library.selected.get(&Target::Mouse).cloned(),
-            plate: self.hardware.plates.get(&DOCK).copied(),
+            plate: self.hardware.plates.get(&DOCK).copied().or(previous_plate),
         })
     }
 
@@ -139,7 +151,7 @@ impl App {
         sample: Option<(Unit, unsynapsed_engine::lighting::SleepCheck)>,
     ) {
         self.report.before_sleep = sample.and_then(|(unit, check)| {
-            let scope = self.dock_sleep_scope(&check)?;
+            let scope = self.dock_sleep_scope(&check, None)?;
             (scope.unit == unit).then_some((scope, check))
         });
     }
@@ -149,7 +161,9 @@ impl App {
         let device = Device::Mouse(DOCK);
         (self.report_unit(device)? == scope.unit
             && self.report_slot(device)? == check.slot
-            && self.dock_sleep_scope(check)? == *scope)
+            && self.hardware.receiver_slots.get(&DOCK)?.status(DONGLE)
+                == crate::pairing::Status::Awake
+            && self.dock_sleep_scope(check, scope.plate)? == *scope)
             .then_some(*check)
     }
 
@@ -295,11 +309,10 @@ impl App {
                 .before_sleep
                 .take()
                 .and_then(|(mut saved, check)| {
-                    let mut current = self.dock_sleep_scope(&check)?;
+                    let current = self.dock_sleep_scope(&check, saved.plate)?;
                     // A sleeping sensor can omit the plate. Keep the last known
                     // plate only for this historical receipt, never for live work.
                     saved.plate = saved.plate.or(current.plate);
-                    current.plate = current.plate.or(saved.plate);
                     (saved == current).then_some((saved, check))
                 });
         self.recheck_saves();

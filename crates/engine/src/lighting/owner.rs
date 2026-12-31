@@ -14,6 +14,7 @@ pub(crate) struct Owner {
     arrival: Option<Unit>,
     pub dock: Option<Inventory>,
     pub bank: Option<Slot>,
+    current_first: bool,
 }
 
 impl Owner {
@@ -47,6 +48,7 @@ impl Owner {
             arrival,
             dock,
             bank,
+            current_first: false,
         };
         owner.connection(l)?;
         Ok(owner)
@@ -83,20 +85,37 @@ impl Owner {
         Ok(l.mouse_key(key.id)? == *key && l.slot()? == key.id)
     }
 
-    pub fn verify(&self, l: &mut Link) -> Result<()> {
+    // A missing contact report can exhaust four GET attempts for each
+    // zone. Ask the last positive source first during the short suspend
+    // delay. Only the query order survives, never the answer.
+    pub(super) fn on_charger(&mut self, l: &mut Link) -> bool {
+        for use_current in [self.current_first, !self.current_first] {
+            let active = if use_current {
+                matches!(l.charging(), Ok(true))
+            } else {
+                l.on_dock() == Some(true)
+            };
+            if active {
+                self.current_first = use_current;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn verify(&mut self, l: &mut Link) -> Result<()> {
         self.connection(l)?;
         if self.dock.is_some() {
             match self.dock_status(l)? {
                 Status::Awake => {}
                 Status::Asleep if self.bank.is_none() => {}
-                Status::Asleep => ensure!(
-                    l.on_dock() == Some(true) || matches!(l.charging(), Ok(true)),
-                    "Mouse unavailable • wake or reconnect"
-                ),
+                Status::Asleep => {
+                    ensure!(self.on_charger(l), "Mouse unavailable • wake or reconnect")
+                }
                 _ => anyhow::bail!("Receiver pairings changed. Check the receiver again."),
             }
         }
         ensure!(self.same_bank(l)?, "Lighting slot changed");
-        Ok(())
+        self.connection(l)
     }
 }

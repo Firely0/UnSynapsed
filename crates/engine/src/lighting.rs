@@ -54,7 +54,8 @@ pub struct SleepCheck {
     pub identity: Option<[u8; 16]>,
     pub pairing: Option<crate::pairing::Inventory>,
     pub charging: bool,
-    pub zero_levels: usize,
+    /// Only count dark zones if every final brightness read succeeded.
+    pub zero_levels: Option<usize>,
     pub checked: usize,
     pub attempted: usize,
     pub confirmed: usize,
@@ -118,7 +119,7 @@ impl Rule {
     /// Check the target on the existing handle before every change. A
     /// charging mouse can answer lighting while its sensor reports no DPI.
     /// Only the base's own zone is independent of the mouse profile.
-    fn ready(&self, l: &mut Link, phase: Phase) -> Result<Ready> {
+    fn ready(&mut self, l: &mut Link, phase: Phase) -> Result<Ready> {
         use crate::pairing::Status;
         self.owner.connection(l)?;
         let dock = self.zones.contains_key(&DOCK_ZONE);
@@ -149,15 +150,20 @@ impl Rule {
                     .charging
                     .as_ref()
                     .is_some_and(charging::Effects::active);
-            if l.on_dock() == Some(true) || (check_current && matches!(l.charging(), Ok(true))) {
+            let docked = if check_current {
+                self.owner.on_charger(l)
+            } else {
+                l.on_dock() == Some(true)
+            };
+            if docked {
                 state = Ready::Docked;
                 Ok(())
             } else if awake {
-                // The display can turn off just as a charging mouse
-                // parks its sensor. Keep the fast path for a working
-                // sensor, but check current before dropping the rule.
+                // Charging can start while the sensor parks, after the
+                // first status check. Require fresh evidence before using
+                // the lighting endpoint without a DPI reading.
                 match l.verify_sensor() {
-                    Err(_) if !check_current && matches!(l.charging(), Ok(true)) => {
+                    Err(_) if self.owner.on_charger(l) => {
                         state = Ready::Docked;
                         Ok(())
                     }
@@ -230,7 +236,7 @@ impl Rule {
             // Keep the mask if the display is still asleep.
             if percent != 0
                 && let Some(effects) = &mut self.charging
-                && let Err(e) = effects.restore(l, &self.owner, id, z.last)
+                && let Err(e) = effects.restore(l, &mut self.owner, id, z.last)
             {
                 // A refusal, lost restore or competing effect retires
                 // the entire zone. stop() may still recover its peers.
@@ -286,21 +292,22 @@ impl Rule {
             charging: matches!(state, Ready::Docked),
             ..Default::default()
         };
+        // Contact can start after a healthy DPI reading while the host
+        // dims the lights. Each eligible effect still needs its own check.
         if mask
-            && check.charging
             && let Some(effects) = &mut self.charging
+            && (check.charging || self.owner.on_charger(l))
         {
-            effects.blank(l, &self.owner, &self.zones, &mut check);
+            check.charging = true;
+            effects.blank(l, &mut self.owner, &self.zones, &mut check);
         }
         // Charging can reload levels even after an acknowledged blackout.
-        // Never present an earlier zero or reuse a partial or stale receipt.
-        // A missing final reading does not justify undoing a blackout.
-        for &id in self.zones.keys() {
-            let Ok(level) = read(l, id) else {
-                return Ok(None);
-            };
-            check.zero_levels += usize::from(level == 0);
-        }
+        // Missing a final level invalidates the entire count. We can still
+        // report effect confirmations if the original owner answers again.
+        check.zero_levels = self.zones.keys().try_fold(0, |count, &id| {
+            let level = read(l, id).ok()?;
+            Some(count + usize::from(level == 0))
+        });
         if self.owner.verify(l).is_err() {
             return Ok(None);
         }
@@ -478,7 +485,7 @@ impl Lighting {
         if !options.enabled(p.target) {
             return Ok(None);
         }
-        let owner = Owner::capture(l, p.target)?;
+        let mut owner = Owner::capture(l, p.target)?;
         let mut zones = BTreeMap::new();
         for &id in p.lights.keys() {
             if (id == DOCK_ZONE) != (p.target == Target::Dock) {
@@ -820,7 +827,7 @@ mod tests {
             assert_eq!(
                 rules
                     .before_sleep()
-                    .is_some_and(|s| s.charging && s.zero_levels == 1),
+                    .is_some_and(|s| s.charging && s.zero_levels == Some(1)),
                 charging
             );
             assert_eq!(read(&mut l, DOCK_ZONE)?, 0);

@@ -22,6 +22,11 @@ fn report(app: &App, pid: u16) -> String {
     app.catalog_report_text(pid)
 }
 
+fn directory(slots: [u8; 7]) -> crate::pairing::Inventory {
+    let mut dock = unsynapsed_engine::simulation::dock(slots);
+    crate::pairing::Inventory::read(&mut dock).unwrap()
+}
+
 fn deliver(app: &mut App, job: Job, reply: Reply) {
     app.prepare_report(&job);
     let event = Delivery {
@@ -103,6 +108,100 @@ fn inventory_failures_empty_scans_unknowns_and_stopped_workers_are_distinct() {
 }
 
 #[test]
+fn dock_sleep_history_waits_for_the_original_radio_directory_after_wake() {
+    let mut app = App::workspace(&Context::default());
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let unit = connect(&mut app, DOCK, 4);
+    app.pid = DOCK;
+    app.online = true;
+    app.snap.slot = 1;
+    app.hardware.paired_routes.insert(DOCK);
+    let directory = directory([2, 1, 0, DONGLE as u8, 0, 255, 255]);
+    let check = unsynapsed_engine::lighting::SleepCheck {
+        slot: 1,
+        pairing: Some(directory),
+        charging: true,
+        zero_levels: Some(3),
+        ..Default::default()
+    };
+    app.hardware.receiver_slots.insert(DOCK, directory);
+    let scan = |ready: bool| {
+        Reply::Products(
+            Ok(Inventory {
+                usb: vec![DOCK],
+                arrivals: [(DOCK, unit)].into(),
+                paired_routes: ready.then_some(DOCK).into_iter().collect(),
+                receiver_slots: ready.then_some((DOCK, directory)).into_iter().collect(),
+                ..Default::default()
+            }),
+            false,
+        )
+    };
+    app.snap.rules.insert(
+        Target::Dock,
+        LightOptions {
+            sleep_off: true,
+            ..Default::default()
+        },
+    );
+    let empty = report(&app, WIRED);
+    assert!(empty.contains("Sleep rules now = mouse off, dock on"));
+    assert!(empty.contains("Suspend check = no verified reading"));
+    assert!(!empty.contains("Mouse before suspend"));
+    app.snap.rules.insert(
+        Target::Mouse,
+        LightOptions {
+            sleep_off: true,
+            ..Default::default()
+        },
+    );
+    script.deliver(None, Reply::DockSleep(Some((unit, check))));
+    app.replies();
+    assert_eq!(app.dock_sleep_report(), Some(check));
+    for delivered_during_gap in [false, true] {
+        script.deliver(None, scan(false));
+        if delivered_during_gap {
+            script.deliver(None, Reply::DockSleep(Some((unit, check))));
+        }
+        app.replies();
+        assert!(app.dock_sleep_report().is_none());
+        script.deliver(None, scan(true));
+        app.replies();
+        assert_eq!(app.dock_sleep_report(), Some(check));
+    }
+    for language in Language::ALL {
+        let text = language.labels(|| report(&app, WIRED));
+        assert!(text.contains("Sleep rules now = mouse on, dock on"));
+        assert!(text.contains("Mouse before suspend = docked or charging, 3 zones"));
+        assert!(!text.contains("synthetic-private-port"));
+        assert!(!text.contains("Suspend check = no verified reading"));
+        assert!(
+            !language
+                .labels(|| report(&app, DOCK))
+                .contains("Sleep rules now")
+        );
+    }
+    // Even a same-path replug while the directory is missing expires it.
+    app.hardware.receiver_slots.clear();
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"synthetic-private-port", 5));
+    app.recheck_device_context();
+    app.hardware.arrivals.insert(DOCK, unit);
+    app.hardware.receiver_slots.insert(DOCK, directory);
+    app.recheck_device_context();
+    assert!(app.dock_sleep_report().is_none());
+    app.remember_dock_sleep(Some((unit, check)));
+    app.hardware.receiver_slots.clear();
+    app.snap.slot = 2;
+    app.recheck_device_context();
+    app.snap.slot = 1;
+    app.hardware.receiver_slots.insert(DOCK, directory);
+    assert!(app.dock_sleep_report().is_none());
+}
+
+#[test]
 fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     let mut app = App::workspace(&Context::default());
     for (pid, connection) in [(WIRED, "USB cable"), (DONGLE, "HyperSpeed receiver")] {
@@ -122,10 +221,6 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     app.snap.named_slot.as_mut().unwrap().identity = Some([0xac; 16]);
     app.hardware.paired_routes.insert(DOCK);
     app.page = Screen::Performance;
-    let directory = |slots| {
-        let mut dock = unsynapsed_engine::simulation::dock(slots);
-        crate::pairing::Inventory::read(&mut dock).unwrap()
-    };
     app.hardware
         .receiver_slots
         .insert(DOCK, directory([2, 1, 0, DONGLE as u8, 0, 255, 255]));
@@ -145,7 +240,7 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
         identity: Some([0xac; 16]),
         pairing: app.hardware.receiver_slots.get(&DOCK).copied(),
         charging: true,
-        zero_levels: 3,
+        zero_levels: Some(3),
         checked: 2,
         attempted: 1,
         confirmed: 1,
@@ -155,6 +250,19 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     assert!(check.contains("Mouse before suspend = docked or charging, 3 zones at zero brightness, effects checked 2, attempted 1, confirmed off 1"));
     assert!(!check.contains("Sensitive"));
     assert!(!report(&app, DOCK).contains("Mouse before suspend"));
+    let mut incomplete = reading;
+    incomplete.zero_levels = None;
+    app.remember_dock_sleep(Some((unit, incomplete)));
+    let check = report(&app, WIRED);
+    assert!(
+        check.contains(
+            "final brightness unconfirmed, effects checked 2, attempted 1, confirmed off 1"
+        )
+    );
+    assert!(!check.contains("zones at zero brightness"));
+    incomplete.zero_levels = Some(1);
+    app.remember_dock_sleep(Some((unit, incomplete)));
+    assert!(report(&app, WIRED).contains("1 zone at zero brightness"));
     for identity in [None, Some([0xbd; 16])] {
         let mut stale = reading;
         stale.identity = identity;
@@ -194,6 +302,7 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     app.hardware.plates.remove(&DOCK);
     app.recheck_device_context();
     assert!(app.report.before_sleep.is_some());
+    assert!(report(&app, WIRED).contains("Mouse before suspend"));
     app.hardware.plates.insert(DOCK, 6);
     app.recheck_device_context();
     assert!(app.report.before_sleep.is_none());

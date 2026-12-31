@@ -1340,7 +1340,7 @@ fn charging_sleep_blanks_only_a_verified_live_mouse_effect_and_yields_on_wake() 
             rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
             if attempt == 0 {
                 let check = rules.before_sleep().unwrap();
-                assert_eq!(check.zero_levels, 2, "{case}");
+                assert_eq!(check.zero_levels, Some(2), "{case}");
                 assert_eq!(
                     check.charging,
                     !matches!(case, "no contact" | "charge unknown" | "charge lost"),

@@ -120,7 +120,7 @@ fn final_logind_sample_holds_the_delay_through_the_mouse_and_dock_blackout() -> 
                 let Reply::DockSleep(Some((_, reading))) = reply else {
                     panic!("Expected a final dock reading");
                 };
-                assert_eq!(reading.zero_levels, 1);
+                assert_eq!(reading.zero_levels, Some(1));
                 receipts.set(receipts.get() + 1);
             })?;
             assert_eq!(probe.read(&mut [0])?, 0);
@@ -170,7 +170,7 @@ fn final_logind_sample_honors_cancellation_without_repeating_a_blackout() -> Res
                 let Reply::DockSleep(Some((_, reading))) = rx.try_recv()? else {
                     panic!("Expected one refreshed reading");
                 };
-                assert_eq!((reading.zero_levels, reading.attempted), (1, 0));
+                assert_eq!((reading.zero_levels, reading.attempted), (Some(1), 0));
             } else if replaced {
                 assert!(matches!(rx.try_recv()?, Reply::LightingStopped(..)));
             }

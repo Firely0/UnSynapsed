@@ -81,7 +81,7 @@ impl Effects {
     pub(super) fn blank(
         &mut self,
         l: &mut Link,
-        owner: &Owner,
+        owner: &mut Owner,
         zones: &BTreeMap<u8, Zone>,
         check: &mut SleepCheck,
     ) {
@@ -104,7 +104,7 @@ impl Effects {
             }
             // The contact bit can lag current. Check both again for each
             // mask, including when charging ends between two zones.
-            check.charging = l.on_dock() == Some(true) || matches!(l.charging(), Ok(true));
+            check.charging = owner.on_charger(l);
             if !check.charging {
                 return;
             }
@@ -156,7 +156,13 @@ impl Effects {
         }
     }
 
-    pub(super) fn restore(&mut self, l: &mut Link, owner: &Owner, id: u8, level: u8) -> Result<()> {
+    pub(super) fn restore(
+        &mut self,
+        l: &mut Link,
+        owner: &mut Owner,
+        id: u8,
+        level: u8,
+    ) -> Result<()> {
         let Some(c) = self.channels.get_mut(&id) else {
             return Ok(());
         };
@@ -178,10 +184,7 @@ impl Effects {
                 "Zone {id} was changed by another controller"
             );
             if level != 0 {
-                ensure!(
-                    l.on_dock() == Some(true) || matches!(l.charging(), Ok(true)),
-                    "Mouse unavailable • wake or reconnect"
-                );
+                ensure!(owner.on_charger(l), "Mouse unavailable • wake or reconnect");
             }
             owner.verify(l)?;
             let ack = send(l, id, c.original);

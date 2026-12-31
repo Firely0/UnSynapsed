@@ -1375,7 +1375,9 @@ If a queued lighting change would interrupt a sleep rule, UnSynapsed asks you to
 
 For a Naga V3 Pro paired to a Mouse Dock V2 Pro, enable **Sleep or Shutdown** on both the mouse and the dock to dim both. The display rule works independently while the PC stays awake. When the mouse confirms contact or charging, UnSynapsed rechecks that status before requesting **Off** for mouse effects that still match the profile and can be restored exactly. On wake it checks the active slot, effect and brightness before restoring them. These changes use live settings only.
 
-If the mouse stays green, open help on the mouse page after waking the PC and choose **Copy device report**. The **Mouse before suspend** line shows how many zones last reported zero brightness and how many effect changes the mouse confirmed. It applies only to the same connection and profile. An incomplete brightness or profile check leaves the line out. The [charge indicator](https://www.razer.com/gaming-mice-accessories/razer-mouse-dock-v2-pro) can still light up after the host stops communicating over USB.
+If the mouse stays green, wake the PC, open help on the mouse page and choose **Copy device report**. **Sleep rules now** shows which sleep rules are active for the mouse and dock when you copy the report. **Mouse before suspend** shows how many zones reported zero brightness and how many effect changes the mouse confirmed just before sleep.
+
+If the report says **final brightness unconfirmed**, at least one zone failed the last brightness check. **Suspend check** says when there is no verified reading for the same USB connection, pairing and profile. If the receiver is still waking up, copy the report again once it recognizes the mouse. The [charge indicator](https://www.razer.com/gaming-mice-accessories/razer-mouse-dock-v2-pro) can still light up after the host stops communicating over USB.
 
 ### Display and idle rules on Wayland
 

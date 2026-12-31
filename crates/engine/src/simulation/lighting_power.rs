@@ -2,7 +2,199 @@
 //! display APIs participate in these tests.
 use super::*;
 use crate::lighting::{Lighting, PowerEvent, SleepCheck};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+fn sleep_profile(target: Target, lights: BTreeMap<u8, Light>) -> Profile {
+    Profile {
+        target,
+        options: LightOptions {
+            sleep_off: true,
+            ..Default::default()
+        },
+        lights,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn suspend_recognizes_a_charge_that_starts_while_the_sensor_parks() -> Result<()> {
+    let blue = Light {
+        effect: 1,
+        rgb: [0, 0, 255],
+        ..Light::default()
+    };
+    // The mouse can stop answering the sensor, or report a final valid
+    // DPI and start charging as the host lowers the brightness.
+    for (during_sensor, slot_changed) in [(true, false), (true, true), (false, false)] {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let log = writes.clone();
+        let mut parked = false;
+        let mut original = Some(crate::device::effect_data(0, 4, blue));
+        let mut l = intercept(move |mouse, d| {
+            if let Some(effect) = original.take() {
+                mouse.values.insert((MOUSE, 15, 2, vec![0, 4]), effect);
+            }
+            mouse.send(d)?;
+            match (d[6], d[7]) {
+                (0, 0xbb) => mouse.reply = response(d, &[0]),
+                (7, 0x84) => mouse.reply = response(d, &[0, parked.into()]),
+                (4, 0x85) if during_sensor => {
+                    parked = true;
+                    mouse.reply = response(d, &[0; 7]);
+                }
+                (5, 0x84) if parked && slot_changed => mouse.reply = response(d, &[2]),
+                (15, 4 | 2) => {
+                    assert_eq!((d[1], d[8], d[9]), (MOUSE, 0, 4));
+                    if d[7] == 4 && d[10] == 0 {
+                        parked = true;
+                    }
+                    log.borrow_mut().push((d[7], d[10]));
+                }
+                _ => assert!(d[7] >= 128),
+            }
+            Ok(())
+        });
+        let mut rules = Lighting::default();
+        rules.enable(&mut l, &sleep_profile(Target::Mouse, [(4, blue)].into()))?;
+        let result = rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()));
+        if slot_changed {
+            assert!(result.is_err());
+            assert!(writes.borrow().is_empty());
+            assert_eq!(rules.before_sleep(), None);
+        } else {
+            result?;
+            let check = rules.before_sleep().unwrap();
+            assert!(check.charging);
+            assert_eq!((check.zero_levels, check.confirmed), (Some(1), 1));
+            rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+            assert_eq!(
+                writes.borrow().as_slice(),
+                [(4, 0), (2, 0), (2, 1), (4, 100)]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dock_replug_during_the_last_profile_check_prevents_the_write() -> Result<()> {
+    use crate::catalog::{scenes, units::Unit};
+    let _guard = scenes::install_device_lighting(Default::default());
+    let dock = |arrival| [(DOCK, Unit::new(DOCK, b"one", arrival))].into();
+    scenes::device_lighting_routes(dock(1));
+    let sleeping = Rc::new(Cell::new(false));
+    let active = sleeping.clone();
+    let mut level_read = false;
+    let mut l = intercept(move |mouse, d| {
+        assert!(d[7] >= 128, "A new USB arrival received a SET");
+        mouse.send(d)?;
+        match (d[6], d[7]) {
+            (0, 0xbb) => mouse.reply = response(d, &[1]),
+            (15, 0x84) if active.get() => level_read = true,
+            // Replace the dock as it answers the last profile check
+            // after the starting level was verified.
+            (5, 0x84) if level_read => scenes::device_lighting_routes(dock(2)),
+            _ => {}
+        }
+        Ok(())
+    });
+    let mut rules = Lighting::default();
+    rules.enable(
+        &mut l,
+        &sleep_profile(Target::Mouse, [(4, Light::default())].into()),
+    )?;
+    sleeping.set(true);
+    assert!(
+        rules
+            .power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))
+            .is_err()
+    );
+    assert_eq!(
+        scenes::lighting_arrival(DOCK),
+        Some(Unit::new(DOCK, b"one", 2))
+    );
+    assert_eq!(rules.before_sleep(), None);
+    Ok(())
+}
+
+#[test]
+fn a_missing_dock_contact_report_does_not_consume_the_suspend_delay() -> Result<()> {
+    // Count actual transport polls. The commands below use the six-ms
+    // interval in Link::request. Simulated transports skip those sleeps.
+    struct Count(Box<dyn Transport>, Rc<Cell<u32>>);
+    impl Transport for Count {
+        fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+            self.0.send(d)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.1.set(self.1.get() + 1);
+            self.0.recv()
+        }
+    }
+    let blue = Light {
+        effect: 1,
+        rgb: [0, 0, 255],
+        ..Light::default()
+    };
+    let parked = Rc::new(Cell::new(false));
+    let asleep = parked.clone();
+    let mut initial = true;
+    let mut l = intercept(move |mouse, d| {
+        if std::mem::take(&mut initial) {
+            for id in [1, 4, 5] {
+                mouse.values.insert(
+                    (MOUSE, 15, 2, vec![0, id]),
+                    crate::device::effect_data(0, id, blue),
+                );
+            }
+        }
+        mouse.slots = Some([2, u8::from(!asleep.get()), 0, DONGLE as u8, 0, 255, 255]);
+        mouse.send(d)?;
+        match (d[6], d[7]) {
+            // The contact request never gets a matching response.
+            (0, 0xbb) => mouse.reply[1] ^= 1,
+            (7, 0x84) => mouse.reply = response(d, &[0, 1]),
+            (4, 0x85) => panic!("A charging mouse does not need a sensor probe"),
+            (15, 4 | 2) => {
+                assert_eq!(d[8], 0);
+                assert_eq!(d[1], if d[9] == DOCK_ZONE { BASE } else { MOUSE });
+            }
+            _ => assert!(d[7] >= 128),
+        }
+        Ok(())
+    });
+    let polls = Rc::new(Cell::new(0));
+    l.io = Box::new(Count(l.io, polls.clone()));
+    let mut rules = Lighting::default();
+    for (target, ids) in [
+        (Target::Mouse, &[1, 4, 5][..]),
+        (Target::Dock, &[DOCK_ZONE][..]),
+    ] {
+        let lights = ids.iter().map(|&id| (id, blue)).collect();
+        rules.enable(&mut l, &sleep_profile(target, lights))?;
+    }
+    parked.set(true);
+    polls.set(0);
+    rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+    let check = rules.before_sleep().unwrap();
+    assert_eq!((check.zero_levels, check.confirmed), (Some(3), 3));
+    let wait_ms = polls.get() * 6;
+    assert!(wait_ms < 1500, "{wait_ms} ms of protocol waits");
+    for id in [1, 4, 5, DOCK_ZONE] {
+        assert_eq!(l.read_light_raw(id, 0)?.1, 0);
+    }
+    rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+    for id in [1, 4, 5] {
+        let (color, raw) = l.read_light_raw(id, 0)?;
+        assert_eq!(raw, 100);
+        assert!(color.matches_effect(&blue));
+    }
+    assert_eq!(l.read_light_raw(DOCK_ZONE, 0)?.1, 100);
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
@@ -28,6 +220,7 @@ enum Change {
     NewEffect,
     NewLevel,
     LostReceipt,
+    LostReceiptAndSwitch,
     WakeAndSleepAgain,
     Late(Delayed),
 }
@@ -162,6 +355,7 @@ fn simulate(change: Change) -> Result<ResultLog> {
                                 | BetweenZones
                                 | BeforeMask
                                 | AfterMask
+                                | LostReceiptAndSwitch
                                 | AfterRestore
                                 | ReloadAndSwitch
                                 | CoalescedSwitch
@@ -190,7 +384,9 @@ fn simulate(change: Change) -> Result<ResultLog> {
                     dev.values
                         .insert((MOUSE, 15, 4, vec![0, 4]), vec![0, 4, 100]);
                 }
-                LostReceipt if s.changed => bail!("No final brightness reading"),
+                LostReceipt | LostReceiptAndSwitch if s.changed => {
+                    bail!("No final brightness reading")
+                }
                 _ => {}
             },
             (15, 0x82) if s.masked && !s.waking && delayed == Some(Delayed::FailedMask) => {
@@ -201,7 +397,7 @@ fn simulate(change: Change) -> Result<ResultLog> {
             }
             (15, 0x82) if s.active => match change {
                 BeforeMask => s.changed = true,
-                AfterMask | LostReceipt if s.masked => s.changed = true,
+                AfterMask | LostReceipt | LostReceiptAndSwitch if s.masked => s.changed = true,
                 ColorBeforeMask
                 | ColorBeforeMaskAndWake
                 | ColorBeforeRestore
@@ -270,15 +466,7 @@ fn simulate(change: Change) -> Result<ResultLog> {
     if change == BetweenZones {
         lights.insert(5, Light { effect: 0, ..blue });
     }
-    let profile = Profile {
-        target: Target::Mouse,
-        options: LightOptions {
-            sleep_off: true,
-            ..Default::default()
-        },
-        lights,
-        ..Default::default()
-    };
+    let profile = sleep_profile(Target::Mouse, lights);
     let mut rules = Lighting::default();
     rules.enable(&mut l, &profile)?;
     state.borrow_mut().active = true;
@@ -292,7 +480,7 @@ fn simulate(change: Change) -> Result<ResultLog> {
     }
     if matches!(change, CoalescedWake | CoalescedSwitch) {
         let check = rules.before_sleep().unwrap();
-        assert_eq!((check.zero_levels, check.confirmed), (1, 1));
+        assert_eq!((check.zero_levels, check.confirmed), (Some(1), 1));
         state.borrow_mut().waking = true;
         rules.power_event(&mut l, PowerEvent::Sleep, |_, _| unreachable!())?;
     }
@@ -327,7 +515,7 @@ fn simulate(change: Change) -> Result<ResultLog> {
     if change == ReloadAgain {
         // A second transition has a fresh shutdown deadline. That does
         // not identify which controller reloaded the original level.
-        assert_eq!(rules.before_sleep().unwrap().zero_levels, 0);
+        assert_eq!(rules.before_sleep().unwrap().zero_levels, Some(0));
         rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
         state.borrow_mut().changed = false;
         state.borrow_mut().zero_sent = false;
@@ -362,8 +550,6 @@ fn simulate(change: Change) -> Result<ResultLog> {
 
 #[test]
 fn a_rejected_sleep_effect_cannot_claim_a_later_off() -> Result<()> {
-    use std::cell::Cell;
-
     let blue = Light {
         effect: 1,
         rgb: [2, 8, 252],
@@ -423,23 +609,13 @@ fn a_rejected_sleep_effect_cannot_claim_a_later_off() -> Result<()> {
             Ok(())
         });
         let mut rules = Lighting::default();
-        rules.enable(
-            &mut link,
-            &Profile {
-                target: Target::Mouse,
-                options: LightOptions {
-                    sleep_off: true,
-                    ..Default::default()
-                },
-                lights: [(4, blue), (5, Light { effect: 0, ..blue })].into(),
-                ..Default::default()
-            },
-        )?;
+        let lights = [(4, blue), (5, Light { effect: 0, ..blue })].into();
+        rules.enable(&mut link, &sleep_profile(Target::Mouse, lights))?;
         rules.power_event(&mut link, PowerEvent::Sleep, |_, _| Ok(()))?;
         let check = rules.before_sleep().unwrap();
         assert_eq!(
             (check.zero_levels, check.attempted, check.confirmed),
-            (2, 1, 0)
+            (Some(2), 1, 0)
         );
         wake.set(true);
         let result = rules.power_event(&mut link, PowerEvent::Wake, |_, _| Ok(()));
@@ -480,19 +656,29 @@ fn dock_power_checks_the_radio_slot_and_bank_even_without_an_effect() -> Result<
 #[test]
 fn dock_power_rechecks_each_level_mask_and_receipt() -> Result<()> {
     use Change::*;
-    for change in [BetweenZones, BeforeMask, AfterMask, LostReceipt] {
+    for change in [BetweenZones, BeforeMask, AfterMask, LostReceiptAndSwitch] {
         let log = simulate(change)?;
         assert_eq!((log.raw, log.check), (0, None), "{change:?}");
         assert_eq!(log.writes[0], (4, 4, 0));
         assert_eq!(
             log.writes.len(),
-            if matches!(change, AfterMask | LostReceipt) {
+            if matches!(change, AfterMask | LostReceiptAndSwitch) {
                 2
             } else {
                 1
             }
         );
     }
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_final_level_drops_the_count_without_undoing_the_blackout() -> Result<()> {
+    let log = simulate(Change::LostReceipt)?;
+    assert_eq!(log.raw, 0);
+    assert_eq!(log.writes, [(4, 4, 0), (2, 4, 0)]);
+    let check = log.check.unwrap();
+    assert_eq!((check.zero_levels, check.confirmed), (None, 1));
     Ok(())
 }
 
@@ -513,7 +699,7 @@ fn dock_reports_a_reloaded_level_without_repeating_the_zero() -> Result<()> {
             assert_eq!(log.check, None);
         } else {
             let check = log.check.unwrap();
-            assert_eq!((check.zero_levels, check.attempted), (0, 0));
+            assert_eq!((check.zero_levels, check.attempted), (Some(0), 0));
         }
     }
     Ok(())
@@ -531,7 +717,7 @@ fn a_coalesced_wake_and_shutdown_can_only_refresh_the_mouse_reading() -> Result<
             let check = log.check.unwrap();
             assert_eq!(
                 (check.zero_levels, check.attempted, check.confirmed),
-                (0, 0, 0)
+                (Some(0), 0, 0)
             );
         }
     }
