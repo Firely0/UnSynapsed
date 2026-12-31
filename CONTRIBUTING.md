@@ -43,6 +43,7 @@ For [macro imports](docs/guide.md#supported-macro-sources), use a small syntheti
 
 - Check the feature on each eligible connection. Reuse the [shared UI labels](AGENTS.md#feature-disclosures-and-welcome) to explain when a feature requires the running app or a particular operating system. Welcome should use the same checks as the device page. Test both the available and unavailable cases.
 - Keep previews read-only and keep temporary overrides separate from saved profiles and device memory. Test recovery after a timeout and after replacing a device with the same model.
+- For a remap, say what the button normally sends, which app had focus, whether the original action also ran and what happened on release or a change of focus.
 - For [local API](docs/local-api.md) changes, keep the [schema](docs/local-api.openapi.json), documentation and tests in sync. Use existing cached readings, preserve unknown values and keep access optional, authenticated and read-only.
 
 ### Test a device change
