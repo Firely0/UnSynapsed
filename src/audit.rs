@@ -225,6 +225,8 @@ fn connection(p: &Product) -> Value {
         .available(p.pid)
     {
         Some("firmware")
+    } else if crate::game_keys::snap_tap_edit_only(p) {
+        Some("edit-only")
     } else if crate::game_keys::software_snap_tap(p) {
         Some("software")
     } else {
@@ -337,6 +339,12 @@ fn add_connection_details(p: &Product, result: &mut Value) {
     if crate::game_keys::wayland_usb_game_input(p) {
         result["wayland_usb_game_input"] = true.into();
     }
+    #[cfg(target_os = "linux")]
+    if catalog::ble::wayland_input(p.pid)
+        && (a.linked > 0 || crate::game_keys::software_snap_tap(p))
+    {
+        result["wayland_bluetooth_game_input"] = true.into();
+    }
 }
 
 // Derived from the same per-controller rows as the editor. No machine
@@ -372,12 +380,11 @@ fn add_blade_capabilities(p: &Product, result: &mut Value) {
     result["blade"] = blade;
 }
 
-fn desktop_inputs(p: &Product) -> impl Iterator<Item = &str> {
+fn desktop_inputs(p: &Product) -> impl Iterator<Item = &crate::product::Input> {
     p.layout()
         .buttons
         .iter()
         .filter(|b| crate::game_keys::assignments::available(p, b))
-        .map(|b| b.id.as_str())
 }
 
 // Classic layouts include protected keys and the primary mouse button.
@@ -400,7 +407,14 @@ fn additional_connection(p: &Product) -> bool {
 // Keep these separate from the vendor dashboard totals and the per-model
 // onboard table, neither of which covers all historical connections.
 fn additional(p: &Product) -> Value {
-    let local = desktop_inputs(p).collect::<Vec<_>>();
+    use crate::game_keys::mouse_ports;
+    // Keep the complete editable list for older readers. A separate subset
+    // requires an explicit session tied to this mouse, never a desktop hook.
+    let local = desktop_inputs(p).map(|b| b.id.as_str()).collect::<Vec<_>>();
+    let scoped = desktop_inputs(p)
+        .filter(|b| mouse_ports::physical_only(p, b))
+        .map(|b| b.id.as_str())
+        .collect::<Vec<_>>();
     let mut result = json!({
         "pid": format!("{:04X}", p.pid),
         "name": p.name,
@@ -415,6 +429,16 @@ fn additional(p: &Product) -> Value {
         "input_test": p.controller_test_only(),
         "system_audio": catalog::levels::standalone(p.pid),
     });
+    if crate::game_keys::snap_tap_edit_only(p) {
+        result["snap_tap"] = "edit-only".into();
+    }
+    if !scoped.is_empty() {
+        result["mouse_session"] = json!({
+            "inputs": scoped,
+            "wayland": mouse_ports::wayland(p.pid),
+            "switch_123": mouse_ports::basic_switch(p.pid),
+        });
+    }
     add_connection_details(p, &mut result);
     add_media_features(p, &mut result);
     result
@@ -544,7 +568,11 @@ pub fn report() -> Value {
     // Publish their software capability without changing their hardware scope.
     let legacy_software_snap_tap = PRODUCTS
         .values()
-        .filter(|p| additional_connection(p) && crate::game_keys::software_snap_tap(p))
+        .filter(|p| {
+            additional_connection(p)
+                && crate::game_keys::software_snap_tap(p)
+                && !crate::game_keys::snap_tap_edit_only(p)
+        })
         .map(|p| format!("{:04X}", p.pid))
         .collect::<Vec<_>>();
     json!({
@@ -610,11 +638,23 @@ mod tests {
                 match backend {
                     Value::Null => {}
                     Value::String(value) => {
-                        assert!(matches!(value.as_str(), "firmware" | "software"));
+                        assert!(matches!(
+                            value.as_str(),
+                            "firmware" | "software" | "edit-only"
+                        ));
                         assert!(routes.insert(pid, value.as_str()).is_none());
                     }
                     _ => panic!("Invalid Snap Tap capability for {pid}"),
                 }
+            }
+        }
+        for c in audit["additional_connections"].as_array().unwrap() {
+            if c["snap_tap"] == "edit-only" {
+                assert!(
+                    routes
+                        .insert(c["pid"].as_str().unwrap(), "edit-only")
+                        .is_none()
+                );
             }
         }
         for pid in legacy {
@@ -626,6 +666,8 @@ mod tests {
         for p in PRODUCTS.values() {
             let expected = if catalog::onboard::actuation::priority::Feature::Tap.available(p.pid) {
                 Some("firmware")
+            } else if cfg!(windows) && p.pid == 0x0206 {
+                Some("edit-only")
             } else if crate::game_keys::software_keyboard(p) && p.variant != "Shared" {
                 Some("software")
             } else {
@@ -641,7 +683,14 @@ mod tests {
         assert_eq!(routes["02D6"], "software");
         assert_eq!(routes["02E3"], "firmware");
         assert_eq!(routes["0113"], "software");
-        assert_eq!(routes["0206"], "software");
+        assert_eq!(
+            routes["0206"],
+            if cfg!(windows) {
+                "edit-only"
+            } else {
+                "software"
+            }
+        );
     }
 
     #[test]
@@ -742,7 +791,16 @@ mod tests {
             .iter()
             .flat_map(|m| m["connections"].as_array().unwrap());
         let mut ids = std::collections::BTreeSet::new();
+        let mut bluetooth = std::collections::BTreeSet::new();
         for route in current.chain(audit["additional_connections"].as_array().unwrap()) {
+            if let Some(supported) = route.get("wayland_bluetooth_game_input") {
+                let pid = route["pid"].as_str().unwrap();
+                assert_eq!(supported.as_bool(), Some(true));
+                assert_eq!(route["connection"], format!("Bluetooth {pid}"));
+                assert_eq!(route["transport"], "BLE");
+                assert!(route.get("wayland_usb_game_input").is_none());
+                bluetooth.insert(pid);
+            }
             if let Some(supported) = route.get("wayland_usb_game_input") {
                 assert_eq!(supported.as_bool(), Some(true));
                 let pid = route["pid"].as_str().unwrap();
@@ -754,8 +812,10 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(ids.contains("010D") && ids.contains("0113"));
             assert!(!ids.contains("02D6"));
+            assert!(bluetooth.contains("02D6") && bluetooth.contains("00B5"));
+            assert!(!bluetooth.contains("0A65"));
         } else {
-            assert!(ids.is_empty());
+            assert!(ids.is_empty() && bluetooth.is_empty());
         }
     }
 
@@ -810,6 +870,32 @@ mod tests {
         assert_eq!(additional(&PRODUCTS[&0x000e])["system_audio"], true);
     }
 
+    #[test]
+    fn mouse_session_inputs_are_a_subset_of_each_editable_layout() {
+        let mut scoped = std::collections::BTreeMap::new();
+        for p in PRODUCTS.values().filter(|p| additional_connection(p)) {
+            let row = additional(p);
+            if let Some(session) = row.get("mouse_session") {
+                let inputs = row["desktop_inputs"].as_array().unwrap();
+                let selected = session["inputs"].as_array().unwrap();
+                assert!(selected.iter().all(|b| inputs.contains(b)));
+                scoped.insert(
+                    p.pid,
+                    (
+                        inputs.len(),
+                        selected.len(),
+                        session["wayland"].as_bool().unwrap(),
+                        session["switch_123"].as_bool().unwrap(),
+                    ),
+                );
+            }
+        }
+        assert_eq!(scoped[&0x003e], (18, 12, true, false));
+        assert_eq!(scoped[&0x003f], (18, 18, true, false));
+        assert_eq!(scoped[&0x0025], (6, 6, true, false));
+        assert_eq!(scoped[&0x002e], (18, 12, false, true));
+        assert_eq!(scoped[&0x0036], (12, 6, false, true));
+    }
     #[test]
     fn receiver_pairing_labels_follow_the_compatible_radio_classes() {
         for (pid, keyboard) in [

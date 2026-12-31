@@ -2,6 +2,7 @@
   "windows": {
     "00A7": "Wired reads checked for DPI, polling, charging, battery threshold, tracking and two lighting zones. Writes not tested.",
     "00E7": "Wired reads checked for DPI, polling, all button assignments, lighting zones and macro references.",
+    "00E8": "Stock receiver reads checked for DPI, polling, all 66 active assignments, three stored lighting zones and the macro scan across profiles. Writes not tested.",
     "00F1": "Paired with a Naga V3 Pro. Polling, DPI, brightness, power, wheel modes and a temporary macro were checked. Free-Spin required the mouse to be off the charging pad."
   }
 }

@@ -1,7 +1,7 @@
 //! Capabilities of this connection, as distinct from the model's shared layout.
 //! Counts refer to inputs, not writable actions or keys enabled on a live unit.
 use super::{Control, PRODUCTS, Product, buttons, headset, onboard};
-use crate::game_keys::{assignments, depth, pad::Port};
+use crate::game_keys::{assignments, depth, mouse_ports, pad::Port};
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, OnceLock};
 
@@ -13,6 +13,9 @@ pub struct AssignmentSupport {
     pub local: usize,
     pub linked: usize,
     pub offline: usize,
+    // Included in local for a platform inventory. X11 cannot open these
+    // sessions even on Linux builds that also support Wayland.
+    mouse_session: usize,
 }
 
 impl Product {
@@ -70,6 +73,15 @@ impl Product {
 }
 
 impl AssignmentSupport {
+    pub fn for_desktop(mut self, wayland: bool) -> Self {
+        if cfg!(target_os = "linux") && !wayland {
+            self.local -= self.mouse_session;
+            self.offline += self.mouse_session;
+            self.mouse_session = 0;
+        }
+        self
+    }
+
     fn for_connection(p: &Product) -> Self {
         let mut result = Self::default();
         if p.dedicated() || p.variant == "Shared" {
@@ -97,7 +109,11 @@ impl AssignmentSupport {
                 || dial.is_some_and(|m| m.inputs.contains(&b.id.as_str()))
                 || (route.is_none() && buttons::physical(p, &b.input, &b.view).is_some());
             let linked = can_link && assignments::linkable_input(p, b);
-            let local = (playback && route.is_some_and(|r| r.local()))
+            let scoped = mouse_ports::physical_only(p, b)
+                && (cfg!(windows) || (cfg!(target_os = "linux") && mouse_ports::wayland(p.pid)))
+                && assignments::available(p, b);
+            let local = scoped
+                || (playback && route.is_some_and(|r| r.local()))
                 || (linked && assignments::supported(p))
                 || depth::editable(p, b)
                 || [Port::Controller, Port::Joystick]
@@ -113,6 +129,7 @@ impl AssignmentSupport {
                 result.offline += 1;
             }
             result.inputs += 1;
+            result.mouse_session += usize::from(scoped);
             result.device += usize::from(device);
             result.local += usize::from(local);
             result.linked += usize::from(linked);
@@ -170,6 +187,34 @@ mod tests {
         assert!(assignments::linkable_input(wired, number));
     }
 
+    #[test]
+    fn scoped_buttons_count_as_local_only_where_they_can_run() {
+        for (pid, ordinary, scoped, wayland) in [
+            (0x003e, 6, 12, true),
+            (0x003f, 0, 18, true),
+            (0x002e, 6, 12, false),
+            (0x0036, 6, 6, false),
+            (0x0045, 0, 6, true),
+        ] {
+            let a = PRODUCTS[&pid].assignment_support();
+            for active in [false, true] {
+                let can_run = cfg!(windows) || cfg!(target_os = "linux") && active && wayland;
+                let session = a.for_desktop(active);
+                assert_eq!(session.linked, ordinary, "{pid:04X}");
+                assert_eq!(session.device, 0, "{pid:04X}");
+                assert_eq!(
+                    session.local,
+                    ordinary + if can_run { scoped } else { 0 },
+                    "{pid:04X}"
+                );
+                assert_eq!(
+                    session.offline,
+                    if can_run { 0 } else { scoped },
+                    "{pid:04X}"
+                );
+            }
+        }
+    }
     #[test]
     fn an_alternate_layout_cannot_supply_physical_writes() {
         let mut console = 0;

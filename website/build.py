@@ -90,8 +90,8 @@ def snap_tap(names, access, backend=UNREPORTED):
         return names, access
     if backend == "firmware":
         names.append("Snap Tap (on device)")
-    elif backend == "software":
-        names.append("Snap Tap (linked game)")
+    elif backend in ("software", "edit-only"):
+        names.append("Snap Tap (linked game)" if backend == "software" else "Snap Tap (editing only)")
         if access == "id":
             access = "local"
     else:
@@ -99,14 +99,54 @@ def snap_tap(names, access, backend=UNREPORTED):
     return names, access
 
 
+def mouse_session(path, platform, record):
+    """Separate per-mouse sessions from ordinary desktop triggers."""
+    scope = record["mouse_session"]
+    buttons = scope["inputs"]
+    local = record["desktop_inputs"]
+    if (path["kind"] != "USB" or record["connection"] != "USB 1532:" + path["pid"]
+            or not buttons or len(set(buttons)) != len(buttons) or not set(buttons) <= set(local)
+            or path.get("desktop") != len(local) or type(scope["wayland"]) is not bool
+            or type(scope["switch_123"]) is not bool):
+        raise ValueError(f"Invalid mouse session for {path['pid']}")
+    count = len(buttons)
+    path["mouseInputs"] = count
+    if scope["switch_123"]:
+        path["switch123"] = True
+    if count == len(local):
+        del path["desktop"]
+        path["features"] = [s for s in path["features"] if s not in ("Local button playback", "Local macros")]
+    else:
+        path["desktop"] -= count
+    if platform == "windows":
+        label = "Extra button actions and macros"
+    elif platform == "linux" and scope["wayland"]:
+        if record.get("wayland_usb_game_input") is not True:
+            raise ValueError(f"Missing Wayland mouse route for {path['pid']}")
+        path["mouseWayland"] = True
+        label = "Button remapping and macros on Wayland"
+    else:
+        label = "Offline button editing only"
+    path["features"].append(f"{label} ({count})")
+
+
 def game_input(path, platform, record, software_pair):
-    # Keep the name common to all platforms. The Linux release inventory
-    # (including older X11-only releases) determines the extra setup note.
+    if record and "mouse_session" in record:
+        mouse_session(path, platform, record)
+        if not path.get("desktop"):
+            return
+    # The Linux release inventory (including older X11-only releases)
+    # determines the extra setup note.
     if platform != "linux":
         return
     # Modern profiles can link assignments on devices that have their own
     # onboard editor. They need neither a desktop-only layout nor Snap Tap.
-    if record and record.get("wayland_usb_game_input") is True:
+    if record and record.get("wayland_bluetooth_game_input") is True:
+        if (record["connection"] != "Bluetooth " + path["pid"] or record["transport"] != "BLE"
+                or record.get("wayland_usb_game_input")):
+            raise ValueError(f"Invalid Wayland Bluetooth connection for {path['pid']}")
+        path["gameInput"] = "bluetooth-or-x11"
+    elif record and record.get("wayland_usb_game_input") is True:
         if record["connection"] != "USB 1532:" + path["pid"] or record["transport"] == "Shared":
             raise ValueError(f"Invalid Wayland input connection for {path['pid']}")
         path["gameInput"] = "usb-or-x11"
@@ -131,11 +171,13 @@ def media_features(names, c):
         names.append("Chroma game lighting (requires live zones)")
     if c.get("chroma_link_stream"):
         names.append("Chroma Link during a manually started stream")
-    audio = c.get("pipewire_app_audio", [])
-    if "playback" in audio:
-        names.append("Playback effects for apps (PipeWire)")
-    if "microphone" in audio:
-        names.append("Mic effects for apps (PipeWire)")
+    for field, via in (("pipewire_app_audio", "PipeWire"),
+                       ("installed_cable_app_audio", "requires a virtual audio cable")):
+        audio = c.get(field, [])
+        if "playback" in audio:
+            names.append(f"Playback effects for apps ({via})")
+        if "microphone" in audio:
+            names.append(f"Mic effects for apps ({via})")
 
 
 def assignment_features(c, names, access):
@@ -174,6 +216,10 @@ def route(c, model, notes):
     else:
         access = "id"
     names = list(c["controls"])
+    if c.get("input_test"):
+        names.append("Optional input test (read only)")
+        if access == "id":
+            access = "read"
     # Dedicated editors expose no individual generic controls in --audit-catalog.
     if c["dedicated"]:
         if c["requires_paired_id"]:
@@ -357,6 +403,10 @@ def load(source, platform, records, art, notes):
         desc = re.sub(r" · \d+ inputs$", "", matches[0])
         shared = flavor == "Shared"
         path = extra_route(pid, shared, desc, record)
+        if record and record.get("snap_tap") == "edit-only":
+            if pid in legacy_pairs or pid not in legacy_ids:
+                raise ValueError(f"Conflicting Snap Tap support for {pid}")
+            path["features"], path["access"] = snap_tap(path["features"], path["access"], "edit-only")
         if pid in legacy_pairs:
             path["features"], path["access"] = snap_tap(path["features"], path["access"], "software")
         game_input(path, platform, record, pid in legacy_pairs)

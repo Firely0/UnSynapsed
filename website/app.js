@@ -220,8 +220,17 @@ function notes(model,p) {
   if(p.imports) entries.push("Profile import");
   if(p.local) entries.push("Local playback for "+p.local.join(", "));
   const linuxInput=p.variants.find(v=>v.os==="linux")?.gameInput;
+  if(p.mouseInputs) {
+    const buttons=p.desktop ? "thumb buttons" : "inputs";
+    entries.push("Use Buttons on this mouse for "+p.mouseInputs+" "+buttons+". Only the selected mouse triggers these actions. Keep UnSynapsed running and the selected app in focus.");
+    entries.push("Windows keeps the original input and adds your action. "+(p.variants.some(v=>v.mouseWayland)
+      ? "Wayland can replace it with access to the matching USB inputs and uinput. On macOS and X11 you can only edit these mappings."
+      : "On macOS and Linux you can only edit these mappings."));
+    if(p.switch123) entries.push("Set the switch underneath the mouse to 123 for the thumb buttons.");
+  }
   if(p.desktop) entries.push("Local mappings for "+p.desktop+" desktop inputs need UnSynapsed running and the linked app in focus. On Windows, macOS and X11, another device sending the same input can also trigger them.");
   if(linuxInput==="usb-or-x11") entries.push("On Linux, linked game input works on X11 or Wayland. Wayland needs focus tracking, access to the selected USB input and permission to use uinput.");
+  if(linuxInput==="bluetooth-or-x11") entries.push("On Linux, linked game input works on X11 or Wayland. On Wayland scan the paired Bluetooth device first. Allow focus tracking, access to the matching input and permission to use uinput.");
   if(linuxInput==="x11") entries.push("On Linux, linked game input for this connection requires X11.");
   if(p.dial) entries.push("Dial presets include "+p.dial.join(", "));
   if(p.variants.some(v=>v.os==="windows" && v.driver)) entries.push("Some remaps require a Windows filter driver to block the original action.");

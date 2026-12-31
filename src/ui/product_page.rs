@@ -1298,7 +1298,9 @@ impl App {
                 self.open_section(i);
             }
             if section == "Customize" {
-                let a = p.assignment_support();
+                let a = p
+                    .assignment_support()
+                    .for_desktop(crate::game_input::device_scoped());
                 if a.inputs > 0 {
                     caption(
                         ui,

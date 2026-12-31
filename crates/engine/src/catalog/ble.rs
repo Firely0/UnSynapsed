@@ -233,7 +233,7 @@ impl Family {
         }
     }
 }
-pub(super) fn known(pid: u16) -> bool {
+pub(crate) fn known(pid: u16) -> bool {
     Family::of(pid).is_some()
 }
 

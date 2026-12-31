@@ -23,6 +23,7 @@ class SnapTapTests(unittest.TestCase):
         old = ["Lighting", "Snap Tap"]
         self.assertEqual(build.snap_tap(old, "controls"), (old, "controls"))
         self.assertEqual(build.snap_tap(old, "controls", None), (["Lighting"], "controls"))
+        self.assertEqual(build.snap_tap([], "id", "edit-only"), (["Snap Tap (editing only)"], "local"))
         self.assertEqual(build.snap_tap(old, "controls", "firmware"),
                          (["Lighting", "Snap Tap (on device)"], "controls"))
         for access, expected in [("id", "local"), ("read", "read"), ("controls", "controls")]:
@@ -225,6 +226,64 @@ class SnapTapTests(unittest.TestCase):
 
 
 class DisplayTests(unittest.TestCase):
+    def test_wayland_bluetooth_is_explicit_and_connection_specific(self):
+        current = dict(connection="Bluetooth 02D6", transport="BLE", wayland_bluetooth_game_input=True)
+        for platform in build.SYSTEMS:
+            path = dict(pid="02D6")
+            build.game_input(path, platform, current, True)
+            self.assertEqual(path.get("gameInput"), "bluetooth-or-x11" if platform == "linux" else None)
+        for wrong in [dict(connection="Bluetooth 02D7"), dict(transport="Shared"),
+                      dict(wayland_usb_game_input=True)]:
+            with self.assertRaises(ValueError):
+                build.game_input(dict(pid="02D6"), "linux", current | wrong, True)
+        # A previous release inventory can have the Bluetooth connection but no evdev route.
+        path = dict(pid="02D6")
+        build.game_input(path, "linux", dict(connection="Bluetooth 02D6", transport="BLE"), True)
+        self.assertEqual(path["gameInput"], "x11")
+
+    def test_docked_mouse_buttons_do_not_advertise_global_desktop_playback(self):
+        desc = "Polling · Local button playback · Local macros"
+        dock = dict(connection="USB 1532:003F", reports=desc, transport="Other",
+                    desktop_inputs=["RightClick", "1"], has_controls=True, input_test=False,
+                    mouse_session=dict(inputs=["RightClick", "1"], wayland=True, switch_123=False))
+        for platform, label in [("windows", "Extra button actions and macros (2)"),
+                                ("linux", "Button remapping and macros on Wayland (2)"),
+                                ("macos", "Offline button editing only (2)")]:
+            path = build.extra_route("003F", False, desc, dock)
+            build.game_input(path, platform, dock | dict(wayland_usb_game_input=platform == "linux"), False)
+            self.assertEqual(path["features"], ["Polling", label])
+            self.assertEqual(path["mouseInputs"], 2)
+            self.assertNotIn("desktop", path)
+            self.assertNotIn("gameInput", path)
+        for bad in [[], ["1", "1"], ["2"]]:
+            with self.assertRaises(ValueError):
+                build.game_input(build.extra_route("003F", False, desc, dock), "windows",
+                                 dock | dict(mouse_session=dock["mouse_session"] | dict(inputs=bad)), False)
+        with self.assertRaises(ValueError):
+            build.game_input(build.extra_route("003F", False, desc, dock), "linux", dock, False)
+
+    def test_wired_pointer_and_windows_only_thumb_bindings_remain_separate(self):
+        desc = "Polling · Local button playback · Local macros"
+        mouse = dict(connection="USB 1532:0036", reports=desc, transport="Other",
+                     desktop_inputs=["RightClick", "1"], has_controls=True, input_test=False,
+                     mouse_session=dict(inputs=["1"], wayland=False, switch_123=True),
+                     wayland_usb_game_input=True)
+        path = build.extra_route("0036", False, desc, mouse)
+        build.game_input(path, "linux", mouse, False)
+        self.assertEqual(path["desktop"], 1)
+        self.assertEqual(path["mouseInputs"], 1)
+        self.assertTrue(path["switch123"])
+        self.assertNotIn("mouseWayland", path)
+        self.assertIn("Offline button editing only (1)", path["features"])
+        self.assertEqual(path["gameInput"], "usb-or-x11")
+
+    def test_cable_audio_requires_the_reported_direction(self):
+        names = []
+        build.media_features(names, dict(installed_cable_app_audio=["microphone"]))
+        self.assertEqual(names, ["Mic effects for apps (requires a virtual audio cable)"])
+        build.media_features(names, dict(installed_cable_app_audio=["playback"]))
+        self.assertEqual(names[-1], "Playback effects for apps (requires a virtual audio cable)")
+
     def test_keyboard_pairing_requires_an_explicit_receiver_capability(self):
         receiver = dict(pairing_receiver=True)
         self.assertEqual(build.pairing_features(receiver), ["Mouse pairing"])
@@ -267,6 +326,19 @@ class DisplayTests(unittest.TestCase):
 
     def test_input_tests_are_separate_from_desktop_mappings(self):
         test = "USB ID · Optional input test"
+        console = dict(pid="0A72", connection="USB 1532:0A72", transport="Xbox",
+                       wifi=False, hue_bridge=False, profile_route="none", controls=[],
+                       read_only=[], writable=False, hardware=False, separate_actions=[],
+                       reports=test, dedicated=False, pairing_receiver=False, naga_v2_wheel=False,
+                       automatic_polling=False, keymap_selection=False, local_playback={},
+                       resizable_dpi_stages=False, requires_paired_id=None, polling_rates=[],
+                       dpi_limit=None, windows_filter_inputs=[], acknowledgment_only=[])
+        console["import"] = False
+        model = dict(onboard=dict(slots=0))
+        for flag in [True, False]:
+            path = build.route(console | dict(input_test=flag), model, {})
+            self.assertEqual(path["access"], "read" if flag else "id")
+            self.assertEqual(path["features"], ["Optional input test (read only)"] if flag else [])
         pad = dict(transport="Other", reports=test, input_test=True,
                    has_controls=False, desktop_inputs=[])
         self.assertEqual(build.extra_route("0900", False, test, pad)["access"], "read")

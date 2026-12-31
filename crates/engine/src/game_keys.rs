@@ -43,6 +43,15 @@ pub fn software_keyboard(p: &Product) -> bool {
 pub fn software_snap_tap(p: &Product) -> bool {
     software_keyboard(p) && p.variant != "Shared" && !Feature::Tap.available(p.pid)
 }
+
+/// Windows excludes Bluetooth devices from normal HID discovery. Local
+/// pairs can be edited but need an identifiable source for playback.
+pub fn snap_tap_edit_only(p: &Product) -> bool {
+    cfg!(windows)
+        && p.bluetooth_address()
+        && software_snap_tap(p)
+        && !crate::catalog::ble::known(p.pid)
+}
 /// Compiled support for one Wayland USB endpoint. Active focus and event
 /// permissions are still checked separately when a game takes control.
 pub fn wayland_usb_game_input(p: &Product) -> bool {
