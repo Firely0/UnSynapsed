@@ -156,6 +156,23 @@ fn queued_color_tests_and_playback_recheck_arrival_power_permission_and_editor()
 }
 
 #[test]
+fn headset_playback_defers_optional_battery_queries_on_the_same_worker() -> Result<()> {
+    let _guard = scenes::install_device_lighting(Default::default());
+    let peer = Unit::paired(0xe9, b"mouse");
+    for pid in IDS {
+        let mut state = paired(Monitor::paired(pid));
+        state.arrivals.insert(peer.pid, peer);
+        assert_eq!(state.paired_battery_arrival(peer.pid), Some(peer));
+        let monitor = Monitor::start(&mut state.panels, pid)?;
+        assert_eq!(state.paired_battery_arrival(peer.pid), None);
+        state.panels.stop_headset()?;
+        assert_eq!(monitor.writes().last().unwrap(), &RESTORE);
+        assert_eq!(state.paired_battery_arrival(peer.pid), Some(peer));
+    }
+    Ok(())
+}
+
+#[test]
 fn paired_scan_cannot_redistribute_a_live_headset_before_its_restore() -> Result<()> {
     let _guard = scenes::install_device_lighting(Default::default());
     for pid in IDS {

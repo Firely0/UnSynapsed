@@ -2746,6 +2746,15 @@ impl Session {
         }
         self.arrival(pid)
     }
+    fn paired_battery_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        // A single slow battery exchange can exceed the headset's five-second
+        // handback deadline. Defer this optional query, never a queued edit.
+        if self.panels.has_headset() || self.radios.contains_key(&pid) {
+            return None;
+        }
+        self.arrival(pid)
+            .filter(|unit| unit.bluetooth && unit.pid == pid)
+    }
     fn tick_controller_pulse(&mut self, pairing: bool) -> Option<Reply> {
         let tag = self.controller_pulse.tag()?;
         let unit = tag.unit();
@@ -3342,10 +3351,7 @@ impl Session {
                 receiver_quality.insert(pid, q);
             }
             if crate::catalog::ble::BatteryPoll::supports(pid) {
-                if !radios.contains_key(&pid)
-                    && let Some(unit) = self.arrival(pid)
-                    && unit.pid == pid
-                {
+                if let Some(unit) = self.paired_battery_arrival(pid) {
                     bluetooth.push(unit);
                 }
                 continue;
