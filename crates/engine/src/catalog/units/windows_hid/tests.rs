@@ -187,6 +187,81 @@ fn a_worker_reuses_descriptors_until_a_refresh_on_another_thread() -> Result<()>
 }
 
 #[test]
+fn simultaneous_cold_workers_share_one_walk() -> Result<()> {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let slot = Mutex::new(Cache::default());
+    let now = Instant::now();
+    let workers = 6;
+    let start = Barrier::new(workers);
+    let walks = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let tasks = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut reads = 0;
+                    let data = lookup(
+                        &slot,
+                        || {
+                            reads += 1;
+                            if reads == 1 {
+                                start.wait();
+                            }
+                            Ok(topology(1, 2, true))
+                        },
+                        || {
+                            let index = walks.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(Duration::from_millis(20));
+                            Ok((index, topology(1, 2, true).paths))
+                        },
+                        || now,
+                    )?;
+                    Ok::<_, anyhow::Error>(data.unwrap())
+                })
+            })
+            .collect::<Vec<_>>();
+        let data = tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(walks.load(Ordering::Relaxed), 1);
+        assert!(data.iter().all(|d| Arc::ptr_eq(&data[0], d)));
+        Ok(())
+    })
+}
+
+#[test]
+fn new_arrivals_do_not_wait_for_an_old_walk_and_failed_walks_clear() -> Result<()> {
+    let f = Fixture::default();
+    let now = Instant::now();
+    let new = || topology(3, 4, true);
+    let result = lookup(
+        &f.slot,
+        || Ok(topology(1, 2, true)),
+        || {
+            // A replacement receiver has the same collection path.
+            assert_eq!(f.count(now, new)?, Some(1));
+            anyhow::bail!("old device left")
+        },
+        || now,
+    );
+    assert!(result.is_err());
+    assert_eq!(f.count(now, new)?, Some(1));
+    let result = lookup(
+        &f.slot,
+        || Ok(new()),
+        || anyhow::bail!("enumeration failed"),
+        || now + MAX_AGE,
+    );
+    assert!(result.is_err());
+    assert!(f.slot.lock().unwrap().pending.is_none());
+    assert_eq!(f.count(now + MAX_AGE, new)?, Some(2));
+    Ok(())
+}
+
+#[test]
 fn a_late_enumeration_cannot_reinstall_descriptors_after_refresh() -> Result<()> {
     let f = Fixture::default();
     let now = Instant::now();

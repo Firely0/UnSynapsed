@@ -21,7 +21,7 @@ const MAX_AGE: Duration = Duration::from_secs(120);
 // A HID interface can appear before the driver can return its descriptor.
 const INCOMPLETE: Duration = Duration::from_secs(10);
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Topology {
     nodes: BTreeSet<Unit>,
     paths: BTreeSet<Unit>,
@@ -79,25 +79,24 @@ struct Snapshot<T> {
     data: Arc<T>,
 }
 
-// Several workers can consult the same list. Hold the lock only for the
-// snapshot itself. A late result from a superseded walk must never repopulate
-// the list after Refresh, a disconnect or an error.
+// Only one worker needs to enumerate after a USB change. Other workers can
+// copy a finished snapshot or wait on that walk without holding the cache
+// lock. Refresh detaches the walk so a late result cannot repopulate it.
 #[derive(Default)]
 struct Cache<T> {
-    generation: u64,
+    pending: Option<(Topology, Arc<Mutex<()>>)>,
     snapshot: Option<Snapshot<T>>,
 }
 
 impl<T> Cache<T> {
-    fn clear(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
+    fn clear(&mut self) {
+        self.pending = None;
         self.snapshot = None;
-        self.generation
     }
 }
 
 static SNAPSHOT: Mutex<Cache<HidApi>> = Mutex::new(Cache {
-    generation: 0,
+    pending: None,
     snapshot: None,
 });
 
@@ -112,11 +111,11 @@ fn lookup<T>(
     enumerate: impl FnOnce() -> Result<(T, BTreeSet<Unit>)>,
     now: impl Fn() -> Instant,
 ) -> Result<Option<Arc<T>>> {
-    let topology = observe().inspect_err(|_| {
-        slot.lock().unwrap().clear();
-    })?;
-    let at = now();
-    let generation = {
+    let walk;
+    let _owner;
+    let topology = loop {
+        let topology = observe().inspect_err(|_| slot.lock().unwrap().clear())?;
+        let at = now();
         let mut cache = slot.lock().unwrap();
         if topology.nodes.is_empty() {
             cache.clear();
@@ -128,32 +127,53 @@ fn lookup<T>(
         {
             return Ok(Some(Arc::clone(&snapshot.data)));
         }
-        cache.clear()
+        if let Some((started, pending)) = &cache.pending
+            && !topology.missing_arrival
+            && *started == topology
+        {
+            let pending = Arc::clone(pending);
+            drop(cache);
+            drop(pending.lock().unwrap());
+            // A collection could have arrived or disappeared while we waited.
+            continue;
+        }
+        cache.snapshot = None;
+        walk = Arc::new(Mutex::new(()));
+        _owner = walk.lock().unwrap();
+        cache.pending = Some((topology.clone(), Arc::clone(&walk)));
+        break topology;
     };
-    let (data, paths) = enumerate()?;
-    ensure!(
-        topology == observe()?,
-        "USB devices changed during discovery"
-    );
-    let data = Arc::new(data);
-    if !topology.missing_arrival {
-        let lifetime = if paths == topology.paths {
-            MAX_AGE
-        } else {
-            INCOMPLETE
-        };
-        let sampled = now();
-        let mut cache = slot.lock().unwrap();
-        if cache.generation == generation {
+    let result = enumerate().and_then(|(data, paths)| {
+        ensure!(
+            topology == observe()?,
+            "USB devices changed during discovery"
+        );
+        Ok((Arc::new(data), paths))
+    });
+    let mut cache = slot.lock().unwrap();
+    if cache
+        .pending
+        .as_ref()
+        .is_some_and(|(_, p)| Arc::ptr_eq(p, &walk))
+    {
+        cache.pending = None;
+        if !topology.missing_arrival
+            && let Ok((data, paths)) = &result
+        {
+            let lifetime = if *paths == topology.paths {
+                MAX_AGE
+            } else {
+                INCOMPLETE
+            };
             cache.snapshot = Some(Snapshot {
                 topology,
-                sampled,
+                sampled: now(),
                 lifetime,
-                data: Arc::clone(&data),
+                data: Arc::clone(data),
             });
         }
     }
-    Ok(Some(data))
+    result.map(|(data, _)| Some(data))
 }
 
 pub(crate) fn inventory() -> Result<Option<Arc<HidApi>>> {
