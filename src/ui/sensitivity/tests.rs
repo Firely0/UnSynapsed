@@ -291,19 +291,30 @@ fn live_stage_uses_reference_rail_and_keeps_dpi_without_input() {
             .collect()
     }
 
-    fn thumb(output: &eframe::egui::FullOutput) -> (Pos2, Color32) {
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                Shape::Circle(c) if c.radius == 6. => Some((c.center, c.fill)),
-                _ => None,
-            })
-            .unwrap()
+    fn thumb(output: &eframe::egui::FullOutput) -> Option<(Pos2, Color32)> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Circle(c) if c.radius == 6. => Some((c.center, c.fill)),
+            _ => None,
+        })
     }
 
     fn labels(output: &eframe::egui::FullOutput) -> Vec<(String, f32)> {
-        let baseline = thumb(output).0.y + 22.;
+        // Compare label positions relative to each row's ticks, even when
+        // no live reading is available and therefore no thumb is painted.
+        let baseline = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::LineSegment { points, stroke }
+                    if stroke.color == SELECTED
+                        && (points[0].x - points[1].x).abs() < 0.01
+                        && ((points[0].y - points[1].y).abs() - 16.).abs() < 0.01 =>
+                {
+                    Some((points[0].y + points[1].y) * 0.5 + 22.)
+                }
+                _ => None,
+            })
+            .expect("DPI tick");
         output
             .shapes
             .iter()
@@ -344,7 +355,7 @@ fn live_stage_uses_reference_rail_and_keeps_dpi_without_input() {
                 expected.len(),
                 ruler.display_ticks().len() + Ruler::minor_ticks().count()
             );
-            let expected_thumb = thumb(&main);
+            let expected_thumb = thumb(&main).unwrap();
             assert_eq!(expected_thumb.1, GREEN);
             let expected_labels = labels(&main);
             assert!(expected_labels.len() >= 2);
@@ -359,9 +370,24 @@ fn live_stage_uses_reference_rail_and_keeps_dpi_without_input() {
                     expected,
                     "{pid:04X} {width} {editable} {known}"
                 );
-                let actual_thumb = thumb(&output);
-                assert_eq!(actual_thumb.0.x, expected_thumb.0.x);
-                assert_eq!(actual_thumb.1, if known { GREEN } else { SOFT });
+                if known {
+                    let actual = thumb(&output).unwrap();
+                    assert_eq!(actual.0.x, expected_thumb.0.x);
+                    assert_eq!(actual.1, GREEN);
+                } else {
+                    assert!(thumb(&output).is_none());
+                    assert!(
+                        output
+                            .shapes
+                            .iter()
+                            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "—"))
+                    );
+                    assert!(
+                        !output.shapes.iter().any(
+                            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "2400")
+                        )
+                    );
+                }
                 assert_eq!(labels(&output), expected_labels);
             }
         }

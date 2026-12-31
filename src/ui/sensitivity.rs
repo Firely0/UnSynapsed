@@ -270,6 +270,12 @@ fn axis(
         8.
     };
     let span = (r.left() + radius)..=(r.right() - radius);
+    if !known {
+        // The caller's fallback is for geometry only, never a measured DPI.
+        text(ui, field.center(), Align2::CENTER_CENTER, "—", 14., SOFT);
+        paint_ruler(ui, r, span, ruler, None);
+        return;
+    }
     if editable {
         let response = ui
             .interact(r, ui.id().with(("dpi-slider", id)), Sense::click_and_drag())
@@ -350,7 +356,7 @@ fn axis(
             }
         }
     }
-    let thumb = paint_ruler(ui, r, span, ruler, *value, known);
+    let thumb = paint_ruler(ui, r, span, ruler, Some(*value));
     if separate {
         text(
             ui,
@@ -371,14 +377,16 @@ fn paint_ruler(
     r: Rect,
     span: std::ops::RangeInclusive<f32>,
     ruler: Ruler,
-    dpi: u16,
-    known: bool,
+    dpi: Option<u16>,
 ) -> Pos2 {
     let y = r.center().y;
-    let thumb = pos2(lerp(span.clone(), ruler.position(dpi)), y);
+    let thumb = pos2(
+        lerp(span.clone(), ruler.position(dpi.unwrap_or(ruler.min))),
+        y,
+    );
     let track = r.shrink2(vec2(0., 7.));
     ui.painter().rect_filled(track, 0, SELECTED);
-    if known {
+    if dpi.is_some() {
         ui.painter()
             .rect_filled(track.with_max_x(thumb.x), 0, GREEN);
     }
@@ -405,10 +413,9 @@ fn paint_ruler(
         };
         text(ui, pos2(x, y + 22.), align, n, 11., INK);
     }
-    // A verified value stays legible when editing is locked. A missing
-    // live reading must not look like a confirmed green DPI setting.
-    ui.painter()
-        .circle_filled(thumb, 6., if known { GREEN } else { SOFT });
+    if dpi.is_some() {
+        ui.painter().circle_filled(thumb, 6., GREEN);
+    }
     thumb
 }
 
