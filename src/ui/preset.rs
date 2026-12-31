@@ -19,7 +19,15 @@ pub(super) fn effect_combo(
 ) {
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 30.;
-        card_combo(ui, id, selected).show_ui(ui, options);
+        // The stock popup height cuts through the sixth enlarged row.
+        // Fit a whole number of rows and keep overflow scrollable.
+        let gap = ui.spacing().item_spacing.y;
+        let row = ui.spacing().interact_size.y + gap;
+        let room = (ui.ctx().content_rect().height() - 64.) * 0.5;
+        let rows = ((room + gap) / row).floor().clamp(1., 10.);
+        card_combo(ui, id, selected)
+            .height(rows * row - gap)
+            .show_ui(ui, options);
     });
 }
 
