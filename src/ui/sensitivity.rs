@@ -838,7 +838,7 @@ pub(super) fn mode_key() -> String {
 }
 
 fn basic_field(pid: u16) -> Option<&'static Field> {
-    if !crate::catalog::two_way_dpi_mode(pid) {
+    if !crate::catalog::two_way_dpi(pid) {
         return None;
     }
     let p = crate::catalog::PRODUCTS.get(&pid)?;

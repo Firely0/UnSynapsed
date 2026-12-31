@@ -490,14 +490,8 @@ fn local_stage_edits_keep_inactive_rows_when_changing_pages() {
 #[test]
 fn basic_mode_clamps_visible_dpi_only_on_explicit_entry() {
     for pid in [0xc7, 0xc8, 0xd0, 0xd1] {
-        // The firmware mode still has captured limits, but the product
-        // page uses the common stage editor, not a Basic/Advanced selector.
-        assert!(basic_field(pid).is_none());
-        let mut limits = (*dpi_specs::field(pid).unwrap()).clone();
-        limits.min = 400;
-        limits.max = 6400;
-        limits.grid = None;
-        let limits = &limits;
+        let limits = basic_field(pid).unwrap();
+        assert_eq!((limits.min, limits.max), (400, 6400));
         let mut p = Profile {
             stages: vec![[100; 2], [400; 2], [2600; 2], [6400; 2], [30000; 2]],
             active: 2,

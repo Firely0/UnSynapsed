@@ -503,7 +503,7 @@ pub(crate) fn superseded(p: &Product, name: &str, label: &str, fast: bool) -> bo
         });
     }
     if name == "Sensitivity"
-        && crate::catalog::two_way_dpi_mode(p.pid)
+        && crate::catalog::two_way_dpi(p.pid)
         && matches!(
             label,
             "Mode" | "Basic Sensitivity" | "Advanced Sensitivity" | "Sensitivity"

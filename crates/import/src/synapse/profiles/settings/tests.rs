@@ -2062,21 +2062,12 @@ fn haptics_import_is_bound_to_the_actual_controller() {
 #[test]
 fn basic_and_advanced_cycling_preserve_the_entire_active_table() {
     for pid in [0xc7, 0xd0] {
-        for enable in [false, true] {
+        for (enable, mode) in [(false, "Basic"), (true, "Advanced")] {
             let data = json!({"dpi":{"x":950,"y":950},"dpiStages":{"enable":enable,"count":3,"active":2,"stages":[{"x":400,"y":400},{"x":1700,"y":1700},{"x":6400,"y":6400}]}});
             let s = Settings::read(&PRODUCTS[&pid], &data);
             assert_eq!(
-                s.local.get(&preference_key(
-                    "Performance",
-                    "Sensitivity",
-                    "Sensitivity Stages"
-                )),
-                Some(&Preference::Toggle(enable)),
-                "{pid:04X}: enable={enable}"
-            );
-            assert!(
-                !s.local
-                    .contains_key(&preference_key("Performance", "Sensitivity", "Mode"))
+                s.local[&preference_key("Performance", "Sensitivity", "Mode")],
+                Preference::Choice(mode.into())
             );
             for route in [pid, pid + 1] {
                 assert_eq!(s.connections[&route]["DPI"], Setting::Dpi(1700, 1700));

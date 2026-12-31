@@ -1941,7 +1941,7 @@ impl App {
             .get(&name)
             .and_then(|s| s.get(&pid))
             .cloned();
-        if crate::catalog::two_way_dpi_mode(pid)
+        if crate::catalog::two_way_dpi(pid)
             && let Some(Preference::Choice(mode)) = profiles
                 .preferences
                 .get(&name)
@@ -3022,7 +3022,7 @@ fn save_setting(
     }
     if has_stage_options(pid, v) {
         let mut options = options;
-        if crate::catalog::two_way_dpi_mode(pid)
+        if crate::catalog::two_way_dpi(pid)
             && let Some(basic) = options.basic.take()
         {
             profiles
@@ -3880,7 +3880,7 @@ pub(in crate::ui) fn header_control(
     group: &str,
 ) -> Option<Control> {
     let pid = p.pid;
-    if group == "Sensitivity" && tab == "Performance" && !crate::catalog::two_way_dpi_mode(pid) {
+    if group == "Sensitivity" && tab == "Performance" && !crate::catalog::two_way_dpi(pid) {
         let stages = p
             .controls
             .iter()
@@ -6083,7 +6083,7 @@ mod tests {
             Some(Control::Dpi { .. })
         ));
         for p in PRODUCTS.values().filter(|p| {
-            crate::catalog::can_resize_stages(p.pid) && !crate::catalog::two_way_dpi_mode(p.pid)
+            crate::catalog::can_resize_stages(p.pid) && !crate::catalog::two_way_dpi(p.pid)
         }) {
             assert!(
                 matches!(
