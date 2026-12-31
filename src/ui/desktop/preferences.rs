@@ -479,7 +479,6 @@ enum RoomTab {
 #[derive(Default)]
 pub(super) struct State {
     backup: backup::Panel,
-    #[cfg(not(windows))]
     fullscreen_folder_picker: crate::ui::file_browser::Browser,
     migration: migration::Panel,
     interrupted: bool,
@@ -1878,7 +1877,7 @@ impl App {
         if !crate::foreground::LINUX_SESSION.wayland {
             caption(
                 ui,
-                tr("Enter the application's WM_CLASS (not a file path)."),
+                tr("Use the window class (WM_CLASS) for application names on X11."),
             );
         }
         ScrollArea::vertical()
@@ -1894,7 +1893,6 @@ impl App {
                         .hint_text(tr("Enter text to paste")),
                 );
             });
-        #[cfg(not(windows))]
         self.fullscreen_folder_picker(ui, &mut draft);
 
         let parsed = gaming::parse_lines(&draft);
@@ -1936,23 +1934,19 @@ impl App {
         ui.data_mut(|d| d.insert_temp(id, (saved, draft)));
     }
 
-    #[cfg(not(windows))]
     fn fullscreen_folder_picker(&mut self, ui: &mut Ui, draft: &mut String) {
         use crate::ui::file_browser::{Browser, Kind};
         let picker = &mut self.desk.prefs.fullscreen_folder_picker;
-        let label = if picker.kind().is_some() {
-            tr("Cancel")
+        let button = if picker.kind().is_some() {
+            command(ui, tr("Cancel"))
         } else {
-            tr("Add folder")
+            command(ui, tr("Add folder")).on_hover_text(tr("Includes subfolders."))
         };
-        if command(ui, label).clicked() {
-            picker.toggle(Kind::Folder, None);
+        if button.clicked() {
+            picker.toggle(Kind::ApplicationFolder, None);
         }
         if let Some(path) = picker.show(ui) {
-            if let Some(folder) = std::fs::canonicalize(path)
-                .ok()
-                .and_then(|path| crate::foreground::gaming::folder_entry(&path))
-            {
+            if let Some(folder) = crate::foreground::gaming::folder_entry(&path) {
                 if !draft.is_empty() && !draft.ends_with('\n') {
                     draft.push('\n');
                 }
@@ -1962,7 +1956,7 @@ impl App {
                 ));
             } else {
                 *picker = Browser::Error(
-                    Kind::Folder,
+                    Kind::ApplicationFolder,
                     "The selected path contains unsupported characters.".into(),
                 );
             }
@@ -4813,10 +4807,7 @@ mod tests {
                 assert_eq!(save.len(), 1);
                 assert!(save[0].top() - gaming[0].bottom() < 420.);
                 assert!(text_rects(&frame, tr("Add application")).is_empty());
-                assert_eq!(
-                    text_rects(&frame, tr("Add folder")).len(),
-                    usize::from(!cfg!(windows))
-                );
+                assert_eq!(text_rects(&frame, tr("Add folder")).len(), 1);
                 let folders = &app.desk.prefs.data.gaming_fullscreen_folders;
                 let list = crate::foreground::gaming::format_rules(&saved, folders);
                 assert_eq!(
@@ -4827,6 +4818,39 @@ mod tests {
                 assert_eq!(&audio, app.automatic_audio_settings());
             }
         }
+    }
+
+    #[test]
+    fn adding_a_fullscreen_folder_keeps_the_draft_local_until_saved() -> Result<()> {
+        use crate::foreground::gaming;
+        use crate::ui::file_browser::{Browser, Kind};
+        use std::collections::BTreeSet;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Media Players");
+        std::fs::create_dir(&path)?;
+        let resolved = path.canonicalize()?;
+        let folder = gaming::folder_entry(&resolved).unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.desk.prefs.fullscreen_folder_picker = Browser::Native(Kind::ApplicationFolder, rx);
+        tx.send(Ok(Some(resolved))).unwrap();
+        let mut draft = "player*".to_owned();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            app.fullscreen_folder_picker(ui, &mut draft);
+        });
+        let (names, folders) = gaming::parse_lines(&draft).unwrap();
+        assert_eq!(names, BTreeSet::from(["player*".to_owned()]));
+        assert_eq!(folders, BTreeSet::from([folder]));
+        assert!(app.fullscreen_exceptions().is_empty());
+        assert!(app.desk.prefs.data.gaming_fullscreen_folders.is_empty());
+        assert!(app.save_fullscreen_exceptions(names.clone(), folders.clone()));
+        let mut reopened = App::workspace(&ctx);
+        reopened.test_desktop(&dir);
+        assert_eq!(reopened.fullscreen_exceptions(), &names);
+        assert_eq!(reopened.desk.prefs.data.gaming_fullscreen_folders, folders);
+        Ok(())
     }
 
     #[test]

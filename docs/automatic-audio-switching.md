@@ -76,7 +76,7 @@ or absolute folder path per line, then choose **Save changes**.
 Names match exactly and ignore case. Use `*` to match any number of characters
 in a name, as in `steamwebhelper.exe*`. A folder includes every subfolder.
 For example, `E:\Games\*` and `E:\Games` are equivalent, and `E:\*` covers
-the drive. Linux and macOS also have an **Add folder** button. Blank lines
+the drive. Use **Add folder** to browse for a directory. Blank lines
 and duplicates are ignored. Correct any invalid lines and keep the list to
 128 unique entries before saving.
 
