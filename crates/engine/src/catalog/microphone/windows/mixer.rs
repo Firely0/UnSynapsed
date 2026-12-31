@@ -573,7 +573,8 @@ pub(in crate::catalog) fn switch_endpoint(
     flow: Flow,
     current: &str,
     target: &str,
+    roles: crate::catalog::levels::outputs::routing::Roles,
     before_write: impl Fn() -> Result<()>,
-) -> Result<()> {
-    switch_roles(flow, current, target, before_write).map(|_| ())
+) -> Result<crate::catalog::levels::outputs::routing::Roles> {
+    Ok(switch_roles(flow, current, target, roles, before_write)?.roles())
 }

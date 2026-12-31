@@ -5,10 +5,20 @@ use super::{Endpoints, Flow, Key, List, backend, describe};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Windows can use different endpoints for media and Console. Once a
+/// switch leaves Console alone, a follow-up switch must not infer ownership
+/// merely because the two roles happen to point at the same device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::catalog) enum Roles {
+    FollowLinked,
+    PrimaryOnly,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Change {
     pub old: Key,
     pub current: Key,
+    pub(super) roles: Roles,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -65,14 +75,16 @@ pub struct AutomaticChange {
     selection: Selection,
     devices: BTreeMap<Key, Option<u16>>,
     statuses: Headsets,
+    pub(super) roles: Roles,
 }
 
 impl AutomaticChange {
-    pub fn new(selection: Selection, list: &List, statuses: &Headsets) -> Self {
+    pub(super) fn new(selection: Selection, list: &List, statuses: &Headsets) -> Self {
         Self {
             selection,
             devices: list.available.iter().map(|o| (o.key, o.pid)).collect(),
             statuses: statuses.clone(),
+            roles: Roles::FollowLinked,
         }
     }
 
@@ -99,7 +111,7 @@ impl AutomaticChange {
         Ok(())
     }
 
-    pub fn apply(self, flow: Flow, current: &impl Fn() -> bool) -> Result<List> {
+    pub fn apply(self, flow: Flow, current: &impl Fn() -> bool) -> Result<(List, Change)> {
         // A passive or inconclusive observation never authorizes new HID traffic.
         let requested = self
             .statuses
@@ -118,9 +130,21 @@ impl AutomaticChange {
                 self.check(&describe(&endpoints)?, &actual)?;
                 Ok(endpoints)
             },
-            |from, to| super::switch_if(flow, from, to, current),
+            |from, to| super::switch_if(flow, from, to, self.roles, current),
         )?;
-        Ok(reply.list)
+        let change = reply
+            .change
+            .context("The system did not confirm the new audio device.")?;
+        Ok((reply.list, change))
+    }
+}
+
+impl Command {
+    fn roles(self) -> Roles {
+        match self {
+            Command::Restore(change) => change.roles,
+            _ => Roles::FollowLinked,
+        }
     }
 }
 
@@ -128,13 +152,13 @@ pub fn route(flow: Flow, action: Command) -> Result<Reply> {
     choose(
         action,
         || backend::endpoints(flow),
-        |from, to| super::switch(flow, from, to),
+        |from, to| super::switch_if(flow, from, to, action.roles(), &|| true),
     )
 }
 fn choose(
     action: Command,
     mut scan: impl FnMut() -> Result<Endpoints>,
-    mut set: impl FnMut(&str, &str) -> Result<()>,
+    mut set: impl FnMut(&str, &str) -> Result<Roles>,
 ) -> Result<Reply> {
     let first = scan()?;
     let list = describe(&first)?;
@@ -169,7 +193,7 @@ fn choose(
         .position(|x| x.key == key)
         .context("Reconnect the selected audio device.")?;
     let id = &first.1[pos].0;
-    set(&first.0, id)?;
+    let roles = set(&first.0, id)?;
     let active = scan()?;
     let list = describe(&active)?;
     ensure!(
@@ -178,7 +202,11 @@ fn choose(
     );
     Ok(Reply {
         list,
-        change: Some(Change { old, current: key }),
+        change: Some(Change {
+            old,
+            current: key,
+            roles,
+        }),
     })
 }
 pub struct Microphone {
@@ -273,7 +301,7 @@ mod tests {
                 || Ok(scans.next().unwrap()),
                 |from, to| {
                     assert_eq!((from, to), ("built-in", "peer"));
-                    Ok(())
+                    Ok(Roles::PrimaryOnly)
                 },
             )?;
             assert_eq!(reply.list.active, target);
@@ -312,7 +340,7 @@ mod tests {
                 |a, b| {
                     assert_eq!((a, b), ("Default", "USB"));
                     writes += 1;
-                    Ok(())
+                    Ok(Roles::PrimaryOnly)
                 },
             );
             let valid = initial == "Default" && pid == Some(0x5ad);
@@ -422,7 +450,7 @@ mod tests {
             },
             |from, to| {
                 assert_eq!((from, to), ("Monitor", "Other"));
-                Ok(())
+                Ok(Roles::PrimaryOnly)
             },
         )?;
         assert_eq!(reply.list.active, key("Other"));
@@ -442,6 +470,7 @@ mod tests {
         let change = Change {
             old: key("Monitor"),
             current: key("Headset"),
+            roles: Roles::PrimaryOnly,
         };
         let mut scans = [names("Monitor"), names("Headset")].into_iter();
         let r = choose(
@@ -449,10 +478,14 @@ mod tests {
             || Ok(scans.next().unwrap()),
             |from, to| {
                 assert_eq!((from, to), ("Monitor", "Headset"));
-                Ok(())
+                Ok(Roles::PrimaryOnly)
             },
         )?;
         assert_eq!(r.change, Some(change));
+        assert_eq!(
+            Command::Restore(r.change.unwrap()).roles(),
+            Roles::PrimaryOnly
+        );
         assert_eq!(r.list.active, change.current);
         let mut scans = [names("Headset"), names("Monitor")].into_iter();
         let r = choose(
@@ -460,7 +493,7 @@ mod tests {
             || Ok(scans.next().unwrap()),
             |from, to| {
                 assert_eq!((from, to), ("Headset", "Monitor"));
-                Ok(())
+                Ok(Roles::PrimaryOnly)
             },
         )?;
         assert_eq!(r.list.active, change.old);
@@ -487,7 +520,7 @@ mod tests {
             choose(
                 Command::Select(change.current),
                 || Ok(names("Monitor")),
-                |_, _| Ok(())
+                |_, _| Ok(Roles::PrimaryOnly)
             )
             .is_err()
         );

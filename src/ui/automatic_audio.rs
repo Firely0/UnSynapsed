@@ -33,7 +33,12 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(4);
 const FRESH: Duration = Duration::from_secs(8);
 const COOLDOWN: Duration = Duration::from_secs(4);
 
-type AudioResult = Result<(List, Option<Headsets>), String>;
+enum Observation {
+    Scan(Headsets),
+    Switched(routing::Change),
+}
+
+type AudioResult = Result<(List, Observation), String>;
 
 enum Request {
     Scan(BTreeSet<Key>),
@@ -111,10 +116,10 @@ impl Direction {
                 let current = || !stop.load(Ordering::Acquire) && started.elapsed() < FRESH;
                 let result = match request {
                     Request::Scan(requested) => routing::automatic_scan(flow, &requested, &current)
-                        .map(|(list, statuses)| (list, Some(statuses))),
-                    Request::Select(change) => {
-                        change.apply(flow, &current).map(|list| (list, None))
-                    }
+                        .map(|(list, statuses)| (list, Observation::Scan(statuses))),
+                    Request::Select(change) => change
+                        .apply(flow, &current)
+                        .map(|(list, change)| (list, Observation::Switched(change))),
                 }
                 .and_then(|result| {
                     anyhow::ensure!(current(), "Audio device scan interrupted.");
@@ -168,19 +173,19 @@ impl Direction {
         }
         self.next = Some(Instant::now() + if write { COOLDOWN } else { INTERVAL });
         match result {
-            Ok((list, statuses)) => {
-                if let Some(mut statuses) = statuses {
-                    // Once recognized, an active endpoint whose hardware
-                    // identity temporarily disappears remains unknown.
-                    for &key in self.headsets.keys() {
-                        if list.available.iter().any(|entry| entry.key == key) {
-                            statuses.entry(key).or_insert(Availability::Unknown);
+            Ok((list, observation)) => {
+                match observation {
+                    Observation::Switched(change) => self.policy.confirmed(change),
+                    Observation::Scan(mut statuses) => {
+                        // Once recognized, an active endpoint whose hardware
+                        // identity temporarily disappears remains unknown.
+                        for &key in self.headsets.keys() {
+                            if list.available.iter().any(|entry| entry.key == key) {
+                                statuses.entry(key).or_insert(Availability::Unknown);
+                            }
                         }
+                        self.headsets = statuses;
                     }
-                    self.headsets = statuses;
-                }
-                if write {
-                    self.policy.confirmed(list.active);
                 }
                 self.list = Some(list);
                 self.error = None;
@@ -272,7 +277,7 @@ impl Direction {
             return None;
         }
         self.last_observation = Some(now);
-        Some(AutomaticChange::new(next?, list, &self.headsets))
+        Some(self.policy.prepare(next?, list, &self.headsets))
     }
 
     fn cancel(&mut self) {

@@ -1,5 +1,6 @@
 //! A temporary gaming override of the normal audio priority policy.
 //! Never restore an unknown or externally changed default.
+use super::super::routing::{AutomaticChange, Change};
 use super::*;
 
 pub struct ModeRules<'a> {
@@ -28,6 +29,7 @@ pub struct ModePolicy {
     gaming: Policy,
     run: Option<Session>,
     writing: Option<Write>,
+    previous_switch: Option<Change>,
 }
 #[derive(Clone, Copy)]
 enum Write {
@@ -108,7 +110,17 @@ impl ModePolicy {
         }
     }
 
-    pub fn confirmed(&mut self, active: Key) {
+    pub fn prepare(&self, next: Selection, list: &List, headsets: &Headsets) -> AutomaticChange {
+        let mut request = AutomaticChange::new(next, list, headsets);
+        if let Some(previous) = self.previous_switch.filter(|c| c.current == next.active) {
+            request.roles = previous.roles;
+        }
+        request
+    }
+
+    pub fn confirmed(&mut self, change: Change) {
+        let active = change.current;
+        self.previous_switch = Some(change);
         match self.writing.take() {
             Some(Write::Gaming) => {
                 self.gaming.confirmed(active);
@@ -146,6 +158,12 @@ impl ModePolicy {
     ) -> Option<Selection> {
         if self.writing.is_some() {
             return None;
+        }
+        if self
+            .previous_switch
+            .is_some_and(|c| c.current != list.active)
+        {
+            self.previous_switch = None;
         }
         if !rules.gaming.active() {
             if self.run.is_some() {
@@ -252,6 +270,16 @@ impl ModePolicy {
 mod tests {
     use super::*;
 
+    use super::super::super::routing::Roles;
+
+    fn switched(current: Key) -> Change {
+        Change {
+            old: if current == [2; 32] { [1; 32] } else { [2; 32] },
+            current,
+            roles: Roles::PrimaryOnly,
+        }
+    }
+
     fn list(active: u8) -> List {
         List {
             active: [active; 32],
@@ -295,7 +323,7 @@ mod tests {
         let mut scan = || policy.observe(&mode, &audio, |_| Some(true), &Headsets::new());
         assert!(scan().is_none());
         let target = scan().unwrap().target;
-        policy.confirmed(target);
+        policy.confirmed(switched(target));
         assert_eq!(policy.restore_pid(&mode), None);
         mode.active = Some(false);
         assert_eq!(policy.restore_pid(&mode), Some(0x568));
@@ -320,16 +348,15 @@ mod tests {
             p.observe(&mode, &list(1), |_| None, &h).unwrap().target,
             [2; 32]
         );
-        p.confirmed([2; 32]);
+        p.confirmed(switched([2; 32]));
         mode.active = None;
         assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
         mode.active = Some(false);
         assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
-        assert_eq!(
-            p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
-            [1; 32]
-        );
-        p.confirmed([1; 32]);
+        let restore = p.observe(&mode, &list(2), |_| None, &h).unwrap();
+        assert_eq!(restore.target, [1; 32]);
+        assert_eq!(p.prepare(restore, &list(2), &h).roles, Roles::PrimaryOnly);
+        p.confirmed(switched([1; 32]));
         assert!(!p.in_session());
     }
 
@@ -348,7 +375,7 @@ mod tests {
             let h = Headsets::new();
             assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
             assert!(p.observe(&mode, &list(1), |_| None, &h).is_some());
-            p.confirmed([2; 32]);
+            p.confirmed(switched([2; 32]));
             let current = if keep { 2 } else { 3 };
             assert!(p.observe(&mode, &list(current), |_| None, &h).is_none());
             mode.active = Some(false);
@@ -374,7 +401,7 @@ mod tests {
         let mut h = Headsets::from([([1; 32], Availability::Ready)]);
         assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
         assert!(p.observe(&mode, &list(1), |_| None, &h).is_some());
-        p.confirmed([2; 32]);
+        p.confirmed(switched([2; 32]));
         mode.active = Some(false);
         h.insert([1; 32], Availability::Unknown);
         for _ in 0..3 {
@@ -403,7 +430,7 @@ mod tests {
         let h = Headsets::new();
         assert!(policy.observe(&mode, &list(1), |_| None, &h).is_none());
         assert!(policy.observe(&mode, &list(1), |_| None, &h).is_some());
-        policy.confirmed([2; 32]);
+        policy.confirmed(switched([2; 32]));
         policy.disable_gaming();
         assert!(!policy.in_session());
         mode.active = Some(false);

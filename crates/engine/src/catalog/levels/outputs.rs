@@ -271,10 +271,16 @@ pub fn run(action: Option<Action>) -> Result<List> {
 // Playback shortcuts and stand events run on different threads. Check the
 // actual target even if a mic session began after the picker was drawn.
 fn switch(flow: Flow, from: &str, to: &str) -> Result<()> {
-    switch_if(flow, from, to, &|| true)
+    switch_if(flow, from, to, routing::Roles::FollowLinked, &|| true).map(|_| ())
 }
 
-fn switch_if(flow: Flow, from: &str, to: &str, current: &impl Fn() -> bool) -> Result<()> {
+fn switch_if(
+    flow: Flow,
+    from: &str,
+    to: &str,
+    roles: routing::Roles,
+    current: &impl Fn() -> bool,
+) -> Result<routing::Roles> {
     #[cfg(any(windows, target_os = "macos"))]
     let _target = reservation::switch(flow, key(to))?;
     let check = || -> Result<()> {
@@ -282,7 +288,16 @@ fn switch_if(flow: Flow, from: &str, to: &str, current: &impl Fn() -> bool) -> R
         Ok(())
     };
     check()?;
-    backend::switch_endpoint(flow, from, to, check)
+    #[cfg(windows)]
+    {
+        backend::switch_endpoint(flow, from, to, roles, check)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = roles;
+        backend::switch_endpoint(flow, from, to, check)?;
+        Ok(routing::Roles::PrimaryOnly)
+    }
 }
 
 fn execute(

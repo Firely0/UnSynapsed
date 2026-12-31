@@ -59,6 +59,7 @@ impl Lease {
                         Flow::Playback,
                         &guard.old,
                         &guard.source,
+                        outputs::routing::Roles::FollowLinked,
                         before_write,
                     )?;
                 }
