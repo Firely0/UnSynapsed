@@ -1643,6 +1643,7 @@ impl App {
                 }
             }
         }
+        let arrival = self.hardware.lighting_arrival(pid);
         let ready = !self.hardware.lighting_paused(pid)
             && self.pending.is_none()
             && self.confirmation.is_none()
@@ -1650,8 +1651,18 @@ impl App {
             && !levels.is_empty()
             && (local
                 || (same_read
+                    && arrival.is_some()
+                    && self.hardware.allows_lighting(pid)
                     && !self.hardware.pending_read(pid)
                     && actual.len() == controls.len()));
+        // Keep a drag inside this widget. The individual editors must never
+        // pick up a half-finished gesture or a change that failed to save.
+        let id = ui
+            .id()
+            .with(("fixed-zone-master", pid, &name, local, arrival));
+        if ready && let Some(preview) = held_preview(ui, id, &levels) {
+            levels = preview;
+        }
         let before = levels.clone();
         let mut on = levels.iter().any(|(_, raw)| *raw != 0);
         let mut percent = if levels.is_empty() {
@@ -1689,23 +1700,10 @@ impl App {
             } else {
                 0
             };
-            for (c, value) in &mut levels {
+            for (_, value) in &mut levels {
                 *value = raw;
-                if let Some((_, _, edit)) = self
-                    .hardware
-                    .readings
-                    .iter_mut()
-                    .find(|(k, _, _)| same_read && *k == *c)
-                {
-                    *edit = Some(Value::Brightness(raw));
-                } else if local {
-                    self.hardware
-                        .drafts
-                        .insert(setting_key(*c), Value::Brightness(raw));
-                }
             }
         }
-        let id = ui.id().with(("fixed-zone-master", pid, &name, local));
         let completed = ui
             .add_enabled_ui(ready, |ui| {
                 completed_edit(ui, id, before, levels.clone()).is_some()
@@ -1737,6 +1735,20 @@ impl App {
             }
             if next != self.library && !self.update_library(next) {
                 return;
+            }
+            for &c in &controls {
+                if let Some((_, _, edit)) = self
+                    .hardware
+                    .readings
+                    .iter_mut()
+                    .find(|(k, _, _)| same_read && *k == c)
+                {
+                    *edit = Some(Value::Brightness(raw));
+                } else if local {
+                    self.hardware
+                        .drafts
+                        .insert(setting_key(c), Value::Brightness(raw));
+                }
             }
             if let Some(plan) = plan {
                 self.send(Job::QuickLighting(plan));
@@ -3080,6 +3092,19 @@ fn save_setting(
 /// A drag can end on a frame where the value itself no longer changes.
 /// Remember only this widget's uninterrupted gesture. A profile load, a
 /// missing frame, or a device refresh must not become a deferred write.
+type HeldEdit<T> = (u64, T, T);
+
+fn held_preview<T: Clone + PartialEq + Send + Sync + 'static>(
+    ui: &Ui,
+    id: Id,
+    baseline: &T,
+) -> Option<T> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data(|d| d.get_temp::<HeldEdit<T>>(id))
+        .filter(|(last, start, _)| *last + 1 >= frame && start == baseline)
+        .map(|(_, _, proposed)| proposed)
+}
+
 pub(super) fn finished_edit(ui: &Ui, id: Id, before: Option<Value>, after: Option<Value>) -> bool {
     completed_edit(ui, id, before, after).is_some()
 }
@@ -3093,7 +3118,7 @@ pub(super) fn completed_edit<T: Clone + Default + PartialEq + Send + Sync + 'sta
 ) -> Option<T> {
     let frame = ui.ctx().cumulative_frame_nr();
     let held = ui
-        .data_mut(|d| d.remove_temp::<(u64, T, T)>(id))
+        .data_mut(|d| d.remove_temp::<HeldEdit<T>>(id))
         .filter(|(last, _, prior)| *last + 1 >= frame && *prior == before);
     if !ui.is_enabled() {
         return None;
@@ -6049,6 +6074,71 @@ mod tests {
         assert!(heights[1] - heights[0] >= 4. * CATALOG_ROW_HEIGHT);
         assert!(heights[2] - heights[1] >= 8. * CATALOG_ROW_HEIGHT);
         assert!(app.hardware.connected_only);
+    }
+
+    #[test]
+    fn canceled_brightness_drag_never_changes_an_individual_editor() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x43;
+        let p = &PRODUCTS[&pid];
+        let controls = crate::catalog::quick_lighting::fixed_brightness_controls(pid);
+        assert!(controls.len() >= 2);
+        app.hardware.selected = Some(pid);
+        let library = app.library.clone();
+        let draw = |app: &mut App, events, focused| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    focused,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(460.);
+                    app.fixed_zone_brightness(ui, p);
+                },
+            )
+        };
+        let frame = draw(&mut app, vec![], true);
+        let center = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "100%" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("brightness scale");
+        let pos = pos2(114., center.y + 25.);
+        let pointer = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let baseline = app.hardware.drafts.clone();
+        draw(&mut app, vec![Event::PointerMoved(pos)], true);
+        draw(&mut app, vec![pointer(true)], true);
+        let dragging = draw(&mut app, vec![], true);
+        let labels = |out: &FullOutput| {
+            out.shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(t) if t.galley.text().ends_with('%') => {
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(labels(&dragging), labels(&frame));
+        assert_eq!(app.hardware.drafts, baseline);
+        draw(&mut app, vec![pointer(false)], false);
+        assert_eq!(labels(&draw(&mut app, vec![], true)), labels(&frame));
+        assert_eq!(app.hardware.drafts, baseline);
+        assert!(app.library == library && app.pending.is_none());
     }
 
     #[test]

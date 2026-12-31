@@ -355,6 +355,16 @@ impl Form {
                     "Brightness differs by zone. Choose a level for all zones or edit them individually.",
                 ),
             );
+            ui.horizontal_wrapped(|ui| {
+                for &(label, value) in &self.mixed_levels {
+                    if command(ui, trf!("Use {0} · {1}%", tr(label), value)).clicked() {
+                        self.draft
+                            .insert(brightness("Brightness"), Preference::Number(value.into()));
+                        self.draft
+                            .insert(brightness("Enabled"), Preference::Toggle(value != 0));
+                    }
+                }
+            });
         } else if stored.is_none() && enabled {
             caption(
                 ui,
@@ -994,25 +1004,6 @@ impl App {
             ui.add_enabled_ui(ready, |ui| show(ui, form));
         });
         let id = ui.id().with(("zones", p.pid, profile, level));
-        // Update the visible edit buffers during a deliberate master gesture.
-        // Leave the verified values untouched for the actual batch write.
-        if ready
-            && level
-            && before != form.draft
-            && let Some(raw) = form.live_level()
-            && let Some(controls) = self.live_brightness_controls(p.pid)
-        {
-            for control in controls {
-                if let Some((_, Ok(_), edit)) = self
-                    .hardware
-                    .readings
-                    .iter_mut()
-                    .find(|(c, _, _)| *c == control)
-                {
-                    *edit = Some(Value::Brightness(raw));
-                }
-            }
-        }
         if !ready || hardware::completed_edit(ui, id, before, form.draft.clone()).is_none() {
             if !level {
                 self.frame_quick_controls(ui, p, form, false);
@@ -1034,6 +1025,23 @@ impl App {
                 self.frame_quick_controls(ui, p, form, false);
             }
             return;
+        }
+        // Never leak a drag into independent controls. Synchronize only
+        // once the linked gesture is complete and its settings are saved.
+        if level
+            && let Some(raw) = form.live_level()
+            && let Some(controls) = self.live_brightness_controls(p.pid)
+        {
+            for control in controls {
+                if let Some((_, Ok(_), edit)) = self
+                    .hardware
+                    .readings
+                    .iter_mut()
+                    .find(|(c, _, _)| *c == control)
+                {
+                    *edit = Some(Value::Brightness(raw));
+                }
+            }
         }
         self.product.saved_lighting.include(&changed);
         if !level
@@ -2217,9 +2225,17 @@ mod tests {
             &Live::read(0xa7, &zones([26, 51])).unwrap(),
             SavedLighting::default(),
         );
-        let _ = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
-            form.level_fields(ui);
-        });
+        let frame =
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| form.level_fields(ui));
+        for &(zone, level) in &form.mixed_levels {
+            let expected = trf!("Use {0} · {1}%", tr(zone), level);
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == expected))
+            );
+        }
         assert!(form.draft.is_empty());
         assert_eq!(form.live_level(), None);
         assert_eq!(form.mixed_levels.len(), 2);
