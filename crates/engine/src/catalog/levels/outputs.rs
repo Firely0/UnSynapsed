@@ -201,22 +201,6 @@ pub(super) fn distinguish_labels<'a, K: Ord>(entries: impl Iterator<Item = (K, &
     }
 }
 
-/// Prefer the same product names used by the main device catalog over the
-/// Windows endpoint wrappers (for example, "Speakers (Razer …)"). Keep the
-/// Corsair HS80 MAX name consistent across its playback and capture endpoints.
-fn canonical_audio_label(label: &str, pid: Option<u16>) -> String {
-    if let Some(product) = pid.and_then(|pid| crate::catalog::PRODUCTS.get(&pid)) {
-        return product.name.to_owned();
-    }
-    if label
-        .to_ascii_lowercase()
-        .contains("corsair hs80 max wireless")
-    {
-        return "CORSAIR HS80 MAX WIRELESS".to_owned();
-    }
-    label.to_owned()
-}
-
 pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
     ensure!(
         (1..=1024).contains(&devices.len()),
@@ -242,10 +226,11 @@ pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
         } else {
             name
         };
-        let label = canonical_audio_label(&name, *pid);
+        // The same physical headset can expose independent Game and Chat
+        // endpoints. Keep OS names (including user renames) for every picker.
         available.push(Output {
             key: k,
-            label,
+            label: name,
             pid: *pid,
             blade: None,
         });
@@ -314,30 +299,22 @@ mod tests {
         )
     }
     #[test]
-    fn razer_audio_endpoint_uses_the_main_catalog_product_name() {
-        let product = crate::catalog::PRODUCTS.values().next().unwrap();
-        assert_eq!(
-            canonical_audio_label("Speakers (Razer device endpoint)", Some(product.pid)),
-            product.name
-        );
-    }
-
-    #[test]
-    fn hs80_max_playback_and_microphone_names_are_consistent() {
-        assert_eq!(
-            canonical_audio_label(
-                "Headset Earphone (CORSAIR HS80 MAX WIRELESS Gaming Headset)",
-                None,
-            ),
-            "CORSAIR HS80 MAX WIRELESS"
-        );
-        assert_eq!(
-            canonical_audio_label(
-                "Microphone (CORSAIR HS80 MAX WIRELESS Gaming Headset)",
-                None,
-            ),
-            "CORSAIR HS80 MAX WIRELESS"
-        );
+    fn audio_endpoint_names_keep_roles_and_user_renames() -> Result<()> {
+        let rows = [
+            ("1", "Game", Some(0x568)),
+            ("2", "Chat", Some(0x568)),
+            ("3", "Speakers (CORSAIR HS80 MAX WIRELESS)", None),
+            ("4", "Desk", Some(0x568)),
+        ];
+        let list = describe(&(
+            "1".into(),
+            rows.map(|(id, label, pid)| (id.into(), label.into(), pid))
+                .to_vec(),
+        ))?;
+        for (id, name, _) in rows {
+            assert_eq!(list.label(key(id)), name);
+        }
+        Ok(())
     }
 
     #[test]

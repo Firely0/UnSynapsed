@@ -600,17 +600,7 @@ fn entry_display_label(entry: &Entry, list: Option<&List>) -> String {
     {
         return output.label.clone();
     }
-    if let Some(product) = entry.pid.and_then(|pid| crate::catalog::PRODUCTS.get(&pid)) {
-        return product.name.to_owned();
-    }
-    if entry.hs80
-        && entry
-            .label
-            .to_ascii_lowercase()
-            .contains("corsair hs80 max wireless")
-    {
-        return "CORSAIR HS80 MAX WIRELESS".to_owned();
-    }
+    // Keep the saved role or user-assigned name when disconnected.
     entry.label.clone()
 }
 
