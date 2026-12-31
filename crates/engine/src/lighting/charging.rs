@@ -7,7 +7,21 @@ use crate::{device::effect_data, model::*};
 
 struct Channel {
     original: Light,
-    masked: bool,
+    mask: Mask,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mask {
+    Clear,
+    Attempted,
+    Confirmed,
+    Replaced,
+}
+
+impl Channel {
+    fn masked(&self) -> bool {
+        matches!(self.mask, Mask::Attempted | Mask::Confirmed)
+    }
 }
 
 pub(super) struct Effects {
@@ -31,7 +45,7 @@ impl Effects {
                     id,
                     Channel {
                         original: light,
-                        masked: false,
+                        mask: Mask::Clear,
                     },
                 ))
             })
@@ -43,10 +57,21 @@ impl Effects {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.channels.values().any(|c| c.masked)
+        self.channels.values().any(Channel::masked)
     }
     pub(super) fn owns(&self, id: u8) -> bool {
-        self.channels.get(&id).is_some_and(|c| c.masked)
+        self.channels.get(&id).is_some_and(Channel::masked)
+    }
+
+    // The monitor can stay off longer than the receiver takes to wake.
+    // Only a verified Off can explain a later return to the exact base
+    // level. restore() checks the effect and its owner again before SET.
+    pub(super) fn reloaded(&self, l: &mut Link, id: u8, level: u8) -> Result<bool> {
+        let Some(c) = self.channels.get(&id).filter(|c| c.mask == Mask::Confirmed) else {
+            return Ok(false);
+        };
+        let (current, raw) = l.read_light_raw(id, 0)?;
+        Ok(raw == level && (current.effect == 0 || current.matches_effect(&c.original)))
     }
 
     pub(super) fn blank(
@@ -60,7 +85,8 @@ impl Effects {
             return;
         }
         for (&id, c) in &mut self.channels {
-            if !zones.get(&id).is_some_and(|z| z.base != 0 && z.last == 0) {
+            if c.mask != Mask::Clear || !zones.get(&id).is_some_and(|z| z.base != 0 && z.last == 0)
+            {
                 continue;
             }
             check.checked += 1;
@@ -75,14 +101,26 @@ impl Effects {
             // The contact bit can lag current. Check both again for each
             // mask, including when charging ends between two zones.
             check.charging = l.on_dock() == Some(true) || matches!(l.charging(), Ok(true));
-            if !check.charging || !unchanged(l, id, current, 0) || owner.verify(l).is_err() {
+            if !check.charging {
+                return;
+            }
+            let Ok((again, raw)) = l.read_light_raw(id, 0) else {
+                return;
+            };
+            if raw != 0 || !again.matches_effect(&current) {
+                // The color was replaced after the brightness change.
+                // Do not raise the competing effect on wake or shutdown.
+                c.mask = Mask::Replaced;
+                return;
+            }
+            if owner.verify(l).is_err() {
                 return;
             }
             c.original = current;
             // Even a timeout may have changed the live effect. Keep the
             // conditional restore until wake, but never repeat the SET or
             // undo the already-verified brightness blackout on a refusal.
-            c.masked = true;
+            c.mask = Mask::Attempted;
             check.attempted += 1;
             if put(
                 l,
@@ -97,24 +135,38 @@ impl Effects {
             {
                 return;
             }
+            c.mask = Mask::Confirmed;
             check.confirmed += 1;
         }
     }
 
     pub(super) fn restore(&mut self, l: &mut Link, owner: &Owner, id: u8, level: u8) -> Result<()> {
-        let Some(c) = self.channels.get_mut(&id).filter(|c| c.masked) else {
+        let Some(c) = self.channels.get_mut(&id) else {
             return Ok(());
         };
+        ensure!(
+            c.mask != Mask::Replaced,
+            "Zone {id} was changed by another controller"
+        );
+        if !c.masked() {
+            return Ok(());
+        }
         let (current, raw) = l.read_light_raw(id, 0)?;
         // Retire before any SET. An uncertain reply never authorizes a
         // second restore, even if stop() follows immediately.
-        c.masked = false;
+        c.mask = Mask::Clear;
         ensure!(raw == level, "Zone {id} was changed by another controller");
         if !current.matches_effect(&c.original) {
             ensure!(
                 current.effect == 0 && unchanged(l, id, current, level),
                 "Zone {id} was changed by another controller"
             );
+            if level != 0 {
+                ensure!(
+                    l.on_dock() == Some(true) || matches!(l.charging(), Ok(true)),
+                    "Mouse unavailable • wake or reconnect"
+                );
+            }
             owner.verify(l)?;
             put(l, id, c.original, level)?;
         }

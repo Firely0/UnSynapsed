@@ -1,7 +1,7 @@
 //! Dedicated sleep rules are also active when there is no game or Studio overlay.
 use super::*;
 
-fn sleeping() -> Result<Session> {
+fn awake() -> Result<Session> {
     let mut s = Session {
         link: Some(crate::live_effects::LiveEffects::lit_mock()?),
         usb: vec![DOCK],
@@ -32,6 +32,12 @@ fn sleeping() -> Result<Session> {
             },
         )?;
     }
+    Ok(s)
+}
+
+fn sleeping() -> Result<Session> {
+    let mut s = awake()?;
+    let link = s.link.as_mut().unwrap();
     s.lighting
         .power_event(link, PowerEvent::Sleep, |_, _| Ok(()))?;
     assert!(!s.live.has_sessions());
@@ -39,6 +45,98 @@ fn sleeping() -> Result<Session> {
         assert_eq!(link.read_light_raw(id, 0)?.1, 0);
     }
     Ok(s)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn final_logind_sample_holds_the_delay_through_the_mouse_and_dock_blackout() -> Result<()> {
+    use std::{
+        cell::Cell,
+        io::{ErrorKind, Read},
+        os::unix::net::UnixStream,
+    };
+    scenes::with_device_lighting(Default::default(), || -> Result<()> {
+        for pairing in [false, true] {
+            let mut s = awake()?;
+            let post = s.adaptive.simulate_power();
+            s.linux_power(pairing, PowerCheck::Running, &|_| unreachable!())?;
+            // The shutdown signal arrives during worker cleanup after the last poll.
+            let (delay, mut probe) = UnixStream::pair()?;
+            probe.set_nonblocking(true)?;
+            post(Some(delay.into()));
+            let receipts = Cell::new(0);
+            s.linux_power(pairing, PowerCheck::Exit, &|reply| {
+                assert_eq!(
+                    (&probe).read(&mut [0]).unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+                let Reply::DockSleep(Some((_, reading))) = reply else {
+                    panic!("Expected a final dock reading");
+                };
+                assert_eq!(reading.zero_levels, 1);
+                receipts.set(receipts.get() + 1);
+            })?;
+            assert_eq!(probe.read(&mut [0])?, 0);
+            assert_eq!(receipts.get(), usize::from(!pairing));
+            s.restore_live_lighting()?;
+            for id in [4, DOCK_ZONE] {
+                let raw = s.link.as_mut().unwrap().read_light_raw(id, 0)?.1;
+                assert_eq!(raw, if pairing { 100 } else { 0 });
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn final_logind_sample_honors_cancellation_without_repeating_a_blackout() -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    scenes::with_device_lighting(Default::default(), || -> Result<()> {
+        for (cancelled, renewed, replaced) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut s = awake()?;
+            let post = s.adaptive.simulate_power();
+            let (delay, _) = UnixStream::pair()?;
+            post(Some(delay.into()));
+            s.linux_power(false, PowerCheck::Running, &|reply| {
+                assert!(matches!(reply, Reply::DockSleep(Some(_))));
+            })?;
+            if cancelled {
+                post(None);
+            }
+            if renewed {
+                let (delay, _) = UnixStream::pair()?;
+                post(Some(delay.into()));
+            }
+            if replaced {
+                s.arrivals.insert(DOCK, Unit::new(DOCK, b"dock", 2));
+                s.reconcile_device_lighting();
+            }
+            let (tx, rx) = channel();
+            s.linux_power(false, PowerCheck::Exit, &|reply| tx.send(reply).unwrap())?;
+            if renewed {
+                let Reply::DockSleep(Some((_, reading))) = rx.try_recv()? else {
+                    panic!("Expected one refreshed reading");
+                };
+                assert_eq!((reading.zero_levels, reading.attempted), (1, 0));
+            } else if replaced {
+                assert!(matches!(rx.try_recv()?, Reply::LightingStopped(..)));
+            }
+            assert!(rx.try_recv().is_err());
+            s.restore_live_lighting()?;
+            for id in [4, DOCK_ZONE] {
+                let raw = s.link.as_mut().unwrap().read_light_raw(id, 0)?.1;
+                let restore = cancelled && !renewed && !replaced;
+                assert_eq!(raw, if restore { 100 } else { 0 });
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(windows)]

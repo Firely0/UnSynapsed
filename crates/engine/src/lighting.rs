@@ -143,9 +143,13 @@ impl Rule {
             // Contact and charging are separate radio reports. With an
             // idle sensor, current can be reported before contact. Neither
             // substitutes for the pairing, slot and live zone checks.
-            if l.on_dock() == Some(true)
-                || ((!awake || phase != Phase::Normal) && matches!(l.charging(), Ok(true)))
-            {
+            let check_current = !awake
+                || phase != Phase::Normal
+                || self
+                    .charging
+                    .as_ref()
+                    .is_some_and(charging::Effects::active);
+            if l.on_dock() == Some(true) || (check_current && matches!(l.charging(), Ok(true))) {
                 state = Ready::Docked;
                 Ok(())
             } else if awake {
@@ -183,25 +187,29 @@ impl Rule {
             return Ok(None);
         }
         // Check every zone before changing any of them. Only accept the
-        // known pre-dim level on a docked mouse at the power transition.
+        // known pre-dim level on a docked mouse at the power transition
+        // or when releasing a verified mask after a delayed display wake.
         let mut reset = Vec::new();
         for (&id, z) in &self.zones {
             let level = match read(l, id) {
                 Err(_) if phase == Phase::Resume => return Ok(None),
                 level => level?,
             };
-            if level != z.last
-                && matches!(state, Ready::Docked)
-                && phase != Phase::Normal
-                && level == z.base
-            {
-                reset.push(id);
+            if level == z.last {
                 continue;
             }
+            let known_base = matches!(state, Ready::Docked) && level == z.base;
+            let release = match (&self.charging, percent, z.last) {
+                (Some(c), 100, 0) if known_base && phase == Phase::Normal => {
+                    c.reloaded(l, id, level)?
+                }
+                _ => false,
+            };
             ensure!(
-                level == z.last,
+                known_base && (phase != Phase::Normal || release),
                 "Zone {id} was changed by another controller"
             );
+            reset.push(id);
         }
         for id in reset {
             if let Some(z) = self.zones.get_mut(&id) {
@@ -289,17 +297,21 @@ impl Rule {
         }
         Ok(Some(check))
     }
+    fn restored(&self, id: u8, zone: &Zone) -> bool {
+        zone.last == zone.base && !self.charging.as_ref().is_some_and(|c| c.owns(id))
+    }
+
     fn restore(mut self, l: &mut Link) -> Result<()> {
         // Restore unaffected zones even if another controller owns one now.
         let mut result = Ok(());
         for (id, zone) in std::mem::take(&mut self.zones) {
-            if zone.last == zone.base && !self.charging.as_ref().is_some_and(|c| c.owns(id)) {
+            if self.restored(id, &zone) {
                 continue;
             }
             self.zones.insert(id, zone);
             if let Err(e) = self.change(l, 100, Phase::Normal) {
                 result = Err(e)
-            } else if self.zones[&id].last != self.zones[&id].base {
+            } else if !self.restored(id, &self.zones[&id]) {
                 result = Err(anyhow::anyhow!("Mouse unavailable • wake or reconnect"));
             }
             self.zones.clear();
@@ -686,6 +698,23 @@ mod tests {
             false,
             |_, _| Ok(()),
         )
+    }
+
+    impl Lighting {
+        // The first post-suspend display sample still says off. The next
+        // positive sample comes after the normal receiver recovery window.
+        pub(crate) fn late_display(&mut self, link: &mut Link, quit: bool) -> Result<()> {
+            self.active.get_mut(&Target::Mouse).unwrap().options.display = true;
+            self.sleeping = false;
+            self.waking_until = Some(Instant::now() + Duration::from_secs(15));
+            display(self, link, true)?;
+            self.waking_until = Some(Instant::now());
+            if quit {
+                self.stop(link, Target::Mouse)
+            } else {
+                display(self, link, false)
+            }
+        }
     }
 
     #[test]

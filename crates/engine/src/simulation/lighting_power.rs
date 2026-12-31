@@ -22,11 +22,27 @@ enum Change {
     CoalescedWake,
     CoalescedSwitch,
     ColorBeforeMask,
+    ColorBeforeMaskAndWake,
     ColorBeforeRestore,
     NewEffect,
     NewLevel,
     LostReceipt,
     WakeAndSleepAgain,
+    Late(Delayed),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delayed {
+    Contact,
+    CurrentOnly,
+    Quit,
+    Unplugged,
+    LiftedAfterCheck,
+    ForeignLevel,
+    ForeignColor,
+    NewBank,
+    FailedMask,
+    Native,
 }
 
 #[derive(Default)]
@@ -55,7 +71,14 @@ fn simulate(change: Change) -> Result<ResultLog> {
         rgb: [2, 8, 252],
         ..Default::default()
     };
+    let delayed = if let Change::Late(event) = change {
+        Some(event)
+    } else {
+        None
+    };
     let mut initial = Some(crate::device::effect_data(0, 4, blue));
+    let mut reloaded = false;
+    let mut lifted = false;
     let mut l = intercept(move |dev, d| {
         let mut s = seen.borrow_mut();
         if let Some(light) = initial.take() {
@@ -76,12 +99,54 @@ fn simulate(change: Change) -> Result<ResultLog> {
             dev.values
                 .insert((MOUSE, 15, 4, vec![0, 4]), vec![0, 4, 100]);
         }
+        if let Some(event) = delayed
+            && s.waking
+            && !reloaded
+        {
+            reloaded = true;
+            let raw = if event == Delayed::ForeignLevel {
+                78
+            } else {
+                100
+            };
+            dev.values
+                .insert((MOUSE, 15, 4, vec![0, 4]), vec![0, 4, raw]);
+            if matches!(event, Delayed::ForeignColor | Delayed::Native) {
+                let color = if event == Delayed::Native {
+                    blue
+                } else {
+                    Light {
+                        rgb: [103, 5, 2],
+                        ..blue
+                    }
+                };
+                dev.values.insert(
+                    (MOUSE, 15, 2, vec![0, 4]),
+                    crate::device::effect_data(0, 4, color),
+                );
+            }
+            s.changed = !matches!(
+                event,
+                Delayed::Contact | Delayed::CurrentOnly | Delayed::Quit
+            );
+        }
         dev.send(d)?;
         match (d[6], d[7]) {
+            (0, 0xbb)
+                if lifted
+                    || s.waking
+                        && matches!(delayed, Some(Delayed::Unplugged | Delayed::CurrentOnly)) =>
+            {
+                dev.reply = response(d, &[0])
+            }
+            (7, 0x84) if lifted || s.waking && delayed == Some(Delayed::Unplugged) => {
+                dev.reply = response(d, &[0, 0])
+            }
             (0, 0xbb) => dev.reply = response(d, &[1]),
             (7, 0x84) => dev.reply = response(d, &[0, 1]),
             (5, 0x84) => {
                 let named = matches!(change, ReuseBank | MissingHeader)
+                    || delayed == Some(Delayed::NewBank)
                     || (s.changed
                         && matches!(
                             change,
@@ -120,18 +185,32 @@ fn simulate(change: Change) -> Result<ResultLog> {
                 LostReceipt if s.changed => bail!("No final brightness reading"),
                 _ => {}
             },
+            (15, 0x82) if s.masked && !s.waking && delayed == Some(Delayed::FailedMask) => {
+                bail!("Off not confirmed")
+            }
+            (15, 0x82) if s.waking && delayed == Some(Delayed::LiftedAfterCheck) => {
+                lifted = true;
+            }
             (15, 0x82) if s.active => match change {
                 BeforeMask => s.changed = true,
                 AfterMask | LostReceipt if s.masked => s.changed = true,
-                ColorBeforeMask | ColorBeforeRestore | AfterRestore | NewEffect | NewLevel
+                ColorBeforeMask
+                | ColorBeforeMaskAndWake
+                | ColorBeforeRestore
+                | AfterRestore
+                | NewEffect
+                | NewLevel
                     if s.restored
-                        || change == ColorBeforeMask
+                        || matches!(change, ColorBeforeMask | ColorBeforeMaskAndWake)
                         || s.waking && change == ColorBeforeRestore =>
                 {
                     // The readback in flight belongs to this rule, but
                     // the next reading may belong to someone else.
                     s.changed = true;
-                    if matches!(change, ColorBeforeMask | ColorBeforeRestore | NewEffect) {
+                    if matches!(
+                        change,
+                        ColorBeforeMask | ColorBeforeMaskAndWake | ColorBeforeRestore | NewEffect
+                    ) {
                         let other = Light {
                             rgb: [20, 30, 40],
                             ..blue
@@ -198,6 +277,30 @@ fn simulate(change: Change) -> Result<ResultLog> {
         assert_eq!((check.zero_levels, check.confirmed), (1, 1));
         state.borrow_mut().waking = true;
         rules.power_event(&mut l, PowerEvent::Sleep, |_, _| unreachable!())?;
+    }
+    if let Some(event) = delayed {
+        assert_eq!(
+            rules.before_sleep().unwrap().confirmed,
+            usize::from(event != Delayed::FailedMask)
+        );
+        state.borrow_mut().waking = true;
+        let wake = rules.late_display(&mut l, event == Delayed::Quit);
+        if matches!(
+            event,
+            Delayed::Contact | Delayed::CurrentOnly | Delayed::Quit | Delayed::Native
+        ) {
+            wake?;
+        } else {
+            assert!(wake.is_err(), "{event:?}");
+        }
+    }
+    if change == ColorBeforeMaskAndWake {
+        state.borrow_mut().waking = true;
+        assert!(
+            rules
+                .power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))
+                .is_err()
+        );
     }
     if change == ReloadAgain {
         // A second transition has a fresh shutdown deadline. That does
@@ -322,6 +425,40 @@ fn dock_power_never_brightens_a_replacement_after_returning_the_effect() -> Resu
         assert_eq!(log.raw, if change == NewLevel { 77 } else { 0 });
         assert_eq!(log.writes, [(4, 4, 0), (2, 4, 0), (2, 4, 1)]);
     }
+    Ok(())
+}
+
+#[test]
+fn delayed_display_releases_only_the_confirmed_off_effect_on_a_charging_mouse() -> Result<()> {
+    use Delayed::*;
+    for change in [
+        Contact,
+        CurrentOnly,
+        Quit,
+        Native,
+        Unplugged,
+        LiftedAfterCheck,
+        ForeignLevel,
+        ForeignColor,
+        NewBank,
+        FailedMask,
+    ] {
+        let log = simulate(Change::Late(change))?;
+        let mut expected = vec![(4, 4, 0), (2, 4, 0)];
+        if matches!(change, Contact | CurrentOnly | Quit) {
+            expected.push((2, 4, 1));
+        }
+        assert_eq!(log.writes, expected, "{change:?}");
+        assert_eq!(log.raw, if change == ForeignLevel { 78 } else { 100 });
+    }
+    Ok(())
+}
+
+#[test]
+fn waking_does_not_brighten_a_color_replaced_before_the_off_write() -> Result<()> {
+    let log = simulate(Change::ColorBeforeMaskAndWake)?;
+    assert_eq!(log.writes, [(4, 4, 0)]);
+    assert_eq!(log.raw, 0);
     Ok(())
 }
 

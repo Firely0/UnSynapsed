@@ -1163,6 +1163,13 @@ impl Rules {
         brightness(&mut l, &profile, &all, 100, &mut vec![], memory, scope)
     }
 
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    pub fn simulate_power(&mut self) -> impl Fn(Option<std::os::fd::OwnedFd>) + use<> {
+        let (monitor, send) = power::Monitor::simulated();
+        self.power = Some(monitor);
+        move |delay| send.send(delay.map(Into::into)).unwrap()
+    }
+
     #[cfg(target_os = "linux")]
     pub fn wake_on_power(&mut self, wake: crate::wake::Wake) {
         self.power_wake = wake;
@@ -1478,6 +1485,32 @@ impl Rules {
     }
 
     pub fn stop(&mut self, pid: Option<u16>, scenes: &mut Bank) -> Result<()> {
+        self.stop_rules(
+            pid,
+            scenes,
+            #[cfg(target_os = "linux")]
+            Some(|_| ()),
+        )
+    }
+
+    /// Share the final logind sample with the dedicated mouse and dock.
+    /// The receiver is off limits if pairing owned it at exit.
+    #[cfg(target_os = "linux")]
+    pub fn stop_on_exit(
+        &mut self,
+        scenes: &mut Bank,
+        pairing: bool,
+        notify: impl FnOnce(crate::lighting::PowerEvent),
+    ) -> Result<()> {
+        self.stop_rules(None, scenes, (!pairing).then_some(notify))
+    }
+
+    fn stop_rules(
+        &mut self,
+        pid: Option<u16>,
+        scenes: &mut Bank,
+        #[cfg(target_os = "linux")] notify: Option<impl FnOnce(crate::lighting::PowerEvent)>,
+    ) -> Result<()> {
         let mut error = self.stop_headsets(pid).err();
         self.release_playback(pid, scenes);
         if let Some(id) = pid {
@@ -1491,14 +1524,24 @@ impl Rules {
             // Linux shutdown state is sampled below; do not relight here.
             self.recovery.clear();
         }
-        // Quit may arrive before the first tick after PrepareForShutdown.
-        // Keep the lock through that last update and prevent Bank::stop
-        // from restoring opted-in Studio players during worker teardown.
+        // A prepare or cancellation can arrive during cleanup, after the
+        // worker's last poll. Drain once for both editors and keep the
+        // delay through the dedicated writes and the final Studio frame.
         #[cfg(target_os = "linux")]
-        if pid.is_none()
+        let final_power = if pid.is_none()
             && let Some(mut monitor) = self.power.take()
-            && let Ok((true, _delay)) = monitor.sample()
+            && let Some(notify) = notify
+            && let Ok((preparing, delay)) = monitor.sample()
         {
+            if let Some(event) = self.power_transition(preparing, delay.is_some()) {
+                notify(event);
+            }
+            Some((preparing, delay))
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if let Some((true, _delay)) = final_power {
             for (id, mut rule) in self.active.extract_if(.., |_, r| r.settings.options.sleep) {
                 if let Err(e) = rule.apply(scenes, 0) {
                     scenes.0.retain(|_, player| player.link.pid != id);
@@ -1683,21 +1726,34 @@ impl Rules {
         };
         // Keep the inhibitor through *both* sets of live writes. One
         // unresponsive device must not prevent the others from dimming.
-        // A queued wake followed by shutdown can leave the boolean
-        // unchanged. A fresh delay fd marks a new transition even then.
-        // Never interpose a stale wake between two dark states.
-        if preparing != self.desktop_preparing || delay.is_some() {
-            self.desktop_preparing = preparing;
+        if let Some(event) = self.power_transition(preparing, delay.is_some()) {
             if dedicated {
-                notify(if preparing {
-                    PowerEvent::Sleep
-                } else {
-                    PowerEvent::Wake
-                });
+                notify(event);
             }
             self.update(scenes, Update::transition(preparing))?;
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn power_transition(
+        &mut self,
+        preparing: bool,
+        renewed: bool,
+    ) -> Option<crate::lighting::PowerEvent> {
+        use crate::lighting::PowerEvent;
+        // A queued wake followed by shutdown can leave the boolean
+        // unchanged. A fresh delay fd marks a new transition even then.
+        // Never interpose a stale wake between two dark states.
+        if preparing == self.desktop_preparing && !renewed {
+            return None;
+        }
+        self.desktop_preparing = preparing;
+        Some(if preparing {
+            PowerEvent::Sleep
+        } else {
+            PowerEvent::Wake
+        })
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn desktop_power_event(

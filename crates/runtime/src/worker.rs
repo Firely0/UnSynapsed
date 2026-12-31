@@ -1413,22 +1413,7 @@ impl Worker {
                 }
                 #[cfg(target_os = "linux")]
                 if let Some(Err(e)) = state.managed_lighting(|s| {
-                    let dock = s.arrival(DOCK);
-                    s.adaptive.power_event(
-                        &mut s.panels,
-                        pairing.is_some(),
-                        s.lighting.needs_sleep(),
-                        |event| {
-                            dedicated_lighting(
-                                &mut s.lighting,
-                                s.link.as_mut(),
-                                &mut s.live,
-                                &mut s.games,
-                                Some((event, dock)),
-                                &send,
-                            );
-                        },
-                    )
+                    s.linux_power(pairing.is_some(), PowerCheck::Running, &send)
                 }) {
                     send(Reply::Error(format!("{e:#}")));
                 }
@@ -1933,6 +1918,8 @@ impl Worker {
                         }
                     }
                     Ok(Request { job: Job::Quit, .. }) | Err(RecvTimeoutError::Disconnected) => {
+                        #[cfg(target_os = "linux")]
+                        let was_pairing = pairing.is_some();
                         if let Some((active, ..)) = pairing.take() {
                             finish(
                                 active,
@@ -1946,9 +1933,16 @@ impl Worker {
                         if state.has_lighting_restorations() {
                             state.revalidate_lighting_owners_on_wake();
                         }
-                        if let Some(Err(e)) =
-                            state.managed_lighting(|s| s.adaptive.stop(None, &mut s.panels))
-                        {
+                        if let Some(Err(e)) = state.managed_lighting(|s| {
+                            #[cfg(target_os = "linux")]
+                            {
+                                s.linux_power(was_pairing, PowerCheck::Exit, &send)
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                s.adaptive.stop(None, &mut s.panels)
+                            }
+                        }) {
                             eprintln!("{e:#}");
                         }
                         crate::activity::stop();
@@ -2573,6 +2567,46 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::ReviewStaticColor(r) => Reply::StaticColorReview(r.pid, Err(reason)),
         Job::QuickLighting(plan) => Reply::QuickLighting(plan.pid, None, Err(reason)),
         _ => Reply::Error(reason),
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum PowerCheck {
+    Running,
+    Exit,
+}
+
+#[cfg(target_os = "linux")]
+impl Session {
+    fn linux_power(
+        &mut self,
+        pairing: bool,
+        check: PowerCheck,
+        send: &impl Fn(Reply),
+    ) -> Result<()> {
+        let dock = self.arrival(DOCK);
+        let dedicated = self.lighting.needs_sleep();
+        let notify = |event| {
+            if dedicated {
+                dedicated_lighting(
+                    &mut self.lighting,
+                    self.link.as_mut(),
+                    &mut self.live,
+                    &mut self.games,
+                    Some((event, dock)),
+                    send,
+                );
+            }
+        };
+        match check {
+            PowerCheck::Running => {
+                self.adaptive
+                    .power_event(&mut self.panels, pairing, dedicated, notify)
+            }
+            PowerCheck::Exit => self
+                .adaptive
+                .stop_on_exit(&mut self.panels, pairing, notify),
+        }
     }
 }
 

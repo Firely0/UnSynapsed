@@ -14,7 +14,7 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn simulated() -> (Self, mpsc::Sender<Option<OwnedFd>>) {
         let (send, events) = mpsc::channel();
         let (cancel, _) = oneshot::channel();
