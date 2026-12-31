@@ -8,7 +8,11 @@ use crate::{catalog::units::Unit, model::*};
 #[cfg(not(target_os = "macos"))]
 use anyhow::Context;
 use anyhow::{Result, bail, ensure};
-use std::{thread, time::Duration};
+use std::{
+    sync::atomic::{AtomicU8, Ordering},
+    thread,
+    time::Duration,
+};
 pub trait Transport {
     fn mixer_effect(
         &mut self,
@@ -209,10 +213,27 @@ fn packet(tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<[u8; 90]> {
 /// rzDevice25 rotates the transaction counters in the low five bits.
 /// Only for devices addressed directly on the base transaction channel.
 pub(crate) fn fresh_transaction() -> u8 {
-    use std::sync::atomic::{AtomicU8, Ordering};
     static NEXT: AtomicU8 = AtomicU8::new(0);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v + 1) % 31))
-        .unwrap()
+    take_transaction(&NEXT)
+}
+
+fn take_transaction(next: &AtomicU8) -> u8 {
+    // Links stay on their worker. Another device can use all 30 other
+    // IDs between consecutive reads here. Skip a repeated ID inside the
+    // atomic update to reserve the next distinct ID across workers.
+    thread_local! {
+        static LAST: std::cell::Cell<u8> = const { std::cell::Cell::new(0x1f) };
+    }
+    let last = LAST.get();
+    let choose = |v| if v == last { (v + 1) % 31 } else { v };
+    let start = next
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some((choose(v) + 1) % 31)
+        })
+        .unwrap();
+    let id = choose(start);
+    LAST.set(id);
+    id
 }
 
 pub struct Link {
@@ -989,6 +1010,25 @@ mod tests {
             assert!(native_hid_presence(pid, Usb));
         }
     }
+    #[test]
+    fn a_busy_second_device_cannot_reuse_the_previous_button_transaction() {
+        let counter = AtomicU8::new(30);
+        let first = take_transaction(&counter);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=30 {
+                    assert_eq!(take_transaction(&counter), (first + n) % 31);
+                }
+            });
+        });
+        // The shared counter has made one complete turn between the two
+        // reads. The second read must still reject a delayed first reply.
+        let second = take_transaction(&counter);
+        assert_ne!(first, second);
+        assert!(second < 31);
+        assert_eq!(take_transaction(&counter), (second + 1) % 31);
+    }
+
     #[test]
     fn inventory_distinguishes_software_keys_from_device_settings() {
         for p in crate::catalog::PRODUCTS.values() {
