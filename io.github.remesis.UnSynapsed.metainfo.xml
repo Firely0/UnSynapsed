@@ -18,6 +18,7 @@
     </ul>
     <p>Profiles stay on your computer. You can also save supported settings to your device’s onboard memory and use them with UnSynapsed closed. Available controls vary by model and connection.</p>
   </description>
+  <icon type="remote" width="256" height="256">https://raw.githubusercontent.com/remesis/UnSynapsed/main/assets/sidewinder.png</icon>
   <screenshots>
     <screenshot type="default">
       <caption>Check battery levels for your mouse, keyboard and headset</caption>
