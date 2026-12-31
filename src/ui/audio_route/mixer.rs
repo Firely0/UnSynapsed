@@ -75,7 +75,7 @@ impl Editor {
             Reply::Refresh(Err(e)) => self.error = Some(e.to_string()),
             Reply::WriteFailed(e) => {
                 self.error = Some(e.to_string());
-                return std::mem::take(&mut self.saved);
+                return std::mem::take(&mut self.saved) && !e.is::<apps::OutputReserved>();
             }
         }
         false
@@ -159,11 +159,16 @@ impl Editor {
                             tr("System default"),
                         );
                         for device in &list.devices.available {
-                            ui.selectable_value(
-                                &mut choice,
-                                Destination::Output(device.key),
-                                &device.label,
-                            );
+                            let target = Destination::Output(device.key);
+                            if let Some(reason) = target.blocked() {
+                                ui.add_enabled(
+                                    false,
+                                    Button::selectable(choice == target, &device.label),
+                                )
+                                .on_disabled_hover_text(tr(reason));
+                            } else {
+                                ui.selectable_value(&mut choice, target, &device.label);
+                            }
                         }
                     })
                     .response
@@ -180,7 +185,9 @@ impl Editor {
                 }
                 if choice != current {
                     ui.horizontal_wrapped(|ui| {
-                        if command(ui, tr("Save app output")).clicked() {
+                        if let Some(reason) = choice.blocked() {
+                            caption(ui, tr(reason));
+                        } else if command(ui, tr("Save app output")).clicked() {
                             change = Some((row.clone(), Change::Route(choice)));
                         }
                         if command(ui, tr("Cancel")).clicked() {
@@ -205,6 +212,7 @@ fn source_choice(
     let key = source?;
     (key != output
         && choice != Destination::Output(key)
+        && Destination::Output(key).blocked().is_none()
         && list.available.iter().filter(|d| d.key == key).count() == 1)
         .then_some(Destination::Output(key))
 }
@@ -260,6 +268,31 @@ mod tests {
         list.available.push(entry(key));
         assert_eq!(source_choice(&list, Some(key), list.active, choice), None);
     }
+    #[test]
+    fn a_mic_conflict_before_writing_never_triggers_output_recovery() {
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut state = State {
+            apps: Editor {
+                request: Some(rx),
+                writing: true,
+                saved: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        tx.send(Reply::WriteFailed(apps::OutputReserved.into()))
+            .unwrap();
+        state.poll(&ctx, false);
+        assert_eq!(
+            state.apps.error.as_deref(),
+            Some("Stop app mic before switching playback to its cable.")
+        );
+        assert!(!state.apps.saved && !state.writing());
+        assert!(state.take_recovery_notice(true).is_none());
+        assert_eq!(state.stop_for_exit(&ctx), Some(true));
+    }
+
     #[test]
     fn a_failed_refresh_is_not_a_failed_output_write() {
         let ctx = Context::default();

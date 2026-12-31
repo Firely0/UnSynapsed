@@ -1,6 +1,7 @@
 //! Windows audio sessions, enumerated only after an explicit request.
 //! Capture sessions are read-only and limited to a verified virtual cable.
 use super::{Key, outputs};
+pub use outputs::reservation::OutputReserved;
 mod policy;
 const CHANGED: &str = "This app or its output changed. Refresh the app list.";
 
@@ -28,6 +29,13 @@ pub enum Destination {
     Output(Key),
 }
 impl Destination {
+    /// A displayed choice can predate the current microphone session.
+    /// The worker takes the reservation again immediately before writing.
+    pub fn blocked(self) -> Option<&'static str> {
+        self.key()
+            .is_some_and(outputs::reservation::app_mic)
+            .then_some(outputs::reservation::BUSY)
+    }
     fn id(self, devices: &outputs::Endpoints) -> Result<Option<&str>> {
         match self {
             Self::Default => Ok(None),

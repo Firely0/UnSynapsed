@@ -2,38 +2,59 @@
 //! mic cable. Only the in-use output key is held, with no lock over OS I/O.
 use super::{Flow, Key};
 use anyhow::{Result, ensure};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::sync::Mutex;
 
-pub(super) const BUSY: &str = "Stop app mic before switching playback to its cable.";
+pub(in crate::catalog::levels) const BUSY: &str =
+    "Stop app mic before switching playback to its cable.";
+
+/// This operation was rejected before any system setting was changed.
+#[derive(Debug)]
+pub struct OutputReserved;
+
+impl std::fmt::Display for OutputReserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(BUSY)
+    }
+}
+impl std::error::Error for OutputReserved {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Use {
     AppMic,
     Switch,
+    #[cfg(windows)]
+    AppOutput,
 }
 
-static ACTIVE: Mutex<BTreeMap<Key, Use>> = Mutex::new(BTreeMap::new());
+// A per-app preference and a system switch can target the same speaker.
+// Hold one entry per operation until the last setter releases the endpoint.
+static ACTIVE: Mutex<Vec<(Key, Use)>> = Mutex::new(Vec::new());
 
-pub(in crate::catalog::levels) struct Hold(Key);
+pub(in crate::catalog::levels) struct Hold((Key, Use));
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        ACTIVE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = active.iter().position(|entry| *entry == self.0) {
+            active.swap_remove(i);
+        }
     }
 }
 
 fn take(key: Key, usage: Use) -> Result<Hold> {
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    ensure!(active.get(&key) != Some(&Use::AppMic), BUSY);
+    ensure!(!active.contains(&(key, Use::AppMic)), OutputReserved);
     ensure!(
-        !active.contains_key(&key),
+        match usage {
+            Use::AppMic => !active.iter().any(|(target, _)| *target == key),
+            Use::Switch => !active.contains(&(key, Use::Switch)),
+            #[cfg(windows)]
+            Use::AppOutput => true,
+        },
         "Another device operation is in progress. Try again after it finishes."
     );
-    active.insert(key, usage);
-    Ok(Hold(key))
+    active.push((key, usage));
+    Ok(Hold((key, usage)))
 }
 
 pub(in crate::catalog::levels) fn capture(key: Key) -> Result<Hold> {
@@ -46,14 +67,41 @@ pub(super) fn switch(flow: Flow, key: Key) -> Result<Option<Hold>> {
         .transpose()
 }
 
-pub(super) fn app_mic(key: Key) -> bool {
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&Use::AppMic)
+#[cfg(windows)]
+pub(in crate::catalog::levels) fn app_output(key: Key) -> Result<Hold> {
+    take(key, Use::AppOutput)
+}
+
+pub(in crate::catalog::levels) fn app_mic(key: Key) -> bool {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(key, Use::AppMic))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{Action, describe, key};
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn app_assignments_only_exclude_capture_until_the_last_write_finishes() -> Result<()> {
+        let cable = key("app-policy-call-cable");
+        let first = app_output(cable)?;
+        let second = app_output(cable)?;
+        let system = switch(Flow::Playback, cable)?;
+        assert!(switch(Flow::Playback, cable).is_err());
+        assert!(capture(cable).is_err());
+        drop(first);
+        drop(system);
+        assert!(capture(cable).is_err());
+        drop(second);
+        let _mic = capture(cable)?;
+        assert!(app_output(cable).is_err());
+        let _other = app_output(key("app-policy-speaker"))?;
+        Ok(())
+    }
 
     #[test]
     fn a_mic_and_a_playback_switch_cannot_claim_the_same_output_in_either_order() -> Result<()> {

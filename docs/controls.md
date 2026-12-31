@@ -233,7 +233,7 @@ On a Blade with speaker and headphone EQ, open the equalizer and choose **Standa
 
 The adapter needs exactly one active playback endpoint and one active recording endpoint. An extra Line Out on the same adapter can prevent selection, even if that output uses a different channel layout.
 
-Anyone listening to the selected cable can receive the mic. During an app mic session, playback cycling skips that cable and UnSynapsed blocks shortcut and stand switches to it. Other apps sending sound to that cable can still be heard on the call. Stop processing before using the cable for anything else.
+Anyone listening to the selected cable can receive the mic. During an app mic session, playback cycling skips that cable and UnSynapsed blocks shortcut and stand switches to it. On Windows, **Save app output** also blocks new assignments to the active mic cable. Check existing app assignments before starting a call. Other apps sending sound to that cable can still be heard on the call. Stop processing before using the cable for anything else.
 
 ### Linux audio for other apps
 
