@@ -143,6 +143,27 @@ impl List {
 type Render = (String, String, Option<u16>);
 pub type Endpoints = (String, Vec<Render>);
 
+// Keep every endpoint in the system list, including another headset that
+// happens to be the default. A numbered editor may claim a matching USB
+// model as its own only if the exact Core Audio UID belongs to this arrival.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn core_audio_pid(
+    model: &str,
+    uid: &str,
+    parent: impl FnOnce(&str) -> Option<crate::catalog::units::Unit>,
+) -> Option<u16> {
+    let model = model.to_ascii_uppercase();
+    let (_, suffix) = model.rsplit_once(":1532:")?;
+    let pid = u16::from_str_radix(suffix, 16).ok()?;
+    if let Some(unit) = crate::catalog::units::selected()
+        && unit.pid == pid
+        && (unit.bluetooth || parent(uid) != Some(unit))
+    {
+        return None;
+    }
+    Some(pid)
+}
+
 // Reserve literal names first, including names such as "Headset (2)".
 // Stable IDs decide which duplicate gets a suffix across rescans. Sort
 // only references so cycling and selection keep their original order.

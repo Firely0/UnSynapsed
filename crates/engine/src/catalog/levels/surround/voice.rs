@@ -231,6 +231,53 @@ mod tests {
     }
 
     #[test]
+    fn core_audio_sidetone_requires_the_selected_headsets_usb_arrival() -> Result<()> {
+        use crate::catalog::units::{Scope, Unit};
+
+        let pid = 0x560;
+        let first = Unit::new(pid, b"left", 1);
+        let second = Unit::new(pid, b"right", 1);
+        let output = |uid: &str, parent| {
+            let model = outputs::core_audio_pid("USB:1532:0560", uid, |engine| {
+                assert_eq!(engine, uid);
+                parent
+            });
+            (uid.into(), "Headphones".into(), model)
+        };
+        let route = |uid| Route {
+            pid,
+            source: Some(outputs::key("mic")),
+            rear: Some(outputs::key(uid)),
+            ..Route::default()
+        };
+        for (owner, other) in [(first, second), (second, first)] {
+            let list = Scope::Device(owner).run(|| {
+                outputs::describe(&(
+                    "default".into(),
+                    vec![output("default", Some(other)), output("own", Some(owner))],
+                ))
+            })?;
+            assert_eq!(list.active, outputs::key("default"));
+            assert_eq!(list.available.len(), 2);
+            assert!(ready(route("own"), &list));
+            assert!(!ready(route("default"), &list));
+        }
+        for parent in [
+            None,
+            Some(second),
+            Some(Unit::new(pid, b"left", 2)),
+            Some(Unit::new(0x56d, b"left", 1)),
+        ] {
+            // A single output would otherwise be auto-selected by the editor.
+            let list = Scope::Device(first)
+                .run(|| outputs::describe(&("only".into(), vec![output("only", parent)])))?;
+            assert!(!ready(route("only"), &list));
+            assert!(!route("only").render_output(&list.available[0]));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_sidetone_requires_a_matching_unique_headset_and_excludes_all_native_models() {
         let mut local = PRODUCTS
             .keys()

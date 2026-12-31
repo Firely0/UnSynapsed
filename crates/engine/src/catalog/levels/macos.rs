@@ -308,9 +308,7 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
             let uid = endpoint_id(id, flow)?;
             let pid = if number(id, &address(b"tran", None)) == Some(u32::from_be_bytes(*b"usb ")) {
                 text(id, b"muid").and_then(|s| {
-                    s.to_ascii_uppercase()
-                        .rsplit_once(":1532:")
-                        .and_then(|(_, n)| u16::from_str_radix(n, 16).ok())
+                    outputs::core_audio_pid(&s, &uid, crate::mac::ports::audio_parent)
                 })
             } else {
                 None
