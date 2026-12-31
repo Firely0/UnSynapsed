@@ -93,6 +93,14 @@ impl<T> Cache<T> {
         self.pending = None;
         self.snapshot = None;
     }
+
+    fn shorten_if_current(&mut self, data: &T) {
+        if let Some(snapshot) = &mut self.snapshot
+            && std::ptr::eq(snapshot.data.as_ref(), data)
+        {
+            snapshot.lifetime = INCOMPLETE;
+        }
+    }
 }
 
 static SNAPSHOT: Mutex<Cache<HidApi>> = Mutex::new(Cache {
@@ -177,7 +185,7 @@ fn lookup<T>(
 }
 
 pub(crate) fn inventory() -> Result<Option<Arc<HidApi>>> {
-    lookup(
+    let inventory = lookup(
         &SNAPSHOT,
         Topology::read,
         || {
@@ -187,13 +195,30 @@ pub(crate) fn inventory() -> Result<Option<Arc<HidApi>>> {
                 .filter(|d| {
                     d.vendor_id() == 0x1532 || (d.vendor_id(), d.product_id()) == (0x26ce, 0x01a2)
                 })
-                .filter(|d| !matches!(d.bus_type(), BusType::Bluetooth))
-                .map(|d| path_key(d.path().to_bytes()))
+                .filter_map(|d| Collection::from(d).confirmed_path())
                 .collect();
             Ok((api, paths))
         },
         Instant::now,
-    )
+    )?;
+    // The Windows backend can also return an empty list if its global
+    // interface query failed. Don't interpret that as every mouse, radio
+    // and keyboard leaving at once, or drop those workers and sessions.
+    confirm_empty(
+        inventory
+            .as_ref()
+            .is_some_and(|api| api.device_list().next().is_none()),
+        Topology::read,
+    )?;
+    Ok(inventory)
+}
+
+fn confirm_empty(empty: bool, observe: impl FnOnce() -> Result<Topology>) -> Result<()> {
+    ensure!(
+        !empty || observe()?.paths.is_empty(),
+        "USB inventory unavailable"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,8 +242,19 @@ impl<'a> From<&'a DeviceInfo> for Collection<'a> {
     }
 }
 
-pub(super) fn verify(expected: &DeviceInfo, opened: &DeviceInfo) -> Result<()> {
+impl Collection<'_> {
+    // HIDAPI can list a path before Windows supplies its capabilities or
+    // interface. Shorten retention only. Some valid collections have usage
+    // zero, and a device-specific fallback may accept a missing interface.
+    fn confirmed_path(self) -> Option<Unit> {
+        (self.bus == BusType::Usb as u32 && self.interface >= 0 && self.usage != (0, 0))
+            .then(|| path_key(self.path.to_bytes()))
+    }
+}
+
+pub(super) fn verify(api: &HidApi, expected: &DeviceInfo, opened: &DeviceInfo) -> Result<()> {
     check(Collection::from(expected), Collection::from(opened))
+        .inspect_err(|_| SNAPSHOT.lock().unwrap().shorten_if_current(api))
 }
 
 fn check(expected: Collection<'_>, opened: Collection<'_>) -> Result<()> {

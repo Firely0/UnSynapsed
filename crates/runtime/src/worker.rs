@@ -3756,7 +3756,12 @@ impl Session {
             }
             Job::Discover => {
                 #[cfg(windows)]
-                crate::catalog::units::refresh_usb();
+                if discovery::refresh_usb(
+                    crate::catalog::units::selected(),
+                    self.last_presence.is_none(),
+                ) {
+                    crate::catalog::units::refresh_usb();
+                }
                 let result = self.inventory().map_err(|e| e.to_string());
                 return Ok(Reply::Products(result, true));
             }

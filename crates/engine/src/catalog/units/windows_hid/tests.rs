@@ -282,6 +282,85 @@ fn a_late_enumeration_cannot_reinstall_descriptors_after_refresh() -> Result<()>
 }
 
 #[test]
+fn an_empty_global_list_cannot_disconnect_units_that_still_have_hid_paths() -> Result<()> {
+    let f = Fixture::default();
+    let start = Instant::now();
+    let scan = || topology(1, 2, true);
+    assert_eq!(f.count(start, scan)?, Some(1));
+    let expired = start + MAX_AGE;
+    lookup(
+        &f.slot,
+        || Ok(scan()),
+        || Ok((0, BTreeSet::new())),
+        || expired,
+    )?;
+    for after in [Duration::ZERO, INCOMPLETE / 2] {
+        let count = f.count(expired + after, scan)?;
+        assert_eq!(count, Some(0));
+        assert!(confirm_empty(count == Some(0), || Ok(scan())).is_err());
+    }
+    // No repeated scan while the failed global read cools down.
+    assert_eq!(f.count(expired + INCOMPLETE, scan)?, Some(2));
+    confirm_empty(false, || unreachable!())?;
+    confirm_empty(true, || Ok(Topology::default()))?;
+    let mut no_hid = Topology::default();
+    no_hid.add(OTHER, 8);
+    confirm_empty(true, || Ok(no_hid))?;
+    Ok(())
+}
+
+#[test]
+fn incomplete_capabilities_retry_even_when_the_usb_path_does_not_change() -> Result<()> {
+    let start = Instant::now();
+    let scan = || topology(1, 2, false);
+    let pad = Collection {
+        path: c"mouse",
+        product: (0x1532, 0xe8),
+        interface: 0,
+        bus: BusType::Usb as u32,
+        usage: (1, 0),
+    };
+    for usage in [(1, 0), (0xff00, 0), (1, 3)] {
+        assert_eq!(
+            Collection { usage, ..pad }.confirmed_path(),
+            Some(path_key(b"mouse"))
+        );
+    }
+    for early in [
+        Collection {
+            interface: -1,
+            ..pad
+        },
+        Collection {
+            usage: (0, 0),
+            ..pad
+        },
+        Collection {
+            bus: BusType::Unknown as u32,
+            ..pad
+        },
+    ] {
+        let f = Fixture::default();
+        let first = lookup(
+            &f.slot,
+            || Ok(scan()),
+            || Ok((7, early.confirmed_path().into_iter().collect())),
+            || start,
+        )?
+        .unwrap();
+        assert_eq!(f.count(start, scan)?, Some(7));
+        let retry = start + INCOMPLETE;
+        assert_eq!(f.count(retry, scan)?, Some(1));
+        f.slot.lock().unwrap().shorten_if_current(&first);
+        assert_eq!(f.count(retry + INCOMPLETE, scan)?, Some(1));
+        let current = lookup(&f.slot, || Ok(scan()), || unreachable!(), || retry)?.unwrap();
+        f.slot.lock().unwrap().shorten_if_current(&current);
+        assert_eq!(f.count(retry + INCOMPLETE, scan)?, Some(2));
+    }
+    Ok(())
+}
+
+#[test]
 fn opened_collection_must_match_the_exact_usb_descriptor() {
     let mouse = Collection {
         path: c"one",

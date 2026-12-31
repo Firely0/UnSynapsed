@@ -5,6 +5,13 @@ use crate::pairing;
 
 pub(super) const RETRY: Duration = Duration::from_secs(4);
 
+// Numbered editors are created by the primary scan. Their first discovery
+// shares that inventory. Only an explicit USB rescan needs to discard it.
+#[cfg(any(windows, test))]
+pub(super) fn refresh_usb(unit: Option<crate::catalog::units::Unit>, first: bool) -> bool {
+    !first || unit.is_none()
+}
+
 // A failed sensor read can delay only that exact connection. The same
 // dongle path can acquire a new arrival before the next periodic scan.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,6 +91,21 @@ mod tests {
         let mut link =
             crate::simulation::receiver(receiver, [2, awake.into(), hi, lo, 0, 255, 255]);
         pairing::Inventory::read(&mut link).unwrap()
+    }
+
+    #[test]
+    fn numbered_editors_reuse_the_primary_usb_scan_until_manual_refresh() {
+        use crate::catalog::units::Unit;
+        let paired = Unit::paired(0x00e8, b"paired");
+        let left = Unit::new(0x00b7, b"left", 1);
+        let right = Unit::new(0x00b7, b"right", 2);
+        assert!(refresh_usb(None, true));
+        for unit in [paired, left, right] {
+            assert!(!refresh_usb(Some(unit), true));
+        }
+        assert!(refresh_usb(Some(paired), false));
+        assert!(refresh_usb(Some(left), false));
+        assert!(refresh_usb(None, false));
     }
 
     #[test]

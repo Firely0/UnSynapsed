@@ -831,6 +831,23 @@ fn paired(a: &[u8], expected: u16) -> bool {
     }
     found
 }
+
+#[cfg(not(target_os = "macos"))]
+fn native_hid_presence(pid: u16, bus: hidapi::BusType) -> bool {
+    if cfg!(windows) {
+        // A departing Bluetooth interface can lose its bus metadata during
+        // enumeration. Only the paired-device list can establish its presence.
+        !matches!(bus, hidapi::BusType::Bluetooth)
+            && !crate::catalog::PRODUCTS
+                .get(&pid)
+                .is_some_and(|p| p.bluetooth_address())
+    } else {
+        // Some controllers reuse the USB PID on Bluetooth (Serval).
+        !matches!(bus, hidapi::BusType::Bluetooth)
+            || !crate::catalog::gamepad::input::supported(pid)
+    }
+}
+
 pub fn connected() -> Result<Vec<u16>> {
     #[cfg(not(target_os = "macos"))]
     let api = crate::catalog::units::hid_inventory()?;
@@ -838,16 +855,9 @@ pub fn connected() -> Result<Vec<u16>> {
     let mut pids = api
         .iter()
         .flat_map(|api| api.device_list())
-        // The Windows snapshot tracks USB only. Paired services have their
-        // own explicit scan and lifetime, independent of the HID cache.
-        .filter(|d| !cfg!(windows) || !matches!(d.bus_type(), hidapi::BusType::Bluetooth))
-        .filter(|d| crate::catalog::units::hid(d))
         .filter(|d| d.vendor_id() == 0x1532)
-        // Some controllers reuse the USB PID on Bluetooth (Serval).
-        .filter(|d| {
-            !matches!(d.bus_type(), hidapi::BusType::Bluetooth)
-                || !crate::catalog::gamepad::input::supported(d.product_id())
-        })
+        .filter(|d| native_hid_presence(d.product_id(), d.bus_type()))
+        .filter(|d| crate::catalog::units::hid(d))
         .map(|d| d.product_id())
         .collect::<Vec<_>>();
     #[cfg(target_os = "macos")]
@@ -952,6 +962,25 @@ pub fn inventory() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_disappearing_bluetooth_interface_cannot_become_a_cached_usb_mouse() {
+        use hidapi::BusType::{Bluetooth, Unknown, Usb};
+        for pid in [0x00e9, 0x0a65] {
+            assert!(!native_hid_presence(pid, Unknown));
+        }
+        for product in crate::catalog::PRODUCTS.values() {
+            assert!(!native_hid_presence(product.pid, Bluetooth));
+            if product.bluetooth_address() {
+                assert!(!native_hid_presence(product.pid, Unknown));
+            }
+        }
+        for pid in [0x00e8, 0x00b7, 0x0f1b] {
+            assert!(native_hid_presence(pid, Unknown));
+            assert!(native_hid_presence(pid, Usb));
+        }
+    }
     #[test]
     fn inventory_distinguishes_software_keys_from_device_settings() {
         for p in crate::catalog::PRODUCTS.values() {

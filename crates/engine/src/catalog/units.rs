@@ -472,7 +472,7 @@ pub(crate) fn open_usb_hid(
 ) -> Result<hidapi::HidDevice> {
     let device = open_hid(d, api)?;
     #[cfg(windows)]
-    windows_hid::verify(d, &device.get_device_info()?)?;
+    windows_hid::verify(api, d, &device.get_device_info()?)?;
     Ok(device)
 }
 
