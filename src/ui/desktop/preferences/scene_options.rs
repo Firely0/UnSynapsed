@@ -288,7 +288,9 @@ impl Preferences {
                     view.validate()?;
                     self.timelines.get(&name) == Some(&view)
                 } else {
-                    !self.scene_name_taken(&name)
+                    // A pending game suggestion reserves the name for new imports,
+                    // but can refer to this very scene. It cannot start playback.
+                    !self.scene_saved_or_linked(&name)
                 };
                 if restore {
                     if key == LAYOUTS {
@@ -757,6 +759,41 @@ mod tests {
         assert!(changed.startup_lighting.is_empty());
         assert!(!changed.scene_linked("Night (2)"));
         assert!(Preferences::decode(Some(&serde_json::to_vec(&legacy(&changed)?)?))? == changed);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_game_suggestions_keep_hidden_scenes_without_claiming_playback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop.json");
+        let mut prefs = Preferences::default();
+        let mut spin = preview(0x028d, 1);
+        spin.rotate(Output::Product(0x028d), crate::studio::Orientation::Right);
+        prefs.timelines.insert("Spin".into(), spin.clone());
+        prefs.timelines.insert("Keys".into(), preview(0x0221, 12));
+        prefs.imported_games.push(crate::ui::games::ImportedLink {
+            program: dir.path().join("game.exe"),
+            profiles: Vec::new(),
+            scenes: vec!["Keys".into(), "Spin".into(), "Spin (2)".into()],
+        });
+        prefs.save(&path, &Preferences::default())?;
+        assert!(Preferences::read(&path)? == prefs);
+        let mut next = prefs.clone();
+        next.start_in_tray = !prefs.start_in_tray;
+        next.save(&path, &prefs)?;
+        assert!(Preferences::read(&path)? == next);
+
+        // An actual game link in the older desktop still owns its name.
+        let mut old = legacy(&next)?;
+        assert!(old.timelines.is_empty());
+        let mut game = crate::games::Game::new_link();
+        game.scenes.insert(Output::Mouse, "Spin".into());
+        old.games.insert("game.exe".into(), game);
+        let loaded = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+        assert_eq!(loaded.timelines["Keys"], prefs.timelines["Keys"]);
+        assert!(!loaded.timelines.contains_key("Spin"));
+        assert_eq!(loaded.timelines["Spin (3)"], spin);
+        assert!(!loaded.scene_linked("Spin (3)"));
         Ok(())
     }
 

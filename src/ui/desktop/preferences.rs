@@ -285,10 +285,13 @@ impl Preferences {
     // Stale links can survive an older build or a partial restore. A
     // newly created or imported effect must never inherit those triggers.
     fn scene_name_taken(&self, name: &str) -> bool {
+        self.scene_saved_or_linked(name) || self.suggested_scene(name)
+    }
+
+    fn scene_saved_or_linked(&self, name: &str) -> bool {
         self.scenes.contains_key(name)
             || self.timelines.contains_key(name)
             || self.scene_linked(name)
-            || self.suggested_scene(name)
     }
 
     fn suggested_scene(&self, name: &str) -> bool {
