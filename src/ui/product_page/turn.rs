@@ -129,14 +129,13 @@ impl App {
         preset_choices(ui, &mut b.mods, &[0, 1], |n| {
             tr(if n == 0 { "Right" } else { "Left" }).to_owned()
         });
-        overline(ui, tr("Turn amount"));
-        amount(ui, "turn-amount", &mut b.value, 100..=5000, 1, "", true);
         ui.horizontal_wrapped(|ui| {
-            caption(ui, tr("reports"));
+            overline(ui, &format!("{} ({})", tr("Turn amount"), tr("reports")));
             if small(ui, tr("Reset")).clicked() {
                 b.value = Binding::new(ActionKind::Perfect180).value;
             }
         });
+        amount(ui, "turn-amount", &mut b.value, 100..=5000, 1, "", true);
         let wrong_slot = self.hardware.connected.contains(&p.pid)
             && self.active_catalog_slot(p.pid).is_some_and(|s| s != 1)
             && !self.catalog_preview(p.pid);
