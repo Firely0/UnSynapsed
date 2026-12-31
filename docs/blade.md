@@ -62,7 +62,7 @@ UnSynapsed checks for changes every two seconds. Supported private key reports a
 
 On the 2023 Blade 16 (029F), read controls and open **Lighting**. **Lamborghini Edition · Orange keyboard** appears only for the matching RZ09-0483 system SKU and US keyboard layout. The [edition check](https://apps.razer.com/synapse/products/671/mw/main.61f6099cd5c1509443d9.js) uses the N marker in position 12 for virtual edition 131. Its [lighting map](https://apps.razer.com/synapse/products/671/mw/lighting-manifests/DeviceManifest_671_131.json) matches the standard 6 × 16 US backlight.
 
-This shortcut approximates the [edition’s default orange](https://www.razer.com/newsroom/product-news/presenting-the-razer-blade-16-x-automobili-lamborghini-edition-supercar-excellence-meets-gaming-dominance) with a static `#FF6000` color. It sends the keyboard frame after review and leaves the lid, brightness and profiles alone. The keyboard acknowledges each row but cannot confirm the visible color. Sleep or reconnect may clear it. Choose another keyboard effect to replace it.
+[Synapse’s lighting engine](https://apps.razer.com/synapse/lighting-engine/static/js/main.501f0f6f.js) converts the [edition’s orange](https://www.razer.com/newsroom/product-news/presenting-the-razer-blade-16-x-automobili-lamborghini-edition-supercar-excellence-meets-gaming-dominance) to static `#FF2300`. UnSynapsed uses that RGB value for the temporary 6 × 16 keyboard frame. Review the color before sending it. The lid, brightness and profiles stay unchanged. The keyboard acknowledges each row but cannot confirm the visible color. Sleep or reconnect may clear it. Choose another keyboard effect to replace it.
 
 ## Startup animation
 

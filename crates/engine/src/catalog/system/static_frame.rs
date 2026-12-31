@@ -23,9 +23,9 @@ const BACKLIGHT: Control = Control::Zone { tx: 31, zone: 5 };
 
 // A virtual lighting edition for Blade 16 (2023). The vendor's N (131)
 // and M (129) markers are meaningful at SystemSKU position 12 only.
-// Effect 16 is an editor identifier, never a verified hardware opcode.
-// Use a temporary static approximation of the default orange instead.
-const ORANGE: [u8; 3] = [255, 96, 0];
+// LightingEffectConversion maps editor effect 16 to static #FF2300.
+// Send its RGB value through the existing temporary keyboard frame.
+const ORANGE: [u8; 3] = [0xff, 0x23, 0];
 
 pub fn edition_candidate(pid: u16) -> bool {
     pid == PID_2023 && cfg!(any(windows, target_os = "linux"))
@@ -460,7 +460,9 @@ mod tests {
             assert_eq!(sent.len(), if ok { 7 } else { 0 });
             for packet in sent.iter().take(6) {
                 assert_eq!(packet[5..8], [52, 3, 11]);
-                assert!(packet[12..60].chunks_exact(3).all(|color| color == ORANGE));
+                for color in packet[12..60].chunks_exact(3) {
+                    assert_eq!(color, [0xff, 0x23, 0]);
+                }
             }
             if ok {
                 assert_eq!(sent[6][5..10], [2, 3, 10, 5, 0]);

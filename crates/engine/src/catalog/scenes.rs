@@ -2534,7 +2534,7 @@ mod tests {
         assert!(Plan::edition_orange(pid, &rows[1..], &panel).is_none());
         if static_frame::edition_candidate(pid) {
             let plan = Plan::edition_orange(pid, &rows, &panel).unwrap();
-            assert!(plan.confirmation().contains("#FF6000"));
+            assert!(plan.confirmation().contains("#FF2300"));
             assert!(plan.write_only());
             assert!(plan.observed_edits().is_empty());
             assert!(plan.live_edits().is_empty());
