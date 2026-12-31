@@ -236,7 +236,13 @@ pub fn check_source(wheel: bool, kind: ActionKind) -> Result<()> {
     );
     Ok(())
 }
-pub fn validate(p: &Product, b: &Input, a: &Assignment, library: &[Sequence]) -> Result<()> {
+pub fn validate(
+    p: &Product,
+    b: &Input,
+    shift: bool,
+    a: &Assignment,
+    library: &[Sequence],
+) -> Result<()> {
     let pulse = momentary(p, b);
     check_source(pulse, a.binding.kind)?;
     ensure!(
@@ -244,11 +250,13 @@ pub fn validate(p: &Product, b: &Input, a: &Assignment, library: &[Sequence]) ->
         "Choose a valid action for this input."
     );
     if a.binding.kind == ActionKind::HyperShift {
+        ensure!(!shift, "Use Standard for the Hypershift key");
         return Ok(());
     }
     if a.binding.kind == ActionKind::LocalKeymap {
         ensure!(
-            crate::product::keymaps::desktop(p.model)
+            !shift
+                && crate::product::keymaps::desktop(p.model)
                 && available(p, b)
                 && a.name.is_none()
                 && crate::bindings::keymaps::Action::from_binding(&a.binding).is_some(),

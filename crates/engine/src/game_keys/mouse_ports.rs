@@ -129,7 +129,7 @@ mod tests {
                     name: None,
                 };
                 assert_eq!(
-                    assignments::validate(p, b, &disable, &[]).is_ok(),
+                    assignments::validate(p, b, false, &disable, &[]).is_ok(),
                     !physical_only(p, b)
                 );
             }

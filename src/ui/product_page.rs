@@ -2477,6 +2477,23 @@ impl App {
             || matches!(input.input.as_str(), "ScrollUp" | "ScrollDown")
     }
 
+    fn layer_kinds(
+        p: &Product,
+        input: &Input,
+        route: Option<inputs::Route>,
+        shift: bool,
+    ) -> Vec<ActionKind> {
+        let mut kinds = Self::assignment_kinds(p, input, route);
+        if shift
+            && (route.is_some()
+                || crate::game_keys::assignments::available(p, input)
+                || crate::product::keymaps::desktop(p.model))
+        {
+            kinds.retain(|k| !matches!(k, ActionKind::HyperShift | ActionKind::LocalKeymap));
+        }
+        kinds
+    }
+
     fn assignment_kinds(
         p: &Product,
         input: &Input,
@@ -3181,7 +3198,7 @@ impl App {
         let wheel = (layer == 0)
             .then(|| shortcuts::dials::Wheel::detect(p, input))
             .flatten();
-        let mut kinds = Self::assignment_kinds(p, input, route);
+        let mut kinds = Self::layer_kinds(p, input, route, layer == 1);
         let protected = crate::game_keys::assignments::protected(p, input);
         // A protected host source can still be remapped by the keyboard.
         // Keep any such editor, and always allow removing an old local edit.
@@ -3194,9 +3211,6 @@ impl App {
             && wheel.is_none();
         if reserved {
             kinds.clear();
-        }
-        if layer == 1 && (route.is_some() || crate::product::keymaps::desktop(p.model)) {
-            kinds.retain(|k| !matches!(k, ActionKind::HyperShift | ActionKind::LocalKeymap));
         }
         let mut cancel = false;
         let row = self.function_row(p, None);
@@ -3342,7 +3356,7 @@ impl App {
                 app.product.initial_read = false;
             }
             let local = if route.is_none() && crate::game_keys::assignments::available(p, input) {
-                crate::game_keys::assignments::validate(p, input, draft, &app.library.macros).map(Some)
+                crate::game_keys::assignments::validate(p, input, layer == 1, draft, &app.library.macros).map(Some)
             } else {
                 route.map(|r| crate::catalog::onboard::local::validate_layer(p, r, layer == 1, draft, &app.library.macros)).transpose()
             };
@@ -3792,6 +3806,43 @@ fn gaming_map_blocked(id: &str, keys: crate::game_input::blocking::Keys) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_modifiers_are_available_only_on_standard() {
+        use crate::game_keys::assignments;
+        let mut checked = std::collections::BTreeSet::new();
+        for p in PRODUCTS.values().filter(|p| assignments::supported(p)) {
+            for b in &p.layout().buttons {
+                if !assignments::available(p, b) || !b.layer_editable(p, true) {
+                    continue;
+                }
+                let route = inputs::route(p, b);
+                let standard = App::layer_kinds(p, b, route, false);
+                let shifted = App::layer_kinds(p, b, route, true);
+                if standard.contains(&ActionKind::HyperShift) {
+                    checked.insert((p.pid, b.id.as_str()));
+                    if route.is_none() {
+                        let draft = Assignment {
+                            binding: Binding::new(ActionKind::HyperShift),
+                            name: None,
+                        };
+                        assert!(assignments::validate(p, b, false, &draft, &[]).is_ok());
+                        assert!(assignments::validate(p, b, true, &draft, &[]).is_err());
+                    }
+                }
+                for kind in [ActionKind::HyperShift, ActionKind::LocalKeymap] {
+                    assert!(!shifted.contains(&kind), "{:04X} {} {kind:?}", p.pid, b.id);
+                }
+                assert_eq!(
+                    shifted.contains(&ActionKind::Shortcut),
+                    standard.contains(&ActionKind::Shortcut)
+                );
+            }
+        }
+        for target in [(0x003e, "KEY_1"), (0x003f, "KEY_1"), (0x003f, "RightClick")] {
+            assert!(checked.contains(&target), "{target:?}");
+        }
+    }
 
     #[test]
     fn read_only_connections_distinguish_reports_from_separate_actions() {

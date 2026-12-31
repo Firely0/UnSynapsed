@@ -1755,9 +1755,10 @@ mod wheels {
             ("RepeatScrollRight", false),
         ] {
             let b = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
-            assert_eq!(validate(p, b, &a, &[]).is_ok(), valid);
+            assert_eq!(validate(p, b, false, &a, &[]).is_ok(), valid);
+            assert!(validate(p, b, true, &a, &[]).is_err());
             assert_eq!(
-                validate(p, b, &macro_action, std::slice::from_ref(&held)).is_ok(),
+                validate(p, b, false, &macro_action, std::slice::from_ref(&held)).is_ok(),
                 valid
             );
         }
