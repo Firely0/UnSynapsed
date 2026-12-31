@@ -750,8 +750,7 @@ impl Devices {
             let game = if change.next == crate::catalog::Value::FullscreenOnly {
                 // Do not replace an existing rule or write a guessed state
                 // when the foreground query fails.
-                foreground::polling_active()
-                    .map(|(full, _)| full)
+                foreground::gaming::active()
                     .context("Could not read fullscreen state. Try again.")?
             } else {
                 self.game
@@ -893,7 +892,7 @@ impl Devices {
             .hybrid_deferred
             .keys()
             .any(|pid| self.gaming.get(pid).is_some_and(|rule| rule.fullscreen()))
-            .then(|| foreground::polling_active().map(|(full, _)| full))
+            .then(foreground::gaming::active)
             .flatten();
         self.advance_gaming(false, fullscreen, scope, send);
     }
@@ -1370,17 +1369,19 @@ impl Devices {
             self.switched(pid, slot, key, send);
         }
         let fullscreen = self.gaming.values().any(|rule| rule.fullscreen());
-        let full = if fullscreen || !self.policies.is_empty() {
-            foreground::polling_active().map(|(full, _)| full)
+        let observation = if fullscreen || !self.policies.is_empty() {
+            foreground::polling_observation(foreground::gaming::has_folders())
         } else {
             None
         };
+        // Both automatic features share the filtered fullscreen observation.
+        let gaming = foreground::gaming::decision(observation.as_ref());
         if !self.policies.is_empty() {
-            self.rates(full, send);
+            self.rates(gaming, send);
         }
         // Unknown foreground is not a transition. Pending linked-game
         // rules are retried here even when the game's state did not change.
-        self.advance_gaming(false, full, scope, send);
+        self.advance_gaming(false, gaming, scope, send);
     }
 
     fn rates(&mut self, full: Option<bool>, send: &impl Fn(Reply)) {

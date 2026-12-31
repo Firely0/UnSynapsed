@@ -179,6 +179,10 @@ pub fn windowless_pid() -> Option<i32> {
 }
 
 pub fn foreground() -> Option<(bool, String)> {
+    foreground_observation(false).map(super::FullscreenObservation::raw)
+}
+
+pub(super) fn foreground_observation(with_path: bool) -> Option<super::FullscreenObservation> {
     // SAFETY: Every AX read uses a live element,
     // bounded synchronous messaging, and a type-checked result. proc_name
     // writes at most the supplied buffer size. No references escape the call.
@@ -199,6 +203,14 @@ pub fn foreground() -> Option<(bool, String)> {
         let name = std::str::from_utf8(name.get(..n as usize)?)
             .ok()?
             .trim_end_matches('\0');
-        Some((full, name.to_owned()))
+        Some(super::FullscreenObservation {
+            full,
+            name: name.to_owned(),
+            executable: if full && with_path {
+                crate::programs::process_path(pid)
+            } else {
+                None
+            },
+        })
     }
 }

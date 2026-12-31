@@ -109,6 +109,10 @@ struct Preferences {
     schema_version: u32,
     #[serde(skip_serializing_if = "crate::catalog::levels::outputs::automatic::Settings::empty")]
     automatic_audio: crate::catalog::levels::outputs::automatic::Settings,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    gaming_fullscreen_exceptions: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    gaming_fullscreen_folders: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     local_api: Option<crate::local_api::Config>,
     #[serde(flatten)]
@@ -221,6 +225,8 @@ impl Default for Preferences {
         Self {
             schema_version: 1,
             automatic_audio: Default::default(),
+            gaming_fullscreen_exceptions: Default::default(),
+            gaming_fullscreen_folders: Default::default(),
             local_api: None,
             extensions: Default::default(),
             language: None,
@@ -329,6 +335,13 @@ impl Preferences {
             value.schema_version
         );
         value.dashboard.sanitize();
+        ensure!(
+            crate::foreground::gaming::valid_rules(
+                &value.gaming_fullscreen_exceptions,
+                &value.gaming_fullscreen_folders,
+            ),
+            "Invalid fullscreen Gaming Mode exceptions"
+        );
         // Only canonical, persistent USB identities can revoke access.
         // Reject unreadable keys rather than silently managing that unit.
         ensure!(
@@ -466,6 +479,8 @@ enum RoomTab {
 #[derive(Default)]
 pub(super) struct State {
     backup: backup::Panel,
+    #[cfg(not(windows))]
+    fullscreen_folder_picker: crate::ui::file_browser::Browser,
     migration: migration::Panel,
     interrupted: bool,
     room_tab: RoomTab,
@@ -790,6 +805,12 @@ impl App {
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
                     self.desk.tabs.layout.clone_from(&data.tab_layout);
+                    if !unsynapsed_engine::TEST_SUPPORT {
+                        crate::foreground::gaming::replace(
+                            &data.gaming_fullscreen_exceptions,
+                            &data.gaming_fullscreen_folders,
+                        );
+                    }
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -1501,6 +1522,16 @@ impl App {
     }
     fn install_preferences(&mut self, data: Preferences) {
         let previous = &self.desk.prefs.data;
+        if self.devices.current.is_none()
+            && !unsynapsed_engine::TEST_SUPPORT
+            && (data.gaming_fullscreen_exceptions != previous.gaming_fullscreen_exceptions
+                || data.gaming_fullscreen_folders != previous.gaming_fullscreen_folders)
+        {
+            crate::foreground::gaming::replace(
+                &data.gaming_fullscreen_exceptions,
+                &data.gaming_fullscreen_folders,
+            );
+        }
         if data.timelines != previous.timelines {
             self.shortcuts
                 .room_scenes_changed(&previous.timelines, &data.timelines);
@@ -1792,6 +1823,152 @@ impl App {
         });
     }
 
+    pub(in crate::ui) fn fullscreen_exceptions(&self) -> &std::collections::BTreeSet<String> {
+        &self.desk.prefs.data.gaming_fullscreen_exceptions
+    }
+
+    pub(in crate::ui) fn save_fullscreen_exceptions(
+        &mut self,
+        names: std::collections::BTreeSet<String>,
+        folders: std::collections::BTreeSet<String>,
+    ) -> bool {
+        if self.devices.current.is_some()
+            || self.devices.desktop_unavailable
+            || !crate::foreground::gaming::valid_rules(&names, &folders)
+        {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.gaming_fullscreen_exceptions = names;
+        next.gaming_fullscreen_folders = folders;
+        self.store_preserving_status(next)
+    }
+
+    fn gaming_mode_settings(&mut self, ui: &mut Ui) {
+        if self.devices.current.is_some() || self.devices.desktop_unavailable {
+            return;
+        }
+        card(ui, |ui| {
+            heading(ui, tr("Gaming Mode"));
+            ui.label(tr("Fullscreen exceptions (all devices)"));
+            self.fullscreen_exception_controls(ui);
+        });
+    }
+
+    fn fullscreen_exception_controls(&mut self, ui: &mut Ui) {
+        use crate::foreground::gaming;
+        let mut saved = gaming::format_rules(
+            self.fullscreen_exceptions(),
+            &self.desk.prefs.data.gaming_fullscreen_folders,
+        );
+        let id = ui.id().with("gaming-fullscreen-list");
+        // Preserve unsaved edits between frames, but never overwrite an
+        // externally restored or otherwise changed set of preferences.
+        let mut draft = ui
+            .data(|d| d.get_temp::<(String, String)>(id))
+            .filter(|(base, _)| base == &saved)
+            .map_or_else(|| saved.clone(), |(_, draft)| draft);
+        caption(
+            ui,
+            tr(
+                "Enter one application name or folder per line. Use * in application names or after a folder path.",
+            ),
+        );
+        #[cfg(target_os = "linux")]
+        if !crate::foreground::LINUX_SESSION.wayland {
+            caption(
+                ui,
+                tr("Enter the application's WM_CLASS (not a file path)."),
+            );
+        }
+        ScrollArea::vertical()
+            .id_salt("fullscreen-list")
+            .max_height(180.)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut draft)
+                        .font(TextStyle::Monospace)
+                        .desired_rows(10)
+                        .desired_width(ui.available_width())
+                        .hint_text(tr("Enter text to paste")),
+                );
+            });
+        #[cfg(not(windows))]
+        self.fullscreen_folder_picker(ui, &mut draft);
+
+        let parsed = gaming::parse_lines(&draft);
+        if let Ok((names, folders)) = &parsed {
+            caption(
+                ui,
+                trf!(
+                    "Exceptions: {0}/{1}",
+                    names.len() + folders.len(),
+                    gaming::MAX_EXCEPTIONS
+                ),
+            );
+        }
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), ui.spacing().interact_size.y.max(32.)),
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                if primary(ui, tr("Save changes"), draft != saved && parsed.is_ok())
+                    && let Ok((names, folders)) = parsed.as_ref()
+                    && self.save_fullscreen_exceptions(names.clone(), folders.clone())
+                {
+                    saved = gaming::format_rules(names, folders);
+                    draft.clone_from(&saved);
+                }
+                if ui
+                    .add_enabled(draft != saved, Button::new(tr("Discard changes")))
+                    .clicked()
+                {
+                    draft.clone_from(&saved);
+                }
+            },
+        );
+        if let Err(line) = parsed {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                trf!("Invalid exception or too many entries on line {0}.", line),
+            );
+        }
+        ui.data_mut(|d| d.insert_temp(id, (saved, draft)));
+    }
+
+    #[cfg(not(windows))]
+    fn fullscreen_folder_picker(&mut self, ui: &mut Ui, draft: &mut String) {
+        use crate::ui::file_browser::{Browser, Kind};
+        let picker = &mut self.desk.prefs.fullscreen_folder_picker;
+        let label = if picker.kind().is_some() {
+            tr("Cancel")
+        } else {
+            tr("Add folder")
+        };
+        if command(ui, label).clicked() {
+            picker.toggle(Kind::Folder, None);
+        }
+        if let Some(path) = picker.show(ui) {
+            if let Some(folder) = std::fs::canonicalize(path)
+                .ok()
+                .and_then(|path| crate::foreground::gaming::folder_entry(&path))
+            {
+                if !draft.is_empty() && !draft.ends_with('\n') {
+                    draft.push('\n');
+                }
+                draft.push_str(&crate::foreground::gaming::format_rules(
+                    &Default::default(),
+                    &std::collections::BTreeSet::from([folder]),
+                ));
+            } else {
+                *picker = Browser::Error(
+                    Kind::Folder,
+                    "The selected path contains unsupported characters.".into(),
+                );
+            }
+        }
+    }
+
     pub(in crate::ui) fn automatic_audio_settings(
         &self,
     ) -> &crate::catalog::levels::outputs::automatic::Settings {
@@ -1824,6 +2001,7 @@ impl App {
 
     fn device_firmware_settings(&mut self, ui: &mut Ui) {
         self.firmware_card(ui);
+        self.gaming_mode_settings(ui);
     }
 
     pub(in crate::ui) fn about_preferences(&mut self, ui: &mut Ui) {
@@ -4587,6 +4765,116 @@ mod tests {
             assert_eq!(matched, focused);
         }
     }
+    #[test]
+    fn fullscreen_exceptions_are_available_in_device_settings_without_hardware() {
+        for width in [390., 1200.] {
+            let ctx = Context::default();
+            crate::ui::style::configure(&ctx);
+            let mut app = App::workspace(&ctx);
+            let audio = app.automatic_audio_settings().clone();
+            for (name, folder) in [
+                (None, false),
+                (Some("chrome.exe"), false),
+                (Some("chrome.exe"), true),
+            ] {
+                if folder {
+                    app.desk
+                        .prefs
+                        .data
+                        .gaming_fullscreen_folders
+                        .insert("c:/media".into());
+                }
+                if let Some(name) = name {
+                    app.desk
+                        .prefs
+                        .data
+                        .gaming_fullscreen_exceptions
+                        .insert(name.into());
+                }
+                let saved = app.fullscreen_exceptions().clone();
+                let frame = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1600.))),
+                        ..Default::default()
+                    },
+                    |ui| app.device_preferences(ui),
+                );
+                let firmware = text_rects(&frame, &crate::i18n::uppercase(tr("Device firmware")));
+                let gaming = text_rects(&frame, &crate::i18n::uppercase(tr("Gaming Mode")));
+                assert_eq!(firmware.len(), 1);
+                assert_eq!(gaming.len(), 1);
+                assert!(firmware[0].bottom() < gaming[0].top());
+                assert_eq!(
+                    text_rects(&frame, tr("Fullscreen exceptions (all devices)")).len(),
+                    1
+                );
+                let save = text_rects(&frame, tr("Save changes"));
+                assert_eq!(save.len(), 1);
+                assert!(save[0].top() - gaming[0].bottom() < 420.);
+                assert!(text_rects(&frame, tr("Add application")).is_empty());
+                assert_eq!(
+                    text_rects(&frame, tr("Add folder")).len(),
+                    usize::from(!cfg!(windows))
+                );
+                let folders = &app.desk.prefs.data.gaming_fullscreen_folders;
+                let list = crate::foreground::gaming::format_rules(&saved, folders);
+                assert_eq!(
+                    crate::foreground::gaming::parse_lines(&list),
+                    Ok((saved.clone(), folders.clone()))
+                );
+                assert_eq!(&saved, app.fullscreen_exceptions());
+                assert_eq!(&audio, app.automatic_audio_settings());
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_exceptions_are_desktop_preferences_and_round_trip() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.gaming_fullscreen_exceptions.is_empty());
+        assert!(prefs.gaming_fullscreen_folders.is_empty());
+        assert!(
+            serde_json::to_value(&prefs)
+                .unwrap()
+                .get("gaming_fullscreen_exceptions")
+                .is_none()
+        );
+        prefs
+            .gaming_fullscreen_exceptions
+            .insert("chrome.exe".into());
+        prefs.gaming_fullscreen_exceptions.insert("firefox".into());
+        prefs.gaming_fullscreen_exceptions.insert("safari".into());
+        prefs.gaming_fullscreen_folders.insert("c:/media".into());
+        prefs.gaming_fullscreen_folders.insert("/opt/media".into());
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        let decoded = Preferences::decode(Some(&bytes)).unwrap();
+        assert_eq!(
+            decoded.gaming_fullscreen_exceptions,
+            prefs.gaming_fullscreen_exceptions
+        );
+        assert_eq!(
+            decoded.gaming_fullscreen_folders,
+            prefs.gaming_fullscreen_folders
+        );
+        let mut invalid = prefs.clone();
+        invalid.gaming_fullscreen_folders.insert("relative".into());
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&invalid).unwrap())).is_err());
+        prefs
+            .gaming_fullscreen_exceptions
+            .insert("steamwebhelper.exe*".into());
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        assert_eq!(
+            Preferences::decode(Some(&bytes))
+                .unwrap()
+                .gaming_fullscreen_exceptions,
+            prefs.gaming_fullscreen_exceptions
+        );
+        prefs.gaming_fullscreen_exceptions.insert("*".into());
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        assert!(Preferences::decode(Some(&bytes)).is_err());
+    }
+
     #[test]
     fn automatic_audio_preferences_are_opt_in_and_round_trip() {
         use crate::catalog::levels::outputs::automatic::Entry;

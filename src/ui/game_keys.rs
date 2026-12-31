@@ -347,9 +347,7 @@ impl App {
             return false;
         };
         let game = match mode {
-            Value::FullscreenOnly => {
-                crate::foreground::polling_active().is_some_and(|(full, _)| full)
-            }
+            Value::FullscreenOnly => crate::foreground::gaming::active() == Some(true),
             Value::GameOnly => self.games.game_open(),
             _ => false,
         };

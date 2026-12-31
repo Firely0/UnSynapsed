@@ -70,6 +70,44 @@ or the mere presence of a game process. Multiple connected native indicators
 are combined with OR; an unreadable indicator with no confirmed active mode
 pauses gaming-enabled directions until the state is known.
 
+Open **Settings > Devices > Gaming Mode** to edit the global **Fullscreen
+exceptions (all devices)** list, even without a connected keyboard. Paste
+or type one entry per line and select **Save changes**. For application
+names, use the same identity as the existing fullscreen detector:
+
+- Windows: executable filename, such as `chrome.exe`.
+- Linux X11: the window class (second string of `WM_CLASS`, for example
+  `firefox`; inspect with `xprop WM_CLASS`).
+- Linux Wayland: the executable filename reported by the existing focus
+  provider, such as `firefox`. The compositor or focus helper must report
+  fullscreen and application identity.
+- macOS: the process name, such as `Safari`, not the `.app` bundle path.
+  Fullscreen detection requires existing Accessibility permission.
+
+Application names match case-insensitively. A name without a wildcard
+matches exactly; `*` matches zero or more characters within the name (for
+example, `steamwebhelper.exe*`). An absolute local folder path excludes its
+entire subtree, with or without a trailing separator and `*`. For example,
+`E:\Games\*` and `E:\Games` are equivalent, and `E:\*` covers the drive.
+On Linux and macOS, **Add folder** can also insert a path into the editor.
+Only trailing folder wildcards are supported; arbitrary path globs are not.
+Blank lines and duplicates are ignored; invalid lines or more than 128 unique
+entries prevent saving the draft.
+
+The program's observed executable path, not its working directory, is
+compared at runtime; there is no directory scan. Windows drive paths are
+case-insensitive; Linux and macOS paths use case-sensitive comparison.
+If a folder rule is enabled and the desktop cannot establish an absolute
+executable path, automatic fullscreen Gaming Mode and Smart Polling are
+not activated. Wayland requires a focus provider that reports the program
+path. Folder rules for a different platform are retained but inactive.
+
+The list is saved locally and shared by all device profiles. A matched foreground application does not activate
+fullscreen Gaming Mode, including when switching away from an active game.
+Smart Polling also uses the shared fullscreen exceptions, independently of
+keyboard Gaming Mode. Manual Gaming Mode and Linked Games remain independent.
+The audio override continues following the confirmed Gaming Mode state.
+
 **Restore previous settings** is selected by default. Select **Keep** to retain
 the game audio defaults when Gaming Mode ends. The pre-game default is held in memory
 only. Restoration requires a current default last confirmed as changed by

@@ -748,7 +748,7 @@ impl Session {
                 // Both features use the same fullscreen observation.
                 gaming_active
             } else {
-                crate::foreground::polling_active().is_some_and(|(full, _)| full)
+                crate::foreground::gaming::active() == Some(true)
             };
         let active = self.config.activation(gaming_active, fullscreen);
         self.poll_target(active, expected, crate::foreground::target, |t, path| {
