@@ -1013,8 +1013,7 @@ pub struct Group {
 }
 impl Group {
     pub fn route(&mut self) -> Result<()> {
-        use std::hash::{BuildHasher, RandomState};
-        let phases = RandomState::new();
+        let phases = std::hash::RandomState::new();
         let desk = self.audio_origins();
         for (&target, p) in &mut self.targets {
             if let Program::Layers(t) = p {
@@ -1025,9 +1024,7 @@ impl Group {
                     if l.kind == Kind::Audio {
                         l.audio_origin = desk.get(&target).map(|&[x, _]| (x, drawings));
                     }
-                    if l.motion.trigger == Some(Trigger::Random) {
-                        l.random_phase = Some(phases.hash_one(&l.name) as u32);
-                    }
+                    l.choose_random_start(&phases);
                 }
             }
         }

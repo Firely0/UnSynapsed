@@ -7,6 +7,7 @@ use crate::studio::{Kind, Layer, Timeline};
 use anyhow::{Result, ensure};
 use std::{
     collections::BTreeMap,
+    hash::RandomState,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -57,7 +58,7 @@ impl<'a> Review<'a> {
             .filter(|l| l.enabled())
             .map(|l| (l.name.as_str(), eligible(l)))
     }
-    fn project(self) -> Timeline {
+    fn project(self, phases: &RandomState) -> Timeline {
         let t = self.original;
         Timeline {
             length: t.length,
@@ -67,6 +68,10 @@ impl<'a> Review<'a> {
                 .iter()
                 .filter(|l| l.enabled() && eligible(l))
                 .cloned()
+                .map(|mut layer| {
+                    layer.choose_random_start(phases);
+                    layer
+                })
                 .collect(),
             ..Default::default()
         }
@@ -86,6 +91,7 @@ struct Revision {
     name: String,
     current: AtomicBool,
     start: Instant,
+    phases: RandomState,
 }
 
 #[derive(Clone, Debug)]
@@ -155,7 +161,7 @@ impl Show {
         let Some(review) = review else {
             anyhow::bail!("Choose a Studio scene without device or key selections.");
         };
-        Ok(Self::new(review.project(), None))
+        Ok(Self::new(review.project(&RandomState::new()), None))
     }
 
     pub(crate) fn live(pid: u16, effect: Effect, timeline: &Timeline) -> Result<Self> {
@@ -168,6 +174,7 @@ impl Show {
                 name: effect.label().to_owned(),
                 current: true.into(),
                 start: Instant::now(),
+                phases: RandomState::new(),
             }),
         });
         Ok(show)
@@ -278,6 +285,7 @@ impl Scenes {
                     fully_global: !review.mixed(),
                     current: true.into(),
                     start: now,
+                    phases: RandomState::new(),
                 });
                 self.0.insert(
                     name.to_owned(),
@@ -289,7 +297,7 @@ impl Scenes {
                 revision
             });
         Show::new(
-            review.project(),
+            review.project(&revision.phases),
             Some(Track {
                 revision,
                 level: review.original.level,

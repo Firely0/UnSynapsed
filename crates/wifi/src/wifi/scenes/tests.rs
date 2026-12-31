@@ -87,6 +87,31 @@ fn only_active_global_audio_needs_a_lan_color_grant() -> Result<()> {
 }
 
 #[test]
+fn random_starts_belong_to_the_room_playback_and_stay_out_of_saved_layers() -> Result<()> {
+    use crate::studio::Trigger;
+
+    let mut t = Timeline::default();
+    let mut wave = Layer::new(Kind::Wave, t.length);
+    wave.motion.trigger = Some(Trigger::Random);
+    t.layers = vec![wave, Layer::new(Kind::Breathing, t.length)];
+    let saved = serde_json::to_vec(&t)?;
+    let mut scenes = Scenes::default();
+    let lamp = scenes.play("Random wave", &t)?;
+    let area = scenes.reviewed("Random wave", Review::new(&t).unwrap());
+    assert!(lamp.track().unwrap().same(&area.track().unwrap()));
+    assert_eq!(lamp.timeline(), area.timeline());
+    for show in [lamp, area, Show::temporary(&t)?] {
+        // The playback-only phase changes the random layer even when
+        // it happens to render the very same color as the preview.
+        assert_ne!(show.timeline().layers[0], t.layers[0]);
+        assert_eq!(show.timeline().layers[1], t.layers[1]);
+        assert_eq!(serde_json::to_vec(show.timeline())?, saved);
+    }
+    assert_eq!(serde_json::to_vec(&t)?, saved);
+    Ok(())
+}
+
+#[test]
 fn one_live_revision_shares_time_across_two_lamps_and_an_area() {
     let base = mixed();
     let now = Instant::now();

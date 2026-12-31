@@ -194,6 +194,14 @@ fn linked_keys(model: u16, selection: &layout::Selection) -> Option<BTreeSet<u8>
 }
 
 impl Layer {
+    /// Outputs joining one playback use the same offset for the same layer.
+    /// Keep it on the playback copy only. A new run gets a new random state.
+    pub fn choose_random_start(&mut self, phases: &std::hash::RandomState) {
+        use std::hash::BuildHasher;
+        self.random_phase = (self.motion.trigger == Some(Trigger::Random))
+            .then(|| phases.hash_one(&self.name) as u32);
+    }
+
     pub fn button_trigger(&self) -> bool {
         matches!(self.motion.trigger, Some(Trigger::Input { .. }))
     }
