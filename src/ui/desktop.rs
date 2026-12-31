@@ -1624,6 +1624,9 @@ impl App {
             ui.collapsing("MIT", |ui| {
                 ui.label(include_str!("../../LICENSE"));
             });
+            ui.collapsing("Corsair HS80 MAX", |ui| {
+                ui.label(include_str!("../../docs/hs80-protocol-notice.txt"));
+            });
             ui.collapsing(tr("Headphone audio measurements"), |ui| {
                 ui.label("Bill Gardner and Keith Martin, HRTF Measurements of a KEMAR Dummy-Head Microphone. Copyright 1994 MIT Media Laboratory.");
             });
