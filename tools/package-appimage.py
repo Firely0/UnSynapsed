@@ -142,6 +142,7 @@ X-AppImage-Version={version}
     copy(ROOT / metainfo, root / "usr/share/metainfo" / metainfo)
     doc = root / "usr/share/doc/UnSynapsed"
     for path in ["LICENSE", "README.md", "CONTRIBUTING.md", "docs/guide.md",
+                 "docs/blade.md", "docs/cooling.md", "docs/firmware-listings.md",
                  "docs/hyperboost.md", "docs/system-audio.md", "docs/game-lighting.md",
                  "docs/controls.md", "integrations/wayland/README.md",
                  "assets/devices/README.md", "assets/audio/README.md", "assets/unicode-license.txt",

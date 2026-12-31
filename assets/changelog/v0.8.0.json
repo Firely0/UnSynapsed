@@ -1,0 +1,631 @@
+{
+  "schema_version": 1,
+  "version": "0.8.0",
+  "published_at": "2026-12-31",
+  "sections": [
+    {
+      "id": "profiles",
+      "title": "Profiles and Linked Games",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "After updating, open Linked Games > Local input profiles to review existing mappings once. Choose Enable automatically to resume them at startup. Review again if you change the connection, assignments or linked macros.",
+          "type": "breaking-change"
+        },
+        {
+          "text": "Open Profile status to compare your edits with the saved profile, the connected device and supported onboard slots. For mice, check the current side plate too.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Linked Games can switch compatible mouse, keyboard and keypad mappings together when an app takes focus. Local actions need UnSynapsed running. Storing a profile on the device is optional.",
+          "type": "improvement"
+        },
+        {
+          "text": "Temporary mouse settings return to their previous values when you leave a game. Switching another device’s profile no longer clears a temporary DPI change.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "Selecting a live mouse profile skips button assignments that already match. Returning to a local profile cancels pending changes from the previous one.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "When installed games share an executable, you can choose the right game yourself. Windows also checks packaged apps.",
+          "type": "improvement"
+        },
+        {
+          "text": "Links to an onboard slot now follow the reviewed connection. Removing a device releases stale slot links.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "linked-onboard-slots"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "import",
+      "title": "Migration and backups",
+      "icon": "download",
+      "changes": [
+        {
+          "text": "Open Settings > Profiles > Migrate Synapse 3 to review profiles, macros and Studio scenes from a .synapse3 archive or an Emily3 account folder.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Import Synapse 4 profiles from local databases on Windows and macOS or open a copy on another platform. You can see imported settings, omissions and linked macros for each source profile.",
+          "type": "improvement"
+        },
+        {
+          "text": "Import review keeps numbered copies separate, follows nested macro calls and resolves profile switches by their source IDs. Game links stay off until you review them.",
+          "type": "improvement"
+        },
+        {
+          "text": "Portable restore is in beta. Restore supported items to a new folder or preview a merge. UnSynapsed makes a backup before merging. Store backups privately because macros can include recorded keystrokes.",
+          "type": "new-feature"
+        },
+        {
+          "text": "A .unsynapsed profile can carry a whole keypad bank. The receiving computer still needs approval to run local input actions.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "keypads"
+            ]
+          }
+        },
+        {
+          "text": "Setup now lets you review profile packages and macro choices before importing. The importer stays within the source and accounts you select.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "keymaps",
+      "title": "Keypads, keyboards and shortcuts",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "Switch between up to eight local keymaps on Nostromo, Orbweaver, Orbweaver Chroma, Tartarus and Tartarus Chroma. Use Switch back on release for a temporary map.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "0111",
+              "0113",
+              "0201",
+              "0207",
+              "0208"
+            ]
+          }
+        },
+        {
+          "text": "Tartarus imports keep more keymap switches, thumbstick layers and analog actions. Review shows complete links even after renaming a map.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "022B",
+              "0244"
+            ]
+          }
+        },
+        {
+          "text": "Compatible keypads can follow a verified Hypershift hold on a Naga or Basilisk. The link pauses if the mouse goes to sleep. Linux explains which button permissions are missing.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "keypads"
+            ]
+          }
+        },
+        {
+          "text": "Held switches and map indicators now survive map changes. A full keypad profile reset restores keyboard output.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "keypads"
+            ]
+          }
+        },
+        {
+          "text": "Analog assignments check both actions before translating actuation depths. Keyboard mode, media shortcuts and presets follow the connected hardware.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "keyboards",
+              "keypads"
+            ]
+          }
+        },
+        {
+          "text": "Local Hypershift follows each device separately. Shared modifiers stay held until the last shortcut ends, and a listener that loses focus needs a fresh press.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "button-mapping"
+            ]
+          }
+        },
+        {
+          "text": "Wayland checks device access and shortcut ownership before starting local playback. Failed key releases stay visible before another keyboard takes over.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "wayland-game-input"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "macros",
+      "title": "Macros and mouse buttons",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Playback routes shows where each macro can run, including nested calls and repeat limits. Check macro storage estimates the space needed on compatible devices.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Synapse XML imports now keep press, hold and release actions in order. Recording preserves event times, and assigning a macro rechecks the selected device.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Turbo, sensitivity actions and Hypershift now check the physical button and layer. Surface calibration can restore supported saved mouse mats.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "Open Customize > 12 buttons on Naga Epic Chroma over USB or its dock. Save Locally prepares the assignment for a desktop session.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "003E",
+              "003F"
+            ]
+          }
+        },
+        {
+          "text": "Buttons on this mouse follows the selected classic Naga or Mamba while your chosen program has focus. Windows also sends the original key. macOS and X11 support editing only for these sessions.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "On Wayland, replacing a classic mouse button requires input access. Naga 2012 and Naga Hex are excluded.",
+          "type": "compatibility",
+          "targets": {
+            "categories": [
+              "mice"
+            ],
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "A confirmed three-hour sleep timer now appears as a device reading. The selectable range remains 1 to 15 minutes. You can leave the reported timer unchanged.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "003E",
+              "003F"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "connections",
+      "title": "Bluetooth, receivers and discovery",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Pair in system settings, then choose Devices & Modules > Scan paired Bluetooth. The editor shows what the matched connection can read or change.",
+          "type": "new-feature",
+          "targets": {
+            "connections": [
+              "bluetooth"
+            ]
+          }
+        },
+        {
+          "text": "Check battery and power settings on supported mice. DPI edits require profile 1 and five verified stages. Use USB or a supported receiver to upload onboard profiles.",
+          "type": "improvement",
+          "targets": {
+            "connections": [
+              "bluetooth"
+            ],
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "Supported Bluetooth connections can switch stored profiles or choose keyboard lighting presets. The app checks the selected connection again before writing.",
+          "type": "improvement",
+          "targets": {
+            "connections": [
+              "bluetooth"
+            ]
+          }
+        },
+        {
+          "text": "Naga V3 Pro keeps Bluetooth profiles separate from USB and receiver profiles. Reconnecting discards outstanding requests from the previous session.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00E9"
+            ]
+          }
+        },
+        {
+          "text": "Pairing on compatible original HyperSpeed receivers is experimental. Keep the current mouse or keyboard and add one device of the other kind. Check receiver and firmware compatibility first.",
+          "type": "new-feature",
+          "targets": {
+            "connections": [
+              "receiver"
+            ]
+          }
+        },
+        {
+          "text": "The pairing utility warns when pairing a device with a different receiver can replace its previous pairing.",
+          "type": "improvement"
+        },
+        {
+          "text": "Windows shares a USB scan across editors, reuses device descriptions and spaces out retries for sleeping receivers. A delayed scan no longer leaves a returning mouse off the dashboard.",
+          "type": "bug-fix",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "USB discovery keeps working during Bluetooth outages. Tray actions and queued changes stay tied to the device you chose, even if an identical unit arrives.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "lighting-studio",
+      "title": "Chroma Studio and Quick Effects",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Rotate device layouts and choose a shared effect center. Pick lights along the edges of a device and preview press and release triggers before playing a scene.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Studio imports preserve more positions, timing, regional key layouts, grouped media controls and finite repeats. Finite cycles also survive Chroma export.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Audio Meter can fill the keyboard and wrist rest separately. Raise sensitivity to 800% for quieter playback and choose the playback output before starting.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "studio-lighting"
+            ]
+          }
+        },
+        {
+          "text": "In Quick Effects, adjust effect speed independently of frame rate. Breathing blends both colors more smoothly, and USB transfer time counts toward the next frame.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Studio matches physical media indicators on BlackWidow Elite and BlackWidow V3 regional layouts.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0228",
+              "024E"
+            ]
+          }
+        },
+        {
+          "text": "On a supported Windows keyboard, a Wave assigned only to Caps Lock follows the reported lock state. Timelines listening for keys still need Play after sign-in.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "keyboards"
+            ],
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "Lighting now identifies failed reads and offers a retry for that device. Use Reset Lighting only when you know another app is no longer controlling the effect.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "rgb-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Selected older devices can display one reviewed Studio picture. This experimental transfer cannot restore the previous effect.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Back up your lighting before editing newer scenes in older builds. Audio Meter gain above 200% needs lighting format 4. Rotation and shared centers need format 5.",
+          "type": "information"
+        }
+      ]
+    },
+    {
+      "id": "ambient",
+      "title": "Ambient, room lights and power",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Share one screen region with up to 32 approved Aether lights on a trusted local network. Stopping any member ends the group.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Selected Aether lights and Hue Entertainment areas can follow Studio playback with shared timing and audio analysis. Streaming stops if desktop access or control of the lights changes.",
+          "type": "improvement"
+        },
+        {
+          "text": "Studio and Chroma Link respect configured strip lengths. A changed or missing length report stops the stream. Lamp groups recheck each light and color mode before applying a change.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Removing a Wi-Fi light also clears its power rules. Pending edits and shortcuts stop if the lamp changes channels or loses approval.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Sleep and wake now check who controls each zone, the active profile and the original connection before restoring an effect. Windows shutdown also gives lighting back when possible.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "sleep-lighting"
+            ],
+            "platforms": [
+              "windows",
+              "macos"
+            ]
+          }
+        },
+        {
+          "text": "Sleep lighting checks charging even when the mouse reports it before the dock. A missing side plate reading no longer clears the dock lighting report.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice",
+              "mouse-docks"
+            ]
+          }
+        },
+        {
+          "text": "The editor explains the physical lighting button on Monitor Stand Chroma and Handheld Dock Chroma.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "0F59",
+              "0F5C"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "games",
+      "title": "Game lighting and haptics",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "Map game events to clips, overlays, health bars and fallback effects. You can test unsupported lighting layouts without opening the device.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Approve Reactive lighting for the focused game each session. Native clients can check supported effects, and playback checks which app owns each device.",
+          "type": "new-feature",
+          "targets": {
+            "capabilities": [
+              "game-lighting"
+            ]
+          }
+        },
+        {
+          "text": "Mouse Dock V2 Pro can receive game lighting independently of the mouse.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "00F1"
+            ]
+          }
+        },
+        {
+          "text": "An experimental local bridge shares selected Chroma Link colors with a paired companion. The optional native kit includes a loader header and a capability probe.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Approve a compatible native game for up to 15 minutes to trigger short zone pulses on Freyja, Soma Pro or Soma Sensa HD Haptics over supported USB connections. Game haptics are off by default.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "0F45",
+              "0F66",
+              "0F6D"
+            ]
+          }
+        },
+        {
+          "text": "Calibrate and stop audio-driven haptics independently of lighting. Losing game focus or power cancels pending game pulses.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "audio",
+      "title": "Headphone sound, routing and microphones",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "Test twelve speaker positions and adjust overhead levels for virtual 7.1.4 on headphones. Playback needs a source with twelve individually labeled PCM channels. The temporary PipeWire output still provides 7.1.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Check app routing, channel names and live levels. The monitor explains stereo expansion and rechecks active apps when the output changes.",
+          "type": "improvement"
+        },
+        {
+          "text": "On supported devices, save two EQ curves per linked game and start monitoring manually. On a Blade, choose the speaker or jack curve for the selected output.",
+          "type": "new-feature"
+        },
+        {
+          "text": "BlackShark EQ can verify a single band independently of unrelated presets. Headphone edits preserve the other bands, and voice gates respect each device’s scale.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "headsets"
+            ]
+          }
+        },
+        {
+          "text": "Gain, mute and sidetone now follow the selected audio endpoint. Microphone monitoring requires a reviewed route each session. Quitting stops microphone sessions and mixers immediately.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Supported Seiren V3 microphones offer a five-second test in memory. Capture devices and control pods verify changes on the selected unit.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Selected Bluetooth Kitty headsets offer manual lighting playback in beta. Check the test colors and return to Spectrum before starting.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "0309",
+              "0530",
+              "0534",
+              "0562",
+              "057E",
+              "057F"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "blades",
+      "title": "Blade laptops and cooling",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Blade display and fan options follow the installed panel and controller. The app distinguishes a fixed refresh rate from an incomplete reading and checks brightness hotkeys separately from power rules.",
+          "type": "improvement"
+        },
+        {
+          "text": "Custom CPU Boost is available again on supported Blades. HyperBoost checks for mismatched hardware generations and explains why it cannot start.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Processor presets and power limits are checked when changing profiles or power sources. An incomplete battery response no longer looks like a confirmed charge limit.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Cooling graphs identify their temperature sources. Set a keyboard shortcut on a supported Blade 16 to cycle modes on a powered Laptop Cooling Pad.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "029F",
+              "02B7",
+              "02C6",
+              "02E0",
+              "0F43"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "desktop",
+      "title": "Dashboard, peripherals and Linux compatibility",
+      "icon": "code",
+      "changes": [
+        {
+          "text": "Arrange dashboard cards, reopen closed tabs and search for controls in English or your selected language. Separate workspaces remember their own navigation.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Translated controls fit narrower panels. The catalog explains which input sessions and audio routes work on each platform.",
+          "type": "improvement"
+        },
+        {
+          "text": "Controller tests show stick, trigger and D-pad input beside the settings. Maps, lights and haptics stay with the selected unit.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "gamepads"
+            ]
+          }
+        },
+        {
+          "text": "Kiyo controls, saved views and defaults follow the selected camera. On Windows, Stream Controller can confirm profiles through its local companion.",
+          "type": "improvement"
+        },
+        {
+          "text": "ASRock B550 Taichi Razer Edition checks the ARGB header order and LED layout before changing lighting.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "030A"
+            ]
+          }
+        },
+        {
+          "text": "Firmware checks distinguish component versions from support pages. Use the official updater to install firmware.",
+          "type": "improvement"
+        },
+        {
+          "text": "The Linux package includes the zbus 5.19.2 fix for RUSTSEC-2026-0740. The AppImage also includes the new Blade, cooling and firmware guides.",
+          "type": "compatibility",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Thanks to everyone who shared device reports and tested builds. Automated checks cover simulated replies and desktop behavior. Some combinations still need confirmation on physical devices.",
+          "type": "information"
+        }
+      ]
+    }
+  ]
+}

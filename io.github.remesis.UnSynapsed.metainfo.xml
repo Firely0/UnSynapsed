@@ -64,6 +64,12 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.8.0" date="2026-12-31">
+      <url type="details">https://github.com/remesis/UnSynapsed/releases/tag/v0.8.0</url>
+      <description>
+        <p>Switch keypad layouts, review imported profiles and macros, and see which settings work over Bluetooth. Chroma Studio gains more lighting options, and the audio mixer can render height channels through headphones.</p>
+      </description>
+    </release>
     <release version="0.7.1" date="2026-12-29">
       <url type="details">https://github.com/remesis/UnSynapsed/releases/tag/v0.7.1</url>
       <description>

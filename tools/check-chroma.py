@@ -124,8 +124,13 @@ def main():
                 check(root / arch, arch, stage / arch if stage else None)
             if stage:
                 for arch in ("x64", "Win32"):
-                    if not (stage / arch / "README.md").is_file():
+                    guide = stage / arch / "README.md"
+                    if not guide.is_file():
                         raise SystemExit(f"Missing {arch} kit instructions")
+                    # The Windows kit adds an architecture directory inside integrations/chroma.
+                    contents = guide.read_text(encoding="utf-8")
+                    guide.write_text(contents.replace("](../../docs/", "](../../../docs/"),
+                                     encoding="utf-8", newline="\n")
                 (stage / "README.md").write_text(WINDOWS_INDEX, encoding="utf-8", newline="\n")
         else:
             check(root / "native", None, stage)
