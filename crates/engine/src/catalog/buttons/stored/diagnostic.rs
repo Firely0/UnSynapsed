@@ -12,27 +12,23 @@ impl Session {
         if link.io.paired_receiver().is_some() && !super::selectors::v2(&link) {
             return None;
         }
-        let (tx, buttons): (u8, &[u8]) = match link.pid {
-            TRINITY => (0xff, &[11, 12, 52, 53]),
-            0x008f | 0x0090 => (0x1f, &[3, 9, 10, 11, 12, 52, 53]),
-            0x0096 => (0x1f, &[3, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75]),
-            0x00a7 | 0x00a8 => (
-                0x1f,
-                &[
-                    3, 4, 5, 9, 10, 14, 52, 53, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 80,
-                    81, 82, 83, 84, 85, 96, 109,
-                ],
-            ),
-            0x00e3 => (0x1f, &[3, 4, 5, 9, 10, 14, 52, 53, 57, 96, 106, 128]),
-            0x0099 => (0x1f, &[3, 4, 5, 9, 10, 15, 52, 53, 96, 106]),
+        let buttons: &[u8] = match link.pid {
+            0x0060 => &[1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14],
+            TRINITY => &[11, 12, 52, 53],
+            0x008f | 0x0090 => &[3, 9, 10, 11, 12, 52, 53],
+            0x0096 => &[3, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75],
+            0x00a7 | 0x00a8 => &[
+                3, 4, 5, 9, 10, 14, 52, 53, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 80, 81,
+                82, 83, 84, 85, 96, 109,
+            ],
+            0x00e3 => &[3, 4, 5, 9, 10, 14, 52, 53, 57, 96, 106, 128],
+            0x0099 => &[3, 4, 5, 9, 10, 15, 52, 53, 96, 106],
             _ => return None,
         };
         link.io = Box::new(ReadOnly(link.io));
         let spec = *spec(link.pid)?;
         let route = Route::new(&PRODUCTS[&link.pid], spec).ok()?;
-        let firmware = firmware::standard(&mut link, tx, 0x87)
-            .ok()
-            .and_then(firmware::Version::reported)
+        let firmware = firmware::diagnostic_mouse_version(&mut link)
             .map_or_else(|| "unknown".into(), |v| v.to_string());
         let mode = match onboard::mode(&mut link, spec) {
             Ok(true) => "driver",

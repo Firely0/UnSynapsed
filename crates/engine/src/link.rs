@@ -75,14 +75,24 @@ impl Transport for hidapi::HidDevice {
     }
 }
 
+#[derive(Debug)]
+struct ShortReply(usize);
+impl std::fmt::Display for ShortReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Short HID response ({})", self.0)
+    }
+}
+impl std::error::Error for ShortReply {}
+
 #[cfg(not(target_os = "macos"))]
 fn unnumbered_reply(wire: &[u8; 91], n: usize) -> Result<[u8; 90]> {
     // HIDAPI 0.15 windows/hid.c, hid_get_report, adds a byte for ID 0.
     // Some Windows stacks already counted that byte (Naga Epic Chroma
     // Dock, 003F). Only the count changes. Keep the exact same buffer,
     // offsets and Link checks for checksum, transaction, command and status.
-    ensure!(n >= wire.len(), "Short HID response ({n})");
+    // A numbered packet isn't a fragment of this feature report.
     ensure!(wire[0] == 0, "Invalid HID report");
+    ensure!(n >= wire.len(), ShortReply(n));
     ensure!(
         n == wire.len() || (cfg!(windows) && n == wire.len() + 1),
         "Invalid report length"
@@ -369,7 +379,75 @@ enum ReplyData {
     HyperPollingChips,
 }
 
+/// Delay the first GET_FEATURE and subsequent reads independently. A
+/// flash operation may take longer than a routine button query.
+struct ReplyPacing {
+    polls: u8,
+    first: u64,
+    interval: u64,
+}
+
+impl ReplyPacing {
+    fn new(pid: u16, class: u8, op: u8, len: u8, receiver_owner: bool, lancehead: bool) -> Self {
+        let assignment = (class, op, len) == (2, 0x0c, 10);
+        let catalog_button = (class, op, len) == (2, 0x8c, 10)
+            && crate::catalog::PRODUCTS
+                .get(&pid)
+                .is_some_and(|p| p.family == "Mouse" && !p.dedicated());
+        let profile_write = class == 5 && op < 128;
+        let dock_write = pid == DOCK && (assignment || profile_write || (class, op) == (0, 4));
+        let interval = if dock_write {
+            25
+        } else if class == 6 && op < 128 {
+            35
+        } else if assignment || catalog_button {
+            5
+        } else if class == 2 {
+            3
+        } else {
+            6
+        };
+        // Lancehead TE needs at least 15 ms during flash activity.
+        // Do not shorten the longer wait for macro writes.
+        let interval = if lancehead {
+            interval.max(15)
+        } else {
+            interval
+        };
+        let first = if profile_write {
+            if lancehead { 80 } else { 50 }
+        } else if receiver_owner {
+            35
+        } else {
+            interval
+        };
+        // One radio round trip for the owner query without increasing
+        // the existing polling budget (35 + 16 * 6 instead of 22 * 6).
+        let polls = if dock_write {
+            10
+        } else if receiver_owner {
+            17
+        } else {
+            22
+        };
+        Self {
+            polls,
+            first,
+            interval,
+        }
+    }
+
+    fn delay(&self, poll: u8) -> u64 {
+        if poll == 0 { self.first } else { self.interval }
+    }
+}
+
 impl Link {
+    /// Only this wired endpoint has the FW 01.03 reply quirks.
+    pub(crate) fn direct_lancehead_te(&self) -> bool {
+        self.pid == 0x0060 && self.io.paired_receiver().is_none()
+    }
+
     pub fn connect(pid: u16) -> Result<Self> {
         let r = ROUTES
             .iter()
@@ -550,6 +628,8 @@ impl Link {
             && crate::catalog::dynamic_lighting::receiver_query(self);
         #[cfg(not(any(windows, test)))]
         let receiver_owner = false;
+        let lancehead = self.direct_lancehead_te();
+        let pacing = ReplyPacing::new(self.pid, class, op, len, receiver_owner, lancehead);
         for attempt in 1..=attempts {
             // A receiver can keep returning a stale Force Chroma reply.
             // Retain the registered ID on the first try, then spend only
@@ -583,49 +663,33 @@ impl Link {
             } else {
                 self.io.send(&cmd)?;
             }
-            // Button SETs through the dock need time to reach the mouse.
-            // Poll for its reply without sending the assignment a second time.
-            let assignment = class == 2 && op == 12 && len == 10;
-            let catalog_button = (class, op, len) == (2, 0x8c, 10)
-                && crate::catalog::PRODUCTS
-                    .get(&self.pid)
-                    .is_some_and(|p| p.family == "Mouse" && !p.dedicated());
-            let profile_write = class == 5 && op < 128;
-            let dock_write =
-                (assignment || profile_write || (class, op) == (0, 4)) && self.pid == DOCK;
-            // Give the wireless lighting owner query one radio round trip
-            // before HidD_GetFeature, within the existing polling budget
-            // (35 + 16 * 6 ms instead of 22 * 6 ms).
-            let polls = if dock_write {
-                10
-            } else if receiver_owner {
-                17
-            } else {
-                22
-            };
-            for poll in 0..polls {
-                // Scripted replies are ready when recv() is called. Keep the
-                // real transport's timing and every retry limit unchanged.
+            for poll in 0..pacing.polls {
                 if !crate::TEST_SUPPORT {
-                    thread::sleep(Duration::from_millis(if profile_write && poll == 0 {
-                        50
-                    } else if receiver_owner && poll == 0 {
-                        35
-                    } else if dock_write {
-                        25
-                    } else if assignment || catalog_button {
-                        // rzDevice25 waits 5 ms before reading and between polls,
-                        // including consecutive single-button layer GETs.
-                        5
-                    } else if class == 6 && op < 128 {
-                        35
-                    } else if class == 2 {
-                        3
-                    } else {
-                        6
-                    }));
+                    thread::sleep(Duration::from_millis(pacing.delay(poll)));
                 }
-                let b = self.io.recv()?;
+                let b = match self.io.recv() {
+                    Ok(b) => b,
+                    // FW 01.03 can split a feature reply into 64 and 26
+                    // bytes, plus the report ID. Discard fragments. Never
+                    // send a SET twice or combine pieces from different polls.
+                    Err(e)
+                        if lancehead
+                            && matches!(
+                                e.downcast_ref::<ShortReply>(),
+                                Some(ShortReply(65 | 27))
+                            ) =>
+                    {
+                        if op >= 128 && attempt < attempts {
+                            empty_reads = 0;
+                            break;
+                        }
+                        if poll + 1 < pacing.polls {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if b[1] != cmd[1] || b[6..8] != cmd[6..8] || b[5] > 80 {
                     continue;
                 }
@@ -734,8 +798,13 @@ impl Link {
                             if !matches {
                                 break;
                             }
-                        } else if EDIT_WRITE.get() == Some(EditWrite::Attempted) {
-                            EDIT_WRITE.set(Some(EditWrite::Acknowledged));
+                        } else {
+                            if EDIT_WRITE.get() == Some(EditWrite::Attempted) {
+                                EDIT_WRITE.set(Some(EditWrite::Acknowledged));
+                            }
+                            if lancehead && !crate::TEST_SUPPORT {
+                                thread::sleep(Duration::from_millis(15));
+                            }
                         }
                         if matches!(data, ReplyData::HyperPollingChips) {
                             ensure!(matches!(b[5], 4 | 8 | 80), "Incomplete firmware version");
@@ -1057,9 +1126,14 @@ mod tests {
         } else {
             assert!(unnumbered_reply(&wire, 92).is_err());
         }
+        for n in [27, 65] {
+            let error = unnumbered_reply(&wire, n).unwrap_err();
+            assert_eq!(error.downcast_ref::<ShortReply>().unwrap().0, n);
+        }
         wire[0] = 7;
-        for n in [91, 92] {
-            assert!(unnumbered_reply(&wire, n).is_err());
+        for n in [27, 65, 91, 92] {
+            let error = unnumbered_reply(&wire, n).unwrap_err();
+            assert!(!error.is::<ShortReply>());
         }
     }
 
@@ -1370,5 +1444,79 @@ mod tests {
         let b = packet(31, 4, 133, 7, &[0]).unwrap();
         assert_eq!(b[88], 134);
         assert!(packet(31, 0, 0, 81, &[]).is_err());
+    }
+
+    #[test]
+    fn slower_ep0_polls_preserve_macro_and_receiver_budgets() {
+        let check = |pid, class, op, len, owner| {
+            let p = ReplyPacing::new(pid, class, op, len, owner, pid == 0x0060);
+            (p.delay(0), p.delay(1), p.polls)
+        };
+        assert_eq!(check(0x0060, 2, 0x8c, 10, false), (15, 15, 22));
+        assert_eq!(check(0x0060, 5, 4, 1, false), (80, 15, 22));
+        assert_eq!(check(0x0060, 6, 8, 1, false), (35, 35, 22));
+        assert_eq!(check(0x0067, 2, 0x8c, 10, false), (5, 5, 22));
+        assert_eq!(check(DOCK, 5, 4, 1, false), (50, 25, 10));
+        assert_eq!(check(DOCK, 15, 0x90, 1, true), (35, 6, 17));
+    }
+
+    #[test]
+    fn lancehead_te_retries_short_hid_reply_without_resending_writes() {
+        use std::{cell::Cell, rc::Rc};
+        struct Fragmented {
+            counts: Rc<Cell<(usize, usize)>>,
+            fragment: usize,
+            repeated: bool,
+            via_receiver: bool,
+            reply: [u8; 90],
+        }
+        impl Transport for Fragmented {
+            fn paired_receiver(&self) -> Option<(u16, bool)> {
+                self.via_receiver.then_some((DOCK, false))
+            }
+            fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+                let (sets, gets) = self.counts.get();
+                self.counts.set((sets + 1, gets));
+                self.reply = *data;
+                self.reply[0] = 2;
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                let (sets, gets) = self.counts.get();
+                self.counts.set((sets, gets + 1));
+                if gets == 0 || self.repeated {
+                    bail!(ShortReply(self.fragment));
+                }
+                Ok(self.reply)
+            }
+        }
+        let check = |pid, op, fragment, repeated, via_receiver| {
+            let counts = Rc::new(Cell::new((0, 0)));
+            let mut link = Link {
+                pid,
+                io: Box::new(Fragmented {
+                    counts: counts.clone(),
+                    fragment,
+                    repeated,
+                    via_receiver,
+                    reply: [0; 90],
+                }),
+            };
+            let read = link.request(0, 5, op, 1, &[4]);
+            (read.is_ok(), counts.get())
+        };
+        // (success, (commands sent, reports read)). After a SET only
+        // poll for the acknowledgement, even if every reply is short.
+        for n in [27, 65] {
+            assert_eq!(check(0x0060, 0x84, n, false, false), (true, (2, 2)));
+            assert_eq!(check(0x0060, 0x03, n, false, false), (true, (1, 2)));
+            assert_eq!(check(0x0060, 0x84, n, true, false), (false, (4, 25)));
+            assert_eq!(check(0x0060, 0x03, n, true, false), (false, (1, 22)));
+            assert_eq!(check(0x0060, 0x84, n, false, true), (false, (1, 1)));
+            assert_eq!(check(0x0067, 0x84, n, false, false), (false, (1, 1)));
+        }
+        for n in [0, 1, 26, 64, 90] {
+            assert_eq!(check(0x0060, 0x03, n, false, false), (false, (1, 1)));
+        }
     }
 }

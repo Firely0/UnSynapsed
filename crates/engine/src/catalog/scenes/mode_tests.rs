@@ -122,7 +122,7 @@ impl Transport for Device {
                     .is_some_and(|w| w == &[15, 2, 0, 0, 8, 0, 0, 0]) =>
             {
                 s.custom_echo.clone().unwrap_or_else(|| {
-                    if self.lights.pid == 0x022b {
+                    if matches!(self.lights.pid, 0x022a | 0x022b) {
                         vec![0, 5, 8]
                     } else {
                         vec![0, zone, 8, 0, 0, 0]
@@ -1189,6 +1189,7 @@ fn staged_keyboard_frames_discard_partial_rows_and_restage_changes() -> Result<(
 fn keyboards_play_the_selected_us_key_at_the_verified_wire_address() -> Result<()> {
     for (pid, nrows, cols, address) in [
         (0x0298, 6, 17, 0x61),
+        (0x022a, 6, 22, 0x62),
         (0x022b, 4, 6, 0x41),
         (0x26c, 6, 22, 0x61),
         (0x228, 6, 22, 0x62),

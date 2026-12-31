@@ -135,9 +135,30 @@ pub(super) fn check_pair(pid: u16, xy: [u16; 2]) -> Result<()> {
     Ok(())
 }
 
+// Lancehead TE (0060) populates freshly allocated slots' two reserved stage
+// bytes with the stage DPI instead of zero until 04/06 rewrites them.
+fn normalize_lancehead_stages(data: &mut [u8]) {
+    if data.len() != usize::from(LENGTH) {
+        return;
+    }
+    let count = usize::from(data[2]);
+    if !(1..=5).contains(&count) {
+        return;
+    }
+    for row in data[3..3 + count * 7].chunks_exact_mut(7) {
+        if row[1..3] == row[3..5] && row[5..7] == row[1..3] {
+            row[5..7].copy_from_slice(&[0, 0]);
+        }
+    }
+}
+
 pub(super) fn fetch_slot(link: &mut Link, tx: u8, slot: u8) -> Result<Vec<u8>> {
     if format(link.pid, tx) != Some(Format::Variable) {
-        return link.request(tx, 4, 0x86, LENGTH, &[slot]);
+        let mut data = link.request(tx, 4, 0x86, LENGTH, &[slot])?;
+        if tx == 0xff && link.direct_lancehead_te() {
+            normalize_lancehead_stages(&mut data);
+        }
+        return Ok(data);
     }
     let mut data = link.request(tx, 4, 0x86, 80, &[slot])?;
     if data.len() == 80 {
@@ -336,5 +357,36 @@ mod tests {
             malformed[offset] = byte;
             assert!(decode(&malformed, 1600).is_err());
         }
+    }
+
+    #[test]
+    fn lancehead_te_normalizes_fresh_slot_reserved_stage_bytes_and_rejects_corruption() {
+        let fresh = [
+            4, 2, 5, 1, 0x03, 0x20, 0x03, 0x20, 0x03, 0x20, 2, 0x07, 0x08, 0x07, 0x08, 0x07, 0x08,
+            3, 0x11, 0x94, 0x11, 0x94, 0x11, 0x94, 4, 0x23, 0x28, 0x23, 0x28, 0x23, 0x28, 5, 0x3e,
+            0x80, 0x3e, 0x80, 0x3e, 0x80,
+        ];
+        let mut corrupt = fresh;
+        corrupt[8..10].copy_from_slice(&[0, 3]);
+        normalize_lancehead_stages(&mut corrupt);
+        assert!(decode_slot(&corrupt, 16_000, 4).is_err());
+
+        let mut normalized = fresh.to_vec();
+        normalize_lancehead_stages(&mut normalized);
+        let Value::Stages {
+            active,
+            count,
+            mut dpi,
+        } = decode_slot(&normalized, 16_000, 4).unwrap()
+        else {
+            panic!("expected stages");
+        };
+        assert_eq!((active, count, dpi[1]), (2, 5, [1800, 1800]));
+        dpi[1] = [1600, 1600];
+        let next = Value::Stages { active, count, dpi };
+        let (len, encoded) = encode_slot(0x0060, 0xff, 16_000, 4, normalized, next).unwrap();
+        assert_eq!(len, LENGTH);
+        assert!(encoded[3..].chunks_exact(7).all(|row| row[5..7] == [0, 0]));
+        assert_eq!(decode_slot(&encoded, 16_000, 4).unwrap(), next);
     }
 }

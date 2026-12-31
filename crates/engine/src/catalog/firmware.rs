@@ -208,6 +208,15 @@ fn protocol(p: &Product) -> Option<Protocol> {
     Some(Protocol::Standard { tx, receiver })
 }
 
+/// A layer diagnostic needs only the mouse firmware. The profile and
+/// firmware transaction IDs can differ even on the same USB interface.
+pub(super) fn diagnostic_mouse_version(link: &mut Link) -> Option<Version> {
+    let Protocol::Standard { tx, .. } = protocol(PRODUCTS.get(&link.pid)?)? else {
+        return None;
+    };
+    Version::reported(standard(link, tx, 0x87).ok()?)
+}
+
 pub(super) fn standard(link: &mut Link, tx: u8, command: u8) -> Result<[u8; 4]> {
     let data = link.request(tx, 0, command, 4, &[])?;
     data.try_into().ok().context("Incomplete firmware version")

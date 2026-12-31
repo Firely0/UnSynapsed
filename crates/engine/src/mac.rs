@@ -361,7 +361,7 @@ impl Transport for Device {
             unsafe { IOHIDDeviceGetReport(self.0.0, 2, 0, b.as_mut_ptr(), &mut n) },
             Operation::Receive,
         )?;
-        ensure!(n == 90, "IOHID feature read failed");
+        macos::check_unnumbered_size(n)?;
         Ok(b)
     }
 }

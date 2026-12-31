@@ -37,12 +37,19 @@ impl Transport for Device {
         self.reply[0] = 2;
         if matches!(
             self.pid,
-            TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xe2 | 0xe3
+            0x60 | TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xe2 | 0xe3
         ) && cmd[6] != 2
         {
             match (cmd[1], cmd[5], cmd[6], cmd[7]) {
                 (tx, 4, 0, 0x87) => {
-                    assert_eq!(tx, if self.pid == TRINITY { 0xff } else { 0x1f });
+                    assert_eq!(
+                        tx,
+                        match self.pid {
+                            0x60 => 0x3f,
+                            TRINITY => 0xff,
+                            _ => 0x1f,
+                        }
+                    );
                     self.reply[8..12].copy_from_slice(&[1, 2, 3, 4]);
                 }
                 (tx, 2, 0, 0x84) => assert_eq!(tx, spec(self.pid).unwrap().tx),
@@ -56,8 +63,10 @@ impl Transport for Device {
             assert_eq!(cmd[6], 2);
             if cmd[7] == 0x8c
                 && (matches!(self.pid, TRINITY | 0x8f | 0x90 | MOUSE_PID | 0xa8)
-                    || (matches!((self.pid, cmd[8]), (0x96, 1) | (0x99, 0) | (0xe3, 1..=5))
-                        && state.via.is_none()))
+                    || (matches!(
+                        (self.pid, cmd[8]),
+                        (0x60, 1..=5) | (0x96, 1) | (0x99, 0) | (0xe3, 1..=5)
+                    ) && state.via.is_none()))
             {
                 assert!(cmd[1] < 31);
             } else {
@@ -67,6 +76,9 @@ impl Transport for Device {
         if cmd[6] == 2 && cmd[7] == 0x84 {
             assert_eq!(cmd[5], 80);
             match self.pid {
+                0x60 => {
+                    self.reply[8..21].copy_from_slice(&[12, 1, 2, 3, 4, 5, 6, 7, 11, 12, 14, 9, 10])
+                }
                 TRINITY => self.reply[8..14].copy_from_slice(&[5, 1, 11, 12, 52, 53]),
                 0xe2 | 0xe3 => self.reply[8..12].copy_from_slice(&[3, 1, 3, 14]),
                 0x8f | 0x90 | 0x99 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 9, 10]),
@@ -84,9 +96,8 @@ impl Transport for Device {
             }
         } else if cmd[6] == 2 {
             let expected = match self.pid {
-                TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xe2 | 0xe3 | 0xa4c => {
-                    0x0c
-                }
+                0x60 | TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xe2 | 0xe3
+                | 0xa4c => 0x0c,
                 0x266 => 0x12,
                 _ => 0x0d,
             };
@@ -1434,4 +1445,106 @@ fn v2_diagnostic_identifies_the_replayed_layer_without_printing_keys() {
     assert!(line.contains("verified pair (fixed mode)") && line.contains("other layer repeated"));
     assert!(!summary.contains("117"));
     assert!(state.borrow().writes.is_empty());
+}
+
+#[test]
+fn lancehead_diagnostic_uses_the_mouse_firmware_route_and_the_stored_profile_route() {
+    let (link, state) = device(0x60);
+    let dpi = PRODUCTS[&link.pid].controls.iter().find_map(|control| {
+        if let crate::catalog::Control::Dpi { tx, .. } = control {
+            Some(*tx)
+        } else {
+            None
+        }
+    });
+    assert_eq!(dpi, Some(0x3f));
+    state.borrow_mut().via = Some(crate::model::DOCK);
+    assert!(!selectors::bank_proof(&link, 1));
+    state.borrow_mut().via = None;
+    assert!(selectors::bank_proof(&link, 1));
+    assert!(selectors::bank_proof(&link, 5));
+    assert!(!selectors::bank_proof(&link, 6));
+    assert!(!selectors::bank_proof(&link, 0));
+    assert_ne!(spec(link.pid).unwrap().tx, 0x3f);
+    state.borrow_mut().alter_read = Some(fixed_mode);
+    state
+        .borrow_mut()
+        .actions
+        .insert([1, 14, 1], [2, 2, 0, 112, 0, 0, 0]);
+    let summary = crate::catalog::Session::from_controls(link, vec![], Some(1))
+        .button_layer_diagnostic()
+        .unwrap();
+    assert!(
+        summary.contains("[1, 14, 1] verified pair (fixed mode)"),
+        "{summary}"
+    );
+    assert!(!summary.contains("112"));
+    assert!(state.borrow().reads.iter().all(|(_, a)| a[0] == 1));
+    assert!(state.borrow().writes.is_empty());
+}
+
+#[test]
+fn lancehead_te_accepts_per_switch_fixed_layer_echoes_and_commits_cleanly() -> Result<()> {
+    let (mut link, state) = device(0x60);
+    {
+        let mut st = state.borrow_mut();
+        st.last_write_mode = true;
+        for id in [1u8, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12] {
+            let act = [1, 1, id, 0, 0, 0, 0];
+            st.actions.insert([1, id, 0], act);
+            st.actions.insert([1, id, 1], act);
+        }
+        st.actions.insert([1, 14, 0], [7, 1, 1, 0, 0, 0, 0]);
+        st.actions.insert([1, 14, 1], [0; 7]);
+        st.alter_read = Some(|_, reply| reply[10] = u8::from(reply[9] != 14));
+    }
+    let mut layers = Layers::default();
+    layers[0].insert(
+        "Button4".into(),
+        Assignment {
+            binding: Binding {
+                kind: ActionKind::Media,
+                value: 0xea,
+                ..Default::default()
+            },
+            name: None,
+        },
+    );
+    let mut skipped = vec![];
+    let plan = review_profile(&mut link, 0, 1, &layers, Some(&mut skipped))?;
+    assert!(skipped.is_empty() && plan.len() == 1);
+    plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    assert_eq!(state.borrow().writes.len(), 1);
+    assert_eq!(
+        state.borrow().actions[&[1, 4, 0]],
+        [10, 2, 0, 0xea, 0, 0, 0]
+    );
+    assert_eq!(state.borrow().actions[&[1, 4, 1]], [1, 1, 4, 0, 0, 0, 0]);
+
+    // Without a distinct witness in the bank, review skips the unproven button with zero writes.
+    let mut st = state.borrow_mut();
+    st.writes.clear();
+    st.actions.insert([1, 4, 0], [1, 1, 4, 0, 0, 0, 0]);
+    st.actions.insert([1, 14, 1], [7, 1, 1, 0, 0, 0, 0]);
+    drop(st);
+    let empty = review_profile(&mut link, 0, 1, &layers, Some(&mut skipped))?;
+    assert_eq!((empty.len(), skipped.len()), (0, 1));
+
+    // Only slot 2 has distinct actions on the underside switch. Verify it
+    // first so the second lookup exercises the read-only cache boundary.
+    state
+        .borrow_mut()
+        .actions
+        .insert([2, 14, 0], [7, 1, 1, 0, 0, 0, 0]);
+    let mut bank = selectors::BankCheck::default();
+    assert!(bank.verified(plan.route, &mut link, 2, 4)?.is_some());
+    state.borrow_mut().reads.clear();
+    assert!(bank.verified(plan.route, &mut link, 1, 4)?.is_none());
+    assert!(
+        plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(state.borrow().reads.iter().all(|(_, a)| a[0] == 1));
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
 }

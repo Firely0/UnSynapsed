@@ -4893,6 +4893,98 @@ mod tests {
     }
 
     #[test]
+    fn lancehead_te_only_repairs_stages_on_the_matching_direct_route() -> Result<()> {
+        let mut bytes = vec![4, 1, 1, 1, 3, 32, 3, 32, 3, 32];
+        bytes.resize(38, 0);
+        for (pid, tx, slot, receiver, valid) in [
+            (0x0060, 0xff, 4, None, true),
+            (0x0062, 0xff, 4, None, false),
+            (0x0060, 0x3f, 4, None, false),
+            (0x0060, 0xff, 3, None, false),
+            (0x0060, 0xff, 4, Some((crate::model::DOCK, false)), false),
+        ] {
+            let mut sim = Simulated {
+                receiver,
+                ..Default::default()
+            };
+            sim.values.insert((4, 6, 0, 0), bytes.clone());
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let data = stages::fetch_slot(&mut link, tx, slot);
+            if slot != 4 {
+                assert!(data.is_err(), "a different profile replied");
+                continue;
+            }
+            let data = data?;
+            if !valid {
+                assert_eq!(data, bytes);
+            }
+            assert_eq!(stages::decode_slot(&data, 16_000, slot).is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lancehead_te_keeps_slot_zero_echoes_scoped_to_the_reviewed_effect() -> Result<()> {
+        let effect = Control::Effect {
+            tx: 0x1f,
+            zone: 4,
+            mask: 0x10b,
+        };
+        let red = Value::Effect(1, [255, 0, 0]);
+        let blue = Value::Effect(1, [0, 0, 255]);
+        let settings = BTreeMap::from([("effect-4".into(), blue)]);
+        let sim = |previous, ignored| {
+            let mut transport = Simulated {
+                ignore_write: ignored,
+                ..Default::default()
+            };
+            for (slot, value) in [(1, red), (4, previous)] {
+                let mut echo = presets::data(0, 4, value).unwrap();
+                echo.resize(12, 0);
+                transport.values.insert((15, 2, slot, 4), echo);
+            }
+            let writes = transport.writes.clone();
+            (
+                Link {
+                    pid: 0x0060,
+                    io: after_reply(transport, |state| {
+                        // The SET contains the slot. The following GET, even
+                        // after a successful write, clears it and pads to 12.
+                        if state.last[6..8] == [15, 2] {
+                            let echo = state.values.get_mut(&(15, 2, 4, 4)).unwrap();
+                            echo.resize(12, 0);
+                            echo[0] = 0;
+                        }
+                    }),
+                },
+                writes,
+            )
+        };
+        let spectrum = Value::Effect(3, [0; 3]);
+        let (mut link, writes) = sim(spectrum, false);
+        let plan = onboard_settings::review(&mut link, 4, &settings)?;
+        assert_eq!(plan.len(), 1);
+        assert!(writes.borrow().is_empty());
+        // A newer value or a SET that never took effect must not pass.
+        for (previous, ignored, attempts) in [(red, false, 0), (spectrum, true, 1)] {
+            let (mut other, sent) = sim(previous, ignored);
+            assert!(onboard_settings::store(&mut other, &plan, |_| Ok(())).is_err());
+            assert_eq!(sent.borrow().len(), attempts);
+        }
+        onboard_settings::store(&mut link, &plan, |_| Ok(()))?;
+        assert_eq!(
+            *writes.borrow(),
+            [vec![0x1f, 15, 2, 4, 4, 1, 0, 0, 1, 0, 0, 255]]
+        );
+        assert_eq!(effect.read_at(&mut link, 1)?, red);
+        assert_eq!(effect.read_at(&mut link, 4)?, blue);
+        Ok(())
+    }
+
+    #[test]
     fn profile_review_refuses_wrong_echo_conflicting_lights_and_stale_guard() {
         let sim = Simulated::default();
         let writes = sim.writes.clone();

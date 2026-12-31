@@ -28,7 +28,9 @@ pub(super) fn bank_proof(link: &Link, slot: u8) -> bool {
         // #17: the Basilisk V4 Pro receiver echoed Standard on a shifted
         // profile-button GET. Product 226's 7846.ae8d7fabde5fd1d432b8
         // decodes getSingleButtonAssignment with the requested mode.
-        0x00e3 => spec(link.pid).is_some_and(|s| (1..=s.slots).contains(&slot)),
+        // The same bank limits apply to the Lancehead TE (#77).
+        // Never borrow evidence from the active bank for a stored slot.
+        0x0060 | 0x00e3 => spec(link.pid).is_some_and(|s| (1..=s.slots).contains(&slot)),
         _ => false,
     }
 }
@@ -79,7 +81,7 @@ pub(super) fn confirm_reverse(
 // Only reuse evidence during a single read-only inventory pass. Every SET
 // needs its own fresh check, including intermediate states and restoration.
 #[derive(Default)]
-pub(super) struct BankCheck(Option<(u16, u8, u8)>);
+pub(super) struct BankCheck(Option<(u16, u8, Option<u8>)>);
 
 impl BankCheck {
     pub(super) fn read(
@@ -118,7 +120,10 @@ impl BankCheck {
             && bank_proof(link, slot)
             && a.reported == b.reported
         {
-            let key = (link.pid, slot, a.reported);
+            // The Lancehead TE echoes the last layer written to each
+            // switch. Other mice require one consistent bank-wide mode.
+            let mode = (!link.direct_lancehead_te()).then_some(a.reported);
+            let key = (link.pid, slot, mode);
             if self.0 != Some(key) && !different(a.action, b.action) {
                 let proven = witness(route, link, slot, id, a.reported, &[])?;
                 ensure!(
@@ -159,6 +164,7 @@ fn witness(
     ensure!(ids.contains(&id), "Input {id} disappeared");
     let p = &PRODUCTS[&link.pid];
     let s = *spec(link.pid).context("No profile storage")?;
+    let any_mode = link.direct_lancehead_te();
     let mut candidates: Vec<_> = p
         .layout()
         .buttons
@@ -166,16 +172,24 @@ fn witness(
         .filter_map(|b| physical(p, s, b))
         .filter(|&other| other != id && ids.contains(&other) && !exclude.contains(&other))
         .collect();
-    candidates.sort_unstable_by_key(|n| (!matches!(*n, 64..=75), *n));
+    // The underside profile switch is outside the top view. On the
+    // Lancehead TE it can distinguish layers even on a fresh profile.
+    if any_mode && id != 14 && ids.contains(&14) && !exclude.contains(&14) {
+        candidates.push(14);
+    }
+    candidates.sort_unstable_by_key(|n| (!(matches!(*n, 64..=75) || (any_mode && *n == 14)), *n));
     candidates.dedup();
     for other in candidates {
         // A quick comparison can rule a candidate out. Only a complete
         // repeated pair with a matching reverse pass can establish it.
         let (_, a) = route.sample(link, [slot, other, 0])?;
         let (_, b) = route.sample(link, [slot, other, 1])?;
-        // An accurately echoed switch or a different fixed mode cannot
-        // vouch for this one. Keep looking for a matching switch.
-        if a.reported != mode || b.reported != mode || !different(a.action, b.action) {
+        // An accurately echoed switch cannot prove a fixed echo. Only
+        // the Lancehead TE can use another switch with a different echo.
+        if a.reported != b.reported
+            || (!any_mode && a.reported != mode)
+            || !different(a.action, b.action)
+        {
             continue;
         }
         ensure!(

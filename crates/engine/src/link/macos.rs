@@ -93,9 +93,35 @@ pub(crate) fn check(
     bail!("{action}: IOHID 0x{code:08X}: {hint}")
 }
 
+/// IOHID omits the leading zero report ID counted by HIDAPI. Normalize
+/// only the error length so Link can recognize the same short transfer.
+/// Call after a successful IOHID status, never for numbered reports.
+pub(crate) fn check_unnumbered_size(len: isize) -> Result<()> {
+    match len {
+        90 => Ok(()),
+        0..90 => Err(anyhow::Error::new(super::ShortReply(len as usize + 1))
+            .context("IOHID feature read failed")),
+        _ => bail!("IOHID feature read failed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnumbered_iohid_counts_only_the_body_and_never_accepts_a_fragment() {
+        use crate::link::ShortReply;
+        check_unnumbered_size(90).unwrap();
+        for n in 0..90 {
+            let err = check_unnumbered_size(n).unwrap_err();
+            assert_eq!(err.to_string(), "IOHID feature read failed");
+            assert_eq!(err.downcast_ref::<ShortReply>().unwrap().0, n as usize + 1);
+        }
+        for n in [-1, 91, isize::MAX] {
+            assert!(!check_unnumbered_size(n).unwrap_err().is::<ShortReply>());
+        }
+    }
 
     #[test]
     fn revocation_ends_an_exclusive_lease_without_adding_a_grant_requirement_for_other_io() {
