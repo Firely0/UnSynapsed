@@ -215,13 +215,33 @@ impl Browser {
     }
 
     pub fn import_row(&mut self, ui: &mut Ui, text: &mut String) -> bool {
+        self.source_row(
+            ui,
+            text,
+            &[
+                (Kind::Macros, tr("Choose file…")),
+                (Kind::Folder, tr("Choose folder…")),
+            ],
+        )
+    }
+
+    pub fn setup_row(&mut self, ui: &mut Ui, text: &mut String) -> bool {
+        self.source_row(
+            ui,
+            text,
+            &[
+                (Kind::Profiles, tr("Open a profile")),
+                (Kind::Macros, tr("Open a macro file")),
+                (Kind::Folder, tr("Choose folder…")),
+            ],
+        )
+    }
+
+    fn source_row(&mut self, ui: &mut Ui, text: &mut String, choices: &[(Kind, &str)]) -> bool {
         let changed =
             path_field(ui, text, tr("Local file or folder"), ui.available_width()).changed();
         ui.horizontal_wrapped(|ui| {
-            for (mode, label) in [
-                (Kind::Macros, tr("Choose file…")),
-                (Kind::Folder, tr("Choose folder…")),
-            ] {
+            for &(mode, label) in choices {
                 if command(
                     ui,
                     if self.kind() == Some(mode) {

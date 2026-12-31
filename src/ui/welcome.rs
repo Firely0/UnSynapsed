@@ -2,8 +2,11 @@
 use super::*;
 use crate::synapse;
 use anyhow::{Result, ensure};
-use imports::{Change as Review, Data, Pending};
+use imports::{Change as Review, Pending, SetupRead};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+mod source;
+use source::stage;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -42,10 +45,12 @@ pub(super) struct Welcome {
     manual: bool,
     path: String,
     browser: file_browser::Browser,
+    picked: Option<file_browser::Kind>,
     profiles: bool,
     macros: bool,
-    pending: Option<Pending<(Review, Option<String>)>>,
-    review: Option<Review>,
+    chosen_scope: bool,
+    pending: Option<Pending<(SetupRead, Option<String>)>>,
+    pub(super) review: Option<Review>,
     error: Option<String>,
 }
 
@@ -55,40 +60,6 @@ pub(super) struct Features {
     pub receiver: Option<u16>,
     pub number: Option<usize>,
     pub rows: Vec<(&'static str, style::FeatureDisclosure)>,
-}
-
-fn is_export(path: &Path) -> bool {
-    synapse::sources::accepts(path)
-}
-
-fn stage(
-    path: &Path,
-    before: Library,
-    model: &'static Model,
-    profiles: bool,
-    macros: bool,
-    cancelled: impl Fn() -> bool,
-) -> Result<Review> {
-    ensure!(!cancelled(), "Import cancelled");
-    ensure!(profiles || macros, "Select profiles, macros or both.");
-    if synapse::sources::database_folder(path) {
-        Review::database(before, model, path, None, profiles, macros)
-    } else {
-        let folder = path.is_dir();
-        ensure!(
-            macros && (!profiles || folder),
-            "Profiles require a Synapse 4 database folder containing CURRENT. For a macro export, select only Macros."
-        );
-        ensure!(
-            folder || (path.is_file() && is_export(path)),
-            "Choose a supported macro file, a folder of macro files or a copied Synapse database."
-        );
-        let mut group = synapse::read_group_cancellable(&[path.to_owned()], cancelled)?;
-        if profiles {
-            group.warnings.insert(0, "Only macros were found in this folder. Device profiles require a Synapse 4 database.".into());
-        }
-        Review::read(before, model, Data::Macros(group), None)
-    }
 }
 
 impl Welcome {
@@ -106,8 +77,10 @@ impl Welcome {
             selected: None,
             profiles: true,
             macros: true,
+            chosen_scope: false,
             path: String::new(),
             browser: Default::default(),
+            picked: None,
             pending: None,
             review: None,
             error: None,
@@ -128,11 +101,13 @@ impl Welcome {
         self.selected = None;
         self.manual = true;
         self.error = None;
-        self.path = path.to_string_lossy().into_owned();
-        if is_export(path) {
-            self.profiles = false;
-            self.macros = true;
-        }
+        let Some(path) = path.to_str() else {
+            self.path.clear();
+            self.error = Some("The selected path contains unsupported characters.".into());
+            return;
+        };
+        self.path = path.to_owned();
+        self.suggest_scope(None);
     }
 
     fn read(&mut self, lib: &Library, model: &'static Model) {
@@ -142,16 +117,10 @@ impl Welcome {
         let (profiles, macros) = (self.profiles, self.macros);
         self.error = None;
         match Pending::spawn_cancellable(move |flag| {
-            let cancelled = || flag.load(std::sync::atomic::Ordering::Relaxed);
             let review = if let Some(paths) = installed {
-                Review::read(
-                    before,
-                    model,
-                    Data::Macros(synapse::read_group_cancellable(&paths, cancelled)?),
-                    None,
-                )
+                SetupRead::macros(&paths, before, model, false, flag)
             } else if let Some(source) = manual {
-                stage(&source, before, model, profiles, macros, cancelled)
+                stage(&source, before, model, profiles, macros, flag)
             } else {
                 anyhow::bail!("Select a source to import")
             }?;
@@ -162,8 +131,9 @@ impl Welcome {
         }
     }
 
-    fn poll(&mut self, ctx: &Context) {
+    fn poll(&mut self, ctx: &Context) -> Option<imports::SetupOptions> {
         if let Some(found) = self.lookup.as_ref().and_then(|task| task.poll(ctx)) {
+            ctx.request_repaint();
             self.lookup = None;
             match found {
                 Ok(path) => self.detected = path,
@@ -179,17 +149,18 @@ impl Welcome {
             }
             self.manual |= self.detected.is_none();
         }
-        let Some(result) = self.pending.as_ref().and_then(|task| task.poll(ctx)) else {
-            return;
-        };
+        let result = self.pending.as_ref()?.poll(ctx)?;
+        ctx.request_repaint();
         self.pending = None;
         match result {
-            Ok((review, error)) => {
-                self.review = Some(review);
+            Ok((SetupRead::Options(options), _)) => return Some(options),
+            Ok((SetupRead::Preview(review), error)) => {
+                self.review = Some(*review);
                 self.error = error;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
+        None
     }
 
     fn open_import(&mut self, locate: impl FnOnce() -> Option<PathBuf> + Send + 'static) {
@@ -425,17 +396,11 @@ impl Welcome {
         products.sort_by_cached_key(|p| (device_order(p.family, p.name, p.model), p.pid));
         let features = self.connected_features(app);
         let show_features = self.step == Step::Features || !features.is_empty();
-        if self.step == Step::Import {
-            self.poll(ctx);
-        }
         if self.step == Step::Import && self.pending.is_none() && self.review.is_none() {
             ctx.input(|i| match i.raw.dropped_files.as_slice() {
                 [one] => self.drop_file(one.path()),
                 [] => {}
-                _ => {
-                    self.error =
-                        Some("Drop one file or a folder containing your XML exports.".into())
-                }
+                _ => self.error = Some("Drop one file or folder at a time.".into()),
             });
         }
         let mut action = Action::None;
@@ -534,6 +499,15 @@ impl Welcome {
                 };
             });
         app.import_window_controls(&modal.backdrop_response, false);
+        // Honor Cancel before presenting a file picker that finished while
+        // the button was down. The original path and choices remain visible.
+        if action == Action::None
+            && self.step == Step::Import
+            && !ctx.input(|i| i.pointer.any_down())
+            && let Some(options) = self.poll(ctx)
+        {
+            options.open(app);
+        }
         action
     }
 
@@ -579,24 +553,12 @@ impl Welcome {
             allow = self.selected.is_some() && load_error.is_none();
         } else {
             ui.label(tr(
-                "Import device profiles from Synapse 4 or bring in macros from another app.",
+                "Import device profiles or macros from a local file or database.",
             ));
             ui.add_space(10.);
             self.choose_source(ui);
             ui.add_space(9.);
-            option(
-                ui,
-                &mut self.profiles,
-                tr("Device profiles"),
-                tr("Settings, button assignments and the macros they use."),
-            );
-            ui.add_space(6.);
-            option(
-                ui,
-                &mut self.macros,
-                tr("Macros"),
-                tr("Supported macros, including their names and delays."),
-            );
+            let valid = self.scope(ui);
             ui.add_space(10.);
             caption(
                 ui,
@@ -613,7 +575,7 @@ impl Welcome {
             }
             allow = load_error.is_none()
                 && (self.selected.is_some()
-                    || ((self.profiles || self.macros) && self.source().is_some()));
+                    || (valid && self.source().is_some() && self.browser.kind().is_none()));
         }
         if let Some(error) = load_error.or(self.error.as_deref()) {
             ui.add_space(8.);
@@ -673,9 +635,10 @@ impl Welcome {
 
     fn choose_source(&mut self, ui: &mut Ui) {
         if let Some(path) = &self.detected {
+            let hint = path.display().to_string();
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(GREEN, tr("Synapse 4 database found"))
-                    .on_hover_text(path.display().to_string());
+                    .on_hover_text(hint);
                 ui.separator();
                 if ui
                     .link(
@@ -691,6 +654,7 @@ impl Welcome {
                     self.browser.close();
                     self.manual = !self.manual;
                     self.error = None;
+                    self.suggest_scope(self.picked);
                 }
             });
         } else if self.lookup.is_some() {
@@ -704,29 +668,39 @@ impl Welcome {
         if self.manual {
             caption(
                 ui,
-                tr("Drop a copied database, macro file or folder here, or paste its path."),
+                tr(
+                    "Drop a copied database, profile file, macro file or folder here, or paste its path.",
+                ),
             );
-            if self.browser.import_row(ui, &mut self.path) {
+            let picker = match &self.browser {
+                file_browser::Browser::Native(kind, _) => Some(*kind),
+                _ => None,
+            };
+            if self.browser.setup_row(ui, &mut self.path) {
                 self.error = None;
-                if is_export(file_browser::input_path(&self.path)) {
-                    self.profiles = false;
-                    self.macros = true;
-                }
+                self.suggest_scope(picker);
             }
         }
     }
 }
 
-fn option(ui: &mut Ui, value: &mut bool, label: &str, detail: &str) {
+fn option(ui: &mut Ui, mut value: bool, exclusive: bool, label: &str, detail: &str) -> bool {
     Frame::new()
         .fill(BG)
         .corner_radius(4)
         .inner_margin(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.checkbox(value, RichText::new(label).size(16.).color(INK));
+            let label_text = RichText::new(label).size(16.).color(INK);
+            let selected = if exclusive {
+                ui.radio(value, label_text).clicked()
+            } else {
+                ui.checkbox(&mut value, label_text).changed()
+            };
             ui.indent(label, |ui| caption(ui, detail));
-        });
+            selected
+        })
+        .inner
 }
 
 // Reuse the existing localized descriptions from the device cards.
@@ -844,6 +818,7 @@ impl App {
             return true;
         } else {
             dialog.from_import = dialog.step == Step::Import;
+            dialog.browser.close();
             dialog.pending = None;
             // Skip can be reversed with Back. Retain the existing path lookup
             // without running it twice or discarding the manual fallback.
@@ -878,6 +853,7 @@ impl App {
                 ctx.request_repaint();
             }
             Action::Previous => {
+                dialog.browser.close();
                 dialog.pending = None;
                 dialog.review = None;
                 dialog.error = None;
@@ -902,7 +878,8 @@ impl App {
                 if let Some(review) = dialog.review.take() {
                     dialog.error = None;
                     match Pending::spawn_with_input(review, |review| {
-                        Ok(review.refresh_recoverable())
+                        let (review, error) = review.refresh_recoverable();
+                        Ok((SetupRead::preview(review), error))
                     }) {
                         Ok(task) => dialog.pending = Some(task),
                         Err((review, e)) => {
@@ -939,6 +916,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod files;
 
     fn frame(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
         crate::ui::offscreen_frame(
@@ -953,6 +931,15 @@ mod tests {
     }
 
     fn click(ctx: &Context, app: &mut App, text: &str) {
+        click_before_release(ctx, app, text, || {});
+    }
+
+    fn click_before_release(
+        ctx: &Context,
+        app: &mut App,
+        text: &str,
+        before_release: impl FnOnce(),
+    ) {
         // Allow the modal to settle after the step or language changes.
         for _ in 0..4 {
             frame(ctx, app, vec![]);
@@ -970,7 +957,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {text}"));
         assert!(pos.x > 0. && pos.x < 840. && pos.y > 40. && pos.y < 560.);
         frame(ctx, app, vec![Event::PointerMoved(pos)]);
-        for pressed in [true, false] {
+        let mut button = |pressed| {
             frame(
                 ctx,
                 app,
@@ -981,7 +968,10 @@ mod tests {
                     modifiers: Modifiers::NONE,
                 }],
             );
-        }
+        };
+        button(true);
+        before_release();
+        button(false);
     }
 
     #[test]
@@ -1183,7 +1173,7 @@ mod tests {
         let start = std::time::Instant::now();
         while setup.lookup.is_some() {
             ensure!(start.elapsed() < Duration::from_secs(5), "Lookup timed out");
-            setup.poll(&ctx);
+            assert!(setup.poll(&ctx).is_none());
             std::thread::yield_now();
         }
         assert_eq!(setup.detected, Some(db));
@@ -1206,7 +1196,7 @@ mod tests {
                 route(WIRED).model,
                 false,
                 true,
-                || true
+                &AtomicBool::new(true)
             )
             .is_err()
         );
@@ -1248,8 +1238,10 @@ mod tests {
             manual: true,
             path: dir.path().join("unused").to_string_lossy().into_owned(),
             browser: Default::default(),
+            picked: None,
             profiles: true,
             macros: true,
+            chosen_scope: false,
             pending: None,
             review: None,
             error: None,
@@ -1263,7 +1255,7 @@ mod tests {
                 start.elapsed() < std::time::Duration::from_secs(10),
                 "Preview timed out"
             );
-            setup.poll(&ctx);
+            assert!(setup.poll(&ctx).is_none());
             std::thread::yield_now();
         }
         assert!(setup.error.is_none(), "{:?}", setup.error);
@@ -1325,14 +1317,17 @@ mod tests {
             );
             std::fs::write(dir.path().join(format!("{name}.xml")), xml)?;
         }
-        let preview = stage(
+        let SetupRead::Preview(preview) = stage(
             dir.path(),
             Library::default(),
             route(WIRED).model,
             true,
             true,
-            || false,
-        )?;
+            &AtomicBool::new(false),
+        )?
+        else {
+            panic!("XML has no conversion options")
+        };
         assert!(preview.macros_only && preview.report.contains("Only macros were found"));
         assert!(
             stage(
@@ -1341,7 +1336,7 @@ mod tests {
                 route(WIRED).model,
                 true,
                 false,
-                || false,
+                &AtomicBool::new(false),
             )
             .is_err()
         );
@@ -1359,10 +1354,12 @@ mod tests {
             manual: true,
             path: String::new(),
             browser: Default::default(),
+            picked: None,
             profiles: false,
             macros: true,
+            chosen_scope: false,
             pending: None,
-            review: Some(preview),
+            review: Some(*preview),
             error: None,
         };
         let ctx = Context::default();

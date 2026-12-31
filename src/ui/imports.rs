@@ -30,9 +30,15 @@ impl<T> Drop for Pending<T> {
 impl<T: Send + 'static> Pending<T> {
     #[cfg(test)]
     pub(super) fn completed(result: Result<T>) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (task, tx) = Self::channel();
         tx.send(result).unwrap();
-        Self(rx, Arc::default())
+        task
+    }
+
+    #[cfg(test)]
+    pub(super) fn channel() -> (Self, mpsc::Sender<Result<T>>) {
+        let (tx, rx) = mpsc::channel();
+        (Self(rx, Arc::default()), tx)
     }
 
     pub(super) fn spawn(run: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Self> {
@@ -189,6 +195,53 @@ enum Dialog {
     RepairWorkspace(Box<desktop::WorkspaceRepair>),
     ConfirmWorkspace(Box<desktop::WorkspaceSave>),
     Message(String),
+}
+
+// A setup read can produce a final preview directly, or need one of the
+// ordinary file pickers first. Keep the source step alive under that picker
+// so Cancel restores the path and selection without rereading anything.
+pub(super) enum SetupRead {
+    Preview(Box<Change>),
+    Options(SetupOptions),
+}
+
+pub(super) struct SetupOptions(Dialog);
+
+impl SetupRead {
+    pub(super) fn preview(change: Change) -> Self {
+        Self::Preview(Box::new(change))
+    }
+
+    pub(super) fn profiles(
+        path: &std::path::Path,
+        before: Library,
+        model: &'static Model,
+    ) -> Result<Self> {
+        let picker = files::Picker::open(path, None, Some((before, model)))?;
+        Ok(Self::Options(SetupOptions(Dialog::Profiles(picker))))
+    }
+
+    pub(super) fn macros(
+        paths: &[PathBuf],
+        before: Library,
+        model: &'static Model,
+        missing_profiles: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        let mut picker = Box::new(macro_files::Picker::open(paths, before, model, cancel)?);
+        picker.missing_profiles = missing_profiles;
+        if picker.needs_review() {
+            Ok(Self::Options(SetupOptions(Dialog::MacroOptions(picker))))
+        } else {
+            picker.read(cancel).map(Self::preview)
+        }
+    }
+}
+
+impl SetupOptions {
+    pub(super) fn open(self, app: &mut App) {
+        app.imports.dialog = Some(self.0);
+    }
 }
 
 fn reading(run: impl FnOnce(&AtomicBool) -> Result<Transfer> + Send + 'static) -> Dialog {
@@ -546,7 +599,14 @@ impl App {
             Transfer::File(picker) => Some(Dialog::Profiles(picker)),
             Transfer::MacroOptions(files) => Some(Dialog::MacroOptions(files)),
             Transfer::Written(path) => Some(Dialog::Written(path)),
-            Transfer::Checked(change) => Some(Dialog::Confirm(change)),
+            Transfer::Checked(change) => {
+                if let Some(setup) = &mut self.welcome {
+                    setup.review = Some(*change);
+                    None
+                } else {
+                    Some(Dialog::Confirm(change))
+                }
+            }
             Transfer::Preview(recovery) => {
                 let report = recovery.report();
                 Some(Dialog::Review(Box::new(recovery), report))

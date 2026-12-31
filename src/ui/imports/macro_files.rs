@@ -7,6 +7,7 @@ pub(super) struct Picker {
     files: synapse::Prepared,
     before: Library,
     model: &'static Model,
+    pub(super) missing_profiles: bool,
 }
 
 impl Picker {
@@ -21,6 +22,7 @@ impl Picker {
             files,
             before,
             model,
+            missing_profiles: false,
         })
     }
 
@@ -29,7 +31,10 @@ impl Picker {
     }
 
     pub(super) fn read(self, cancel: &AtomicBool) -> Result<Change> {
-        let group = self.files.read(|| cancel.load(Ordering::Relaxed))?;
+        let mut group = self.files.read(|| cancel.load(Ordering::Relaxed))?;
+        if self.missing_profiles {
+            group.warnings.insert(0, "Only macros were found in this folder. To import profiles, open a profile file or a Synapse 4 database.".into());
+        }
         Change::read(self.before, self.model, Data::Macros(group), None)
     }
 

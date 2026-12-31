@@ -58,6 +58,9 @@ fn confirmed(file: &File, checks: &Confirmations) -> bool {
 pub(super) struct Picker {
     expected: Option<u16>,
     file: Option<File>,
+    // Setup chooses its destination before opening the package. Do not
+    // substitute a newly selected library between the two review screens.
+    setup: Option<(Library, &'static Model)>,
     exporting: bool,
     confirmations: Confirmations,
     path: String,
@@ -67,17 +70,25 @@ pub(super) struct Picker {
 
 fn open(path: PathBuf, expected: Option<u16>) -> Dialog {
     start(Phase::Reading, move || {
-        anyhow::ensure!(file_browser::local(&path), "Choose a file on a local drive");
-        let file = File::open(&path, expected)?;
-        Ok(Transfer::File(Box::new(Picker {
-            expected,
-            file: Some(file),
-            ..Picker::default()
-        })))
+        Picker::open(&path, expected, None).map(Transfer::File)
     })
 }
 
 impl Picker {
+    pub(super) fn open(
+        path: &std::path::Path,
+        expected: Option<u16>,
+        setup: Option<(Library, &'static Model)>,
+    ) -> Result<Box<Self>> {
+        anyhow::ensure!(file_browser::local(path), "Choose a file on a local drive");
+        Ok(Box::new(Self {
+            expected,
+            file: Some(File::open(path, expected)?),
+            setup,
+            ..Self::default()
+        }))
+    }
+
     fn import(expected: Option<u16>) -> Dialog {
         Dialog::Profiles(Box::new(Self {
             expected,
@@ -330,7 +341,7 @@ impl Picker {
                         file.export(&dir).map(Transfer::Written)
                     })
                 } else {
-                    let before = lib.clone();
+                    let (before, model) = self.setup.take().unwrap_or_else(|| (lib.clone(), model));
                     start(Phase::Reading, move || {
                         Change::read(before, model, Data::Profiles(Box::new(file)), None)
                             .map(Box::new)
