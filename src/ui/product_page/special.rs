@@ -348,11 +348,21 @@ impl App {
                 ui.separator();
             }
             if matches!(p.pid, 0x0f59 | 0x0f5c) {
+                // Both Synapse profiles have a hold default. Only the stand
+                // guide describes a timed hold without the software.
+                let native = if p.pid == 0x0f59 {
+                    tr(
+                        "With lighting apps closed, tap to turn on the stand lights or change effects. Hold for 3 seconds to turn them off.",
+                    )
+                } else {
+                    tr(
+                        "With lighting apps closed, tap to change the dock’s lighting effect. The hold action is unconfirmed.",
+                    )
+                };
+                caption(ui, native);
                 caption(
                     ui,
-                    tr(
-                        "One assignment covers taps and holds. Without an assignment, the device handles this button.",
-                    ),
+                    tr("One assignment covers taps and holds while local playback is on."),
                 );
             }
             let running = self.playback.contains_key(&p.pid);
@@ -1097,24 +1107,53 @@ fn stands_describe_one_button_before_enabling_local_playback() {
     for &lang in Language::ALL {
         lang.activate();
         crate::ui::configure_fonts(&ctx);
-        for pid in [0x0f59, 0x0f5c] {
-            let p = &PRODUCTS[&pid];
-            app.product.select(p);
-            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
-                ui.set_width(320.);
-                app.special_inputs(ui, p);
-            });
-            let note = tr(
-                "One assignment covers taps and holds. Without an assignment, the device handles this button.",
-            );
-            assert!(
-                output
-                    .shapes
-                    .iter()
-                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == note)),
-                "{lang:?} {pid:04X}"
-            );
-            assert!(app.playback.is_empty() && app.pending.is_none() && app.confirmation.is_none());
+        for scale in [1., 2.] {
+            ctx.set_pixels_per_point(scale);
+            for pid in [0x0f59, 0x0f5c] {
+                let p = &PRODUCTS[&pid];
+                app.product.select(p);
+                let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(320.);
+                    app.special_inputs(ui, p);
+                });
+                let visible = |note: &str| {
+                    output.shapes.iter().any(|s| {
+                        if let Shape::Text(t) = &s.shape
+                            && t.galley.text() == note
+                        {
+                            assert!(
+                                t.galley.size().x <= 322.,
+                                "{lang:?} {pid:04X} {scale} {note}"
+                            );
+                            return true;
+                        }
+                        false
+                    })
+                };
+                assert!(
+                    visible(tr(
+                        "One assignment covers taps and holds while local playback is on."
+                    )),
+                    "{lang:?} {pid:04X}"
+                );
+                assert_eq!(
+                    visible(tr(
+                        "With lighting apps closed, tap to turn on the stand lights or change effects. Hold for 3 seconds to turn them off."
+                    )),
+                    pid == 0x0f59,
+                    "{lang:?} {pid:04X}"
+                );
+                assert_eq!(
+                    visible(tr(
+                        "With lighting apps closed, tap to change the dock’s lighting effect. The hold action is unconfirmed."
+                    )),
+                    pid == 0x0f5c,
+                    "{lang:?} {pid:04X}"
+                );
+                assert!(
+                    app.playback.is_empty() && app.pending.is_none() && app.confirmation.is_none()
+                );
+            }
         }
     }
     before.activate();
