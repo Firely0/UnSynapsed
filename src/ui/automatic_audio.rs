@@ -40,14 +40,29 @@ enum Observation {
 
 type AudioResult = Result<(List, Observation), String>;
 
+#[derive(Clone, Copy)]
+struct LinkSample {
+    unit: Unit,
+    at: Instant,
+    online: bool,
+    refreshing: bool,
+}
+
+impl LinkSample {
+    fn matches(&self, now: Option<Self>) -> bool {
+        now.is_some_and(|sample| self.unit == sample.unit && self.online == sample.online)
+    }
+}
+
 enum Request {
     Scan(BTreeSet<Key>),
-    Select(AutomaticChange),
+    Select(AutomaticChange, Vec<LinkSample>),
 }
 
 struct Pending {
     write: bool,
     guarded: bool,
+    links: Vec<LinkSample>,
     mode: Option<bool>,
     cancelled: Arc<AtomicBool>,
     reply: Receiver<AudioResult>,
@@ -102,11 +117,21 @@ impl Direction {
         if self.pending.is_some() || unsynapsed_engine::TEST_SUPPORT {
             return;
         }
-        let write = matches!(request, Request::Select(_));
+        let write = matches!(request, Request::Select(..));
+        let links = match &request {
+            Request::Scan(_) => Vec::new(),
+            Request::Select(_, links) => links.clone(),
+        };
         let guarded = !matches!(&request, Request::Scan(keys) if keys.is_empty());
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
-        let started = Instant::now();
+        // A slow OS rescan must not give a receiver observation another
+        // full freshness interval. The oldest consulted reading wins.
+        let started = links
+            .iter()
+            .map(|s| s.at)
+            .min()
+            .unwrap_or_else(Instant::now);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.next = Some(Instant::now() + INTERVAL);
@@ -117,7 +142,7 @@ impl Direction {
                 let result = match request {
                     Request::Scan(requested) => routing::automatic_scan(flow, &requested, &current)
                         .map(|(list, statuses)| (list, Observation::Scan(statuses))),
-                    Request::Select(change) => change
+                    Request::Select(change, _) => change
                         .apply(flow, &current)
                         .map(|(list, change)| (list, Observation::Switched(change))),
                 }
@@ -133,6 +158,7 @@ impl Direction {
                 self.pending = Some(Pending {
                     write,
                     guarded,
+                    links,
                     mode,
                     cancelled,
                     reply: rx,
@@ -212,14 +238,19 @@ impl Direction {
         rules: ModeRules<'_>,
         visible: bool,
         allowed: bool,
-        presence: impl Fn(u16) -> Option<(Instant, bool)>,
+        presence: impl Fn(u16) -> Option<LinkSample>,
     ) {
         let mode = rules.gaming.active().then_some(rules.active).flatten();
         let active =
             !rules.effective_order().is_empty() || self.policy.in_session() && mode == Some(false);
         let enabled = allowed && active;
         if let Some(pending) = &self.pending
-            && (pending.mode != mode || (pending.guarded && !enabled))
+            && (pending.mode != mode
+                || (pending.guarded && !enabled)
+                || pending
+                    .links
+                    .iter()
+                    .any(|sample| !sample.matches(presence(sample.unit.pid))))
         {
             pending.cancel();
         }
@@ -230,8 +261,8 @@ impl Direction {
         }
         if !enabled {
             self.policy.interrupted();
-        } else if scanned && let Some(change) = self.decision(&rules, now, presence) {
-            self.start(ctx, flow, Request::Select(change), mode);
+        } else if scanned && let Some(request) = self.decision(&rules, now, presence) {
+            self.start(ctx, flow, request, mode);
         }
         if (visible || enabled) && self.pending.is_none() {
             let wait = self
@@ -254,21 +285,23 @@ impl Direction {
         &mut self,
         rules: &ModeRules<'_>,
         now: Instant,
-        presence: impl Fn(u16) -> Option<(Instant, bool)>,
-    ) -> Option<AutomaticChange> {
+        presence: impl Fn(u16) -> Option<LinkSample>,
+    ) -> Option<Request> {
         let list = self.list.as_ref()?;
-        let previous = self.last_observation;
-        let reused = std::cell::Cell::new(false);
+        // Include offline higher priorities as well as the selected device.
+        // A lower priority that was never consulted cannot veto this switch.
+        let links = std::cell::RefCell::new(Vec::new());
         let sample = |pid| {
-            let (time, online) = presence(pid)?;
-            if previous.is_some_and(|p| time <= p) {
-                reused.set(true);
-            }
-            Some(online)
+            let reading = presence(pid)?;
+            links.borrow_mut().push(reading);
+            Some(reading.online)
         };
         let next = self.policy.observe(rules, list, sample, &self.headsets);
+        let links = links.into_inner();
         if let Some(next) = next
-            && reused.get()
+            && links
+                .iter()
+                .any(|s| s.refreshing || self.last_observation.is_some_and(|p| s.at <= p))
         {
             // The worker reads one receiver at a time. Keep the first
             // observation as the cutoff until every required link has
@@ -277,7 +310,10 @@ impl Direction {
             return None;
         }
         self.last_observation = Some(now);
-        Some(self.policy.prepare(next?, list, &self.headsets))
+        Some(Request::Select(
+            self.policy.prepare(next?, list, &self.headsets),
+            links,
+        ))
     }
 
     fn cancel(&mut self) {
@@ -293,7 +329,7 @@ pub(super) struct State {
     playback: Direction,
     capture: Direction,
     samples: BTreeMap<Unit, (Instant, Option<bool>)>,
-    probe: Option<(RequestId, Unit)>,
+    probe: Option<(RequestId, Unit, Instant)>,
     save_failed: bool,
     visible: Option<Instant>,
     // On a numbered device's Audio page the window lends this editor the
@@ -312,7 +348,7 @@ impl State {
         unit: Unit,
         result: &Result<bool, String>,
     ) -> bool {
-        let Some((id, expected)) = self.probe else {
+        let Some((id, expected, started)) = self.probe else {
             return false;
         };
         if Some(id) != completed {
@@ -320,8 +356,18 @@ impl State {
         }
         self.probe = None;
         if unit == expected {
-            self.samples
-                .insert(unit, (Instant::now(), result.as_ref().ok().copied()));
+            let online = result.as_ref().ok().copied();
+            self.samples.insert(unit, (started, online));
+            for direction in [&self.playback, &self.capture] {
+                if let Some(pending) = &direction.pending
+                    && pending
+                        .links
+                        .iter()
+                        .any(|s| s.unit == unit && Some(s.online) != online)
+                {
+                    pending.cancel();
+                }
+            }
         }
         true
     }
@@ -547,7 +593,7 @@ impl App {
                 .min_by_key(|u| state.samples.get(u).map(|(t, _)| *t))
         {
             match self.worker.submit(Job::WirelessPresence(unit)) {
-                Ok(id) => state.probe = Some((id, unit)),
+                Ok(id) => state.probe = Some((id, unit, now)),
                 Err(_) => {
                     state.samples.insert(unit, (now, None));
                 }
@@ -557,7 +603,14 @@ impl App {
         let presence = |pid| {
             let unit = targets.get(&pid)?;
             let (time, result) = samples.get(unit)?;
-            (time.elapsed() < FRESH).then_some((*time, (*result)?))
+            (time.elapsed() < FRESH).then_some(LinkSample {
+                unit: *unit,
+                at: *time,
+                online: (*result)?,
+                refreshing: state
+                    .probe
+                    .is_some_and(|(_, expected, _)| expected == *unit),
+            })
         };
         state
             .playback

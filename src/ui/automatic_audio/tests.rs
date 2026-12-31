@@ -52,6 +52,7 @@ fn closing_or_changing_settings_revokes_work_and_discards_late_replies() {
         app.automatic_audio.playback.pending = Some(Pending {
             write: true,
             guarded: true,
+            links: Vec::new(),
             mode: None,
             cancelled: Arc::clone(&cancelled),
             reply: rx,
@@ -69,6 +70,15 @@ fn closing_or_changing_settings_revokes_work_and_discards_late_replies() {
         let playback = &mut app.automatic_audio.playback;
         assert!(!playback.poll(&ctx));
         assert!(playback.pending.is_none() && playback.error.is_none());
+    }
+}
+
+fn link_sample(pid: u16, at: Instant, online: bool) -> LinkSample {
+    LinkSample {
+        unit: Unit::new(pid, b"receiver", 1),
+        at,
+        online,
+        refreshing: false,
     }
 }
 
@@ -110,14 +120,24 @@ fn reusing_one_link_read_does_not_count_as_two_observations() {
     for i in 0..3 {
         assert!(
             state
-                .decision(&mode, first + INTERVAL * i, |_| Some((first, true)))
+                .decision(&mode, first + INTERVAL * i, |pid| Some(link_sample(
+                    pid, first, true
+                )))
                 .is_none()
         );
     }
     let fresh = first + INTERVAL * 3;
     assert!(
         state
-            .decision(&mode, fresh, |_| Some((fresh, true)))
+            .decision(&mode, fresh, |pid| Some(LinkSample {
+                refreshing: true,
+                ..link_sample(pid, fresh, true)
+            }))
+            .is_none()
+    );
+    assert!(
+        state
+            .decision(&mode, fresh, |pid| Some(link_sample(pid, fresh, true)))
             .is_some()
     );
 }
@@ -155,8 +175,8 @@ fn two_receivers_can_refresh_on_different_scans_without_reusing_a_sample() {
     };
     let scan = |state: &mut Direction, now, a, b| {
         state.decision(&mode, now, |pid| match pid {
-            0x568 => Some((a, false)),
-            0x574 => Some((b, true)),
+            0x568 => Some(link_sample(pid, a, false)),
+            0x574 => Some(link_sample(pid, b, true)),
             _ => unreachable!(),
         })
     };
@@ -168,7 +188,88 @@ fn two_receivers_can_refresh_on_different_scans_without_reusing_a_sample() {
     assert!(scan(&mut state, second, second, first).is_none());
     assert!(scan(&mut state, third, second, first).is_none());
     let fourth = third + INTERVAL;
-    assert!(scan(&mut state, fourth, second, fourth).is_some());
+    let Some(Request::Select(_, links)) = scan(&mut state, fourth, second, fourth) else {
+        panic!("expected the second receiver");
+    };
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].unit.pid, 0x568);
+    assert!(!links[0].online);
+    assert_eq!(links[1].unit.pid, 0x574);
+    assert!(links[1].online);
+}
+
+#[test]
+fn pending_audio_switch_tracks_presence_even_when_os_endpoints_are_unchanged() {
+    let ctx = Context::default();
+    let at = Instant::now();
+    let first = link_sample(0x568, at, false);
+    let second = link_sample(0x574, at, true);
+    let normal = Rules {
+        enabled: true,
+        order: vec![Entry {
+            key: [1; 32],
+            label: "Headset".into(),
+            pid: Some(second.unit.pid),
+            hs80: false,
+        }],
+    };
+    let replacement = LinkSample {
+        unit: Unit::new(0x574, b"other", 2),
+        ..second
+    };
+    for (a, b, revoke) in [
+        (Some(first), Some(second), false),
+        (
+            Some(LinkSample {
+                online: true,
+                ..first
+            }),
+            Some(second),
+            true,
+        ),
+        (
+            Some(first),
+            Some(LinkSample {
+                online: false,
+                ..second
+            }),
+            true,
+        ),
+        (Some(first), None, true),
+        (Some(first), Some(replacement), true),
+    ] {
+        let (_tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut state = Direction {
+            pending: Some(Pending {
+                write: true,
+                guarded: true,
+                links: vec![first, second],
+                mode: None,
+                cancelled: Arc::clone(&cancelled),
+                reply: rx,
+            }),
+            ..Direction::default()
+        };
+        state.tick(
+            &ctx,
+            Flow::Playback,
+            ModeRules {
+                normal: &normal,
+                gaming: &Rules::default(),
+                keep: false,
+                active: None,
+            },
+            false,
+            true,
+            |pid| match pid {
+                0x568 => a,
+                0x574 => b,
+                _ => unreachable!(),
+            },
+        );
+        assert_eq!(cancelled.load(Ordering::Acquire), revoke);
+    }
 }
 
 #[test]
