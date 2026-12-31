@@ -15,9 +15,9 @@ pub(super) fn changed(setting: Setting, pid: u16, c: &Controls) -> bool {
     match setting {
         Setting::ColorMode(v) => c.can_switch(pid) && c.kind.is_some_and(|old| v != old),
         Setting::Power(v) => c.power.is_some_and(|old| v != old),
-        Setting::White(v) => c.white.is_some_and(|old| v != old),
+        Setting::White(v) => c.white_ready(pid) && c.white.is_some_and(|old| v != old),
         Setting::Chroma(v) => c.color_ready(pid) && c.chroma.is_some_and(|old| v != old),
-        Setting::Temperature(v) => c.temperature.is_some_and(|old| v != old),
+        Setting::Temperature(v) => c.white_ready(pid) && c.temperature.is_some_and(|old| v != old),
         Setting::Effect(old, next) => {
             c.color_ready(pid) && c.effects == Some(old) && old.current != Some(next)
         }
@@ -89,7 +89,9 @@ pub(super) fn edit(
     {
         *draft = Some(Setting::ColorMode(i as u8));
     }
-    if let (Some(current), Some(range)) = (c.temperature, wifi::kelvin(pid)) {
+    if c.white_ready(pid)
+        && let (Some(current), Some(range)) = (c.temperature, wifi::kelvin(pid))
+    {
         let mut v = if let Some(Setting::Temperature(v)) = *draft {
             v
         } else {
@@ -101,9 +103,12 @@ pub(super) fn edit(
         }
     }
     for (name, value, white) in [("White", c.white, true), ("Chroma", c.chroma, false)] {
-        if (white || c.color_ready(pid))
-            && let Some(current) = value
-        {
+        let ready = if white {
+            c.white_ready(pid)
+        } else {
+            c.color_ready(pid)
+        };
+        if ready && let Some(current) = value {
             ui.push_id(name, |ui| {
                 let mut v = match (*draft, white) {
                     (Some(Setting::White(v)), true) | (Some(Setting::Chroma(v)), false) => v,
@@ -194,6 +199,33 @@ fn fixed_mode_lights_require_a_color_report_and_explain_rejected_modes() {
         }
     }
     previous.activate();
+}
+
+#[test]
+fn white_light_controls_follow_the_active_channel_on_both_editors() {
+    let c = Controls {
+        kind: Some(1),
+        power: Some(true),
+        temperature: Some(4000),
+        white: Some(50),
+        ..Default::default()
+    };
+    for setting in [Setting::Temperature(4100), Setting::White(55)] {
+        assert!(changed(setting, 0x316, &c));
+        for pid in 0x30d..=0x30f {
+            assert!(!changed(setting, pid, &c));
+            for kind in [0, 2] {
+                assert!(changed(
+                    setting,
+                    pid,
+                    &Controls {
+                        kind: Some(kind),
+                        ..c
+                    }
+                ));
+            }
+        }
+    }
 }
 
 #[test]

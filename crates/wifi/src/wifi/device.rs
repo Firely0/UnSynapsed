@@ -7,6 +7,14 @@ fn binary_selector(pid: u16, kind: Option<u8>) -> bool {
     matches!(pid, 0x30d..=0x30f) && matches!(kind, Some(0 | 1))
 }
 
+fn white_channel(pid: u16, kind: Option<u8>) -> bool {
+    // Lamp Pro, Lamp and Light Bulb use 0/1 to select the active channel.
+    // A combined mode and a monitor bar's separate panel can still use both.
+    kelvin(pid).is_some()
+        && mode_warning(pid, kind).is_none()
+        && !(binary_selector(pid, kind) && kind == Some(1))
+}
+
 fn mode_warning(pid: u16, kind: Option<u8>) -> Option<&'static str> {
     // A model description (RGB strip, combined white and RGB monitor bar)
     // cannot authorize a change from an unexpected white-only mode.
@@ -33,6 +41,9 @@ impl Controls {
     pub fn color_ready(&self, pid: u16) -> bool {
         pid == KEY_LIGHT || matches!(self.kind, Some(1 | 2))
     }
+    pub fn white_ready(&self, pid: u16) -> bool {
+        white_channel(pid, self.kind)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +53,14 @@ pub(super) struct Status {
     pub kind: u8,
 }
 impl Status {
+    pub(super) fn require_white(self, pid: u16) -> Result<()> {
+        ensure!(
+            white_channel(pid, Some(self.kind)),
+            "Read lighting again before making this change."
+        );
+        Ok(())
+    }
+
     pub(super) fn read(r: &[u8]) -> Result<Self> {
         ensure!(r.len() == 4 || r.len() >= 10, "Incomplete light mode reply");
         ensure!(

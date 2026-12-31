@@ -322,9 +322,15 @@ fn withdraw(mut socket: TcpStream, pending: Pending, pid: u16, approval: Consent
                 reply(0, 0xca, &active[4..]);
             }
         }
-        White => reply(3, 0x83, &[0, 32, 90]),
+        White => {
+            active[3] = 0;
+            reply(3, 0x83, &[0, 32, 90]);
+        }
         Chroma => reply(15, 0x84, &[0, 0, 90]),
-        Temperature => reply(3, 0x81, &[0, 32, 15, 160]),
+        Temperature => {
+            active[3] = 0;
+            reply(3, 0x81, &[0, 32, 15, 160]);
+        }
         Effect | ColorLost | OtherOwner => {
             for initial in [true, false] {
                 reply(15, 0x81, &[5, 1, 3]);

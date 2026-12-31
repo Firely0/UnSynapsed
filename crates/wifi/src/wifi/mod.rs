@@ -249,7 +249,7 @@ impl<T: std::io::Read + std::io::Write> Session<T> {
                         && range.contains(&self.temperature()?),
                     "Check the panel temperature range"
                 );
-                self.checked_mode(pid)?;
+                self.checked_mode(pid)?.require_white(pid)?;
                 authorize()?;
                 self.write_temperature(k)?;
             }
@@ -264,10 +264,14 @@ impl<T: std::io::Read + std::io::Write> Session<T> {
                 );
                 self.brightness(white)?;
                 let mode = self.checked_mode(pid)?;
-                ensure!(
-                    white || mode.kind != 0,
-                    "Switch to Chroma before changing color lighting."
-                );
+                if white {
+                    mode.require_white(pid)?;
+                } else {
+                    ensure!(
+                        mode.kind != 0,
+                        "Switch to Chroma before changing color lighting."
+                    );
+                }
                 authorize()?;
                 self.write_brightness(pid, white, level)?;
             }

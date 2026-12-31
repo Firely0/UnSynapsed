@@ -52,7 +52,7 @@ impl Editor<'_> {
                         ui.add_space(12.);
                     }
                     if let (Some(k), Some(range)) = (c.temperature, wifi::kelvin(pid)) {
-                        ui.add_enabled_ui(!choice || !chroma, |ui| {
+                        ui.add_enabled_ui(c.white_ready(pid), |ui| {
                             ui.label(if pid == 0x30c {
                                 tr("WARMTH")
                             } else {
@@ -97,7 +97,7 @@ impl Editor<'_> {
                         },
                     );
                     ui.add_enabled_ui(on, |ui| {
-                        if pid != 0x30c && c.white.is_some() && (!choice || !chroma) {
+                        if pid != 0x30c && c.white.is_some() && c.white_ready(pid) {
                             self.level(ui, true);
                         }
                         if chroma {

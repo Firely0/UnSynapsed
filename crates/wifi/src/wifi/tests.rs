@@ -420,6 +420,38 @@ fn panel_temperature_preserves_the_actual_reading_without_guessing_an_editable_r
 }
 
 #[test]
+fn switching_to_chroma_cancels_a_pending_white_light_edit() {
+    for pid in 0x30d..=0x30f {
+        for setting in [Setting::Temperature(4100), Setting::White(70)] {
+            exchange(
+                false,
+                move |mut stream| {
+                    let (op, input, value) = if matches!(setting, Setting::White(_)) {
+                        (0x83, &[0, 32, 0][..], &[0, 32, 90][..])
+                    } else {
+                        (0x81, &[0, 32][..], &[0, 32, 15, 160][..])
+                    };
+                    let q = frame(&stream);
+                    assert_eq!(&q[6..8], &[3, op]);
+                    assert_eq!(&q[8..q.len() - 2], input);
+                    stream.write_all(&variable(3, op, value)).unwrap();
+                    assert_eq!(&frame(&stream)[6..8], &[0, 0x84]);
+                    stream.write_all(&variable(0, 0x84, &[0, 0, 1, 1])).unwrap();
+                    assert_eq!(stream.read(&mut [0]).unwrap(), 0, "stale white write");
+                },
+                move |mut s| {
+                    let err = s.apply(pid, setting).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        "Read lighting again before making this change."
+                    );
+                },
+            );
+        }
+    }
+}
+
+#[test]
 fn power_and_temperature_preserve_channels_and_read_back() {
     exchange(
         false,
@@ -462,7 +494,7 @@ fn wrong_readback_and_corrupt_frame_fail_closed() {
             for (i, op) in [0x83, 3, 0x83, 0x83].into_iter().enumerate() {
                 if op == 3 {
                     assert_eq!(&frame(&s)[6..8], &[0, 0x84]);
-                    s.write_all(&variable(0, 0x84, &[0, 0, 1, 1])).unwrap();
+                    s.write_all(&variable(0, 0x84, &[0, 0, 1, 0])).unwrap();
                 }
                 let q = frame(&s);
                 assert_eq!(q[7], op);
