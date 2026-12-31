@@ -12,17 +12,25 @@ pub(super) fn v2(link: &Link) -> bool {
     }
 }
 
-// Product 150 reads 02/8C with [profile, button, mode] and decodes
-// the action using the requested mode. #53 reports a fixed 1 for slot 1.
-// This says nothing about Naga X live mappings or other single-slot mice.
+// Only these connections may prove a fixed echo with another switch in
+// the *same* bank. A live profile never vouches for a stored one.
 pub(super) fn bank_proof(link: &Link, slot: u8) -> bool {
-    // Basilisk V3 uses the same rzDevice25 single-button mapping engine
-    // (product 153, getSingleButtonAssignment). Its live bank is profile 0.
-    // Verify a fixed echo from the two real actions or another independent
-    // pair in that same bank. Never extend this to a saved Basilisk slot.
-    v2(link)
-        || (matches!((link.pid, slot), (0x0096, 1) | (0x0099, 0))
-            && link.io.paired_receiver().is_none())
+    if v2(link) {
+        return true;
+    }
+    if link.io.paired_receiver().is_some() {
+        return false;
+    }
+    match link.pid {
+        // Naga X (#53, product 150) and Basilisk V3 (product 153).
+        0x0096 => slot == 1,
+        0x0099 => slot == 0,
+        // #17: the Basilisk V4 Pro receiver echoed Standard on a shifted
+        // profile-button GET. Product 226's 7846.ae8d7fabde5fd1d432b8
+        // decodes getSingleButtonAssignment with the requested mode.
+        0x00e3 => spec(link.pid).is_some_and(|s| (1..=s.slots).contains(&slot)),
+        _ => false,
+    }
 }
 
 pub(super) fn paired(link: &Link, slot: u8) -> bool {

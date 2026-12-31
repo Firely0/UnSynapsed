@@ -37,7 +37,7 @@ impl Transport for Device {
         self.reply[0] = 2;
         if matches!(
             self.pid,
-            TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8
+            TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xe2 | 0xe3
         ) && cmd[6] != 2
         {
             match (cmd[1], cmd[5], cmd[6], cmd[7]) {
@@ -56,7 +56,8 @@ impl Transport for Device {
             assert_eq!(cmd[6], 2);
             if cmd[7] == 0x8c
                 && (matches!(self.pid, TRINITY | 0x8f | 0x90 | MOUSE_PID | 0xa8)
-                    || (matches!((self.pid, cmd[8]), (0x96, 1) | (0x99, 0)) && state.via.is_none()))
+                    || (matches!((self.pid, cmd[8]), (0x96, 1) | (0x99, 0) | (0xe3, 1..=5))
+                        && state.via.is_none()))
             {
                 assert!(cmd[1] < 31);
             } else {
@@ -67,6 +68,7 @@ impl Transport for Device {
             assert_eq!(cmd[5], 80);
             match self.pid {
                 TRINITY => self.reply[8..14].copy_from_slice(&[5, 1, 11, 12, 52, 53]),
+                0xe2 | 0xe3 => self.reply[8..12].copy_from_slice(&[3, 1, 3, 14]),
                 0x8f | 0x90 | 0x99 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 9, 10]),
                 0x96 | MOUSE_PID | 0xa8 => {
                     let mut ids = if self.pid == 0x96 {
@@ -82,7 +84,9 @@ impl Transport for Device {
             }
         } else if cmd[6] == 2 {
             let expected = match self.pid {
-                TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xa4c => 0x0c,
+                TRINITY | 0x8f | 0x90 | 0x96 | 0x99 | MOUSE_PID | 0xa8 | 0xe2 | 0xe3 | 0xa4c => {
+                    0x0c
+                }
                 0x266 => 0x12,
                 _ => 0x0d,
             };
@@ -205,6 +209,104 @@ fn fixed_mode(_: usize, reply: &mut [u8; 90]) {
         2 => reply[10] = 0,
         _ => (),
     }
+}
+
+#[test]
+fn basilisk_v4_receiver_checks_both_actions_before_writing_the_profile_button() -> Result<()> {
+    // #17 reported [1, 14, 1] -> [1, 14, 0] on the 00E3 receiver.
+    // The actions are simulated. Retain the requested layers, not the echo.
+    let (mut link, state) = device(0xe3);
+    let normal = [2, 2, 0, 4, 0, 0, 0];
+    let shifted = [2, 2, 0, 5, 0, 0, 0];
+    {
+        let mut st = state.borrow_mut();
+        st.alter_read = Some(|_, b| {
+            if b[9] == 14 {
+                b[10] = 0
+            }
+        });
+        st.actions.insert([1, 14, 0], normal);
+        st.actions.insert([1, 14, 1], shifted);
+        st.last_write_mode = true;
+    }
+    let key = "DKM_SB_01";
+    let mut layers = Layers::default();
+    layers[1] = edit(key, ActionKind::Shortcut, 6)[0].clone();
+    let plan = review_stored(&mut link, 0x1f, 1, &layers)?;
+    assert!(state.borrow().writes.is_empty());
+    plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    let buttons = snapshot_keys(&mut link, 1, &mut vec![])?;
+    assert_eq!(buttons[0][key].binding.value, 4);
+    assert_eq!(buttons[1][key].binding.value, 6);
+    let st = state.borrow();
+    assert_eq!(st.actions[&[1, 14, 0]], normal);
+    assert_eq!(st.writes, [[1, 14, 1, 2, 2, 0, 6, 0, 0, 0]]);
+    assert!(st.reads.iter().all(|(tx, a)| *tx < 31 && a[0] == 1));
+    Ok(())
+}
+
+#[test]
+fn basilisk_v4_receiver_rechecks_evidence_in_the_same_saved_bank() -> Result<()> {
+    let (mut link, state) = device(0xe3);
+    let edit = edit("DKM_SB_01", ActionKind::Shortcut, 6);
+    let click = [1, 1, 3, 0, 0, 0, 0];
+    let alternate = [2, 2, 0, 5, 0, 0, 0];
+    {
+        let mut st = state.borrow_mut();
+        st.alter_read = Some(|_, b| b[10] = 0);
+        st.actions.insert([1, 14, 0], click);
+        st.actions.insert([1, 14, 1], click);
+        st.actions.insert([1, 3, 0], click);
+        st.actions.insert([1, 3, 1], click);
+        st.actions.insert([2, 3, 0], click);
+        st.actions.insert([2, 3, 1], alternate);
+    }
+    assert!(review_stored(&mut link, 0x1f, 1, &edit).is_err());
+    state.borrow_mut().actions.insert([1, 3, 1], alternate);
+    let plan = review_stored(&mut link, 0x1f, 1, &edit)?;
+    state.borrow_mut().actions.insert([1, 3, 1], click);
+    assert!(
+        plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))
+            .is_err()
+    );
+    assert!(state.borrow().writes.is_empty());
+    assert!(state.borrow().reads.iter().all(|(_, a)| a[0] == 1));
+    Ok(())
+}
+
+#[test]
+fn basilisk_v4_button_check_reports_only_the_selectors() {
+    let (link, state) = device(0xe3);
+    let mut st = state.borrow_mut();
+    st.alter_read = Some(|_, b| b[10] = 0);
+    st.actions.insert([1, 14, 0], [2, 2, 0, 212, 0, 0, 0]);
+    st.actions.insert([1, 14, 1], [1, 1, 3, 0, 0, 0, 0]);
+    drop(st);
+    let session = crate::catalog::Session::from_controls(link, vec![], Some(1));
+    let text = session.button_layer_diagnostic().unwrap();
+    assert!(
+        text.contains("[1, 14, 1] verified pair (fixed mode)"),
+        "{text}"
+    );
+    assert!(!text.contains("212"));
+    assert!(state.borrow().writes.is_empty());
+}
+
+#[test]
+fn basilisk_v4_receiver_does_not_relax_live_wired_or_relayed_reads() -> Result<()> {
+    for (pid, slot, via) in [(0xe3, 0, None), (0xe2, 1, None), (0xe3, 1, Some(0xf1))] {
+        let (mut link, state) = device(pid);
+        let route = Route::new(&PRODUCTS[&pid], *spec(pid).unwrap())?;
+        let mut st = state.borrow_mut();
+        st.via = via;
+        st.alter_read = Some(|_, b| b[10] = 0);
+        st.actions.insert([slot, 14, 0], [2, 2, 0, 4, 0, 0, 0]);
+        st.actions.insert([slot, 14, 1], [2, 2, 0, 5, 0, 0, 0]);
+        drop(st);
+        assert!(route.layers(&mut link, slot, 14).is_err());
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
 }
 
 #[test]
