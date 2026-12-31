@@ -153,7 +153,16 @@ impl Rule {
                 state = Ready::Docked;
                 Ok(())
             } else if awake {
-                l.verify_sensor()
+                // The display can turn off just as a charging mouse
+                // parks its sensor. Keep the fast path for a working
+                // sensor, but check current before dropping the rule.
+                match l.verify_sensor() {
+                    Err(_) if !check_current && matches!(l.charging(), Ok(true)) => {
+                        state = Ready::Docked;
+                        Ok(())
+                    }
+                    sensor => sensor,
+                }
             } else {
                 return Ok(Ready::Unavailable);
             }
@@ -772,6 +781,7 @@ mod tests {
             let seen = awake.clone();
             let mut l = crate::simulation::charging_dock(
                 move || (seen.get(), false, charge, 1),
+                false,
                 |_, _| Ok(()),
             );
             let mut rules = pair(&mut l)?;
@@ -781,6 +791,41 @@ mod tests {
             assert_eq!(read(&mut l, 4)?, if dark { 0 } else { 100 });
             assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
             rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+            assert_eq!(read(&mut l, 4)?, 100);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn display_off_keeps_the_sleep_rule_when_current_precedes_dock_contact() -> Result<()> {
+        for charge in [0, 1, 2, 3, 4, 5, 6, 255] {
+            let mut l = crate::simulation::charging_dock(
+                move || (true, false, charge, 1),
+                true,
+                |_, _| Ok(()),
+            );
+            let mut rules = pair(&mut l)?;
+            rules
+                .active
+                .get_mut(&Target::Mouse)
+                .unwrap()
+                .options
+                .display = true;
+            let off = display(&mut rules, &mut l, true);
+            let charging = matches!(charge, 1 | 4 | 5);
+            assert_eq!(off.is_ok(), charging, "charge {charge}: {off:?}");
+            assert_eq!(rules.active.contains_key(&Target::Mouse), charging);
+            assert_eq!(read(&mut l, 4)?, if charging { 0 } else { 100 });
+            rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+            assert_eq!(
+                rules
+                    .before_sleep()
+                    .is_some_and(|s| s.charging && s.zero_levels == 1),
+                charging
+            );
+            assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
+            rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+            display(&mut rules, &mut l, false)?;
             assert_eq!(read(&mut l, 4)?, 100);
         }
         Ok(())

@@ -122,17 +122,21 @@ impl Effects {
             // undo the already-verified brightness blackout on a refusal.
             c.mask = Mask::Attempted;
             check.attempted += 1;
-            if put(
-                l,
-                id,
-                Light {
-                    effect: 0,
-                    ..current
-                },
-                0,
-            )
-            .is_err()
-            {
+            let off = Light {
+                effect: 0,
+                ..current
+            };
+            let _ = send(l, id, off);
+            let Ok((after, raw)) = l.read_light_raw(id, 0) else {
+                return;
+            };
+            // Even if a later reading says Off, a different live
+            // color or level is evidence that control changed hands.
+            if raw != 0 || !(after.matches_effect(&off) || after.matches_effect(&current)) {
+                c.mask = Mask::Replaced;
+                return;
+            }
+            if !after.matches_effect(&off) {
                 return;
             }
             c.mask = Mask::Confirmed;
@@ -168,7 +172,12 @@ impl Effects {
                 );
             }
             owner.verify(l)?;
-            put(l, id, c.original, level)?;
+            let ack = send(l, id, c.original);
+            let (after, raw) = l.read_light_raw(id, 0)?;
+            if raw != level || !after.matches_effect(&c.original) {
+                ack?;
+                anyhow::bail!("Zone {id} did not confirm live lighting");
+            }
         }
         // A charge transition can replace even an acknowledged effect.
         // Yield the whole zone before raising the brightness in that case.
@@ -186,13 +195,7 @@ fn unchanged(l: &mut Link, id: u8, expected: Light, level: u8) -> bool {
         if raw == level && actual.matches_effect(&expected))
 }
 
-fn put(l: &mut Link, id: u8, effect: Light, level: u8) -> Result<()> {
+fn send(l: &mut Link, id: u8, effect: Light) -> Result<()> {
     let data = effect_data(0, id, effect);
-    let ack = cmd::EFFECT.write_on(l, MOUSE, data.len() as u8, &data);
-    let (after, raw) = l.read_light_raw(id, 0)?;
-    if raw != level || !after.matches_effect(&effect) {
-        ack?;
-        anyhow::bail!("Zone {id} did not confirm live lighting");
-    }
-    Ok(())
+    cmd::EFFECT.write_on(l, MOUSE, data.len() as u8, &data)
 }

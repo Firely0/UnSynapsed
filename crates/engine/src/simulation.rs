@@ -1171,6 +1171,7 @@ pub(crate) fn lighting_dock(
             let (awake, contact, slot) = state();
             (awake, contact, contact.into(), slot)
         },
+        false,
         written,
     )
 }
@@ -1178,6 +1179,7 @@ pub(crate) fn lighting_dock(
 #[cfg(test)]
 pub(crate) fn charging_dock(
     state: impl Fn() -> (bool, bool, u8, u8) + 'static,
+    idle_sensor: bool,
     mut written: impl FnMut(u8, u8) -> Result<()> + 'static,
 ) -> Link {
     intercept(move |mouse, d| {
@@ -1191,7 +1193,12 @@ pub(crate) fn charging_dock(
                 assert_eq!((d[1], d[5], d[8]), (MOUSE, 2, 0));
                 mouse.reply = response(d, &[0, charge])
             }
-            (4, 0x85) => assert!(awake && !contact, "The sensor is asleep"),
+            (4, 0x85) => {
+                assert!(awake && !contact, "The sensor is asleep");
+                if idle_sensor {
+                    mouse.reply = response(d, &[0; 7]);
+                }
+            }
             (5, 0x84) => {
                 assert!(
                     awake || contact || matches!(charge, 1 | 4 | 5),

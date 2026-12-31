@@ -23,6 +23,7 @@ enum Change {
     CoalescedSwitch,
     ColorBeforeMask,
     ColorBeforeMaskAndWake,
+    ColorAfterMaskAndOff,
     ColorBeforeRestore,
     NewEffect,
     NewLevel,
@@ -93,6 +94,13 @@ fn simulate(change: Change) -> Result<ResultLog> {
         }
         if change == NewChild && s.changed {
             dev.paired = 0x00a8;
+        }
+        if change == ColorAfterMaskAndOff && s.masked && s.waking && !s.changed {
+            s.changed = true;
+            dev.values.insert(
+                (MOUSE, 15, 2, vec![0, 4]),
+                crate::device::effect_data(0, 4, Light { effect: 0, ..blue }),
+            );
         }
         if matches!(change, CoalescedWake | CoalescedSwitch) && s.waking && !s.changed {
             s.changed = true;
@@ -239,6 +247,16 @@ fn simulate(change: Change) -> Result<ResultLog> {
                 } else if d[7] == 2 {
                     s.masked = d[10] == 0;
                     s.restored = !s.masked;
+                    if s.masked && change == ColorAfterMaskAndOff {
+                        let red = Light {
+                            rgb: [252, 8, 2],
+                            ..blue
+                        };
+                        dev.values.insert(
+                            (MOUSE, 15, 2, vec![0, 4]),
+                            crate::device::effect_data(0, 4, red),
+                        );
+                    }
                 }
             }
             _ => assert!(d[7] >= 128, "Unexpected SET"),
@@ -294,7 +312,11 @@ fn simulate(change: Change) -> Result<ResultLog> {
             assert!(wake.is_err(), "{event:?}");
         }
     }
-    if change == ColorBeforeMaskAndWake {
+    if change == ColorAfterMaskAndOff {
+        let check = rules.before_sleep().unwrap();
+        assert_eq!((check.attempted, check.confirmed), (1, 0));
+    }
+    if matches!(change, ColorBeforeMaskAndWake | ColorAfterMaskAndOff) {
         state.borrow_mut().waking = true;
         assert!(
             rules
@@ -336,6 +358,14 @@ fn simulate(change: Change) -> Result<ResultLog> {
         check: rules.before_sleep(),
         raw,
     })
+}
+
+#[test]
+fn a_competing_color_after_the_mask_cannot_make_a_later_off_ours() -> Result<()> {
+    let log = simulate(Change::ColorAfterMaskAndOff)?;
+    assert_eq!(log.writes, [(4, 4, 0), (2, 4, 0)]);
+    assert_eq!(log.raw, 0);
+    Ok(())
 }
 
 #[test]
