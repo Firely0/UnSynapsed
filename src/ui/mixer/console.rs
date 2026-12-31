@@ -515,7 +515,15 @@ impl View<'_> {
         let width = ui.available_width();
         let gap = ui.spacing().item_spacing.x;
         let readout_width = 88.;
-        let mute_width = 88.;
+        // Reserve the longer translation in both states. Moving the fader after
+        // every mute makes fine adjustments difficult, especially in a narrow card.
+        let mute_width = (text_width(ui, tr("Mute"), 14.)
+            .max(text_width(ui, tr("Muted"), 14.))
+            .ceil()
+            + 2. * ui.spacing().button_padding.x
+            + 4.)
+            .max(88.)
+            .min(width);
         let inline = width >= readout_width + mute_width + 2. * gap + 80.;
         let db = self.db;
         let mut fader = |ui: &mut Ui, width: f32, l: &mut Level| {
@@ -543,9 +551,7 @@ impl View<'_> {
             if ui
                 .add_sized(
                     [mute_width, 30.],
-                    Button::selectable(!l.enabled, text)
-                        .truncate()
-                        .corner_radius(4),
+                    Button::selectable(!l.enabled, text).wrap().corner_radius(4),
                 )
                 .on_hover_text(text)
                 .clicked()
@@ -568,6 +574,57 @@ impl View<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_mute_buttons_fit_without_moving_the_fader() {
+        let empty = || crate::catalog::levels::outputs::List {
+            active: [0; 32],
+            available: Vec::new(),
+        };
+        let devices = Devices::simulated(empty(), empty());
+        let previous = Language::current();
+        let ctx = Context::default();
+        let mut view = View {
+            devices: &devices,
+            peaks: &[0; N + 4],
+            db: false,
+            active: false,
+            dragging: false,
+        };
+        for &lang in Language::ALL {
+            lang.activate();
+            configure_fonts(&ctx);
+            for width in [240., 385.] {
+                let mut x = None;
+                for enabled in [true, false] {
+                    let mut l = Level { enabled, value: 38 };
+                    let label = if enabled { tr("Mute") } else { tr("Muted") };
+                    let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                        ui.set_width(width);
+                        view.level(ui, &mut l, 0);
+                    });
+                    let text = |s: &str| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|c| match &c.shape {
+                                Shape::Text(t) if t.galley.text() == s => {
+                                    assert!(!t.galley.elided, "{lang:?} {width} {s}");
+                                    assert!(c.clip_rect.contains_rect(t.visual_bounding_rect()));
+                                    Some(t.pos.x)
+                                }
+                                _ => None,
+                            })
+                            .expect("missing mixer label")
+                    };
+                    text(label);
+                    let current = text("38%");
+                    assert_eq!(*x.get_or_insert(current), current);
+                    assert_eq!((l.enabled, l.value), (enabled, 38));
+                }
+            }
+        }
+        previous.activate();
+    }
     #[test]
     fn routing_view_keeps_saved_routes_and_levels_when_opened() {
         let empty = || crate::catalog::levels::outputs::List {
