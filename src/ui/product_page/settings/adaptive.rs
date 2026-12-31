@@ -176,57 +176,41 @@ pub(in crate::ui) fn power_description(label: &str) -> &'static str {
 /// Wi-Fi and dual-power editors. Each caller owns its settings and writes.
 pub(in crate::ui) fn switch_off_rows(
     ui: &mut Ui,
-    sleep: Option<(&str, &mut bool, bool)>,
+    pid: Option<u16>,
+    sleep: Option<(&str, &mut bool)>,
     display: Option<&mut bool>,
-    idle: Option<(&mut bool, bool)>,
+    idle: Option<&mut bool>,
     timeout: impl FnOnce(&mut Ui, bool),
 ) {
-    switch_off_rows_inner(ui, sleep, display, idle, (false, false), timeout);
-}
-
-fn switch_off_rows_inner(
-    ui: &mut Ui,
-    sleep: Option<(&str, &mut bool, bool)>,
-    display: Option<&mut bool>,
-    idle: Option<(&mut bool, bool)>,
-    disclosure: (bool, bool),
-    timeout: impl FnOnce(&mut Ui, bool),
-) {
-    if let Some((label, on, beta)) = sleep {
+    if let Some((label, on)) = sleep {
         ui.horizontal_wrapped(|ui| {
             check_option(ui, on, tr(label)).on_hover_text(tr(power_description(label)));
-            if beta {
+            show_rule_beta(ui);
+        });
+    }
+    // The shared control layout must not erase connection-specific disclosures.
+    let experimental = pid.is_some_and(|id| {
+        scenes::adaptive::headset_effect(id) || scenes::adaptive::playback_only(id)
+    });
+    if let Some(on) = display {
+        ui.horizontal_wrapped(|ui| {
+            check_option(ui, on, tr("When display is turned off"));
+            if experimental {
                 show_rule_beta(ui);
             }
         });
     }
-    if let Some(on) = display {
-        if disclosure.0 {
-            ui.horizontal_wrapped(|ui| {
-                check_option(ui, on, tr("When display is turned off"));
-                show_rule_beta(ui);
-            });
-        } else {
-            check_option(ui, on, tr("When display is turned off"));
-        }
-    }
-    let enabled = if let Some((on, beta)) = idle {
-        if beta {
-            ui.horizontal_wrapped(|ui| {
-                check_option(ui, on, tr("When idle for (minutes)"));
-                if disclosure.1 {
-                    FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show_inline(ui);
-                } else {
-                    show_rule_beta(ui);
-                }
-            });
-        } else {
+    let enabled = idle.is_some_and(|on| {
+        ui.horizontal_wrapped(|ui| {
             check_option(ui, on, tr("When idle for (minutes)"));
-        }
+            if pid.is_some_and(hidden_idle) {
+                FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show_inline(ui);
+            } else if experimental || pid.is_some_and(scenes::adaptive::idle_fallback) {
+                show_rule_beta(ui);
+            }
+        });
         *on
-    } else {
-        false
-    };
+    });
     timeout(ui, enabled);
 }
 
@@ -247,9 +231,10 @@ pub(in crate::ui) fn profile_switch_off_card(
             let mut edited = false;
             switch_off_rows(
                 ui,
-                sleep_label.map(|label| (label, &mut p.sleep_off, true)),
+                None,
+                sleep_label.map(|label| (label, &mut p.sleep_off)),
                 Some(&mut p.display),
-                Some((&mut p.idle, false)),
+                Some(&mut p.idle),
                 |ui, enabled| {
                     edited = amount(ui, "idle", &mut minutes, 1..=15, 1, " min", enabled);
                 },
@@ -276,17 +261,12 @@ fn off_fields(ui: &mut Ui, p: &Product, g: &Group, form: &mut Form, power: Optio
     let on = |key: &str| matches!(form.get(key), Some(Preference::Toggle(true)));
     let before = [on(&sleep_key), on(&display_key), on(&idle_key)];
     let [mut sleep, mut display, mut idle] = before;
-    let software =
-        scenes::adaptive::headset_effect(p.pid) || scenes::adaptive::playback_only(p.pid);
-    switch_off_rows_inner(
+    switch_off_rows(
         ui,
-        power.map(|label| (label, &mut sleep, true)),
+        Some(p.pid),
+        power.map(|label| (label, &mut sleep)),
         toggle("Display Off").then_some(&mut display),
-        toggle("Idle").then_some((
-            &mut idle,
-            software || scenes::adaptive::idle_fallback(p.pid) || hidden_idle(p.pid),
-        )),
-        (software, hidden_idle(p.pid)),
+        toggle("Idle").then_some(&mut idle),
         |ui, enabled| {
             for field in g.fields.iter().filter(|f| f.label == "Idle Timeout") {
                 let k = pref(OFF, &field.label);
@@ -611,9 +591,10 @@ mod tests {
                 ui.set_width(520.);
                 switch_off_rows(
                     ui,
-                    power.map(|label| (label, &mut sleep, true)),
+                    None,
+                    power.map(|label| (label, &mut sleep)),
                     display_supported.then_some(&mut display),
-                    idle_supported.then_some((&mut idle, false)),
+                    idle_supported.then_some(&mut idle),
                     |_, enabled| timeout_enabled = enabled,
                 );
             });
@@ -685,6 +666,37 @@ mod tests {
         });
         assert!(form.draft.is_empty());
         assert!(form.saved.is_empty());
+    }
+
+    #[test]
+    fn shared_rules_keep_headset_and_playback_disclosures() {
+        let ctx = Context::default();
+        let app = App::workspace(&ctx);
+        for pid in [0x0560, 0x0568, 0x055a] {
+            let p = &PRODUCTS[&pid];
+            let cards = groups(&app, p, "Lighting");
+            let g = cards.iter().find(|g| g.name == OFF).unwrap();
+            assert!(panel(pid, g));
+            let mut form = Form::default();
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(520.);
+                off_fields(ui, p, g, &mut form, None);
+            });
+            let count = |label: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .filter(|s| {
+                        matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == label)
+                    })
+                    .count()
+            };
+            assert_eq!(count(tr("When display is turned off")), 1);
+            assert_eq!(count("BETA"), 1 + count(tr("When idle for (minutes)")));
+            assert_eq!(count(tr("Unofficial")), usize::from(hidden_idle(pid)));
+            assert!(form.draft.is_empty());
+        }
     }
 
     #[test]

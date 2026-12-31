@@ -49,8 +49,9 @@ fn shutoff(ui: &mut Ui, source: Source, off: &mut Off) {
     switch_off_rows(
         ui,
         None,
+        None,
         Some(&mut off.display),
-        Some((&mut timed, false)),
+        Some(&mut timed),
         |ui, enabled| {
             amount(ui, "minutes", &mut minutes, 1..=60, 1, " min", enabled);
         },

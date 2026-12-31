@@ -265,8 +265,9 @@ impl Editor<'_> {
             crate::ui::product_page::settings::switch_off_rows(
                 ui,
                 None,
+                None,
                 Some(&mut opts.display),
-                Some((&mut opts.idle, false)),
+                Some(&mut opts.idle),
                 |ui, enabled| {
                     changed = amount(ui, "room-idle", &mut n, 1..=15, 1, " min", enabled);
                 },
