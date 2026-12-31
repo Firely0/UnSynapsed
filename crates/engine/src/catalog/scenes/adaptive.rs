@@ -1531,12 +1531,12 @@ impl Rules {
         let final_power = if pid.is_none()
             && let Some(mut monitor) = self.power.take()
             && let Some(notify) = notify
-            && let Ok((preparing, delay)) = monitor.sample()
+            && let Ok(sample) = monitor.sample()
         {
-            if let Some(event) = self.power_transition(preparing, delay.is_some()) {
+            if let Some(event) = self.power_transition(sample.preparing, sample.delay.is_some()) {
                 notify(event);
             }
-            Some((preparing, delay))
+            Some((sample.preparing, sample.delay))
         } else {
             None
         };
@@ -1647,14 +1647,10 @@ impl Rules {
             .chain(self.cooler.iter().map(|(s, _)| (hanbo::PID, s.options)))
     }
     #[cfg(target_os = "linux")]
-    fn power_state(
-        &mut self,
-        scenes: &mut Bank,
-        dedicated: bool,
-    ) -> Result<(bool, Option<zbus::zvariant::OwnedFd>)> {
+    fn power_state(&mut self, scenes: &mut Bank, dedicated: bool) -> Result<power::Sample> {
         if !dedicated && !self.options().any(|(_, opts)| opts.sleep) {
             self.power = None;
-            return Ok((false, None));
+            return Ok(power::Sample::default());
         }
         let Some(monitor) = &mut self.power else {
             bail!("Sleep lighting stopped. Check the connection and active profile.");
@@ -1702,8 +1698,9 @@ impl Rules {
         self.desktop_preparing
     }
 
-    // Requests can keep the worker busy past its regular timer. Poll
-    // only the channel on these wakes and leave ordinary rules on schedule.
+    /// Poll only the channel when a request wakes a busy worker. Ordinary
+    /// lighting stays on schedule. Returns true if a prepare was skipped
+    /// and the previous dock reading must expire.
     #[cfg(target_os = "linux")]
     pub fn power_event(
         &mut self,
@@ -1711,19 +1708,19 @@ impl Rules {
         pairing: bool,
         dedicated: bool,
         notify: impl FnOnce(crate::lighting::PowerEvent),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         use crate::lighting::PowerEvent;
         if self.power.is_none() && !dedicated {
             self.desktop_preparing = false;
-            return Ok(());
+            return Ok(false);
         }
         if pairing {
-            if let Some(monitor) = &mut self.power {
-                monitor.skip_during_pairing();
-            }
-            return Ok(());
+            return Ok(self
+                .power
+                .as_mut()
+                .is_some_and(power::Monitor::skip_during_pairing));
         }
-        let (preparing, delay) = match self.power_state(scenes, dedicated) {
+        let sample = match self.power_state(scenes, dedicated) {
             Ok(state) => state,
             Err(e) => {
                 self.desktop_preparing = false;
@@ -1735,13 +1732,13 @@ impl Rules {
         };
         // Keep the inhibitor through *both* sets of live writes. One
         // unresponsive device must not prevent the others from dimming.
-        if let Some(event) = self.power_transition(preparing, delay.is_some()) {
+        if let Some(event) = self.power_transition(sample.preparing, sample.delay.is_some()) {
             if dedicated {
                 notify(event);
             }
-            self.update(scenes, Update::transition(preparing))?;
+            self.update(scenes, Update::transition(sample.preparing))?;
         }
-        Ok(())
+        Ok(sample.missed)
     }
 
     #[cfg(target_os = "linux")]

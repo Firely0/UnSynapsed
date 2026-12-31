@@ -1436,6 +1436,9 @@ impl Worker {
                     let blocked = sleeping || shutting_down;
                     let power = (blocked, generation);
                     if power != last_desktop_power {
+                        if !lighting_power::keeps_reading(last_desktop_power, power) {
+                            send(Reply::DockSleep(None));
+                        }
                         last_desktop_power = power;
                         state.live.invalidate();
                         state.extra.pause_snap_tap(blocked, &send);
@@ -2603,8 +2606,15 @@ impl Session {
         };
         match check {
             PowerCheck::Running => {
-                self.adaptive
-                    .power_event(&mut self.panels, pairing, dedicated, notify)
+                if self
+                    .adaptive
+                    .power_event(&mut self.panels, pairing, dedicated, notify)?
+                {
+                    // A missed transition has no new evidence. Do not
+                    // keep displaying a successful reading from last time.
+                    send(Reply::DockSleep(None));
+                }
+                Ok(())
             }
             PowerCheck::Exit => self
                 .adaptive

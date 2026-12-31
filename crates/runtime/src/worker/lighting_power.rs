@@ -5,6 +5,13 @@ use super::*;
 pub const PAUSED: &str =
     "Lighting is paused for sleep or shutdown. Try again when the computer is awake.";
 
+// A worker can miss a whole cycle, for example while pairing. Only a
+// single resume after an observed prepare belongs to the previous receipt.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn keeps_reading((was_blocked, old): (bool, u64), (blocked, new): (bool, u64)) -> bool {
+    was_blocked && !blocked && old.checked_add(1) == Some(new)
+}
+
 impl Session {
     /// Only called during a system transition. Explicit stops and permission
     /// changes still take priority. A group edit must pass for every output.

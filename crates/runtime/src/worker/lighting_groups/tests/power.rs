@@ -50,6 +50,50 @@ fn sleeping() -> Result<Session> {
     Ok(s)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn only_one_matching_desktop_resume_keeps_a_dock_reading() {
+    use crate::worker::lighting_power::keeps_reading;
+    assert!(keeps_reading((true, 1), (false, 2)));
+    assert!(!keeps_reading((true, 1), (false, 1))); // cancelled
+    assert!(!keeps_reading((false, 2), (false, 3))); // unmatched resume
+    assert!(!keeps_reading((true, 3), (false, 6))); // missed another cycle
+    assert!(!keeps_reading((false, 6), (true, 7))); // pairing may block sampling
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missed_sleep_clears_an_older_dock_reading_without_a_late_blackout() -> Result<()> {
+    use std::os::unix::net::UnixStream;
+    scenes::with_device_lighting(Default::default(), || -> Result<()> {
+        for pairing in [false, true] {
+            let mut s = awake()?;
+            let post = s.adaptive.simulate_power();
+            let (tx, rx) = channel();
+            let send = |reply| tx.send(reply).unwrap();
+            let delay = || UnixStream::pair().map(|(fd, _)| fd.into());
+            post(Some(delay()?));
+            s.linux_power(false, PowerCheck::Running, &send)?;
+            assert!(matches!(rx.try_recv()?, Reply::DockSleep(Some(_))));
+            post(None);
+            s.linux_power(false, PowerCheck::Running, &send)?;
+            assert!(rx.try_recv().is_err());
+
+            // A complete cycle can pass while the worker is busy.
+            post(Some(delay()?));
+            post(None);
+            s.linux_power(pairing, PowerCheck::Running, &send)?;
+            assert!(matches!(rx.try_recv()?, Reply::DockSleep(None)));
+            s.linux_power(false, PowerCheck::Running, &send)?;
+            assert!(rx.try_recv().is_err());
+            for id in [4, DOCK_ZONE] {
+                assert_eq!(s.link.as_mut().unwrap().read_light_raw(id, 0)?.1, 100);
+            }
+        }
+        Ok(())
+    })
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn final_logind_sample_holds_the_delay_through_the_mouse_and_dock_blackout() -> Result<()> {
