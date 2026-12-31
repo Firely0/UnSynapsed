@@ -210,7 +210,9 @@ impl App {
                         caption(ui, tr("Turn up brightness to see this effect."));
                     }
                     preset::profile_effect_choice(ui, &mut light, |id| matches!(id, 1..=4 | 6));
-                    preset::profile_effect_parameters(ui, &mut light, true);
+                    if matches!(light.effect, 1..=4 | 6) {
+                        preset::profile_effect_parameters(ui, &mut light, true);
+                    }
                     ui.add_space(8.);
                     if primary(
                         ui,

@@ -36,6 +36,32 @@ fn zone_light(profile: &Profile, read: Option<&Profile>, id: u8) -> Option<Light
     }
 }
 
+// Quick Effects apply to this mouse's zones only. A live device may supply
+// a zone absent from a sparse profile. Never guess a missing hardware read.
+fn apply_quick_effect(
+    profile: &mut Profile,
+    read: Option<&Profile>,
+    zones: &[(u8, &str)],
+    effect: Light,
+) {
+    for &(id, _) in zones {
+        if id == DOCK_ZONE {
+            continue;
+        }
+        if let Some(mut light) = zone_light(profile, read, id) {
+            light.effect = effect.effect;
+            light.random = effect.random;
+            light.rgb = effect.rgb;
+            if effect.effect != 1 {
+                light.alt = effect.alt;
+                light.speed = effect.speed;
+                light.reverse = effect.reverse;
+            }
+            profile.lights.insert(id, light);
+        }
+    }
+}
+
 fn master_zone_brightness(
     ui: &mut Ui,
     zones: &[(u8, &str)],
@@ -529,15 +555,17 @@ impl App {
                         ));
                     }
                     ui.separator();
-                    preset::profile_effect_choice(ui, &mut l, |id| Light::available(id, false));
+                    let picked =
+                        preset::profile_effect_choice(ui, &mut l, |id| Light::available(id, false));
                     let both = shared && Light::available(l.effect, true);
-                    let copy = ui
-                        .link(tr(if both {
-                            "Copy to mouse and dock zones"
-                        } else {
-                            "Copy to mouse zones"
-                        }))
-                        .clicked();
+                    let copy = Light::available(l.effect, false)
+                        && ui
+                            .link(tr(if both {
+                                "Copy to mouse and dock zones"
+                            } else {
+                                "Copy to mouse zones"
+                            }))
+                            .clicked();
                     if copy {
                         for &(id, _) in route(self.pid).model.zones {
                             self.p.lights.insert(id, l);
@@ -557,11 +585,11 @@ impl App {
                     // while other zones still need it. Only mark a shared color active
                     // when all the target zones agree.
                     let uniform = !quick_mouse
-                        || self
-                            .p
-                            .lights
-                            .iter()
-                            .all(|(&id, light)| id == DOCK_ZONE || light.matches_effect(&l));
+                        || zones.iter().all(|&(id, _)| {
+                            id == DOCK_ZONE
+                                || zone_light(&self.p, read_zones.then_some(&self.snap.profile), id)
+                                    .is_some_and(|light| light.matches_effect(&l))
+                        });
                     let solid = ui
                         .push_id(
                             (
@@ -588,6 +616,9 @@ impl App {
                     if l.disabled || l.level == 0 {
                         caption(ui, tr("Turn up brightness to see this color."));
                     }
+                    if !Light::available(l.effect, false) {
+                        return;
+                    }
                     preset::profile_effect_parameters(ui, &mut l, false);
                     if !self.p.lights.contains_key(&zone)
                         && command(ui, tr("Add zone to profile")).clicked()
@@ -601,39 +632,14 @@ impl App {
                             tr("Live effect · app must stay open")
                         });
                     }
-                    if l != before || solid.is_some() {
+                    if l != before || solid.is_some() || (picked && !uniform) {
                         if quick_mouse {
-                            for (&id, light) in &mut self.p.lights {
-                                if id == DOCK_ZONE {
-                                    continue;
-                                }
-                                if l.disabled != before.disabled {
-                                    light.disabled = l.disabled;
-                                }
-                                if l.level != before.level {
-                                    light.level = l.level;
-                                }
-                                if let Some(rgb) = solid {
-                                    light.effect = 1;
-                                    light.rgb = rgb;
-                                    light.random = false;
-                                } else if (l.effect, l.rgb, l.alt, l.speed, l.reverse, l.random)
-                                    != (
-                                        before.effect,
-                                        before.rgb,
-                                        before.alt,
-                                        before.speed,
-                                        before.reverse,
-                                        before.random,
-                                    )
-                                {
-                                    *light = Light {
-                                        level: light.level,
-                                        disabled: light.disabled,
-                                        ..l
-                                    };
-                                }
-                            }
+                            apply_quick_effect(
+                                &mut self.p,
+                                read_zones.then_some(&self.snap.profile),
+                                zones,
+                                l,
+                            );
                         }
                         self.p.lights.insert(zone, l);
                     }
@@ -1334,6 +1340,59 @@ fn mouse_settings_refresh_on_entry_or_return_without_polling_or_overlapping_read
     );
     assert!(state.visit(502, true).is_some());
     assert!(status_rows(&MouseStatus::default()).is_empty());
+}
+
+#[test]
+fn quick_effects_reach_verified_mouse_zones_without_changing_unrelated_lights() {
+    let chosen = Light {
+        effect: 1,
+        rgb: [3, 14, 15],
+        ..Light::default()
+    };
+    let other = Light {
+        level: 54,
+        disabled: true,
+        speed: 3,
+        ..Light::default()
+    };
+    let read = Profile {
+        lights: [(1, chosen), (4, other)].into(),
+        ..Profile::default()
+    };
+    let mut profile = Profile {
+        lights: [(1, chosen), (98, other), (DOCK_ZONE, other)].into(),
+        ..Profile::default()
+    };
+    let zones = [
+        (1, "Logo"),
+        (4, "Wheel"),
+        (3, "Unavailable"),
+        (DOCK_ZONE, "Dock"),
+    ];
+    apply_quick_effect(&mut profile, Some(&read), &zones, chosen);
+    assert_eq!(
+        profile.lights[&4],
+        Light {
+            effect: 1,
+            rgb: chosen.rgb,
+            ..other
+        }
+    );
+    assert_eq!(profile.lights[&1], chosen);
+    assert_eq!(profile.lights[&DOCK_ZONE], other);
+    assert_eq!(profile.lights[&98], other);
+    assert!(!profile.lights.contains_key(&3));
+    // An explicit offline edit can populate the supported zones of an empty draft.
+    let mut offline = Profile::default();
+    offline.lights.clear();
+    apply_quick_effect(&mut offline, None, &zones, chosen);
+    assert_eq!(offline.lights.len(), 3);
+    assert!(
+        offline
+            .lights
+            .values()
+            .all(|light| light.matches_effect(&chosen))
+    );
 }
 
 #[test]

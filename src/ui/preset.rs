@@ -45,7 +45,11 @@ pub(super) fn effect_choice<T: Copy + PartialEq>(
 }
 
 /// Adapt dedicated effect IDs to the shared effect selector.
-pub(super) fn profile_effect_choice(ui: &mut Ui, light: &mut Light, allowed: impl Fn(u8) -> bool) {
+pub(super) fn profile_effect_choice(
+    ui: &mut Ui,
+    light: &mut Light,
+    allowed: impl Fn(u8) -> bool,
+) -> bool {
     let label = |effect: u8| {
         if effect == 3 {
             "Spectrum Cycling"
@@ -57,12 +61,19 @@ pub(super) fn profile_effect_choice(ui: &mut Ui, light: &mut Light, allowed: imp
         .filter(|&id| allowed(id))
         .map(|id| (id, label(id)))
         .collect();
-    if let Some(next) = effect_choice(ui, "preset", light.effect, label(light.effect), &choices)
-        && next != light.effect
-    {
+    let selected = choices
+        .iter()
+        .find(|(id, _)| *id == light.effect)
+        .map_or("Select…", |(_, text)| *text);
+    let Some(next) = effect_choice(ui, "preset", light.effect, selected, &choices) else {
+        return false;
+    };
+    if next != light.effect {
         light.effect = next;
         light.random = false;
     }
+    // Re-selecting the current zone's effect can update the other zones.
+    true
 }
 
 /// Preserve the dedicated effect parameter encoding; only the fields are shared.
