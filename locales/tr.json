@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "Aydınlatma olayı sınırına ulaşıldı.",
   "Lighting file": "Aydınlatma dosyası",
   "Lighting index": "Aydınlatma dizini",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "Uyku moduna geçiş veya kapatma nedeniyle aydınlatma değişiklikleri duraklatıldı. Bilgisayar yeniden etkin olduğunda tekrar deneyin.",
   "Lighting layout changed": "Aydınlatma düzeni değişti",
   "Lighting may have changed. Read again": "Aydınlatma değişmiş olabilir. Tekrar okuyun",
   "Lighting operation already pending": "Bekleyen bir aydınlatma işlemi var",

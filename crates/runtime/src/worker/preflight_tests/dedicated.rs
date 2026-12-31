@@ -513,6 +513,71 @@ fn live_activation_and_stored_stages_do_not_verify_one_another() -> Result<()> {
 }
 
 #[test]
+fn pending_sleep_blocks_the_queued_color_transfer_and_its_early_restoration() -> Result<()> {
+    let (mut state, writes) = recording_session(mock_with_inventory());
+    let p = Profile {
+        lights: [(
+            4,
+            Light {
+                level: 22,
+                effect: 1,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let request = Request {
+        id: RequestId(1),
+        arrival: None,
+        job: Job::Apply(Area::Lights, Box::new(p.clone()), vec![]),
+    };
+    assert!(state.current_request(&request));
+    let sleep = Profile {
+        options: LightOptions {
+            sleep_off: true,
+            ..Default::default()
+        },
+        ..p
+    };
+    let link = state.link.as_mut().unwrap();
+    state.lighting.enable(link, &sleep)?;
+    #[cfg(target_os = "linux")]
+    {
+        let post = state.adaptive.simulate_power();
+        let (delay, _) = std::os::unix::net::UnixStream::pair()?;
+        post(Some(delay.into()));
+        state.linux_power(false, PowerCheck::Running, &|_| ())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    state
+        .lighting
+        .power_event(link, PowerEvent::Sleep, |_, _| Ok(()))?;
+    assert_eq!(state.link.as_mut().unwrap().read_light_raw(4, 0)?.1, 0);
+    writes.borrow_mut().clear();
+    let (tx, rx) = channel();
+    let desktop = cfg!(not(target_os = "linux"));
+    if let Some(request) = state.preflight(request, (desktop, 0), &|id, reply| {
+        tx.send((id, reply)).unwrap()
+    }) {
+        state.before_lighting_change(&request.job)?;
+        let _ = state.dispatch_editor(request.job, &|_| unreachable!());
+    }
+    assert!(
+        writes.borrow().is_empty(),
+        "Unexpected SETs {:?}",
+        writes.borrow()
+    );
+    assert!(matches!(
+        rx.try_recv()?,
+        (RequestId(1), Reply::Error(e)) if e == LIGHTING_PAUSED
+    ));
+    assert!(state.lighting.sleeping(Target::Mouse));
+    assert_eq!(state.link.as_mut().unwrap().read_light_raw(4, 0)?.1, 0);
+    Ok(())
+}
+
+#[test]
 fn native_dimming_dock_effects_and_explicit_applies_are_checked_separately() -> Result<()> {
     for (fault, expected) in [(0, Different(Difference::Other)), (1, Unconfirmed)] {
         let (mut session, _) = recording_session(mock_with_inventory());

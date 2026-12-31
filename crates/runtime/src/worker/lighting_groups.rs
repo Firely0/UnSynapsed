@@ -1018,6 +1018,7 @@ impl Session {
                 }
                 let result = (|| {
                     self.dedicated_lighting_source(pid, Some(unit))?;
+                    ensure!(!self.lighting.sleeping(target), lighting_power::PAUSED);
                     let l = self.link.as_mut().context("Mouse disconnected")?;
                     let mut scope = request.scope(connection.pid, unit, Some(expected));
                     self.live.brightness_slot(l, &mut scope)?;
@@ -1049,6 +1050,10 @@ impl Session {
             let result = (|| {
                 ensure!(scenes::adaptive::candidate(pid), "No live lighting channel");
                 let scope = self.catalog_lighting_scope(pid, Some(unit))?;
+                ensure!(
+                    !self.adaptive.power_preparing() || self.adaptive.sleep_rule(pid).is_none(),
+                    lighting_power::PAUSED
+                );
                 ensure!(
                     !managed.contains_key(&pid),
                     "The power source rule controls brightness."

@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "Maximale Anzahl an Lichtereignissen erreicht.",
   "Lighting file": "Beleuchtungsdatei",
   "Lighting index": "Beleuchtungsindex",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "Für den Ruhemodus oder das Herunterfahren sind Beleuchtungsänderungen ausgesetzt. Versuchen Sie es erneut, wenn der Computer wieder aktiv ist.",
   "Lighting layout changed": "Beleuchtungslayout geändert",
   "Lighting may have changed. Read again": "Beleuchtung hat sich möglicherweise geändert. Erneut auslesen",
   "Lighting operation already pending": "Ein Beleuchtungsvorgang steht bereits aus",

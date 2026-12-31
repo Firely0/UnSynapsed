@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "灯光事件已达上限。",
   "Lighting file": "灯光文件",
   "Lighting index": "灯光索引",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "电脑正在准备睡眠或关机，已暂停灯光更改。请在电脑恢复运行后重试。",
   "Lighting layout changed": "灯光布局已更改",
   "Lighting may have changed. Read again": "灯光可能已更改。请重新读取",
   "Lighting operation already pending": "已有待处理的灯光操作",

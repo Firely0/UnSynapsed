@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "ถึงขีดจำกัดเหตุการณ์แสงไฟแล้ว",
   "Lighting file": "ไฟล์แสงไฟ",
   "Lighting index": "ดัชนีแสงไฟ",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "หยุดการเปลี่ยนแปลงไฟชั่วคราวเพื่อพักเครื่องหรือปิดเครื่อง ลองอีกครั้งเมื่อคอมพิวเตอร์กลับมาทำงาน",
   "Lighting layout changed": "เค้าโครงแสงไฟเปลี่ยนไป",
   "Lighting may have changed. Read again": "แสงไฟอาจเปลี่ยนไป อ่านค่าอีกครั้ง",
   "Lighting operation already pending": "มีคำสั่งควบคุมไฟรอดำเนินการอยู่แล้ว",

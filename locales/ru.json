@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "Достигнут предел событий подсветки.",
   "Lighting file": "Файл подсветки",
   "Lighting index": "Индекс подсветки",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "Изменения подсветки приостановлены из-за перехода в спящий режим или выключения. Повторите попытку, когда компьютер снова будет активен.",
   "Lighting layout changed": "Изменилась схема подсветки",
   "Lighting may have changed. Read again": "Подсветка могла измениться. Повторите чтение",
   "Lighting operation already pending": "Уже есть незавершённая операция с подсветкой",

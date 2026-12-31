@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "燈光事件已達上限。",
   "Lighting file": "燈光檔案",
   "Lighting index": "燈光索引",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "電腦正在準備進入睡眠或關機，已暫停燈光變更。請在電腦恢復運作後再試一次。",
   "Lighting layout changed": "燈光配置已變更",
   "Lighting may have changed. Read again": "燈光可能已變更。請重新讀取",
   "Lighting operation already pending": "已有待處理的燈光操作",

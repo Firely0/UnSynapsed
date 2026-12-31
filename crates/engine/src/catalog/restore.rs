@@ -518,11 +518,15 @@ impl Request {
 
     /// Drop dynamically discovered zones too. An external lighting owner
     /// must not trigger extra reads or suppress non-lighting settings.
-    pub fn skip_lighting(&mut self) {
+    /// Return whether anything was skipped, so a power interruption can
+    /// be reported without suppressing unrelated reconnect settings.
+    pub fn skip_lighting(&mut self) -> bool {
+        let count = self.fields.len();
         self.fields
             .retain(|(control, _)| !control.device_lighting());
+        let skipped = self.fields.len() != count || !self.zones.is_empty();
         self.zones.clear();
-        self.rules.lighting = None;
+        self.rules.lighting.take().is_some() || skipped
     }
     pub fn from_device(unit: Unit, saved: &Saved) -> Option<Self> {
         if saved.paused || !supported(unit.pid) {

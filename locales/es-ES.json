@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "Se ha alcanzado el límite de eventos de iluminación.",
   "Lighting file": "Archivo de iluminación",
   "Lighting index": "Índice de iluminación",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "Los cambios de iluminación se han pausado por suspensión o apagado. Vuelve a intentarlo cuando el equipo esté activo.",
   "Lighting layout changed": "Ha cambiado la distribución de la iluminación",
   "Lighting may have changed. Read again": "Puede que haya cambiado la iluminación. Vuelve a leer los datos",
   "Lighting operation already pending": "Ya hay una operación de iluminación pendiente",

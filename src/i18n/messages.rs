@@ -444,6 +444,23 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
         let cause = translate(cause, depth + 1);
         return format!("{context}: {cause}");
     }
+    // Report::record pairs each hardware name with its diagnostic. A dial
+    // turn can skip several sleeping outputs while changing another.
+    if pattern.key == "Brightness changed on {0} outputs. {1}" && values[1].contains(" · ") {
+        let errors = values[1]
+            .split(" · ")
+            .enumerate()
+            .map(|(i, value)| {
+                if i % 2 == 1 {
+                    translate(value, depth + 1)
+                } else {
+                    value.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        return render(tr(pattern.key), &[values[0], &errors]);
+    }
     // The restore worker reports a list of known control labels
     // and zone IDs, which must stay unchanged on disk.
     if matches!(
@@ -781,6 +798,37 @@ pub(crate) fn notice(text: impl AsRef<str>) -> String {
 mod tests {
     use super::*;
     use crate::i18n::trf;
+
+    #[test]
+    fn pending_sleep_translates_rejected_edits_reconnect_and_mixed_brightness() {
+        let reason = crate::worker::LIGHTING_PAUSED;
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            let translated = tr(reason);
+            if lang != Language::English {
+                assert_ne!(translated, reason, "{lang:?}");
+            }
+            assert_eq!(notice(reason), translated);
+            assert_eq!(
+                notice(format!("Couldn’t update lighting rules. {reason}")),
+                trf!("Couldn’t update lighting rules. {0}", translated)
+            );
+            assert_eq!(
+                notice(format!("Save · Check device settings. {reason}")),
+                trf!("{0} · Check device settings. {1}", "Save", translated)
+            );
+            let report = format!(
+                "Brightness changed on 1 outputs. Naga V3 Pro · {reason} · Dock · {reason}"
+            );
+            let errors = format!("Naga V3 Pro · {translated} · Dock · {translated}");
+            assert_eq!(
+                notice(report),
+                trf!("Brightness changed on {0} outputs. {1}", 1, errors)
+            );
+        }
+        previous.activate();
+    }
 
     #[test]
     fn imported_switch_warnings_translate_the_status_but_preserve_the_name_and_pid() {

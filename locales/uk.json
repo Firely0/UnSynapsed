@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "Досягнуто межі подій підсвічування.",
   "Lighting file": "Файл підсвічування",
   "Lighting index": "Індекс підсвічування",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "Зміни підсвічування призупинено через перехід у режим сну або вимкнення. Повторіть спробу, коли комп’ютер знову буде активний.",
   "Lighting layout changed": "Змінилася схема підсвічування",
   "Lighting may have changed. Read again": "Підсвічування могло змінитися. Зчитайте дані ще раз",
   "Lighting operation already pending": "Уже є незавершена операція з підсвічуванням",

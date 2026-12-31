@@ -13,6 +13,8 @@ mod game_lights;
 use crate::catalog::system::indicators;
 use crate::catalog::vent::{PAD, shortcut as pad};
 mod lighting_groups;
+mod lighting_power;
+pub use lighting_power::PAUSED as LIGHTING_PAUSED;
 mod lighting_release;
 pub use lighting_release::LightingRelease;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -2832,6 +2834,10 @@ impl Session {
             }
         } else if !self.current_request(&request) {
             "The device reconnected. Read the settings again."
+        } else if (power.0 || self.adaptive.power_preparing())
+            && self.interrupts_sleep(&request.job)
+        {
+            lighting_power::PAUSED
         } else {
             return Some(request);
         };
@@ -4129,8 +4135,9 @@ impl Session {
                 };
                 return Ok(Reply::WirelessPresence(unit, result));
             }
-            Job::RestoreSettings(request) => {
+            Job::RestoreSettings(mut request) => {
                 let unit = request.unit;
+                let paused = self.pause_reconnect_lighting(&mut request);
                 self.freyja.release_grant(unit.pid);
                 let mut activated = None;
                 let pid = unit.pid;
@@ -4204,6 +4211,11 @@ impl Session {
                         .map_err(|e| format!("{e:#}"))
                 } else {
                     Err("Device connection changed".into())
+                };
+                let result = match result {
+                    Ok(_) if paused => Err(lighting_power::PAUSED.to_owned()),
+                    Err(e) if paused => Err(format!("{}\n{e}", lighting_power::PAUSED)),
+                    other => other,
                 };
                 return Ok(Reply::SettingsRestored(unit, result, activated));
             }

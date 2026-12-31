@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "ライティングイベントの数が上限に達しました。",
   "Lighting file": "ライティングファイル",
   "Lighting index": "ライティングのインデックス",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "スリープまたはシャットダウンに備えてライティングの変更を一時停止しています。パソコンの復帰後にもう一度お試しください。",
   "Lighting layout changed": "ライティングのレイアウトが変わりました",
   "Lighting may have changed. Read again": "ライティングが変わった可能性があります。もう一度読み取ってください",
   "Lighting operation already pending": "すでに保留中のライティング操作があります",

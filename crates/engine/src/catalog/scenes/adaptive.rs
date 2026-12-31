@@ -195,7 +195,7 @@ impl Options {
         }
         Ok(())
     }
-    pub(crate) fn sleep(self) -> bool {
+    pub fn sleep(self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             self.sleep
@@ -1686,9 +1686,18 @@ impl Rules {
             }
         }
     }
-    /// Query after power_event so exit and manual resets cannot restore
-    /// brightness over a pending logind sleep or shutdown.
-    #[cfg(target_os = "linux")]
+    /// Only the verified live dimmer and cooler routes can own a sleep blackout.
+    pub fn sleep_rule(&self, pid: u16) -> Option<&Settings> {
+        let settings = if pid == hanbo::PID {
+            &self.cooler.as_ref()?.0
+        } else {
+            &self.active.get(&pid)?.settings
+        };
+        settings.options.sleep().then_some(settings)
+    }
+
+    /// Query after the power event so exit and queued edits cannot restore
+    /// brightness over a pending sleep or shutdown.
     pub fn power_preparing(&self) -> bool {
         self.desktop_preparing
     }

@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "Osiągnięto limit zdarzeń oświetlenia.",
   "Lighting file": "Plik podświetlenia",
   "Lighting index": "Indeks podświetlenia",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "Zmiany podświetlenia zostały wstrzymane na czas usypiania lub wyłączania komputera. Spróbuj ponownie, gdy komputer będzie aktywny.",
   "Lighting layout changed": "Zmieniono układ podświetlenia",
   "Lighting may have changed. Read again": "Podświetlenie mogło się zmienić. Ponownie odczytaj dane",
   "Lighting operation already pending": "Operacja podświetlenia już oczekuje na wykonanie",

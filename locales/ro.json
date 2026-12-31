@@ -4937,6 +4937,7 @@
   "Lighting event limit reached.": "S-a atins limita de evenimente de iluminare.",
   "Lighting file": "Dosar de iluminare",
   "Lighting index": "Indicele de iluminare",
+  "Lighting is paused for sleep or shutdown. Try again when the computer is awake.": "Modificările de iluminare sunt suspendate pentru repaus sau oprire. Încercați din nou când computerul este activ.",
   "Lighting layout changed": "Structura luminii schimbată",
   "Lighting may have changed. Read again": "Este posibil ca iluminatul să se fi schimbat. Citiți din nou",
   "Lighting operation already pending": "Operațiunea de iluminare este deja în așteptare",

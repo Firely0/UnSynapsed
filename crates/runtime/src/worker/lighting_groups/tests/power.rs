@@ -1,6 +1,9 @@
 //! Dedicated sleep rules are also active when there is no game or Studio overlay.
 use super::*;
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+mod pending;
+
 fn awake() -> Result<Session> {
     let mut s = Session {
         link: Some(crate::live_effects::LiveEffects::lit_mock()?),
