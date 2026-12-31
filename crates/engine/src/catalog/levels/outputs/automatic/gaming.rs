@@ -54,6 +54,14 @@ impl ModePolicy {
         }
     }
 
+    /// Forget ownership immediately on opt-out, even when the user turns
+    /// gaming back on before the next OS device scan.
+    pub fn disable_gaming(&mut self) {
+        if self.run.is_some() {
+            self.finish(true);
+        }
+    }
+
     pub fn interrupted(&mut self) {
         self.normal.interrupted();
         self.gaming.interrupted();
@@ -69,6 +77,16 @@ impl ModePolicy {
             hold_next: hold,
             ..Policy::default()
         };
+    }
+
+    /// An OS rescan can finish before a second wireless link sample.
+    /// Keep the first observation without treating this as a failed write.
+    pub fn await_fresh_link(&mut self, decision: Selection) {
+        match self.writing.take() {
+            Some(Write::Normal) => self.normal.pending = Some(decision),
+            Some(Write::Gaming) => self.gaming.pending = Some(decision),
+            Some(Write::Restore) | None => {}
+        }
     }
 
     pub fn confirmed(&mut self, active: Key) {
@@ -160,6 +178,20 @@ impl ModePolicy {
                             return None;
                         };
                         if previous.key == list.active {
+                            self.finish(true);
+                            return None;
+                        }
+                        // Do not query or wait indefinitely for a previously
+                        // active HS80 that the user never opted into monitoring.
+                        if previous.hs80
+                            && headsets.get(&previous.key) != Some(&Availability::Ready)
+                            && !(rules.normal.active()
+                                && rules
+                                    .normal
+                                    .order
+                                    .iter()
+                                    .any(|e| e.hs80 && e.key == previous.key))
+                        {
                             self.finish(true);
                             return None;
                         }
@@ -280,7 +312,8 @@ mod tests {
 
     #[test]
     fn gaming_audio_waits_for_verified_previous_headset() {
-        let normal = rules(1);
+        let mut normal = rules(1);
+        normal.order[0].hs80 = true;
         let gaming = rules(2);
         let mut mode = ModeRules {
             normal: &normal,
@@ -305,6 +338,29 @@ mod tests {
             p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
             [1; 32]
         );
+    }
+
+    #[test]
+    fn opting_out_forgets_the_previous_game_before_a_rescan() {
+        let normal = rules(1);
+        let gaming = rules(2);
+        let mut mode = ModeRules {
+            normal: &normal,
+            gaming: &gaming,
+            keep: false,
+            active: Some(true),
+        };
+        let mut policy = ModePolicy::default();
+        let h = Headsets::new();
+        assert!(policy.observe(&mode, &list(1), |_| None, &h).is_none());
+        assert!(policy.observe(&mode, &list(1), |_| None, &h).is_some());
+        policy.confirmed([2; 32]);
+        policy.disable_gaming();
+        assert!(!policy.in_session());
+        mode.active = Some(false);
+        for _ in 0..3 {
+            assert!(policy.observe(&mode, &list(2), |_| None, &h).is_none());
+        }
     }
 
     #[test]

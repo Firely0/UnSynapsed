@@ -86,6 +86,7 @@ struct Direction {
     next: Option<Instant>,
     selected: Option<Key>,
     headsets: Headsets,
+    last_observation: Option<Instant>,
 }
 impl Direction {
     fn start(&mut self, ctx: &Context, flow: Flow, request: Request, mode: Option<bool>) {
@@ -96,13 +97,14 @@ impl Direction {
         let guarded = !matches!(&request, Request::Scan(keys) if keys.is_empty());
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
+        let started = Instant::now();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.next = Some(Instant::now() + INTERVAL);
         match std::thread::Builder::new()
             .name("automatic audio".into())
             .spawn(move || {
-                let current = || !stop.load(Ordering::Acquire);
+                let current = || !stop.load(Ordering::Acquire) && started.elapsed() < FRESH;
                 let result = match request {
                     Request::Scan(requested) => routing::automatic_scan(flow, &requested, &current)
                         .map(|(list, statuses)| (list, Some(statuses))),
@@ -110,6 +112,10 @@ impl Direction {
                         change.apply(flow, &current).map(|list| (list, None))
                     }
                 }
+                .and_then(|result| {
+                    anyhow::ensure!(current(), "Audio device scan interrupted.");
+                    Ok(result)
+                })
                 .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(result);
                 ctx.request_repaint();
@@ -197,7 +203,7 @@ impl Direction {
         rules: ModeRules<'_>,
         visible: bool,
         allowed: bool,
-        presence: impl Fn(u16) -> Option<bool>,
+        presence: impl Fn(u16) -> Option<(Instant, bool)>,
     ) {
         let mode = rules.gaming.active().then_some(rules.active).flatten();
         let active = rules.normal.active() || rules.gaming.active() || self.policy.in_session();
@@ -208,13 +214,12 @@ impl Direction {
             pending.cancel();
         }
         let scanned = self.poll(ctx);
+        if scanned && !enabled {
+            self.next = Some(Instant::now() + Duration::from_secs(10));
+        }
         if !enabled {
             self.policy.interrupted();
-        } else if scanned
-            && let Some(list) = &self.list
-            && let Some(next) = self.policy.observe(&rules, list, presence, &self.headsets)
-        {
-            let change = AutomaticChange::new(next, list, &self.headsets);
+        } else if scanned && let Some(change) = self.decision(&rules, presence) {
             self.start(ctx, flow, Request::Select(change), mode);
         }
         if (visible || enabled) && self.pending.is_none() {
@@ -234,6 +239,29 @@ impl Direction {
         }
     }
 
+    fn decision(
+        &mut self,
+        rules: &ModeRules<'_>,
+        presence: impl Fn(u16) -> Option<(Instant, bool)>,
+    ) -> Option<AutomaticChange> {
+        let list = self.list.as_ref()?;
+        let previous = self.last_observation.replace(Instant::now());
+        let reused = std::cell::Cell::new(false);
+        let sample = |pid| {
+            let (time, online) = presence(pid)?;
+            if previous.is_some_and(|p| time <= p) {
+                reused.set(true);
+            }
+            Some(online)
+        };
+        let next = self.policy.observe(rules, list, sample, &self.headsets)?;
+        if reused.get() {
+            self.policy.await_fresh_link(next);
+            return None;
+        }
+        Some(AutomaticChange::new(next, list, &self.headsets))
+    }
+
     fn cancel(&mut self) {
         if let Some(pending) = &self.pending {
             pending.cancel();
@@ -250,6 +278,9 @@ pub(super) struct State {
     probe: Option<(RequestId, Unit)>,
     save_failed: bool,
     visible: Option<Instant>,
+    // On a numbered device's Audio page the window lends this editor the
+    // primary instance's settings for the draw. Never save to a unit's file.
+    editor: Option<Settings>,
 }
 impl State {
     pub(super) fn cancel(&mut self) {
@@ -278,21 +309,36 @@ impl State {
     }
 
     fn reset_policy(&mut self, old: &Settings, new: &Settings) {
-        self.cancel();
-        if old.playback != new.playback {
-            self.playback.policy.rearm(false);
-        }
-        if old.capture != new.capture {
-            self.capture.policy.rearm(false);
-        }
-        if old.gaming_enabled() != new.gaming_enabled()
-            || old.gaming_playback != new.gaming_playback
-        {
-            self.playback.policy.rearm(true);
-        }
-        if old.gaming_enabled() != new.gaming_enabled() || old.gaming_capture != new.gaming_capture
-        {
-            self.capture.policy.rearm(true);
+        let shared = old.gaming_enabled() != new.gaming_enabled()
+            || old.keep_after_gaming != new.keep_after_gaming;
+        let [playback, capture] = new.gaming_rules();
+        for (direction, normal, gaming, override_rules) in [
+            (
+                &mut self.playback,
+                old.playback != new.playback,
+                old.gaming_playback != new.gaming_playback,
+                playback,
+            ),
+            (
+                &mut self.capture,
+                old.capture != new.capture,
+                old.gaming_capture != new.gaming_capture,
+                capture,
+            ),
+        ] {
+            if shared || normal || gaming {
+                direction.cancel();
+                direction.next = None;
+            }
+            if normal {
+                direction.policy.rearm(false);
+            }
+            if shared || gaming {
+                direction.policy.rearm(true);
+            }
+            if !override_rules.active() {
+                direction.policy.disable_gaming();
+            }
         }
     }
 }
@@ -373,7 +419,15 @@ impl App {
         (!unknown).then_some(false)
     }
 
-    pub(super) fn poll_automatic_audio(&mut self, ctx: &Context) {
+    pub(super) fn blocks_automatic_audio(&self) -> bool {
+        self.mixer.session.is_some()
+            || self.routing_audio()
+            || self.audio_route.writing()
+            || self.pending.is_some()
+            || self.confirmation.is_some()
+    }
+
+    pub(super) fn poll_automatic_audio(&mut self, ctx: &Context, window_ready: bool) {
         if self.devices.current.is_some()
             || self.closing
             || self.exit_after_io
@@ -396,16 +450,13 @@ impl App {
             return;
         }
         let settings = settings.clone();
-        let allowed = !self.automatic_audio.save_failed
+        let allowed = window_ready
+            && !self.automatic_audio.save_failed
             && !self.devices.desktop_unavailable
             && self.welcome.is_none()
             && !self.confirming_exit()
             && !self.stopped
-            && self.pending.is_none()
-            && self.confirmation.is_none()
-            && self.mixer.session.is_none()
-            && !self.routing_audio()
-            && !self.audio_route.writing();
+            && !self.blocks_automatic_audio();
         let [gaming_playback, gaming_capture] = settings.gaming_rules();
         let gaming = gaming_playback.active() || gaming_capture.active();
         let mode = if gaming && allowed {
@@ -462,7 +513,7 @@ impl App {
         let presence = |pid| {
             let unit = targets.get(&pid)?;
             let (time, result) = samples.get(unit)?;
-            (time.elapsed() < FRESH).then_some(*result).flatten()
+            (time.elapsed() < FRESH).then_some((*time, (*result)?))
         };
         state.playback.tick(
             ctx,
@@ -495,23 +546,62 @@ impl App {
         }
     }
 
-    pub(in crate::ui) fn automatic_audio_card(&mut self, ui: &mut Ui) {
-        self.automatic_audio.visible = Some(Instant::now());
-        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    // Worker requests and receiver samples always belong to the primary
+    // editor. Borrow them for the duration of a secondary editor's draw only.
+    pub(super) fn lend_audio_editor(&mut self, peer: &mut App) {
+        self.automatic_audio.editor = Some(self.automatic_audio_settings().clone());
+        std::mem::swap(&mut peer.automatic_audio, &mut self.automatic_audio);
+    }
+
+    pub(super) fn reclaim_audio_editor(&mut self, peer: &mut App) {
+        std::mem::swap(&mut peer.automatic_audio, &mut self.automatic_audio);
+        if let Some(settings) = self.automatic_audio.editor.take()
+            && self.automatic_audio_settings() != &settings
+            && !self.apply_audio_settings(settings)
+        {
+            peer.info("Could not save the audio settings.");
+        }
+    }
+
+    fn apply_audio_settings(&mut self, settings: Settings) -> bool {
         let old = self.automatic_audio_settings().clone();
+        if self.save_automatic_audio(settings.clone()) {
+            self.automatic_audio.save_failed = false;
+            self.automatic_audio.reset_policy(&old, &settings);
+            true
+        } else {
+            // A failed save must not silently continue routing after an edit.
+            self.automatic_audio.cancel();
+            self.automatic_audio.save_failed = true;
+            false
+        }
+    }
+
+    pub(in crate::ui) fn automatic_audio_card(&mut self, ui: &mut Ui) {
+        if self.devices.current.is_some() && self.automatic_audio.editor.is_none() {
+            ui.ctx().request_repaint();
+            return;
+        }
+        if self
+            .automatic_audio
+            .visible
+            .is_none_or(|t| t.elapsed() >= COOLDOWN)
+        {
+            ui.ctx().request_repaint();
+        }
+        self.automatic_audio.visible = Some(Instant::now());
+        let old = self
+            .automatic_audio
+            .editor
+            .as_ref()
+            .unwrap_or_else(|| self.automatic_audio_settings())
+            .clone();
         let mut settings = old.clone();
-        // Resolve unique physical units before borrowing the editor state.
-        let units: BTreeMap<_, _> = self
-            .hardware
-            .arrivals
-            .keys()
-            .filter_map(|&pid| self.audio_unit(pid).map(|unit| (pid, unit)))
-            .collect();
         let state = &mut self.automatic_audio;
+        // poll_automatic_audio retains only unique, current primary units.
         let samples = &state.samples;
         let presence = |pid| {
-            let unit = units.get(&pid)?;
-            let (time, result) = samples.get(unit)?;
+            let (_, (time, result)) = samples.iter().find(|(u, _)| u.pid == pid)?;
             (time.elapsed() < FRESH).then_some(*result).flatten()
         };
         card(ui, |ui| {
@@ -524,6 +614,34 @@ impl App {
                 );
                 FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show_inline(ui);
             });
+            caption(
+                ui,
+                tr(
+                    "The first available device becomes the system default, even when UnSynapsed is in the tray.",
+                ),
+            );
+            if settings
+                .playback
+                .order
+                .iter()
+                .chain(&settings.capture.order)
+                .any(|entry| entry.hs80)
+            {
+                #[cfg(windows)]
+                caption(
+                    ui,
+                    tr(
+                        "Automatic switching checks the HS80 MAX receiver for a headset connection.",
+                    ),
+                );
+                #[cfg(not(windows))]
+                caption(
+                    ui,
+                    tr(
+                        "Automatic switching for the HS80 MAX receiver is only available on Windows.",
+                    ),
+                );
+            }
             if state.save_failed {
                 caption(ui, tr("Paused"));
             }
@@ -618,24 +736,10 @@ impl App {
             }
         });
         if old != settings {
-            for (rules, direction) in [
-                (&mut settings.playback, &state.playback),
-                (&mut settings.capture, &state.capture),
-                (&mut settings.gaming_playback, &state.playback),
-                (&mut settings.gaming_capture, &state.capture),
-            ] {
-                for entry in &mut rules.order {
-                    entry.hs80 |= direction.headsets.contains_key(&entry.key);
-                }
-            }
-            if self.save_automatic_audio(settings.clone()) {
-                self.automatic_audio.save_failed = false;
-                self.automatic_audio.reset_policy(&old, &settings);
+            if state.editor.is_some() {
+                state.editor = Some(settings);
             } else {
-                // A failed preference save must not silently keep routing
-                // after the user tried to disable or edit it.
-                self.automatic_audio.cancel();
-                self.automatic_audio.save_failed = true;
+                self.apply_audio_settings(settings);
             }
         }
     }
@@ -1017,6 +1121,78 @@ mod tests {
             assert!(!playback.poll(&ctx));
             assert!(playback.pending.is_none() && playback.error.is_none());
         }
+    }
+
+    #[test]
+    fn reusing_one_link_read_does_not_count_as_two_observations() {
+        use crate::catalog::levels::outputs::Output;
+        let list = List {
+            active: [1; 32],
+            available: vec![
+                Output {
+                    key: [1; 32],
+                    label: "Speakers".into(),
+                    pid: None,
+                    blade: None,
+                },
+                Output {
+                    key: [2; 32],
+                    label: "Headset".into(),
+                    pid: Some(0x568),
+                    blade: None,
+                },
+            ],
+        };
+        let normal = Rules {
+            enabled: true,
+            order: vec![Entry::from(&list.available[1])],
+        };
+        let mode = ModeRules {
+            normal: &normal,
+            gaming: &Rules::default(),
+            keep: false,
+            active: None,
+        };
+        let mut state = Direction {
+            list: Some(list),
+            ..Direction::default()
+        };
+        let first = Instant::now();
+        for _ in 0..3 {
+            assert!(state.decision(&mode, |_| Some((first, true))).is_none());
+        }
+        assert!(
+            state
+                .decision(&mode, |_| Some((Instant::now(), true)))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn audio_edits_from_numbered_windows_survive_reopening_on_the_primary_only() {
+        let ctx = Context::default();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&first);
+        let mut peer = App::workspace(&ctx);
+        peer.test_desktop(&second);
+        peer.devices.current = Some((Unit::new(0x568, b"second", 1), 2));
+        app.lend_audio_editor(&mut peer);
+        let settings = peer.automatic_audio.editor.as_mut().unwrap();
+        settings.playback.enabled = true;
+        settings.playback.order.push(Entry {
+            key: [2; 32],
+            label: "Desk".into(),
+            pid: None,
+            hs80: false,
+        });
+        let expected = settings.clone();
+        app.reclaim_audio_editor(&mut peer);
+        assert!(!second.path().join("desktop.json").exists());
+        assert!(peer.automatic_audio.editor.is_none());
+        app.test_desktop(&first);
+        assert_eq!(&expected, app.automatic_audio_settings());
     }
 
     #[test]
