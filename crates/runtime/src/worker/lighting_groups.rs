@@ -857,8 +857,16 @@ use crate::catalog::dynamic_lighting::{self, Owner};
 #[cfg(windows)]
 impl Session {
     pub(super) fn has_lighting_restorations(&self) -> bool {
+        // A local effect or a delayed wake can leave a dedicated restore
+        // without a Studio token. An armed rule alone needs no USB scan.
+        let dedicated = self.link.is_some()
+            && (self.live.has_sessions()
+                || [Target::Mouse, Target::Dock]
+                    .into_iter()
+                    .any(|t| !self.lighting.sleeping(t) && self.lighting.overriding(t)));
         !self.lighting_disabled
-            && (self.adaptive.has_sessions()
+            && (dedicated
+                || self.adaptive.has_sessions()
                 || self.map_lights.keys().any(|&pid| self.map_owns(pid))
                 || self.emote.showing_game()
                 || self.panels.tokens().next().is_some()

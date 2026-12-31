@@ -247,3 +247,110 @@ fn shutdown_after_wake_does_not_reverse_the_last_blackout() -> Result<()> {
         Ok(())
     })
 }
+
+#[cfg(windows)]
+fn verify_normal_exit(mut s: Session, owner: Option<Owner>, native: bool) -> Result<()> {
+    let edited = s.link.as_mut().unwrap().read_light_raw(4, 0)?;
+    s.owners = [(DOCK, Owner::App), (DONGLE, Owner::App)].into();
+    // Exercise the ordinary Quit gate, owner update and final restoration.
+    // No USB discovery or LampArray query is made in the simulator.
+    if s.has_lighting_restorations() {
+        let fresh = crate::catalog::units::Discovery {
+            usb: s.usb.clone(),
+            arrivals: s.arrivals.clone(),
+            ..Default::default()
+        };
+        let safe = s.recheck_lighting(&fresh, |_, _| {
+            [(DOCK, Owner::App)]
+                .into_iter()
+                .chain(owner.map(|o| (DONGLE, o)))
+                .collect()
+        });
+        s.retain_lighting(&safe);
+    }
+    s.restore()?;
+    let after = s.link.as_mut().unwrap().read_light_raw(4, 0)?;
+    if owner == Some(Owner::App) {
+        assert_eq!(after.0.rgb, [4, 5, 6]);
+        assert_eq!(after.1, 100);
+        assert_ne!(after, edited);
+    } else {
+        assert_eq!(
+            after, edited,
+            "normal exit restored over {owner:?}, native={native}"
+        );
+    }
+    assert!(!s.has_lighting_restorations());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn normal_exit_rechecks_a_pending_native_restore_after_a_late_wake() -> Result<()> {
+    use crate::link::Transport;
+    struct Resuming;
+    impl Transport for Resuming {
+        fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+            assert!(packet[7] >= 128);
+            anyhow::bail!("Receiver still asleep")
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            unreachable!()
+        }
+    }
+    scenes::with_device_lighting(Default::default(), || -> Result<()> {
+        assert!(
+            !awake()?.has_lighting_restorations(),
+            "the armed rule never dimmed"
+        );
+        for owner in [Some(Owner::App), Some(Owner::Windows), None] {
+            let mut s = sleeping()?;
+            // No early restoration while sleep is pending. The radio can be
+            // unavailable on wake and answer again by the time the app exits.
+            assert!(!s.has_lighting_restorations());
+            let mut resuming = Link {
+                pid: DOCK,
+                io: Box::new(Resuming),
+            };
+            s.lighting
+                .power_event(&mut resuming, PowerEvent::Wake, |_, _| Ok(()))?;
+            assert!(!s.lighting.sleeping(Target::Mouse) && s.lighting.overriding(Target::Mouse));
+            assert_eq!(s.link.as_mut().unwrap().read_light_raw(4, 0)?.1, 0);
+            verify_normal_exit(s, owner, true)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn normal_exit_rechecks_a_local_native_color_without_a_game_or_studio_owner() -> Result<()> {
+    scenes::with_device_lighting(Default::default(), || -> Result<()> {
+        for owner in [Some(Owner::App), Some(Owner::Windows), None] {
+            let mut s = awake()?;
+            let link = s.link.as_mut().unwrap();
+            for target in [Target::Mouse, Target::Dock] {
+                s.lighting.stop(link, target)?;
+            }
+            assert!(!s.lighting.has_sessions());
+            let profile = Profile {
+                lights: [(
+                    4,
+                    Light {
+                        effect: 1,
+                        rgb: [23; 3],
+                        ..Light::for_zone(4)
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            };
+            s.live
+                .start_with_local_zones(link, &profile, None, 1 << 4)?;
+            assert_eq!(link.read_light_raw(4, 0)?.0.rgb, [23; 3]);
+            assert!(s.live.has_sessions() && s.scene_tokens().is_empty());
+            verify_normal_exit(s, owner, false)?;
+        }
+        Ok(())
+    })
+}
