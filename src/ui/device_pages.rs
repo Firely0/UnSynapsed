@@ -2,6 +2,27 @@ use super::*;
 use product_page::settings::{profile_brightness, profile_switch_off_card, shared_catalog_card};
 mod dock;
 
+// Ambient opens (or stops) a Studio session. It is an action beside the
+// Effects heading, separate from the two local editing modes.
+fn effects_heading(
+    ui: &mut Ui,
+    entry: Option<studio::AmbientEntry>,
+) -> Option<studio::AmbientEntry> {
+    let mut clicked = None;
+    if let Some(entry) = entry {
+        heading_with_action(ui, tr("EFFECTS"), |ui| {
+            trailing_card_actions(ui, |ui| {
+                if entry.clicked(ui) {
+                    clicked = Some(entry);
+                }
+            });
+        });
+    } else {
+        heading(ui, tr("EFFECTS"));
+    }
+    clicked
+}
+
 fn device_width(ui: &Ui, two: bool) -> f32 {
     let available = (ui.available_width() - 32.).max(1.);
     available.min(if two && available >= CARD_GRID_BREAKPOINT {
@@ -535,12 +556,9 @@ impl App {
                 None,
                 tr("Effects are stored per zone. Use Advanced Effects to choose a zone."),
                 |ui| {
-                    heading(ui, tr("EFFECTS"));
+                    clicked_ambient = effects_heading(ui, ambient);
                     if let Some(i) = lighting_effect_mode(ui, usize::from(self.desk.advanced)) {
                         self.desk.advanced = i == 1;
-                    }
-                    if let Some(entry) = ambient.filter(|entry| entry.clicked(ui)) {
-                        clicked_ambient = Some(entry);
                     }
                     if self.desk.advanced {
                         ui.horizontal_wrapped(|ui| {

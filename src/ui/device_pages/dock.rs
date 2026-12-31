@@ -79,13 +79,12 @@ impl App {
             // Render sequentially so both columns can edit the same Light.
             let mut right = |app: &mut App, ui: &mut Ui, light: &mut Light| {
                 shared_catalog_card(ui, None, "", |ui| {
-                    heading(ui, tr("EFFECTS"));
+                    ambient = effects_heading(ui, entry);
                     let mut advanced = usize::from(app.desk.advanced);
                     if let Some(next) = lighting_effect_mode(ui, advanced) {
                         advanced = next;
                     }
                     app.desk.advanced = advanced == 1;
-                    ambient = entry.filter(|link| link.clicked(ui));
                     if app.desk.advanced {
                         caption(
                             ui,
