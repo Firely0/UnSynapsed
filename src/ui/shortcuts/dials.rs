@@ -535,25 +535,9 @@ impl App {
             caption(ui, format!("{e:#}"));
         }
         let ready = result.is_ok() && self.pending.is_none();
-        let mut cancel = false;
-        let mut save = false;
-        footer.horizontal(|ui| {
-            cancel = ui
-                .add_sized([84., 26.], Button::new(tr("CANCEL")))
-                .clicked();
-            save = ui
-                .add_enabled(
-                    ready,
-                    Button::new(RichText::new(tr("SAVE LOCALLY")).color(if ready {
-                        BLACK
-                    } else {
-                        SOFT
-                    }))
-                    .min_size(vec2(121., 26.))
-                    .fill(if ready { GREEN } else { TILE }),
-                )
-                .clicked();
-        });
+        let (cancel, save_button) =
+            assignment::save_actions(footer, assignment::SaveKind::Local, ready);
+        let save = save_button.clicked();
         self.desk.changes.note(
             &self.product.draft.binding,
             self.product.draft.name.as_deref(),
