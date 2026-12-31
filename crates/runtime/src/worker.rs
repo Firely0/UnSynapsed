@@ -1765,14 +1765,11 @@ impl Worker {
                 if matches!(received, Err(RecvTimeoutError::Timeout)) && Instant::now() < deadline {
                     continue;
                 }
-                if clutch.is_some()
-                    && match &received {
-                        Err(RecvTimeoutError::Disconnected) => true,
-                        Ok(req) => req.job.ends_clutch(),
-                        Err(RecvTimeoutError::Timeout) => false,
-                    }
-                    && let Some(held) = clutch.take()
-                {
+                if let Some(held) = clutch.take_if(|held| match &received {
+                    Err(RecvTimeoutError::Disconnected) => true,
+                    Ok(req) => req.job.ends_clutch(held.model()),
+                    Err(RecvTimeoutError::Timeout) => false,
+                }) {
                     release(held);
                 }
                 if matches!(
@@ -6163,6 +6160,7 @@ mod delivery_tests {
         use std::{cell::Cell, sync::Arc};
 
         let pid = 0xa8;
+        let sensor = sensitivity::Sensor::new(pid).unwrap();
         let unit = Unit::new(pid, b"mouse", 1);
         let mut state = Session::default();
         state.arrivals.insert(pid, unit);
@@ -6176,7 +6174,7 @@ mod delivery_tests {
         let wheel = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let make = |action, trigger| {
             Job::Sensitivity(sensitivity::Request {
-                sensor: sensitivity::Sensor::new(pid).unwrap(),
+                sensor,
                 action,
                 trigger,
                 expected: Some(1),
@@ -6231,7 +6229,10 @@ mod delivery_tests {
                 let dpi = matches!(job, Job::Sensitivity(_));
                 let accepted = preflight(job, power);
                 assert_eq!(accepted.is_some(), fresh);
-                assert_eq!(accepted.is_some_and(|r| r.job.ends_clutch()), fresh && dpi);
+                assert_eq!(
+                    accepted.is_some_and(|r| r.job.ends_clutch(sensor.model)),
+                    fresh && dpi
+                );
             }
             let focus = foreground::Target {
                 app: "example".into(),
@@ -6550,7 +6551,8 @@ mod delivery_tests {
         assert!(!state.current_request(&request));
         request.arrival = Some(old);
         assert!(state.current_request(&request));
-        assert!(request.job.ends_clutch());
+        assert!(request.job.ends_clutch(pid));
+        assert!(!request.job.ends_clutch(WIRED));
         state.arrivals.insert(pid, new);
         assert!(!state.current_request(&request));
         request.arrival = Some(new);
@@ -6952,30 +6954,38 @@ impl Job {
             _ => false,
         }
     }
-    fn ends_clutch(&self) -> bool {
+    fn ends_clutch(&self, model: u16) -> bool {
         use crate::catalog::{Control, onboard::Request as Memory};
-        if let Self::LiveButtons(request) = self {
-            return request.focus.is_none();
-        }
-        matches!(
-            self,
+        // A game can queue a keyboard switch just after its temporary
+        // mouse DPI. Compare logical models, even on a shared receiver.
+        // Release before switching this mouse through another connection.
+        let same = |pid| {
+            crate::catalog::PRODUCTS
+                .get(&pid)
+                .is_none_or(|p| p.model == model)
+        };
+        match self {
             Self::Quit
-                | Self::Sensitivity(_)
-                | Self::Activate(..)
-                | Self::ActivateButtons(_)
-                | Self::Open(_)
-                | Self::Pair(..)
-                | Self::ConfirmPair(..)
-                | Self::Unpair(..)
-                | Self::Switch(_)
-                | Self::StoreOnboard(_)
-                | Self::Memory(Memory::Store(_) | Memory::Activate(..))
-                | Self::Apply(Area::Sensor | Area::All, ..)
-                | Self::Edit(_, _, Area::Sensor | Area::All, ..)
-                | Self::Change(crate::catalog::Change {
-                    control: Control::Dpi { .. } | Control::Stages { .. },
-                    ..
-                })
-        )
+            | Self::Sensitivity(_)
+            | Self::Pair(..)
+            | Self::ConfirmPair(..)
+            | Self::Unpair(..) => true,
+            Self::Activate(..)
+            | Self::Open(_)
+            | Self::StoreOnboard(_)
+            | Self::Apply(Area::Sensor | Area::All, ..)
+            | Self::Edit(_, _, Area::Sensor | Area::All, ..) => model == WIRED,
+            Self::Switch(s) if s.mouse => model == WIRED,
+            Self::Switch(s) => same(s.pid),
+            Self::Memory(r @ (Memory::Store(_) | Memory::Activate(..))) => same(r.pid()),
+            Self::LiveButtons(r) => r.focus.is_none() && same(r.plan.pid),
+            Self::ActivateButtons(r) => same(r.plan().pid),
+            Self::Change(crate::catalog::Change {
+                pid,
+                control: Control::Dpi { .. } | Control::Stages { .. },
+                ..
+            }) => same(*pid),
+            _ => false,
+        }
     }
 }

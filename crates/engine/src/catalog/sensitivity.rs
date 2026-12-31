@@ -539,6 +539,9 @@ pub struct Clutch {
     start: Instant,
 }
 impl Clutch {
+    pub fn model(&self) -> u16 {
+        self.sensor.model
+    }
     pub fn pressed(&self) -> bool {
         (matches!(self.trigger, Trigger::Focus(..))
             || self.start.elapsed() < Duration::from_secs(120))
@@ -1303,12 +1306,22 @@ mod tests {
         assert_eq!(m.borrow().value, [1200; 2]);
         m.borrow_mut().value = [800; 2];
         let (_, lease) = request().apply_on(link(), |_| Ok(true))?;
-        let released = lease.unwrap().release()?;
+        let lease = lease.unwrap();
+        assert_eq!(lease.model(), crate::model::NAGA_V2);
+        let released = lease.release()?;
         assert_eq!(released.dpi, [800; 2]);
         assert_eq!(
             m.borrow().writes,
             [[0, 4, 176, 4, 176, 0, 0], [0, 3, 32, 3, 32, 0, 0]]
         );
+
+        // A hardware switch can also happen outside the worker. Even a
+        // coincidentally identical live DPI must not authorize a restore.
+        let (_, lease) = request().apply_on(link(), |_| Ok(true))?;
+        m.borrow_mut().slot = 2;
+        assert!(lease.unwrap().release().is_err());
+        assert_eq!(m.borrow().writes.len(), 3);
+        assert_eq!(m.borrow().value, [1200; 2]);
         Ok(())
     }
 

@@ -1069,6 +1069,37 @@ fn local_lighting_uses_only_the_live_bank_and_releases_it_on_switch() -> Result<
 }
 
 #[test]
+fn an_unrelated_keyboard_slot_does_not_end_the_focused_mouse_dpi() {
+    let switch = |pid| {
+        Job::Switch(profiles::Switch {
+            pid,
+            target: Slot::named(2, "Game"),
+            from: Some(Slot::named(1, "Desktop")),
+            mouse: ROUTES.iter().any(|route| route.id == pid),
+            resume_only: false,
+            rule: None,
+            overlay: None,
+        })
+    };
+
+    for pid in [NAGA_V2, 0x00a8, WIRED, DONGLE, DOCK] {
+        let model = sensitivity::Sensor::new(pid).unwrap().model;
+        // A keyboard can share a receiver with the focused mouse.
+        assert!(!switch(0x0290).ends_clutch(model));
+        // Switching this mouse must end the override on every route.
+        assert!(switch(pid).ends_clutch(model));
+        for other in [NAGA_V2, 0x00a8] {
+            assert_eq!(switch(other).ends_clutch(model), model == NAGA_V2);
+        }
+        for other in [WIRED, DONGLE, DOCK, 0x00e9] {
+            assert_eq!(switch(other).ends_clutch(model), model == WIRED);
+        }
+        assert!(Job::Quit.ends_clutch(model));
+        assert!(Job::Unpair(DOCK, 0x0290).ends_clutch(model));
+    }
+}
+
+#[test]
 fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result<()> {
     let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
     let assignment = local_assignment(65);
@@ -1090,7 +1121,8 @@ fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result
     };
     let activate = Job::Activate(Box::new(request()?), false);
     // A later clutch release must not put the old DPI over a new profile.
-    assert!(activate.ends_clutch());
+    assert!(activate.ends_clutch(WIRED));
+    assert!(!activate.ends_clutch(NAGA_V2));
     let Reply::ActivationUpload(ticket) = session.dispatch(activate)? else {
         panic!("Missing macro did not ask for approval");
     };
