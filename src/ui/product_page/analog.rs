@@ -313,6 +313,7 @@ impl Editor {
                 let min = (pad::limits(p.model).0 / 1000) as u8;
                 strokes::slider(
                     ui,
+                    "analog-threshold",
                     &mut self.threshold,
                     min,
                     max,
@@ -321,7 +322,14 @@ impl Editor {
             }
             ui.separator();
             overline(ui, tr("Preview"));
-            strokes::slider(ui, &mut self.preview, 0, max, ui.available_width() - 88.);
+            strokes::slider(
+                ui,
+                "analog-preview",
+                &mut self.preview,
+                0,
+                max,
+                ui.available_width() - 88.,
+            );
             if let Some(rule) = self.rule() {
                 let value = rule.value(p.model, u16::from(self.preview) * 1000);
                 let label = if !target.analog() {
