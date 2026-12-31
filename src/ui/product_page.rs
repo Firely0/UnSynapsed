@@ -1714,7 +1714,7 @@ impl App {
     }
     // Display only confirmed active Gaming Mode, never the configured toggle alone.
     fn gaming_map_keys(&self, p: &Product) -> crate::game_input::blocking::Keys {
-        use crate::catalog::{gaming, onboard};
+        use crate::catalog::gaming;
         use crate::game_input::blocking::Keys;
         let mut keys = Keys::default();
         let pid = p.pid;
@@ -1737,16 +1737,8 @@ impl App {
             return session.keys;
         }
         if gaming::control(p).is_some() {
-            let Some(unit) = self.hardware.arrival(pid) else {
+            let Some((unit, slot)) = self.gaming_indicator_target(pid) else {
                 return keys;
-            };
-            let slot = if onboard::spec(pid).is_some_and(|s| s.slots > 1) {
-                let Some(slot) = self.active_catalog_slot(pid) else {
-                    return keys;
-                };
-                Some(slot)
-            } else {
-                None
             };
             if self.worker.gaming_active(pid, unit, slot) {
                 keys.meta = true;

@@ -477,6 +477,30 @@ fn gaming_audio_checks_numbered_keyboards_without_trusting_a_detached_editor() {
 }
 
 #[test]
+fn paired_gaming_keyboard_uses_the_receiver_arrival_and_keyboard_slot() {
+    let mut app = App::workspace(&Context::default());
+    let pid = 0x025c;
+    assert!(crate::catalog::gaming::control(&PRODUCTS[&pid]).is_some());
+    let dock = Unit::new(DOCK, b"shared receiver", 1);
+    app.hardware.inventory_current = true;
+    app.hardware.connected = vec![DOCK, pid];
+    app.hardware.radios.insert(pid, DOCK);
+    app.hardware.arrivals.insert(DOCK, dock);
+    assert_eq!(app.gaming_indicator_target(pid), None);
+    app.switching.observed.insert(pid, 3);
+    assert_eq!(app.gaming_indicator_target(pid), Some((dock, Some(3))));
+    // Looking up an OS audio endpoint still requires the exact USB device.
+    assert_eq!(app.audio_unit(pid), None);
+    for duplicate in [pid, DOCK] {
+        app.hardware.connected.push(duplicate);
+        assert_eq!(app.gaming_indicator_target(pid), None);
+        app.hardware.connected.pop();
+    }
+    app.hardware.arrivals.clear();
+    assert_eq!(app.gaming_indicator_target(pid), None);
+}
+
+#[test]
 fn automatic_audio_presence_requires_a_single_primary_arrival() {
     let ctx = Context::default();
     let mut app = App::workspace(&ctx);

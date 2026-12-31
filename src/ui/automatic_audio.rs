@@ -413,7 +413,7 @@ impl App {
     // A configured preference is not proof of Gaming Mode. Use the existing
     // worker watch and only confirmed, scoped samples or an active block session.
     fn editor_gaming_mode(&self) -> Option<bool> {
-        use crate::catalog::{gaming, onboard};
+        use crate::catalog::gaming;
         if !self.inventory_available() || !self.hardware.inventory_current || self.switching_busy()
         {
             return None;
@@ -440,18 +440,9 @@ impl App {
             {
                 continue;
             }
-            let Some(unit) = self.audio_unit(pid) else {
+            let Some((unit, slot)) = self.gaming_indicator_target(pid) else {
                 unknown = true;
                 continue;
-            };
-            let slot = if onboard::spec(pid).is_some_and(|s| s.slots > 1) {
-                let Some(slot) = self.active_catalog_slot(pid) else {
-                    unknown = true;
-                    continue;
-                };
-                Some(slot)
-            } else {
-                None
             };
             match self.worker.gaming_sample(pid, unit, slot) {
                 Some((_, true)) => return Some(true),
