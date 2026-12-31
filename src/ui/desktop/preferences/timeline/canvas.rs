@@ -141,6 +141,9 @@ pub(super) struct Canvas {
     // Preview only the canvas pointer. No keyboard input in the editor.
     pulse: Option<(Output, u16, Instant, Rgb)>,
     pub(super) simulated_buttons: Option<crate::studio::trigger::Button>,
+    // One playback seed across outputs, pauses and scrubbing. Rewind or
+    // loading another scene clears it without editing the saved layers.
+    pub(super) preview_phases: Option<std::hash::RandomState>,
     hover_key: Option<(Output, u16)>,
     tool: Tool,
     pub(super) current: Option<Output>,
@@ -1047,19 +1050,24 @@ impl Canvas {
             );
         }
     }
-    pub(super) fn preview<'a>(
-        &self,
-        ui: &Ui,
-        scene: std::borrow::Cow<'a, Timeline>,
-    ) -> std::borrow::Cow<'a, Timeline> {
+    pub(super) fn preview<'a>(&self, ui: &Ui, mut scene: Cow<'a, Timeline>) -> Cow<'a, Timeline> {
         if let Some(button) = &self.simulated_buttons
             && scene.button_triggered()
         {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
-            std::borrow::Cow::Owned(scene.simulate_buttons(button, Instant::now()))
-        } else {
-            scene
+            scene = Cow::Owned(scene.simulate_buttons(button, Instant::now()));
         }
+        if let Some(phases) = &self.preview_phases
+            && scene
+                .layers
+                .iter()
+                .any(|l| l.enabled() && l.motion.trigger == Some(crate::studio::Trigger::Random))
+        {
+            for layer in &mut scene.to_mut().layers {
+                layer.choose_random_start(phases);
+            }
+        }
+        scene
     }
     fn overview(
         &mut self,

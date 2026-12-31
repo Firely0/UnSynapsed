@@ -647,6 +647,84 @@ fn disconnected_zone_previews_keep_the_two_speaker_rings_and_the_dock_separate()
 }
 
 #[test]
+fn studio_preview_random_phase_lasts_until_rewind_and_stays_out_of_the_draft() {
+    let ctx = Context::default();
+    crate::ui::configure_fonts(&ctx);
+    let mut editor = keyboard();
+    editor.draft.layers[0].change(Kind::Breathing);
+    editor.draft.layers[0].motion.trigger = Some(crate::studio::Trigger::Random);
+    let draft = editor.draft.clone();
+    let preview = |e: &Editor| {
+        let mut scene = None;
+        let _ = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            scene = Some(e.canvas.preview(ui, Cow::Borrowed(&e.draft)).into_owned());
+        });
+        scene.unwrap()
+    };
+    let press = |e: &mut Editor, command| {
+        let frame = run(&ctx, e, vec![], Modifiers::NONE);
+        click(&ctx, e, label(&frame, command), Modifiers::NONE);
+    };
+    assert_eq!(preview(&editor), draft);
+    press(&mut editor, "Play preview");
+    assert!(editor.animation.is_some());
+    let playing = preview(&editor);
+    assert_ne!(playing, draft);
+    assert_eq!(
+        serde_json::to_value(&playing).unwrap(),
+        serde_json::to_value(&draft).unwrap()
+    );
+    assert_eq!(preview(&editor), playing);
+    press(&mut editor, "Pause preview");
+    assert!(editor.animation.is_none());
+    assert_eq!(preview(&editor), playing);
+    editor.position = 1711;
+    press(&mut editor, "Play preview");
+    assert_eq!(preview(&editor), playing);
+    press(&mut editor, "Rewind");
+    assert_eq!(editor.position, 0);
+    assert_eq!(preview(&editor), draft);
+    assert_eq!(editor.draft, draft);
+    assert!(editor.history.is_empty());
+}
+
+#[test]
+fn studio_preview_global_swatch_follows_offline_press_and_release() {
+    use crate::studio::trigger::{Edge, Keys, Stop, Trigger};
+    let mut editor = Editor::default();
+    let rgb = [125, 66, 23];
+    let mut layer = Layer::new(Kind::Static, editor.draft.length);
+    layer.motion.trigger = Some(Trigger::Input {
+        keys: Keys::Selected,
+        edge: Edge::Press,
+        stop: Stop::Release,
+    });
+    layer.stops = [(0, rgb), (1000, rgb)].into();
+    editor.draft.layers = vec![layer];
+    editor.draft.level = 100;
+    let draft = editor.draft.clone();
+    let lit = |e: &mut Editor| {
+        let frame = disconnected_frame(e);
+        label(&frame, "Preview");
+        frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect.size() == vec2(24., 20.) && r.fill == swatch(rgb)))
+    };
+    assert!(!lit(&mut editor));
+    editor
+        .canvas
+        .simulated_buttons
+        .get_or_insert_default()
+        .update(true, false, true, Instant::now());
+    assert!(lit(&mut editor));
+    editor
+        .canvas
+        .simulated_buttons
+        .get_or_insert_default()
+        .update(false, true, false, Instant::now());
+    assert!(!lit(&mut editor));
+    assert_eq!(editor.draft, draft);
+}
+
+#[test]
 fn simulated_audio_preview_uses_the_timeline_clock_for_keys_and_zones() {
     let mut editor = Editor::default();
     let target = Output::Product(0x0221);

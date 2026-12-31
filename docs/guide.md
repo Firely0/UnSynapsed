@@ -1141,7 +1141,9 @@ Drivers may decline indicator queries. When the indicator is unavailable, the la
 
 Studio imports this combination of selected-key start and toggle end from compatible Synapse effects. Imported Synapse timelines start at 35% brightness. Adjust the level before playing.
 
-For more playback choices, leave that checkbox off. Under **Start**, choose **Timeline**, **Random**, **Press** or **Release**. **Random** chooses a phase once per playback. For button starts, **Source** can use the selected keys, any mapped key on that keyboard or a copy of the selected keys from another layer. If the source layer changes, pick it again to update the copy.
+For more playback choices, leave that checkbox off. Under **Start**, choose **Timeline**, **Random**, **Press** or **Release**. **Random** chooses a phase once per playback. **Play preview** keeps that phase when you pause, scrub or resume. Choose **Rewind** and then **Play preview** to try another starting point.
+
+For button starts, **Source** can use the selected keys, any mapped key on that keyboard or a copy of the selected keys from another layer. If the source layer changes, pick it again to update the copy.
 
 To light a second device from a key press, connect the keyboard or keypad directly over USB and check its lighting layout. Select the lights on the destination, for example the dock. Set **Start** to **Press**. Under **Source**, choose the keyboard and a key. Expand **Selected keys** to add or remove individual keys. For a second destination, use the same source on another layer. The destination needs a compatible live effect. A drawing or a native preset alone cannot verify that capability.
 

@@ -19,6 +19,7 @@ mod files;
 mod panel;
 mod rack;
 use crate::studio::{Blend, Kind, Layer, Output, Program, Rgb, Timeline};
+use std::borrow::Cow;
 use std::time::Instant;
 type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
 
@@ -361,7 +362,10 @@ impl Editor {
         )
         .clicked()
         {
-            self.animation = (!playing).then(|| (Instant::now(), self.position));
+            self.animation = (!playing).then(|| {
+                self.canvas.preview_phases.get_or_insert_default();
+                (Instant::now(), self.position)
+            });
         }
     }
     /// Rewind, play position, duration and brightness stay with the timeline
@@ -370,6 +374,7 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             if command(ui, tr("Rewind")).clicked() {
                 self.animation = None;
+                self.canvas.preview_phases = None;
                 self.position = 0;
             }
             ui.label(format!("{:.2} s", self.position as f32 / 1000.));
@@ -1047,7 +1052,13 @@ impl Editor {
         if zones.is_empty()
             && offline.is_empty()
             && self.draft.layers.iter().all(|l| l.target.is_none())
-            && let Ok(rgb) = self.draft.sample(self.position, 0, 0, battery, peak)
+            && let Ok(rgb) = self.canvas.preview(ui, Cow::Borrowed(&self.draft)).sample(
+                self.position,
+                0,
+                0,
+                battery,
+                peak,
+            )
         {
             preview_chip(ui, rgb, self.draft.level, tr("Preview"));
         }
