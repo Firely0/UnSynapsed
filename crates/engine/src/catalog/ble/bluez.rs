@@ -116,8 +116,15 @@ pub(super) struct Target {
     bus: Bus,
 }
 impl Target {
-    pub(super) fn snapshot(&self) -> Result<Tree> {
-        Tree::read(&self.bus)
+    // Known peers share one BlueZ bus. Keep one property read for a lone
+    // device and one bounded object query for all peers on the dashboard.
+    pub(super) fn presence(&self, multiple: bool) -> Result<impl Fn(&Self) -> bool + use<>> {
+        let tree = multiple.then(|| Tree::read(&self.bus)).transpose()?;
+        let single = !multiple && self.status()?;
+        Ok(move |target: &Self| {
+            tree.as_ref()
+                .map_or(single, |t| t.active(&target.key, target.family))
+        })
     }
 
     // Another editor may have acquired this exact notification stream.
@@ -143,19 +150,31 @@ impl Target {
     }
 
     pub(super) fn active(&self) -> bool {
-        if deadline::check().is_err() {
-            return false;
-        }
-        let Ok(p) = Proxy::new(
+        self.status().unwrap_or(false)
+    }
+
+    fn status(&self) -> Result<bool> {
+        deadline::check()?;
+        let p = Proxy::new(
             &self.bus,
             BLUEZ,
             self.key.as_str(),
             "org.freedesktop.DBus.Properties",
-        ) else {
-            return false;
-        };
-        p.call::<_, _, Props>("GetAll", &(DEVICE,))
-            .is_ok_and(|props| usable(&props))
+        )?;
+        match p.call::<_, _, Props>("GetAll", &(DEVICE,)) {
+            Ok(props) => Ok(usable(&props)),
+            // A removed BlueZ object can no longer implement GetAll.
+            Err(zbus::Error::MethodError(name, ..))
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.UnknownObject"
+                        | "org.freedesktop.DBus.Error.UnknownMethod"
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

@@ -275,6 +275,13 @@ fn classify_usb(usb: &mut Vec<u16>, physical: &[Unit], inventory: bool) {
         );
     } else {
         usb.retain(|&pid| super::components::reference(pid).is_none());
+        // Linux can expose an input HID interface before a paired scan
+        // and after the GATT service disappears. Keep that identification
+        // in --inventory without offering an editor on the HID ID alone.
+        #[cfg(target_os = "linux")]
+        usb.retain(|&pid| {
+            !super::ble::wayland_input(pid) || physical.iter().any(|u| u.bluetooth && u.pid == pid)
+        });
     }
     include_usb_presence(usb, physical);
 }
@@ -288,8 +295,10 @@ pub(crate) fn inventory() -> Result<Vec<u16>> {
 }
 
 fn usb_ids(inventory: bool) -> Result<Vec<u16>> {
-    let mut usb = crate::link::connected()?;
-    classify_usb(&mut usb, &physical().unwrap_or_default(), inventory);
+    let (mut usb, bluetooth) = crate::link::connected_with_bluetooth()?;
+    let mut physical = physical().unwrap_or_default();
+    physical.extend(bluetooth);
+    classify_usb(&mut usb, &physical, inventory);
     Ok(usb)
 }
 
@@ -301,7 +310,7 @@ pub fn discover() -> Result<Discovery> {
         }),
         Scope::Device(unit) => {
             let present = if unit.bluetooth {
-                super::ble::connected().contains(&unit.pid)
+                super::ble::known_units()?.contains(&unit)
             } else {
                 physical()?.contains(&unit)
             };
@@ -313,10 +322,12 @@ pub fn discover() -> Result<Discovery> {
             Ok(found)
         }
         Scope::Primary(split) => {
-            let mut usb = Scope::Unfiltered.run(crate::link::connected)?;
+            // Use the same Bluetooth observation for PIDs and physical units.
+            let (mut usb, bluetooth) =
+                Scope::Unfiltered.run(crate::link::connected_with_bluetooth)?;
             let mut physical = physical()?;
+            physical.extend(bluetooth);
             classify_usb(&mut usb, &physical, false);
-            physical.extend(super::ble::known_units());
             let saved = library_root().ok().map(|p| p.join("devices"));
             let mut pinned = split
                 .write()
@@ -595,6 +606,38 @@ mod tests {
         classify_usb(&mut plain, &physical, false);
         assert_eq!(plain, [0x0d00, 0x0f20]);
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bluetooth_input_hid_ids_identify_devices_but_need_a_paired_editor() {
+        // Keep the legacy Turret ID, wired Atheris, Naga receiver, both
+        // BlackWidow USB routes and a Serval with a shared controller PID.
+        let other = [0x0049, 0x0062, 0x00e8, 0x025a, 0x025c, 0x0900];
+        let mut count = 0;
+        for p in super::super::PRODUCTS.values().filter(|p| {
+            p.variant == "BLE" && matches!(p.family, "Mouse" | "Keyboard") && !p.controls.is_empty()
+        }) {
+            count += 1;
+            let mut raw = other.to_vec();
+            raw.push(p.pid);
+            raw.sort_unstable();
+            let mut inventory = raw.clone();
+            classify_usb(&mut inventory, &[], true);
+            assert_eq!(inventory, raw);
+
+            let mut dashboard = raw.clone();
+            classify_usb(&mut dashboard, &[], false);
+            assert_eq!(dashboard, other, "{:04X}", p.pid);
+            let paired = Unit::paired(p.pid, b"paired");
+            let mut online = raw.clone();
+            classify_usb(&mut online, &[paired], false);
+            assert_eq!(online, raw);
+            // The HID interface may outlive removal from the paired list.
+            classify_usb(&mut online, &[Unit::new(p.pid, b"hid", 1)], false);
+            assert_eq!(online, other);
+        }
+        assert_eq!(count, 40);
+    }
+
     #[test]
     fn class_usb_presence_is_deduplicated_and_never_adds_a_control_route() {
         let mut seen = vec![0x0900];

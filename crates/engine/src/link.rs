@@ -849,6 +849,10 @@ fn native_hid_presence(pid: u16, bus: hidapi::BusType) -> bool {
 }
 
 pub fn connected() -> Result<Vec<u16>> {
+    Ok(connected_with_bluetooth()?.0)
+}
+
+pub(crate) fn connected_with_bluetooth() -> Result<(Vec<u16>, Vec<crate::catalog::units::Unit>)> {
     #[cfg(not(target_os = "macos"))]
     let api = crate::catalog::units::hid_inventory()?;
     #[cfg(not(target_os = "macos"))]
@@ -872,14 +876,15 @@ pub fn connected() -> Result<Vec<u16>> {
     {
         pids.push(0x30a);
     }
-    pids.extend(crate::catalog::ble::connected());
+    let bluetooth = crate::catalog::ble::known_units()?;
+    pids.extend(bluetooth.iter().map(|unit| unit.pid));
     pids.extend(crate::catalog::serial::connected());
     pids.extend(crate::catalog::camera::connected());
     pids.extend(crate::catalog::display::connected());
     pids.extend(crate::catalog::microphone::connected());
     pids.sort_unstable();
     pids.dedup();
-    Ok(pids)
+    Ok((pids, bluetooth))
 }
 /// Unclassified products, ambiguous receivers and three revision-sensitive
 /// wired mice. Descriptors cannot select a child or authorize a command.

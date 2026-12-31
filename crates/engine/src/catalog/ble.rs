@@ -12,8 +12,6 @@ mod paired;
 #[cfg_attr(target_os = "linux", path = "ble/bluez.rs")]
 mod transport;
 #[cfg(unix)]
-pub(crate) use paired::known_units;
-#[cfg(unix)]
 pub use paired::scan_for;
 #[cfg(unix)]
 use paired::{current, shared};
@@ -21,15 +19,21 @@ use transport::Connection;
 #[cfg(target_os = "linux")]
 pub(crate) use transport::InputPeer;
 #[cfg(windows)]
-pub(crate) use transport::known_units;
-#[cfg(windows)]
 pub use transport::scan_for;
 #[cfg(windows)]
 use transport::{current, shared};
+pub(crate) fn known_units() -> Result<Vec<Unit>> {
+    #[cfg(windows)]
+    let mut known = transport::known_units();
+    #[cfg(unix)]
+    let mut known = paired::known_units()?;
+    known.retain(|&u| units::accepts(u.pid, || Some(u)));
+    Ok(known)
+}
 pub fn connected() -> Vec<u16> {
     known_units()
+        .unwrap_or_default()
         .into_iter()
-        .filter(|&u| units::accepts(u.pid, || Some(u)))
         .map(|u| u.pid)
         .collect()
 }

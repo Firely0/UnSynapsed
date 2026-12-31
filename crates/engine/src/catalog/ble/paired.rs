@@ -15,34 +15,45 @@ struct Entry {
 }
 thread_local! {static DEVICES:RefCell<BTreeMap<Unit,Entry>>=const{RefCell::new(BTreeMap::new())};}
 
-pub(crate) fn known_units() -> Vec<Unit> {
+// Take the snapshot before changing any entries. A failed inventory cannot
+// vouch for a connection or revoke another worker's notification stream.
+fn retain_present<T, F: Fn(&T) -> bool>(
+    all: &mut BTreeMap<Unit, T>,
+    observe: impl FnOnce(&T, bool) -> Result<F>,
+    path: impl Fn(&T) -> &str,
+) -> Result<Vec<Unit>> {
+    let Some(first) = all.values().next() else {
+        return Ok(Vec::new());
+    };
+    let active = observe(first, all.len() > 1)?;
+    all.retain(|&unit, entry| {
+        let present = active(entry);
+        if !present {
+            numbered::disconnected(unit, path(entry));
+        }
+        present
+    });
+    Ok(all.keys().copied().collect())
+}
+
+pub(super) fn known_units() -> Result<Vec<Unit>> {
     DEVICES.with_borrow_mut(|all| {
-        // Entries are always replaced as a set on one BlueZ bus. With
-        // several devices use a single snapshot instead of a separate
-        // synchronous D-Bus timeout for each. Only test already known paths.
-        #[cfg(target_os = "linux")]
-        let snapshot = (all.len() > 1).then(|| {
-            all.values()
-                .next()
-                .and_then(|entry| entry.target.snapshot().ok())
-        });
-        all.retain(|&unit, d| {
-            #[cfg(target_os = "macos")]
-            let active = d.target.active();
-            #[cfg(target_os = "linux")]
-            let active = match &snapshot {
-                Some(tree) => tree
-                    .as_ref()
-                    .is_some_and(|t| t.active(&d.target.key, d.target.family)),
-                None => d.target.active(),
-            };
-            let active = active && d.live.upgrade().is_none_or(|io| io.unbroken());
-            if !active {
-                numbered::disconnected(unit, d.target.key.as_str());
-            }
-            active
-        });
-        all.keys().copied().collect()
+        retain_present(
+            all,
+            |first, multiple| {
+                #[cfg(target_os = "linux")]
+                let present = first.target.presence(multiple)?;
+                #[cfg(target_os = "macos")]
+                let present = {
+                    let _ = (first, multiple);
+                    Target::active
+                };
+                Ok(move |d: &Entry| {
+                    present(&d.target) && d.live.upgrade().is_none_or(|io| io.unbroken())
+                })
+            },
+            |d| d.target.key.as_str(),
+        )
     })
 }
 
@@ -247,5 +258,37 @@ mod tests {
         assert!(connected().is_empty());
         assert!(shared(0x566).is_err());
         assert!(scan_for(Some(0)).is_err());
+    }
+
+    #[test]
+    fn failed_snapshot_cannot_disconnect_numbered_editors() -> Result<()> {
+        let a = Unit::paired(0x530, b"first headset");
+        let b = Unit::paired(0x530, b"second headset");
+        let mut devices = BTreeMap::from([(a, "first"), (b, "second")]);
+        let owners = [a, b].map(|unit| {
+            units::Scope::Device(unit)
+                .run(|| numbered::Subscription::new(unit, devices[&unit], || true).unwrap())
+        });
+        let refresh = |devices: &mut BTreeMap<Unit, &str>, snapshot: Result<bool>| {
+            retain_present(
+                devices,
+                |_, multiple| {
+                    let present = snapshot?;
+                    Ok(move |path: &&str| multiple && *path == "first" || present)
+                },
+                |path| *path,
+            )
+        };
+        assert!(refresh(&mut devices, Err(anyhow::anyhow!("timeout"))).is_err());
+        assert_eq!(devices.len(), 2);
+        assert!(owners.iter().all(numbered::Subscription::current));
+        assert_eq!(refresh(&mut devices, Ok(true))?.len(), 2);
+        assert_eq!(refresh(&mut devices, Ok(false))?, [a]);
+        assert!(refresh(&mut devices, Err(anyhow::anyhow!("timeout"))).is_err());
+        assert!(owners[0].current());
+        assert!(!owners[1].current());
+        assert!(refresh(&mut devices, Ok(false))?.is_empty());
+        assert!(!owners[0].current());
+        Ok(())
     }
 }
