@@ -4517,7 +4517,7 @@ pub(super) fn wheel_cycle_fields(
 pub(super) fn wheel_switch_fields(ui: &mut Ui, reel: bool, on: &mut bool) {
     let (title, detail) = if reel {
         (
-            tr("SMART-REEL"),
+            "SMART-REEL",
             tr("Flick the wheel for free-spin. Tactile scrolling returns when the wheel stops."),
         )
     } else {

@@ -590,7 +590,7 @@ impl App {
             caption(
                 ui,
                 tr(
-                    "The first available device becomes the system default, even when UnSynapsed is in the tray.",
+                    "With Automatic on, the first available device becomes the system default, even while UnSynapsed is in the tray.",
                 ),
             );
             if settings
