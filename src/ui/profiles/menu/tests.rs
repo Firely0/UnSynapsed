@@ -339,6 +339,39 @@ fn deleting_the_active_copy_leaves_a_release_for_an_empty_or_implicit_default() 
 }
 
 #[test]
+fn full_keypad_reset_restores_new_keyboard_defaults_only_for_that_profile() {
+    use crate::game_input::quick::Keyboard;
+
+    let model = 0x02eb;
+    for legacy in [false, true] {
+        let mut lib = Library::default();
+        let set = lib.products.entry(model).or_default();
+        set.entries.insert("Other".into(), Default::default());
+        if !legacy {
+            Keyboard::initialize(model, set, "Default");
+        }
+        let map = keymaps::Member {
+            bank: "Tools".into(),
+            id: 4,
+        };
+        keymaps::attach(set, "Default", Some(map.clone())).unwrap();
+        assert_eq!(Keyboard::get(set).override_mapped, legacy);
+
+        reset::reset(&mut lib, Group::Catalog(model), "Default", false).unwrap();
+        let set = &lib.products[&model];
+        assert_eq!(Keyboard::get(set).override_mapped, legacy);
+        assert_eq!(keymaps::member(set, "Default"), Some(&map));
+
+        reset::reset(&mut lib, Group::Catalog(model), "Default", true).unwrap();
+        let set = lib.products.get_mut(&model).unwrap();
+        assert_eq!(Keyboard::get(set), Keyboard::initial(model));
+        assert_eq!(keymaps::member(set, "Default"), Some(&map));
+        set.selected = "Other".into();
+        assert!(Keyboard::get(set).override_mapped);
+    }
+}
+
+#[test]
 fn reset_clears_both_layers_and_preserves_keymap_membership_and_slots() {
     let mut lib = Library::default();
     let m = 0x22b;

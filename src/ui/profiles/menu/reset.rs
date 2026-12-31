@@ -59,6 +59,9 @@ pub(super) fn reset(lib: &mut Library, group: Group, name: &str, all: bool) -> R
                     set.preferences.remove(name);
                 }
             }
+            if all {
+                crate::game_input::quick::Keyboard::initialize(model, set, name);
+            }
             if model == NAGA_V2 {
                 for old in lib
                     .profiles
