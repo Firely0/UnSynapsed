@@ -317,6 +317,7 @@ impl App {
     }
 
     pub(in crate::ui) fn remember_mouse_read(&mut self) {
+        self.desk.mouse_unavailable = false;
         self.profile_menu.dedicated = Some(MouseRead::current(self));
     }
 

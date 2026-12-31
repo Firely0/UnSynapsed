@@ -65,6 +65,7 @@ pub(super) struct Browser {
     pub(super) receiver_slots: std::collections::BTreeMap<u16, crate::pairing::Inventory>,
     pub shared_dock: bool,
     pub paired_routes: std::collections::BTreeSet<u16>,
+    pub(super) deferred_mouse: Option<u16>,
     batteries: std::collections::BTreeMap<u16, crate::catalog::Battery>,
     battery_received: std::collections::BTreeMap<u16, std::time::Instant>,
     pub(super) plates: std::collections::BTreeMap<u16, u8>,
@@ -510,6 +511,7 @@ impl Browser {
                 self.receiver_slots = data.receiver_slots;
                 self.shared_dock = data.shared_dock;
                 self.paired_routes = data.paired_routes;
+                self.deferred_mouse = data.deferred_mouse;
                 self.batteries = data.battery;
                 let now = std::time::Instant::now();
                 self.battery_received = self.batteries.keys().map(|&pid| (pid, now)).collect();

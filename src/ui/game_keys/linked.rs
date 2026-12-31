@@ -553,7 +553,7 @@ impl App {
             return None;
         }
         if self.needs_linked_button_scan(game) {
-            self.read_assignments();
+            self.auto_read_assignments();
             return None;
         }
         if self
@@ -888,7 +888,7 @@ impl App {
             .iter()
             .any(|(_, _, game, _)| self.needs_linked_button_scan(game))
         {
-            self.read_assignments();
+            self.auto_read_assignments();
         }
         let mut occupied = BTreeSet::new();
         CollapsingHeader::new(trf!("Local input profiles  ·  {0}", waiting.len()))

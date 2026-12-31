@@ -2044,6 +2044,7 @@ impl App {
                     self.msg = msg;
                 }
                 Reply::Tick(power, charging, rate, status) => {
+                    self.desk.mouse_unavailable = power.is_none();
                     self.snap.battery = power;
                     self.snap.charging = charging;
                     self.snap.update_polling(rate);

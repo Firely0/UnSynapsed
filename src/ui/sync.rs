@@ -129,6 +129,13 @@ impl App {
         p.macro_names.retain(|key, _| p.maps.contains_key(key));
     }
 
+    pub(super) fn auto_read_assignments(&mut self) {
+        // A failed tick can arrive on its own or alongside an inventory
+        // that omitted the mouse. Wait for both readings to recover.
+        if !self.desk.mouse_unavailable && self.hardware.deferred_mouse != Some(self.pid) {
+            self.read_assignments();
+        }
+    }
     pub(super) fn read_assignments(&mut self) {
         // Mark this request when submitted. If the user switches profiles
         // while it runs, its reply must not cancel the next profile's scan.

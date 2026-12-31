@@ -282,31 +282,76 @@ mod tests {
         (session, requests)
     }
 
+    fn wired_editor() -> (Session, Rc<Requests>) {
+        let (mut session, requests) = sleeping_editor(None);
+        session.link.as_mut().unwrap().pid = WIRED;
+        session.usb = vec![WIRED];
+        session.arrivals = [(WIRED, Unit::new(WIRED, b"mouse", 1))].into();
+        session.receiver_slots.clear();
+        session.failed_mouse_read = None;
+        session.last_scan = None;
+        session.power = (Some(99), Charge::Known(false));
+        (session, requests)
+    }
+
+    fn wired_scan(other: u64) -> Discovery {
+        Discovery {
+            usb: vec![WIRED],
+            arrivals: [(WIRED, Unit::new(WIRED, b"mouse", 1))].into(),
+            units: vec![Unit::new(0xb7, b"other", other)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recovered_editor_rechecks_a_deferred_scan_once_when_idle() {
+        for fail_again in [false, true] {
+            let (mut session, requests) = wired_editor();
+            let probe = |s: &mut Session, busy| {
+                s.last_presence = Some(Instant::now() - PRESENCE_INTERVAL);
+                s.check_presence(|| Ok(wired_scan(2)), || busy, &|_| {})
+                    .transpose()
+                    .unwrap()
+            };
+            let _ = session.mouse_unavailable();
+            let skipped = probe(&mut session, false).unwrap();
+            assert_eq!(skipped.deferred_mouse, Some(WIRED));
+            assert!(skipped.plates.is_empty());
+            assert_eq!(requests.sensor.get(), 0);
+            assert!(probe(&mut session, false).is_none());
+            session.failed_mouse_read.as_mut().unwrap().1 = Instant::now() - RETRY;
+            assert!(matches!(session.tick(), Some(Reply::Tick(Some(100), ..))));
+            assert!(probe(&mut session, true).is_none());
+
+            if fail_again {
+                requests.fail.set(Some((4, 0x85)));
+            }
+            let resumed = probe(&mut session, false).expect("refresh the missing mouse");
+            if fail_again {
+                assert_eq!(resumed.deferred_mouse, Some(WIRED));
+                requests.fail.set(None);
+                session.failed_mouse_read.as_mut().unwrap().1 = Instant::now() - RETRY;
+                assert!(matches!(session.tick(), Some(Reply::Tick(Some(100), ..))));
+            } else {
+                assert_eq!(resumed.deferred_mouse, None);
+                assert_eq!(resumed.battery[&WIRED], (100, Charge::Known(false)));
+            }
+            assert!(probe(&mut session, false).is_none());
+        }
+    }
+
     #[test]
     fn background_mouse_failure_suppresses_duplicate_reads_across_ticks_and_other_arrivals() {
         // The cable uses the same dedicated mouse probes without opening a
         // separate receiver for slot discovery. Only the mock link is used.
         for (failure, reads) in [((4, 0x85), 1), ((7, 0x80), 3)] {
-            let (mut session, requests) = sleeping_editor(None);
-            session.link.as_mut().unwrap().pid = WIRED;
-            session.usb = vec![WIRED];
-            session.arrivals = [(WIRED, Unit::new(WIRED, b"mouse", 1))].into();
-            session.receiver_slots.clear();
-            session.failed_mouse_read = None;
-            session.last_scan = None;
-            session.power = (Some(99), Charge::Known(false));
+            let (mut session, requests) = wired_editor();
             requests.fail.set(Some(failure));
-            let scan = |other| Discovery {
-                usb: vec![WIRED],
-                arrivals: [(WIRED, Unit::new(WIRED, b"mouse", 1))].into(),
-                units: vec![Unit::new(0xb7, b"other", other)],
-                ..Default::default()
-            };
             let failures = Cell::new(0);
             let probe = |session: &mut Session, other| {
                 session.last_presence = Some(Instant::now() - PRESENCE_INTERVAL);
                 session
-                    .check_presence(|| Ok(scan(other)), || false, &|reply| {
+                    .check_presence(|| Ok(wired_scan(other)), || false, &|reply| {
                         assert!(matches!(
                             reply,
                             Reply::Tick(None, Charge::Unavailable, None, _)
@@ -323,21 +368,21 @@ mod tests {
             assert!(session.tick().is_none());
             assert_eq!(session.power, (None, Charge::Unavailable));
             let second = probe(&mut session, 2);
-            assert_eq!(second.units, scan(2).units);
+            assert_eq!(second.units, wired_scan(2).units);
             assert!(second.battery.is_empty() && second.plates.is_empty());
             assert_eq!(requests.sensor.get(), reads);
             assert_eq!(failures.get(), 1);
 
             // A requested refresh may prove the same mouse is awake now.
             requests.fail.set(None);
-            let fresh = session.scan_usb(scan(2));
+            let fresh = session.scan_usb(wired_scan(2));
             assert_eq!(fresh.battery[&WIRED], (100, Charge::Known(false)));
             assert!(requests.sensor.get() > reads);
             assert!(!session.retrying_mouse());
 
             // No arrival token means the inventory cannot defer a new read.
             requests.fail.set(Some(failure));
-            let mut unidentified = scan(2);
+            let mut unidentified = wired_scan(2);
             unidentified.arrivals.clear();
             session.arrivals.clear();
             session.scan_usb_while_idle(unidentified, || false, Some(&|_| unreachable!()));

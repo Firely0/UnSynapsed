@@ -38,6 +38,7 @@ pub(super) struct Desktop {
     pub games_open: bool,
     pub game_filter: String,
     pub scanned: bool,
+    pub mouse_unavailable: bool,
     pub assignment: bool,
     pub buttons: assignment::List,
     pub navigator: assignment::Navigator,

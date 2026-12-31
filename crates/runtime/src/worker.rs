@@ -240,6 +240,9 @@ pub struct Inventory {
     pub shared_dock: bool,
     pub receiver_slots: BTreeMap<u16, crate::pairing::Inventory>,
     pub paired_routes: std::collections::BTreeSet<u16>,
+    /// The active editor could not be probed. Avoid an automatic key
+    /// read until a fresh inventory, even if a side plate disappeared.
+    pub deferred_mouse: Option<u16>,
     pub plates: std::collections::BTreeMap<u16, u8>,
     pub battery: std::collections::BTreeMap<u16, crate::catalog::Battery>,
     pub receiver_quality: BTreeMap<u16, u8>,
@@ -2705,6 +2708,7 @@ struct Session {
     last_presence: Option<Instant>,
     mouse_wake: discovery::MouseWake,
     failed_mouse_read: Option<(discovery::MouseConnection, Instant)>,
+    deferred_mouse: Option<u16>,
     bluetooth_power: crate::catalog::ble::BatteryPoll,
     bluetooth_unavailable: bool,
     units: Vec<crate::catalog::units::Unit>,
@@ -3178,6 +3182,17 @@ impl Session {
         if !required && self.link.is_some() {
             self.check_sleeping_receiver(&mut waiting);
         }
+        // A background hotplug scan can skip the active mouse while its
+        // sensor is unavailable. Its first good tick recovers power but
+        // cannot repopulate the receiver route or the side plate.
+        let resumed = !required
+            && self
+                .link
+                .as_ref()
+                .is_some_and(|l| self.deferred_mouse == Some(l.pid))
+            && self.failed_mouse_read.is_none()
+            && self.power.0.is_some()
+            && !waiting();
         let wake = !required
             && self.link.is_none()
             && !waiting()
@@ -3204,8 +3219,13 @@ impl Session {
                     .is_ok()
                 },
             );
-        let result =
-            (required || wake).then(|| Ok(self.scan_usb_while_idle(found, waiting, Some(send))));
+        let result = (required || resumed || wake)
+            .then(|| Ok(self.scan_usb_while_idle(found, waiting, Some(send))));
+        if resumed {
+            // One extra scan at most. Even if this probe also fails,
+            // leave the next attempt to normal inventory or manual refresh.
+            self.deferred_mouse = None;
+        }
         self.last_presence = Some(Instant::now());
         result
     }
@@ -3415,13 +3435,21 @@ impl Session {
         // can always check again.
         let mut paused = None;
         for r in ROUTES.iter().filter(|r| devices.contains(&r.pid)) {
+            let active = self.link.as_ref().is_some_and(|l| l.pid == r.id);
             if receiver_slots
                 .get(&r.pid)
                 .is_some_and(|s| s.asleep(r.paired().unwrap_or(r.pid)))
             {
+                if active {
+                    paused = Some(r.id);
+                    if let Some(send) = background
+                        && !self.retrying_mouse()
+                    {
+                        send(self.mouse_unavailable());
+                    }
+                }
                 continue;
             }
-            let active = self.link.as_ref().is_some_and(|l| l.pid == r.id);
             if active && background.is_some() && self.retrying_mouse() {
                 paused = Some(r.id);
                 continue;
@@ -3513,7 +3541,9 @@ impl Session {
             battery,
             receiver_quality,
             paired_routes,
+            deferred_mouse: paused,
         };
+        self.deferred_mouse = paused;
         self.retire_missing_dock_mouse(&inventory);
         let now = Instant::now();
         self.mouse_wake.observe(&inventory, now);
