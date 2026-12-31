@@ -127,10 +127,30 @@ class Client(unittest.TestCase):
         # Initial time and three completed input/ack cycles. A partial line
         # must keep its original deadline.
         times = [0.0] * 10 + [1.8, 2.1]
-        with patch.object(partner.time, "monotonic", side_effect=times):
+        with patch.object(partner.time, "perf_counter", side_effect=times):
             with self.assertRaises(TimeoutError):
                 self.run_script(PAIR, REVIEW, FRAME, b"{")
         self.assertEqual(self.receiver.restores, 3)
+        self.assertEqual(self.receiver.colors, self.initial)
+
+    def test_resume_respects_the_frame_interval_on_coarse_windows_clocks(self):
+        # A 101 ms gap can span only six 15.625 ms Windows clock ticks.
+        events = [PAIR, REVIEW, FRAME, message(4, "restore"), dict(FRAME, seq=5),
+                  message(6, "restore"), message(7, "end")]
+        with patch.object(partner, "time") as clock:
+            clock.monotonic.side_effect = lambda: 0.094 if self.receiver.restores else 0.0
+            clock.perf_counter.side_effect = lambda: 0.101 if self.receiver.restores else 0.0
+            self.run_script(*events)
+        self.assertEqual(self.receiver.restores, 2)
+        self.assertEqual(self.receiver.colors, self.initial)
+
+    def test_early_frame_after_resume_is_still_rejected(self):
+        with patch.object(partner, "time") as clock:
+            clock.monotonic.side_effect = lambda: 0.109 if self.receiver.restores else 0.0
+            clock.perf_counter.side_effect = lambda: 0.099 if self.receiver.restores else 0.0
+            with self.assertRaises(ValueError):
+                self.run_script(PAIR, REVIEW, FRAME, message(4, "restore"), dict(FRAME, seq=5))
+        self.assertEqual(self.receiver.restores, 1)
         self.assertEqual(self.receiver.colors, self.initial)
 
     def test_unselected_zones_are_never_claimed(self):

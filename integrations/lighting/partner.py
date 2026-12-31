@@ -66,7 +66,7 @@ def _object(pairs):
 def _receive(wire, deadline):
     data = bytearray()
     while b"\n" not in data:
-        left = deadline - time.monotonic()
+        left = deadline - time.perf_counter()
         if left <= 0:
             raise TimeoutError
         wire.settimeout(left)
@@ -175,11 +175,14 @@ def run(port: int, name: str, zones: tuple[str, ...], rate: int, receiver: Recei
         wire.connect(("127.0.0.1", port))
         _send(wire, dict(bridge=name, zones=zones, rate=rate, exclusive=True, restore=True), b"USL1 ")
         seq = 0
-        now = time.monotonic()
+        # On Windows before Python 3.13, monotonic() can round a valid
+        # 100 ms frame interval down to 93 ms. Use the same high-resolution
+        # clock for frame spacing, partial reads and reply deadlines.
+        now = time.perf_counter()
         try:
             while True:
                 fields = _receive(wire, now + 2)
-                current = time.monotonic()
+                current = time.perf_counter()
                 if current - now >= 2:
                     raise TimeoutError
                 now = current
@@ -190,7 +193,7 @@ def run(port: int, name: str, zones: tuple[str, ...], rate: int, receiver: Recei
                     state.owned = False
                     _send(wire, dict(seq=seq, ack="conflict" if isinstance(error, Conflict) else "unknown"))
                     raise
-                if time.monotonic() - now >= 1:
+                if time.perf_counter() - now >= 1:
                     raise TimeoutError
                 _send(wire, dict(seq=seq, ack=ack))
                 if ack == "ended":
