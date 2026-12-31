@@ -190,6 +190,29 @@ fn sleeping_and_resumed_workers_reject_old_snap_tap_requests() {
 }
 
 #[test]
+fn linked_bluetooth_profiles_have_separate_editors_until_disconnect() {
+    let mut devices = Devices::default();
+    let profiles: Vec<_> = PRODUCTS
+        .keys()
+        .copied()
+        .filter(|&pid| onboard::bluetooth(pid))
+        .collect();
+    assert!(profiles.contains(&0x00e9));
+    for &pid in &profiles {
+        devices.get(pid);
+        // A foreground switch may inspect and clear this editor even when
+        // the user is still adjusting a different device in the window.
+        assert!(devices.linked.contains_key(&pid), "{pid:04X}");
+    }
+    assert_eq!(devices.linked.len(), profiles.len());
+    devices.forget_removed(&[0x00e9]);
+    assert_eq!(devices.linked.len(), 1);
+    assert!(devices.linked.contains_key(&0x00e9));
+    devices.forget_removed(&[]);
+    assert!(devices.linked.is_empty());
+}
+
+#[test]
 fn failed_audio_edit_recovers_fresh_controls_without_confirming_the_change() {
     use crate::catalog::{Control, Value};
     let pid = 0x568;
@@ -338,6 +361,7 @@ impl Devices {
                 .and_then(crate::catalog::gaming::control)
                 .is_some()
             || crate::catalog::turn::capable(pid)
+            || onboard::bluetooth(pid)
             || onboard::spec(pid).is_some_and(|s| s.slots > 1)
             || PRODUCTS.get(&pid).is_some_and(|p| p.switching())
         {
