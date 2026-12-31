@@ -616,6 +616,7 @@ impl App {
             return;
         }
         let sampling = matches!(job, Job::Controller(..));
+        let paired_scan = matches!(job, Job::ScanBluetooth) && self.devices.current.is_none();
         let opened = matches!(job, Job::Open(_));
         let keys = matches!(job, Job::ReadKeys(..));
         let preparing = matches!(job, Job::PrepareDelete(_));
@@ -792,12 +793,17 @@ impl App {
         self.reconnect.rule = rule_edit;
         self.switching.dock_write = dock_write;
         self.pending = Some(id);
+        if paired_scan {
+            self.devices.paired_scan = Some(id);
+            self.devices.paired_checks.clear();
+            self.devices.paired_error = None;
+        }
         self.saves.begin(save);
         #[cfg(windows)]
         if let Some(pid) = hybrid_request_pid {
             self.bind_hybrid_request(pid, id);
         }
-        if sampling || levels_read {
+        if sampling || levels_read || paired_scan {
             return;
         }
         if browser {
@@ -838,6 +844,9 @@ impl App {
         self.pending = None;
         self.hardware.oled_progress = None;
         self.scan = None;
+        self.devices.paired_scan = None;
+        self.devices.paired_checks.clear();
+        self.devices.paired_error = None;
         self.online = false;
         self.editor.loading = false;
         self.editor.storage = None;
@@ -1095,7 +1104,10 @@ impl App {
             } else {
                 None
             };
-            event.finish(&mut self.scan);
+            if event.finish(&mut self.scan) && self.hardware.message == "Checking USB devices…" {
+                self.hardware.message.clear();
+            }
+            let paired_scan = event.finish(&mut self.devices.paired_scan) && completed && !stale;
             self.finish_rate_edit(completed, checked);
             let dedicated_edit = completed && self.saves.is_dedicated_edit();
             let save = self.finish_save(completed, &event);
@@ -1494,7 +1506,18 @@ impl App {
                 Reply::Products(result, explicit) => {
                     self.pair
                         .retain_review(&self.hardware, result.as_ref().ok());
+                    if result.is_err() {
+                        self.devices.paired_checks.clear();
+                    }
                     if let Ok(scan) = &result {
+                        if paired_scan && explicit {
+                            self.devices.paired_checks = scan
+                                .units
+                                .iter()
+                                .copied()
+                                .filter(|unit| unit.bluetooth)
+                                .collect();
+                        }
                         #[cfg(windows)]
                         for (&pid, &owner) in &scan.owners {
                             if self.hardware.connected.contains(&pid)
@@ -1530,6 +1553,12 @@ impl App {
                                     .is_ok_and(|r| !self.hardware.same_connection(*pid, r)))
                     });
                     self.hardware.refresh(result, detect);
+                    if paired_scan && explicit && self.hardware.inventory_failed() {
+                        // Keep the actionable error with its scan button. A retry
+                        // must also clear it if the inventory stays unchanged.
+                        self.devices.paired_error =
+                            Some(std::mem::take(&mut self.hardware.message));
+                    }
                     self.refresh_shortcut_inputs();
                     self.recheck_device_context();
                     self.retain_wheel_sources();
@@ -1980,6 +2009,7 @@ impl App {
                     self.hardware.message.clone_from(&msg);
                     self.msg = msg;
                 }
+                Reply::Error(msg) if paired_scan => self.devices.paired_error = Some(msg),
                 Reply::Error(msg) => {
                     let msg = if dedicated_edit {
                         self.saved_message(msg, None)

@@ -121,6 +121,7 @@ pub enum Job {
     Discover,
     Firmware(crate::catalog::firmware::Target),
     ScanBluetooth,
+    RecheckBluetooth(crate::catalog::units::Unit),
     Pod(crate::catalog::ble::pod::Destination, std::time::Instant),
     Inspect(u16),
     DefaultAudio(crate::catalog::levels::outputs::pages::Request),
@@ -2839,6 +2840,10 @@ impl Session {
     }
 
     fn current_request(&self, request: &Request) -> bool {
+        if let Job::RecheckBluetooth(unit) = request.job {
+            // A request must never install its own scope via on_unit.
+            return request.arrival.is_none() && discovery::paired_editor(unit);
+        }
         if let Some(unit) = request.job.headset_unit() {
             return request.arrival == Some(unit) && self.paired_headset(unit);
         }
@@ -3082,6 +3087,9 @@ impl Session {
         {
             crate::catalog::ble::scan_for(Some(unit.pid))?;
         }
+        self.current_inventory()
+    }
+    fn current_inventory(&mut self) -> Result<Inventory> {
         let scan = crate::catalog::units::discover().map(|found| self.scan_usb(found));
         if scan.is_err() {
             self.last_scan = None;
@@ -3780,6 +3788,17 @@ impl Session {
                 crate::catalog::ble::scan_for(None)?;
                 return Ok(Reply::Products(
                     self.inventory().map_err(|e| e.to_string()),
+                    true,
+                ));
+            }
+            Job::RecheckBluetooth(unit) => {
+                discovery::recheck_bluetooth(
+                    unit,
+                    crate::catalog::ble::connected,
+                    crate::catalog::ble::scan_for,
+                )?;
+                return Ok(Reply::Products(
+                    self.current_inventory().map_err(|e| e.to_string()),
                     true,
                 ));
             }

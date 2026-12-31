@@ -1008,10 +1008,16 @@ impl App {
         if primary(
             ui,
             tr("Scan paired Bluetooth"),
-            self.scan.is_none() && self.pending.is_none(),
+            !self.stopped && self.scan.is_none() && self.pending.is_none(),
         ) {
             self.send(Job::ScanBluetooth);
-            self.hardware.message = "Checking paired Bluetooth devices…".into();
+        }
+        if self.devices.paired_scan.is_some() {
+            caption(ui, tr("Checking paired Bluetooth devices…"));
+        } else if let Some(error) = &self.devices.paired_error
+            && error != &self.hardware.message
+        {
+            caption(ui, notice(error));
         }
     }
     // Do not steal an open editor if a second transport becomes available.
@@ -6865,6 +6871,184 @@ mod tests {
             script.deliver(None, Reply::Products(result, false));
             app.replies();
         }
+    }
+
+    fn scan_labels(app: &mut App, ctx: &Context, events: Vec<Event>) -> Vec<(String, Pos2)> {
+        let frame = offscreen_frame(
+            ctx,
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 650.))),
+                ..Default::default()
+            },
+            |ui| app.connected_devices(ui),
+        );
+        frame
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click_scan(app: &mut App, ctx: &Context, label: &str) {
+        let (_, pos) = scan_labels(app, ctx, vec![])
+            .into_iter()
+            .find(|(text, _)| text == tr(label))
+            .expect("scan button");
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        scan_labels(app, ctx, vec![Event::PointerMoved(pos), click(true)]);
+        scan_labels(app, ctx, vec![click(false)]);
+    }
+
+    #[test]
+    fn paired_scan_finishes_when_the_same_list_comes_back() {
+        use crate::{catalog::units::Unit, worker::Inventory};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        let scan = Inventory {
+            units: vec![Unit::paired(0x00e9, b"peer")],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+            let Some((id, Job::ScanBluetooth, _)) = script.next_request() else {
+                panic!("Expected the paired scan");
+            };
+            script.deliver(None, Reply::Products(Ok(scan.clone()), false));
+            app.replies();
+            let checking = |app: &mut App| {
+                scan_labels(app, &ctx, vec![])
+                    .iter()
+                    .any(|(text, _)| text == tr("Checking paired Bluetooth devices…"))
+            };
+            assert!(checking(&mut app));
+            script.deliver(Some(id), Reply::Products(Ok(scan.clone()), true));
+            app.replies();
+            assert!(!checking(&mut app));
+            assert_ne!(app.msg, "Waiting for device…");
+        }
+    }
+
+    #[test]
+    fn paired_scan_error_survives_unrelated_completions_and_usb_refresh() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        let reason =
+            "No supported paired Bluetooth device found. Connect it in Windows and scan again";
+        let count = |app: &mut App| {
+            scan_labels(app, &ctx, vec![])
+                .iter()
+                .filter(|(text, _)| *text == notice(reason))
+                .count()
+        };
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        let (id, _, _) = script.next_request().unwrap();
+        script.deliver(Some(id), Reply::Error(reason.into()));
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        script.deliver(
+            None,
+            Reply::Products(
+                Ok(Inventory {
+                    usb: vec![0xb7],
+                    ..Default::default()
+                }),
+                false,
+            ),
+        );
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        app.send(Job::Inspect(0xb7));
+        let Some((other, Job::Inspect(0xb7), _)) = script.next_request() else {
+            panic!("Expected an unrelated request");
+        };
+        script.deliver(
+            Some(other),
+            Reply::Error("Device connection changed".into()),
+        );
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        click_scan(&mut app, &ctx, "Rescan USB");
+        let Some((usb, Job::Discover, _)) = script.next_request() else {
+            panic!("Expected USB refresh");
+        };
+        assert_eq!(count(&mut app), 1);
+        script.deliver(
+            Some(usb),
+            Reply::Products(
+                Ok(Inventory {
+                    usb: vec![0xb7],
+                    ..Default::default()
+                }),
+                true,
+            ),
+        );
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        assert_ne!(app.hardware.message, "Checking USB devices…");
+        for &language in Language::ALL {
+            language.labels(|| assert_eq!(count(&mut app), 1, "{language:?}"));
+        }
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        let (retry, _, _) = script.next_request().unwrap();
+        assert_eq!(count(&mut app), 0);
+        script.deliver(Some(retry), Reply::Products(Ok(Inventory::default()), true));
+        app.replies();
+        assert_eq!(count(&mut app), 0);
+    }
+
+    #[test]
+    fn paired_inventory_error_keeps_its_detail_and_worker_shutdown_ends_progress() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        let reason = "No supported paired Bluetooth device found. Connect it in system settings and scan again.";
+        let count = |app: &mut App| {
+            scan_labels(app, &ctx, vec![])
+                .iter()
+                .filter(|(text, _)| *text == notice(reason))
+                .count()
+        };
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        let (id, _, _) = script.next_request().unwrap();
+        script.deliver(Some(id), Reply::Products(Err(reason.into()), true));
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        script.deliver(None, Reply::Products(Ok(Inventory::default()), false));
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        assert!(app.devices.paired_scan.is_some());
+        assert_eq!(count(&mut app), 0);
+        let (retry, _, _) = script.next_request().unwrap();
+        script.deliver(Some(retry), Reply::Products(Ok(Inventory::default()), true));
+        app.replies();
+        assert_eq!(count(&mut app), 0);
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        assert!(app.devices.paired_scan.is_some());
+        drop(script);
+        app.replies();
+        assert!(app.stopped && app.devices.paired_scan.is_none());
+        assert!(
+            !scan_labels(&mut app, &ctx, vec![])
+                .iter()
+                .any(|(text, _)| text == tr("Checking paired Bluetooth devices…"))
+        );
     }
 
     #[test]

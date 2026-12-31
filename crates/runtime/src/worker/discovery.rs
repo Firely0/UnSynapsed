@@ -1,6 +1,7 @@
 //! An attached receiver can outlive its mouse by hours. While waiting for a
 //! wake, inspect that receiver's slots without reopening unrelated controls.
 use super::*;
+use crate::catalog::units::{self, Unit};
 use crate::pairing;
 
 pub(super) const RETRY: Duration = Duration::from_secs(4);
@@ -10,6 +11,27 @@ pub(super) const RETRY: Duration = Duration::from_secs(4);
 #[cfg(any(windows, test))]
 pub(super) fn refresh_usb(unit: Option<crate::catalog::units::Unit>, first: bool) -> bool {
     !first || unit.is_none()
+}
+
+pub(super) fn paired_editor(unit: Unit) -> bool {
+    unit.bluetooth && units::selected() == Some(unit)
+}
+
+// The primary's explicit scan cannot refill a numbered worker's thread-local
+// service cache. Its Device scope filters both lookups to the exact service.
+pub(super) fn recheck_bluetooth(
+    unit: Unit,
+    connected: impl FnOnce() -> Vec<u16>,
+    scan: impl FnOnce(Option<u16>) -> Result<()>,
+) -> Result<()> {
+    anyhow::ensure!(
+        paired_editor(unit),
+        "The device reconnected. Read the settings again."
+    );
+    if !connected().contains(&unit.pid) {
+        scan(Some(unit.pid))?;
+    }
+    Ok(())
 }
 
 // A failed sensor read can delay only that exact connection. The same
@@ -149,6 +171,45 @@ mod tests {
         let mut link =
             crate::simulation::receiver(receiver, [2, awake.into(), hi, lo, 0, 255, 255]);
         pairing::Inventory::read(&mut link).unwrap()
+    }
+
+    #[test]
+    fn paired_retry_belongs_to_one_editor_and_preserves_a_live_service() {
+        use units::Scope;
+        let unit = Unit::paired(0x00e9, b"one");
+        let twin = Unit::paired(unit.pid, b"two");
+        let usb = Unit::new(DONGLE, b"usb", 1);
+        let session = Session::default();
+        let request = |target, arrival| Request {
+            id: RequestId(1),
+            job: Job::RecheckBluetooth(target),
+            arrival,
+        };
+        for (scope, target) in [
+            (Scope::primary(), unit),
+            (Scope::Unfiltered, unit),
+            (Scope::Device(twin), unit),
+            (Scope::Device(usb), usb),
+        ] {
+            scope.run(|| {
+                assert!(!session.current_request(&request(target, None)));
+                assert!(recheck_bluetooth(target, || unreachable!(), |_| unreachable!()).is_err());
+            });
+        }
+        Scope::Device(unit).run(|| {
+            assert!(session.current_request(&request(unit, None)));
+            assert!(!session.current_request(&request(unit, Some(twin))));
+            recheck_bluetooth(unit, || vec![unit.pid], |_| unreachable!()).unwrap();
+            let seen = Cell::new(None);
+            recheck_bluetooth(unit, Vec::new, |pid| {
+                assert_eq!(units::selected(), Some(unit));
+                seen.set(pid);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen.get(), Some(unit.pid));
+            assert!(recheck_bluetooth(unit, Vec::new, |_| anyhow::bail!("offline")).is_err());
+        });
     }
 
     #[derive(Default)]

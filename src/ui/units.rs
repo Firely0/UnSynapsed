@@ -73,6 +73,12 @@ pub(super) enum DeviceLightingRequest {
 #[derive(Default)]
 pub(super) struct Navigation {
     pub current: Option<(Unit, usize)>,
+    // A successful explicit scan can refresh an existing offline editor
+    // once. Ordinary inventories carry no permission to scan Bluetooth.
+    pub(super) paired_scan: Option<RequestId>,
+    pub(super) paired_checks: Vec<Unit>,
+    // USB and background inventories can update the general device message.
+    pub(super) paired_error: Option<String>,
     pub(super) desktop_unavailable: bool,
     pub primary: Vec<u16>,
     pub primary_lighting: BTreeMap<u16, Unit>,
@@ -268,6 +274,23 @@ impl App {
         self.replies();
         self.run_devices(ctx, allow_startup);
     }
+
+    fn recheck_paired(&mut self, unit: Unit) {
+        if self.devices.current.map(|(u, _)| u) != Some(unit)
+            || !unit.bluetooth
+            || self.hardware.connected.contains(&unit.pid)
+            || self.scan.is_some()
+            || self.stopped
+            || self.closing
+        {
+            return;
+        }
+        match self.worker.submit(Job::RecheckBluetooth(unit)) {
+            Ok(id) => self.scan = Some(id),
+            Err(_) => self.worker_stopped(),
+        }
+    }
+
     fn swap_window(&mut self, other: &mut App) {
         std::mem::swap(&mut self.audio_route, &mut other.audio_route);
         std::mem::swap(&mut self.game_lights, &mut other.game_lights);
@@ -505,6 +528,7 @@ impl Window {
         let setup = self.foreground(|app| app.welcome.is_some());
         let mut other_features = Vec::new();
         let root_available = self.main.inventory_available();
+        let paired_checks = std::mem::take(&mut self.main.devices.paired_checks);
         let units = &self.main.hardware.units;
         let active = self.active;
         let mut retired_taps = Vec::new();
@@ -546,6 +570,10 @@ impl Window {
         }
         let mut cards = Vec::new();
         for &unit in units {
+            let recheck = root_available
+                && self.main.hardware.inventory_current
+                && paired_checks.contains(&unit)
+                && self.peers.contains_key(&unit);
             let next = 1 + self.numbers.keys().filter(|k| k.pid == unit.pid).count();
             let launch =
                 self.allow_startup_lighting && !self.numbers.contains_key(&unit.persistent());
@@ -567,6 +595,9 @@ impl Window {
             app.devices.device_lighting_unsaved = self.main.devices.device_lighting_unsaved;
             if Some(unit) != active {
                 Scope::Device(unit).run(|| app.background(ctx, allow_startup));
+            }
+            if recheck {
+                Scope::Device(unit).run(|| app.recheck_paired(unit));
             }
             app.devices.detached = !root_available;
             if app.inventory_available() {
@@ -1198,6 +1229,129 @@ impl eframe::App for Window {
 mod tests {
     use super::*;
     mod desktop_inputs;
+
+    fn offline_editor(
+        window: &mut Window,
+        ctx: &Context,
+        unit: Unit,
+    ) -> crate::worker::script::Script {
+        let mut app = Box::new(App::with_art(ctx, window.main.artwork.clone()));
+        let (worker, peer) = Worker::scripted();
+        app.worker = worker;
+        app.devices.current = Some((unit, window.peers.len() + 1));
+        app.hardware.inventory_current = true;
+        window.peers.insert(unit, app);
+        peer
+    }
+
+    #[test]
+    fn explicit_paired_scan_rechecks_an_existing_offline_editor() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, primary) = Worker::scripted();
+        window.main.worker = worker;
+        let unit = Unit::paired(0x00e9, b"first");
+        let peer = offline_editor(&mut window, &ctx, unit);
+        let scan = Inventory {
+            units: vec![unit],
+            ..Default::default()
+        };
+        let rescan = |window: &mut Window| {
+            window.main.send(Job::ScanBluetooth);
+            let Some((id, Job::ScanBluetooth, _)) = primary.next_request() else {
+                panic!("Expected a paired scan");
+            };
+            primary.deliver(Some(id), Reply::Products(Ok(scan.clone()), true));
+            window.main.replies();
+            window.synchronize(&ctx, false);
+        };
+        rescan(&mut window);
+        let Some((id, Job::RecheckBluetooth(target), None)) = peer.next_request() else {
+            panic!("Expected a recheck on the offline editor's worker");
+        };
+        assert_eq!(target, unit);
+        rescan(&mut window);
+        assert!(peer.next_request().is_none(), "Already checking");
+        peer.deliver(Some(id), Reply::Error("offline".into()));
+        window.synchronize(&ctx, false);
+        assert!(window.peers[&unit].scan.is_none());
+        assert_ne!(
+            window.peers[&unit].hardware.message,
+            "Checking paired Bluetooth devices…"
+        );
+        assert!(peer.next_request().is_none(), "No automatic retry");
+        rescan(&mut window);
+        let Some((id, Job::RecheckBluetooth(_), _)) = peer.next_request() else {
+            panic!("Expected an explicit retry");
+        };
+        let connected = Inventory {
+            usb: vec![unit.pid],
+            arrivals: [(unit.pid, unit)].into(),
+            ..Default::default()
+        };
+        peer.deliver(Some(id), Reply::Products(Ok(connected), true));
+        window.synchronize(&ctx, false);
+        assert!(window.peers[&unit].hardware.connected.contains(&unit.pid));
+        rescan(&mut window);
+        assert!(peer.next_request().is_none(), "Keep the live subscription");
+    }
+
+    #[test]
+    fn paired_retry_needs_its_own_success_and_exact_offline_unit() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, primary) = Worker::scripted();
+        window.main.worker = worker;
+        let unit = Unit::paired(0x00e9, b"first");
+        let other = Unit::paired(unit.pid, b"second");
+        let usb = Unit::new(DONGLE, b"usb", 1);
+        let peer = offline_editor(&mut window, &ctx, unit);
+        let twin = offline_editor(&mut window, &ctx, other);
+        let receiver = offline_editor(&mut window, &ctx, usb);
+        let scan = Inventory {
+            units: vec![unit, other, usb],
+            ..Default::default()
+        };
+        window.main.discover();
+        let Some((id, Job::Discover, _)) = primary.next_request() else {
+            panic!("Expected a USB refresh");
+        };
+        primary.deliver(Some(id), Reply::Products(Ok(scan.clone()), true));
+        window.main.replies();
+        window.synchronize(&ctx, false);
+        assert!(peer.next_request().is_none());
+        window.main.send(Job::ScanBluetooth);
+        let (failed, _, _) = primary.next_request().unwrap();
+        primary.deliver(None, Reply::Products(Ok(scan.clone()), false));
+        primary.deliver(
+            Some(failed),
+            Reply::Products(Err("unavailable".into()), true),
+        );
+        window.main.replies();
+        window.synchronize(&ctx, false);
+        assert!(peer.next_request().is_none());
+        window.main.send(Job::ScanBluetooth);
+        let Some((id, Job::ScanBluetooth, _)) = primary.next_request() else {
+            panic!("Expected a paired scan");
+        };
+        let verified = Inventory {
+            units: vec![unit, usb],
+            ..Default::default()
+        };
+        primary.deliver(Some(id), Reply::Products(Ok(verified), true));
+        // A later inventory cannot expand the completed scan's scope.
+        primary.deliver(None, Reply::Products(Ok(scan), false));
+        window.main.replies();
+        window.synchronize(&ctx, false);
+        assert!(matches!(
+            peer.next_request(),
+            Some((_, Job::RecheckBluetooth(target), None)) if target == unit
+        ));
+        assert!(twin.next_request().is_none());
+        assert!(receiver.next_request().is_none());
+    }
 
     #[test]
     fn detached_keyboard_warning_survives_an_existing_dialog_and_is_delivered_once() {
