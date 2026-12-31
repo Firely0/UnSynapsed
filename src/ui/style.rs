@@ -328,25 +328,11 @@ pub(super) fn header_row<R>(ui: &mut Ui, inside: impl FnOnce(&mut Ui) -> R) -> I
     row
 }
 
-// Opt-in diagnostics for UI migration; never changes device or profile state.
-pub(super) fn card_source_debug_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("UNSYNAPSED_CARD_DEBUG").is_some_and(|v| v == "1"))
-}
-
-pub(super) fn card_source_debug_label(ui: &mut Ui, label: impl Into<String>) {
-    if card_source_debug_enabled() {
-        ui.label(RichText::new(label).monospace().size(10.).color(SOFT));
-    }
-}
-
-#[track_caller]
 pub(super) fn card_frame<R>(
     ui: &mut Ui,
     padding: i8,
     inside: impl FnOnce(&mut Ui) -> R,
 ) -> InnerResponse<R> {
-    let source = std::panic::Location::caller();
     Frame::new()
         .fill(PANEL)
         .corner_radius(CARD_RADIUS)
@@ -354,24 +340,15 @@ pub(super) fn card_frame<R>(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(8., 7.);
-            let result = inside(ui);
-            if card_source_debug_enabled() {
-                card_source_debug_label(
-                    ui,
-                    format!("Card caller: {}:{}", source.file(), source.line()),
-                );
-            }
-            result
+            inside(ui)
         })
 }
 
-#[track_caller]
 pub(super) fn card(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
     card_frame(ui, CARD_PADDING, inside);
     ui.add_space((CARD_GAP - ui.spacing().item_spacing.y).max(0.));
 }
 
-#[track_caller]
 pub(super) fn compact_card<R>(ui: &mut Ui, inside: impl FnOnce(&mut Ui) -> R) -> R {
     let frame = card_frame(ui, 16, inside);
     ui.add_space((12. - ui.spacing().item_spacing.y).max(0.));
@@ -387,7 +364,6 @@ pub(super) fn loading_row(ui: &mut Ui, label: &str) {
 }
 
 /// A main device card whose heading is also its disclosure control.
-#[track_caller]
 pub(super) fn expandable_card(
     ui: &mut Ui,
     title: &str,

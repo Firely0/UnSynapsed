@@ -223,7 +223,6 @@ fn title(name: &str) -> &str {
 /// The catalog card renderer also accepts a profile-backed editor body.
 /// Only catalog controls register native profile actions; dedicated editors
 /// retain their existing page-level save and confirmation mechanisms.
-#[track_caller]
 pub(in crate::ui) fn shared_catalog_card(
     ui: &mut Ui,
     profile_id: Option<Id>,
@@ -509,12 +508,6 @@ impl App {
         shared_catalog_card(ui, card_id, tip, |ui| {
             if backend.dedicated() {
                 self.dedicated_performance_body(ui, g.name, matcher_unofficial);
-                if card_source_debug_enabled() {
-                    card_source_debug_label(
-                        ui,
-                        format!("Shared: {section} / {} | Dedicated profile", g.name),
-                    );
-                }
                 return;
             }
             if only_link {
@@ -571,15 +564,6 @@ impl App {
                     }
                     self.device_report_button(ui, Some(p.pid));
                 });
-            }
-            if card_source_debug_enabled() {
-                let route = match (g.hardware, g.fields.is_empty()) {
-                    (Some(_), true) => "Hardware Control group",
-                    (Some(_), false) => "Hardware + Model Preference group",
-                    (None, false) => "Model Preference group",
-                    (None, true) => "Special / link group",
-                };
-                card_source_debug_label(ui, format!("Catalog: {} / {} | {route}", section, g.name));
             }
         });
     }
