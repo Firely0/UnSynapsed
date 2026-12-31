@@ -441,15 +441,21 @@ fn endpoints_with_receivers(
         .collect();
     Ok(((default_endpoint(flow)?, list), receivers))
 }
-pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
+pub(super) fn switch_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    before_write: impl Fn() -> Result<()>,
+) -> Result<()> {
     if pipewire::needed() {
-        return pipewire::switch_endpoint(flow, current, target);
+        return pipewire::switch_endpoint(flow, current, target, before_write);
     }
     let (active, devices) = endpoints(flow)?;
     ensure!(
         active == current && devices.iter().any(|(n, _, _)| n == target),
         "Audio devices changed."
     );
+    before_write()?;
     pactl(&[
         match flow {
             Flow::Playback => "set-default-sink",

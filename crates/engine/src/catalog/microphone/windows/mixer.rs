@@ -569,6 +569,11 @@ fn policy_client() -> Result<Com<Policy>> {
 mod defaults;
 pub(in crate::catalog) use defaults::{DefaultChange, switch_roles};
 
-pub(in crate::catalog) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
-    switch_roles(flow, current, target, || Ok(())).map(|_| ())
+pub(in crate::catalog) fn switch_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    before_write: impl Fn() -> Result<()>,
+) -> Result<()> {
+    switch_roles(flow, current, target, before_write).map(|_| ())
 }

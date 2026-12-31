@@ -24,6 +24,18 @@ pub(super) fn adapter(id: &str) -> bool {
             }))
 }
 
+fn control_path(path: &str) -> bool {
+    let Some(hardware) = path.split('#').nth(1) else {
+        return false;
+    };
+    let has = |token: &str| {
+        hardware
+            .split('&')
+            .any(|field| field.eq_ignore_ascii_case(token))
+    };
+    has("mi_04") && has("col01")
+}
+
 fn request(child: u8, property: u8) -> [u8; 64] {
     let mut packet = [0; 64];
     packet[..4].copy_from_slice(&[2, 8 | child, 2, property]);
@@ -72,6 +84,26 @@ fn status(mut get: impl FnMut([u8; 64]) -> Option<[u8; 64]>) -> Availability {
     }
 }
 
+use super::Key;
+use std::collections::BTreeSet;
+
+fn unverified(endpoints: &[(String, Option<[u8; 16]>)]) -> super::automatic::Headsets {
+    endpoints
+        .iter()
+        .map(|(id, _)| (super::key(id), Availability::Unknown))
+        .collect()
+}
+
+fn requested_containers<'a>(
+    endpoints: &'a [(String, Option<[u8; 16]>)],
+    requested: &'a BTreeSet<Key>,
+) -> impl Iterator<Item = (Key, [u8; 16])> + 'a {
+    endpoints.iter().filter_map(|(id, container)| {
+        let key = super::key(id);
+        requested.contains(&key).then_some((key, (*container)?))
+    })
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -86,15 +118,19 @@ mod windows {
             && d.product_id() == 0x0a97
             && d.usage_page() == 0xff42
             && matches!(d.interface_number(), -1 | 4)
-            && d.path().to_str().is_ok_and(|path| {
-                let path = path.to_ascii_lowercase();
-                path.contains("&mi_04") && path.contains("&col01")
-            })
+            && d.path().to_str().is_ok_and(control_path)
     }
 
-    fn exchange(device: &HidDevice, packet: [u8; 64]) -> Option<[u8; 64]> {
+    fn exchange(
+        device: &HidDevice,
+        packet: [u8; 64],
+        current: &impl Fn() -> bool,
+    ) -> Option<[u8; 64]> {
         // Each GET uses the same command byte, so disallow stale queued
         // responses before sending. Bound draining and the receive budget.
+        // Leave the device time to settle *before* the last drain. A GET
+        // reply echoes only child and command, never the property number.
+        std::thread::sleep(Duration::from_millis(50));
         let mut reply = [0; 64];
         let mut drained = false;
         for _ in 0..8 {
@@ -106,13 +142,19 @@ mod windows {
         if !drained {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(50));
-        if device.write(&packet).ok()? != packet.len() {
+        if !current() || device.write(&packet).ok()? != packet.len() {
             return None;
         }
         let child = packet[1] & 7;
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
         for _ in 0..6 {
-            let n = device.read_timeout(&mut reply, 150).ok()?;
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if !current() || left.is_zero() {
+                return None;
+            }
+            let n = device
+                .read_timeout(&mut reply, left.as_millis() as i32)
+                .ok()?;
             if n == 0 {
                 return None;
             }
@@ -128,7 +170,7 @@ mod windows {
         None
     }
 
-    fn probe(api: &HidApi, container: [u8; 16]) -> Availability {
+    fn probe(api: &HidApi, container: [u8; 16], current: &impl Fn() -> bool) -> Availability {
         let mut candidates = api.device_list().filter(|d| {
             control(d)
                 && d.path()
@@ -155,32 +197,35 @@ mod windows {
         {
             return Availability::Unknown;
         }
-        status(|packet| exchange(&device, packet))
+        status(|packet| exchange(&device, packet, current))
     }
 
     pub(in crate::catalog::levels::outputs) fn statuses(
         endpoints: super::super::automatic::HeadsetAdapters,
-        enabled: bool,
+        requested: &std::collections::BTreeSet<super::super::Key>,
+        current: &impl Fn() -> bool,
     ) -> super::super::automatic::Headsets {
-        let mut out = BTreeMap::new();
-        if endpoints.is_empty() {
+        let mut out = super::unverified(&endpoints);
+        // Opening the picker, or enabling an unrelated endpoint, must
+        // never open a HID collection, even for a recognized receiver.
+        let mut targets = super::requested_containers(&endpoints, requested).peekable();
+        if targets.peek().is_none() || crate::TEST_SUPPORT || !current() {
             return out;
         }
-        let guard = PROBE.lock().ok();
-        let api = if enabled && guard.is_some() && !crate::TEST_SUPPORT {
-            HidApi::new().ok()
-        } else {
-            None
-        };
+        let Ok(_guard) = PROBE.lock() else { return out };
+        if !current() {
+            return out;
+        }
+        let Ok(api) = HidApi::new() else { return out };
         let mut cache = BTreeMap::new();
-        for (id, container) in endpoints {
-            let state = match (container, &api) {
-                (Some(container), Some(api)) => *cache
-                    .entry(container)
-                    .or_insert_with(|| probe(api, container)),
-                _ => Availability::Unknown,
-            };
-            out.insert(super::super::key(&id), state);
+        for (key, container) in targets {
+            if !current() {
+                break;
+            }
+            let state = *cache
+                .entry(container)
+                .or_insert_with(|| probe(&api, container, current));
+            out.insert(key, state);
         }
         out
     }
@@ -197,6 +242,37 @@ mod tests {
         frame[..4].copy_from_slice(&[1, child, 2, 0]);
         frame[4..4 + bytes.len()].copy_from_slice(bytes);
         frame
+    }
+
+    #[test]
+    fn no_unselected_or_unresolved_receiver_is_probed() {
+        use super::super::key;
+        let endpoints = vec![
+            ("a".to_owned(), Some([1; 16])),
+            ("b".to_owned(), Some([2; 16])),
+            ("c".to_owned(), None),
+        ];
+        assert_eq!(unverified(&endpoints).len(), 3);
+        assert!(
+            requested_containers(&endpoints, &BTreeSet::new())
+                .next()
+                .is_none()
+        );
+        let requested = BTreeSet::from([key("b"), key("c"), key("unrelated")]);
+        assert_eq!(
+            requested_containers(&endpoints, &requested).collect::<Vec<_>>(),
+            [(key("b"), [2; 16])]
+        );
+        assert!(control_path(
+            r"\\?\hid#vid_1b1c&pid_0a97&mi_04&col01#instance"
+        ));
+        for invalid in [
+            "hid#mi_040&col01#id",
+            "hid#mi_04&col010#id",
+            "hid#mi_04#x&col01",
+        ] {
+            assert!(!control_path(invalid));
+        }
     }
 
     #[test]

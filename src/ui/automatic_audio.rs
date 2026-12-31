@@ -1,5 +1,6 @@
-//! Opt-in automatic audio defaults on Windows, Linux and macOS. No audio
-//! streams or HID writes. The existing device worker provides scoped receiver presence.
+//! Opt-in automatic system defaults. Never opens an audio stream. Razer link
+//! status comes from the device worker. Selected HS80 rules can issue read
+//! requests to that one Windows receiver, never change its settings.
 use super::*;
 use crate::catalog::{
     audio_presence,
@@ -11,15 +12,19 @@ use crate::catalog::{
                 Availability, Entry, Headsets, MAX_RULES, ModePolicy, ModeRules, Rules, Settings,
                 availability,
             },
-            routing::{self, Command},
+            routing::{self, AutomaticChange},
         },
     },
     units::Unit,
 };
 use crate::i18n::uppercase;
 use std::{
-    collections::BTreeMap,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::Instant,
 };
 
@@ -28,11 +33,48 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(4);
 const FRESH: Duration = Duration::from_secs(8);
 const COOLDOWN: Duration = Duration::from_secs(4);
 
-type AudioResult = Result<(routing::Reply, Option<Headsets>), String>;
+type AudioResult = Result<(List, Option<Headsets>), String>;
+
+enum Request {
+    Scan(BTreeSet<Key>),
+    Select(AutomaticChange),
+}
 
 struct Pending {
     write: bool,
+    guarded: bool,
+    mode: Option<bool>,
+    cancelled: Arc<AtomicBool>,
     reply: Receiver<AudioResult>,
+}
+
+impl Pending {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn selected_receivers(rules: &ModeRules<'_>) -> BTreeSet<Key> {
+    let effective = match (rules.gaming.active(), rules.active) {
+        (true, Some(true)) => rules.gaming,
+        (true, None) => return BTreeSet::new(),
+        _ => rules.normal,
+    };
+    if !effective.active() {
+        return BTreeSet::new();
+    }
+    effective
+        .order
+        .iter()
+        .filter(|entry| entry.hs80)
+        .map(|entry| entry.key)
+        .collect()
 }
 
 #[derive(Default)]
@@ -46,35 +88,41 @@ struct Direction {
     headsets: Headsets,
 }
 impl Direction {
-    fn start(
-        &mut self,
-        ctx: &Context,
-        flow: Flow,
-        command: Command,
-        probe: bool,
-        expected: Headsets,
-    ) {
+    fn start(&mut self, ctx: &Context, flow: Flow, request: Request, mode: Option<bool>) {
         if self.pending.is_some() || unsynapsed_engine::TEST_SUPPORT {
             return;
         }
-        let write = command != Command::Read;
+        let write = matches!(request, Request::Select(_));
+        let guarded = !matches!(&request, Request::Scan(keys) if keys.is_empty());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         self.next = Some(Instant::now() + INTERVAL);
         match std::thread::Builder::new()
             .name("automatic audio".into())
             .spawn(move || {
-                let result = if command == Command::Read {
-                    routing::automatic_scan(flow, probe)
-                        .map(|(reply, statuses)| (reply, Some(statuses)))
-                } else {
-                    routing::automatic_select(flow, command, &expected).map(|reply| (reply, None))
+                let current = || !stop.load(Ordering::Acquire);
+                let result = match request {
+                    Request::Scan(requested) => routing::automatic_scan(flow, &requested, &current)
+                        .map(|(list, statuses)| (list, Some(statuses))),
+                    Request::Select(change) => {
+                        change.apply(flow, &current).map(|list| (list, None))
+                    }
                 }
                 .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(result);
                 ctx.request_repaint();
             }) {
-            Ok(_) => self.pending = Some(Pending { write, reply: rx }),
+            Ok(_) => {
+                self.pending = Some(Pending {
+                    write,
+                    guarded,
+                    mode,
+                    cancelled,
+                    reply: rx,
+                })
+            }
             Err(e) => {
                 self.error = Some(e.to_string());
                 self.policy.interrupted();
@@ -98,24 +146,33 @@ impl Direction {
             }
             Err(TryRecvError::Disconnected) => Err("Audio device scan interrupted.".into()),
         };
+        let revoked = pending.cancelled.load(Ordering::Acquire);
         self.pending = None;
+        if revoked {
+            self.next = None;
+            self.policy.interrupted();
+            if write {
+                self.policy.failed();
+            }
+            return false;
+        }
         self.next = Some(Instant::now() + if write { COOLDOWN } else { INTERVAL });
         match result {
-            Ok((reply, statuses)) => {
+            Ok((list, statuses)) => {
                 if let Some(mut statuses) = statuses {
                     // Once recognized, an active endpoint whose hardware
                     // identity temporarily disappears remains unknown.
                     for &key in self.headsets.keys() {
-                        if reply.list.available.iter().any(|entry| entry.key == key) {
+                        if list.available.iter().any(|entry| entry.key == key) {
                             statuses.entry(key).or_insert(Availability::Unknown);
                         }
                     }
                     self.headsets = statuses;
                 }
                 if write {
-                    self.policy.confirmed(reply.list.active);
+                    self.policy.confirmed(list.active);
                 }
-                self.list = Some(reply.list);
+                self.list = Some(list);
                 self.error = None;
                 !write
             }
@@ -142,57 +199,46 @@ impl Direction {
         allowed: bool,
         presence: impl Fn(u16) -> Option<bool>,
     ) {
-        let scanned = self.poll(ctx);
+        let mode = rules.gaming.active().then_some(rules.active).flatten();
         let active = rules.normal.active() || rules.gaming.active() || self.policy.in_session();
-        if !allowed || !active {
+        let enabled = allowed && active;
+        if let Some(pending) = &self.pending
+            && (pending.mode != mode || (pending.guarded && !enabled))
+        {
+            pending.cancel();
+        }
+        let scanned = self.poll(ctx);
+        if !enabled {
             self.policy.interrupted();
         } else if scanned
             && let Some(list) = &self.list
             && let Some(next) = self.policy.observe(&rules, list, presence, &self.headsets)
         {
-            let expected = self
-                .headsets
-                .iter()
-                .filter(|(key, _)| {
-                    **key == next.target
-                        || **key == next.active
-                        || rules
-                            .normal
-                            .order
-                            .iter()
-                            .chain(&rules.gaming.order)
-                            .any(|entry| &entry.key == *key)
-                })
-                .map(|(key, state)| (*key, *state))
-                .collect();
-            self.start(
-                ctx,
-                flow,
-                Command::Checked {
-                    active: next.active,
-                    target: next.target,
-                    pid: next.pid,
-                },
-                false,
-                expected,
-            );
+            let change = AutomaticChange::new(next, list, &self.headsets);
+            self.start(ctx, flow, Request::Select(change), mode);
         }
-        if (visible || active) && self.pending.is_none() {
+        if (visible || enabled) && self.pending.is_none() {
             let wait = self.next.map_or(Duration::ZERO, |t| {
                 t.saturating_duration_since(Instant::now())
             });
             if wait.is_zero() {
-                self.start(
-                    ctx,
-                    flow,
-                    Command::Read,
-                    allowed && (visible || active),
-                    Headsets::new(),
-                );
+                let requested = if enabled {
+                    selected_receivers(&rules)
+                } else {
+                    BTreeSet::new()
+                };
+                self.start(ctx, flow, Request::Scan(requested), mode);
             } else {
                 ctx.request_repaint_after(wait);
             }
         }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(pending) = &self.pending {
+            pending.cancel();
+        }
+        self.policy.interrupted();
     }
 }
 
@@ -206,6 +252,11 @@ pub(super) struct State {
     visible: Option<Instant>,
 }
 impl State {
+    pub(super) fn cancel(&mut self) {
+        self.playback.cancel();
+        self.capture.cancel();
+    }
+
     pub(super) fn presence(
         &mut self,
         completed: Option<RequestId>,
@@ -227,6 +278,7 @@ impl State {
     }
 
     fn reset_policy(&mut self, old: &Settings, new: &Settings) {
+        self.cancel();
         if old.playback != new.playback {
             self.playback.policy.rearm(false);
         }
@@ -327,14 +379,23 @@ impl App {
             || self.exit_after_io
             || unsynapsed_engine::TEST_SUPPORT
         {
+            self.automatic_audio.cancel();
             return;
         }
-        let settings = self.automatic_audio_settings().clone();
+        let settings = self.automatic_audio_settings();
         let now = Instant::now();
         let visible = self
             .automatic_audio
             .visible
             .is_some_and(|t| t.elapsed() < COOLDOWN);
+        if !visible
+            && settings.empty()
+            && self.automatic_audio.playback.pending.is_none()
+            && self.automatic_audio.capture.pending.is_none()
+        {
+            return;
+        }
+        let settings = settings.clone();
         let allowed = !self.automatic_audio.save_failed
             && !self.devices.desktop_unavailable
             && self.welcome.is_none()
@@ -343,9 +404,8 @@ impl App {
             && self.pending.is_none()
             && self.confirmation.is_none()
             && self.mixer.session.is_none()
-            && self.surround.is_none()
-            && !self.audio_route.active()
-            && !self.processing_apps();
+            && !self.routing_audio()
+            && !self.audio_route.writing();
         let [gaming_playback, gaming_capture] = settings.gaming_rules();
         let gaming = gaming_playback.active() || gaming_capture.active();
         let mode = if gaming && allowed {
@@ -574,6 +634,7 @@ impl App {
             } else {
                 // A failed preference save must not silently keep routing
                 // after the user tried to disable or edit it.
+                self.automatic_audio.cancel();
                 self.automatic_audio.save_failed = true;
             }
         }
@@ -887,6 +948,76 @@ fn direction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_receivers_in_the_enabled_direction_and_mode_are_polled() {
+        let entry = |id, hs80| Entry {
+            key: [id; 32],
+            label: "Headset".into(),
+            pid: None,
+            hs80,
+        };
+        let mut normal = Rules {
+            enabled: false,
+            order: vec![entry(1, true), entry(2, true), entry(3, false)],
+        };
+        let mut gaming = Rules {
+            enabled: false,
+            order: vec![entry(2, true)],
+        };
+        let requested = |normal: &Rules, gaming: &Rules, active| {
+            selected_receivers(&ModeRules {
+                normal,
+                gaming,
+                active,
+                keep: false,
+            })
+        };
+        assert!(requested(&normal, &gaming, None).is_empty());
+        gaming.enabled = true;
+        assert!(requested(&normal, &gaming, None).is_empty());
+        assert!(requested(&normal, &gaming, Some(false)).is_empty());
+        assert_eq!(
+            requested(&normal, &gaming, Some(true)),
+            BTreeSet::from([[2; 32]])
+        );
+        normal.enabled = true;
+        assert_eq!(
+            requested(&normal, &gaming, Some(false)),
+            BTreeSet::from([[1; 32], [2; 32]])
+        );
+        assert!(requested(&normal, &gaming, None).is_empty());
+    }
+
+    #[test]
+    fn closing_or_changing_settings_revokes_work_and_discards_late_replies() {
+        let ctx = Context::default();
+        for exit in [false, true] {
+            let mut app = App::workspace(&ctx);
+            let (tx, rx) = mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            app.automatic_audio.playback.pending = Some(Pending {
+                write: true,
+                guarded: true,
+                mode: None,
+                cancelled: Arc::clone(&cancelled),
+                reply: rx,
+            });
+            if exit {
+                app.request_exit(&ctx);
+            } else {
+                let mut settings = Settings::default();
+                settings.playback.enabled = true;
+                app.automatic_audio
+                    .reset_policy(&Settings::default(), &settings);
+            }
+            assert!(cancelled.load(Ordering::Acquire));
+            tx.send(Err("late response".into())).unwrap();
+            let playback = &mut app.automatic_audio.playback;
+            assert!(!playback.poll(&ctx));
+            assert!(playback.pending.is_none() && playback.error.is_none());
+        }
+    }
 
     #[test]
     fn automatic_audio_card_is_on_audio_preferences() {

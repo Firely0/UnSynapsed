@@ -261,9 +261,18 @@ pub fn run(action: Option<Action>) -> Result<List> {
 // Playback shortcuts and stand events run on different threads. Check the
 // actual target even if a mic session began after the picker was drawn.
 fn switch(flow: Flow, from: &str, to: &str) -> Result<()> {
+    switch_if(flow, from, to, &|| true)
+}
+
+fn switch_if(flow: Flow, from: &str, to: &str, current: &impl Fn() -> bool) -> Result<()> {
     #[cfg(any(windows, target_os = "macos"))]
     let _target = reservation::switch(flow, key(to))?;
-    backend::switch_endpoint(flow, from, to)
+    let check = || -> Result<()> {
+        ensure!(current(), "Audio device scan interrupted.");
+        Ok(())
+    };
+    check()?;
+    backend::switch_endpoint(flow, from, to, check)
 }
 
 fn execute(

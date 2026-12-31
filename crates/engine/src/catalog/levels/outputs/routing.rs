@@ -1,7 +1,9 @@
 //! Select an OS endpoint without opening a stream. Restore is conditional
 //! on the last verified change. Manual switches always take precedence.
+use super::automatic::{Availability, Headsets, Selection};
 use super::{Endpoints, Flow, Key, List, backend, describe};
 use anyhow::{Context, Result, ensure};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -12,119 +14,114 @@ pub struct Change {
 pub enum Command {
     Read,
     Select(Key),
-    Checked {
-        active: Key,
-        target: Key,
-        pid: Option<u16>,
-    },
-    Product {
-        pid: u16,
-        active: Key,
-        target: Key,
-    },
+    Product { pid: u16, active: Key, target: Key },
     Restore(Change),
 }
 pub struct Reply {
     pub list: List,
     pub change: Option<Change>,
 }
-#[cfg(windows)]
-pub fn automatic_scan(flow: Flow, probe: bool) -> Result<(Reply, super::automatic::Headsets)> {
-    let (endpoints, headsets) = backend::automatic_endpoints(flow)?;
-    let list = describe(&endpoints)?;
-    let statuses = super::hs80::statuses(headsets, probe);
-    Ok((Reply { list, change: None }, statuses))
-}
-
-#[cfg(windows)]
-pub fn automatic_select(
-    flow: Flow,
-    action: Command,
-    expected: &super::automatic::Headsets,
-) -> Result<Reply> {
-    if !expected.is_empty() {
-        let (_, actual) = automatic_scan(flow, true)?;
-        ensure!(
-            expected
-                .iter()
-                .all(|(key, state)| actual.get(key) == Some(state)),
-            "Audio devices changed. Refresh and choose the endpoint again."
-        );
-    }
-    route(flow, action)
-}
-
-// These backends expose OS availability, not a verified HS80 headset link.
-// Never treat a recognized receiver as ready just because its USB audio
-// endpoint remains present. A recognizable name can only block a write,
-// never prove physical identity or authorize one.
+// Never infer the physical adapter from a user-editable endpoint name.
 #[cfg(any(not(windows), test))]
-fn unverified_headsets(
-    endpoints: &Endpoints,
-    receivers: &std::collections::BTreeSet<String>,
-) -> super::automatic::Headsets {
+fn unverified_headsets(endpoints: &Endpoints, receivers: &BTreeSet<String>) -> Headsets {
     endpoints
         .1
         .iter()
-        .filter(|(id, label, pid)| {
-            pid.is_none()
-                && (receivers.contains(id)
-                    || [id, label].iter().any(|name| {
-                        name.to_ascii_lowercase()
-                            .replace(['_', '-'], " ")
-                            .contains("hs80 max")
-                    }))
-        })
-        .map(|(id, _, _)| (super::key(id), super::automatic::Availability::Unknown))
+        .filter(|(id, _, pid)| pid.is_none() && receivers.contains(id))
+        .map(|(id, ..)| (super::key(id), Availability::Unknown))
         .collect()
 }
 
-#[cfg(not(windows))]
-pub fn automatic_scan(flow: Flow, _probe: bool) -> Result<(Reply, super::automatic::Headsets)> {
-    let (endpoints, receivers) = backend::automatic_endpoints(flow)?;
-    let list = describe(&endpoints)?;
-    let statuses = unverified_headsets(&endpoints, &receivers);
-    Ok((Reply { list, change: None }, statuses))
-}
-
-#[cfg(any(not(windows), test))]
-fn verify_unix_selection(
-    action: Command,
-    expected: &super::automatic::Headsets,
-    actual: &super::automatic::Headsets,
-) -> Result<()> {
-    ensure!(
-        matches!(action, Command::Checked { target, .. } if !actual.contains_key(&target))
-            && expected
-                .iter()
-                .all(|(key, state)| actual.get(key) == Some(state)),
-        "Audio devices changed. Refresh and choose the endpoint again."
-    );
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn automatic_select(
+fn survey(
     flow: Flow,
-    action: Command,
-    expected: &super::automatic::Headsets,
-) -> Result<Reply> {
-    let mut first = true;
-    choose(
-        action,
-        || {
-            // Validate receiver status on the same scan that validates the
-            // selected endpoint and current default, before any write.
-            let (endpoints, receivers) = backend::automatic_endpoints(flow)?;
-            if first {
-                let actual = unverified_headsets(&endpoints, &receivers);
-                verify_unix_selection(action, expected, &actual)?;
+    requested: &BTreeSet<Key>,
+    current: &impl Fn() -> bool,
+) -> Result<(Endpoints, Headsets)> {
+    ensure!(current(), "Audio device scan interrupted.");
+    let (endpoints, receivers) = backend::automatic_endpoints(flow)?;
+    #[cfg(windows)]
+    let statuses = super::hs80::statuses(receivers, requested, current);
+    #[cfg(not(windows))]
+    let statuses = {
+        let _ = requested;
+        unverified_headsets(&endpoints, &receivers)
+    };
+    Ok((endpoints, statuses))
+}
+
+pub fn automatic_scan(
+    flow: Flow,
+    requested: &BTreeSet<Key>,
+    current: &impl Fn() -> bool,
+) -> Result<(List, Headsets)> {
+    let (endpoints, statuses) = survey(flow, requested, current)?;
+    Ok((describe(&endpoints)?, statuses))
+}
+
+/// Carry the identities that authorized the decision to the audio thread.
+/// A newly arrived higher-priority endpoint or a receiver whose identity
+/// changed invalidates the decision, even if the target itself still exists.
+pub struct AutomaticChange {
+    selection: Selection,
+    devices: BTreeMap<Key, Option<u16>>,
+    statuses: Headsets,
+}
+
+impl AutomaticChange {
+    pub fn new(selection: Selection, list: &List, statuses: &Headsets) -> Self {
+        Self {
+            selection,
+            devices: list.available.iter().map(|o| (o.key, o.pid)).collect(),
+            statuses: statuses.clone(),
+        }
+    }
+
+    fn check(&self, list: &List, actual: &Headsets) -> Result<()> {
+        let Selection {
+            active,
+            target,
+            pid,
+        } = self.selection;
+        ensure!(
+            active == list.active
+                && self.devices.get(&target) == Some(&pid)
+                && self.devices.len() == list.available.len()
+                && list
+                    .available
+                    .iter()
+                    .all(|o| self.devices.get(&o.key) == Some(&o.pid))
+                && self.statuses == *actual
+                && actual
+                    .get(&target)
+                    .is_none_or(|s| *s == Availability::Ready),
+            "Audio devices changed. Refresh and choose the endpoint again."
+        );
+        Ok(())
+    }
+
+    pub fn apply(self, flow: Flow, current: &impl Fn() -> bool) -> Result<List> {
+        // A passive or inconclusive observation never authorizes new HID traffic.
+        let requested = self
+            .statuses
+            .iter()
+            .filter_map(|(&key, &s)| (s != Availability::Unknown).then_some(key))
+            .collect();
+        let mut first = true;
+        let reply = choose(
+            Command::Select(self.selection.target),
+            || {
+                if !first {
+                    return backend::endpoints(flow);
+                }
                 first = false;
-            }
-            Ok(endpoints)
-        },
-        |from, to| super::switch(flow, from, to),
-    )
+                let (endpoints, actual) = survey(flow, &requested, current)?;
+                self.check(&describe(&endpoints)?, &actual)?;
+                Ok(endpoints)
+            },
+            |from, to| super::switch_if(flow, from, to, current),
+        )?;
+        Ok(reply.list)
+    }
 }
 
 pub fn route(flow: Flow, action: Command) -> Result<Reply> {
@@ -145,21 +142,6 @@ fn choose(
     let key = match action {
         Command::Read => return Ok(Reply { list, change: None }),
         Command::Select(k) => k,
-        Command::Checked {
-            active,
-            target,
-            pid,
-        } => {
-            ensure!(
-                old == active
-                    && list
-                        .available
-                        .iter()
-                        .any(|a| a.key == target && a.pid == pid),
-                "Audio devices changed. Refresh and choose the endpoint again."
-            );
-            target
-        }
         Command::Product {
             pid,
             active,
@@ -341,41 +323,41 @@ mod tests {
     }
     #[test]
     fn automatic_switch_rechecks_default_and_endpoint_identity() -> Result<()> {
-        let command = Command::Checked {
-            active: key("Monitor"),
-            target: key("Headset"),
-            pid: Some(0x568),
-        };
+        let mut first = names("Monitor");
+        first.1[1].2 = Some(0x568);
+        let change = AutomaticChange::new(
+            Selection {
+                active: key("Monitor"),
+                target: key("Headset"),
+                pid: Some(0x568),
+            },
+            &describe(&first)?,
+            &Headsets::new(),
+        );
+        change.check(&describe(&first)?, &Headsets::new())?;
+        let mut new = first.clone();
+        new.1.push(("New".into(), "Newcomer".into(), None));
+        assert!(change.check(&describe(&new)?, &Headsets::new()).is_err());
         for (current, pid) in [("Other", Some(0x568)), ("Monitor", None)] {
             let mut rows = names(current);
             rows.1[1].2 = pid;
-            assert!(choose(command, || Ok(rows.clone()), |_, _| panic!("stale write")).is_err());
+            assert!(change.check(&describe(&rows)?, &Headsets::new()).is_err());
         }
-        let mut first = names("Monitor");
-        first.1[1].2 = Some(0x568);
-        let mut second = first.clone();
-        second.0 = "Headset".into();
-        let mut scans = [first, second].into_iter();
-        let reply = choose(
-            command,
-            || Ok(scans.next().unwrap()),
-            |from, to| {
-                assert_eq!((from, to), ("Monitor", "Headset"));
-                Ok(())
-            },
-        )?;
-        assert_eq!(reply.list.active, key("Headset"));
+        first.1.reverse();
+        change.check(&describe(&first)?, &Headsets::new())?;
+        // Cancellation before a scan must not even enumerate the machine.
+        assert!(change.apply(Flow::Playback, &|| false).is_err());
         Ok(())
     }
 
     #[test]
-    fn unix_automatic_audio_unknown_receiver_never_authorizes_a_write() -> Result<()> {
-        use super::super::automatic::{Availability, Entry, Headsets, Policy, Rules, availability};
-        use std::collections::BTreeSet;
-
+    fn automatic_unknown_receiver_never_authorizes_a_write() -> Result<()> {
+        use super::super::automatic::{Entry, Policy, Rules, availability};
         let mut endpoints = names("Monitor");
         endpoints.1[1].1 = "CORSAIR HS80 MAX WIRELESS".into();
-        let statuses = unverified_headsets(&endpoints, &BTreeSet::new());
+        assert!(unverified_headsets(&endpoints, &BTreeSet::new()).is_empty());
+        let receivers = BTreeSet::from(["Headset".to_owned()]);
+        let statuses = unverified_headsets(&endpoints, &receivers);
         assert_eq!(statuses.get(&key("Headset")), Some(&Availability::Unknown));
         assert!(!statuses.contains_key(&key("Monitor")));
         let list = describe(&endpoints)?;
@@ -392,51 +374,50 @@ mod tests {
         for _ in 0..3 {
             assert!(policy.observe(&rules, &list, |_| None, &statuses).is_none());
         }
-
-        let command = Command::Checked {
+        let target = key("Headset");
+        let selection = Selection {
             active: key("Monitor"),
-            target: key("Headset"),
+            target,
             pid: None,
         };
-        // A newly recognized receiver must block even a previously ordinary
-        // endpoint, despite the old observation having no headset status.
-        assert!(
-            choose(
-                command,
-                || {
-                    verify_unix_selection(command, &Headsets::new(), &statuses)?;
-                    Ok(endpoints.clone())
-                },
-                |_, _| panic!("unverified receiver write"),
-            )
-            .is_err()
-        );
-        // A renamed endpoint still matches exact backend receiver metadata.
+        let ready = Headsets::from([(target, Availability::Ready)]);
+        let offline = Headsets::from([(target, Availability::Offline)]);
+        let unknown = Headsets::from([(target, Availability::Unknown)]);
+        let none = Headsets::new();
+        for seen in [&none, &ready, &offline, &unknown] {
+            let change = AutomaticChange::new(selection, &list, seen);
+            for now in [&none, &ready, &offline, &unknown] {
+                assert_eq!(
+                    change.check(&list, now).is_ok(),
+                    seen == now && (seen == &none || seen == &ready)
+                );
+            }
+        }
         endpoints.1[1].1 = "USB Audio".into();
-        let receivers = BTreeSet::from(["Headset".to_owned()]);
         assert_eq!(unverified_headsets(&endpoints, &receivers), statuses);
-        assert!(verify_unix_selection(command, &statuses, &Headsets::new()).is_err());
         Ok(())
     }
 
     #[test]
-    fn unix_automatic_audio_ordinary_endpoint_can_be_selected() -> Result<()> {
-        use super::super::automatic::Headsets;
-        use std::collections::BTreeSet;
-
-        let command = Command::Checked {
+    fn automatic_ordinary_endpoint_can_be_selected() -> Result<()> {
+        let command = Selection {
             active: key("Monitor"),
             target: key("Other"),
             pid: None,
         };
+        let change = AutomaticChange::new(command, &describe(&names("Monitor"))?, &Headsets::new());
         let mut scans = [names("Monitor"), names("Other")].into_iter();
+        let mut first = true;
         let reply = choose(
-            command,
+            Command::Select(command.target),
             || {
                 let endpoints = scans.next().unwrap();
-                let actual = unverified_headsets(&endpoints, &BTreeSet::new());
-                assert!(actual.is_empty());
-                verify_unix_selection(command, &Headsets::new(), &actual)?;
+                if first {
+                    let actual = unverified_headsets(&endpoints, &BTreeSet::new());
+                    assert!(actual.is_empty());
+                    change.check(&describe(&endpoints)?, &actual)?;
+                    first = false;
+                }
                 Ok(endpoints)
             },
             |from, to| {

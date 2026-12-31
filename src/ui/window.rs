@@ -332,6 +332,7 @@ impl App {
     }
 
     pub(super) fn request_exit(&mut self, ctx: &Context) {
+        self.automatic_audio.cancel();
         self.shortcuts.revoke_launches();
         self.end_capture(false);
         if self.bridge_exit_notice(ctx) {

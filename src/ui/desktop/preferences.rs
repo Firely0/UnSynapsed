@@ -378,7 +378,7 @@ impl Preferences {
             "Invalid lighting setting"
         );
         ensure!(
-            value.system_audio.is_none_or(|s| s.valid()),
+            value.system_audio.is_none_or(|s| s.valid()) && value.automatic_audio.valid(),
             "Invalid audio settings."
         );
         ensure!(

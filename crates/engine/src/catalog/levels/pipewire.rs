@@ -314,7 +314,12 @@ pub(super) fn endpoints_with_receivers(
     Ok(((current.name.to_owned(), all), receivers))
 }
 
-pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
+pub(super) fn switch_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    before_write: impl Fn() -> Result<()>,
+) -> Result<()> {
     let rows = graph()?;
     ensure!(
         default(&rows, flow)?.name == current,
@@ -323,6 +328,7 @@ pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result
     let mut selected = nodes(&rows, flow).filter(|n| n.name == target);
     let index = selected.next().context("Audio device disconnected")?.index;
     ensure!(selected.next().is_none(), "Ambiguous audio device");
+    before_write()?;
     run("/usr/bin/wpctl", &["set-default", &index.to_string()])?;
     Ok(())
 }

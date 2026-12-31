@@ -400,9 +400,13 @@ pub(super) fn clients(uid: &str, flow: Flow) -> Result<Vec<String>> {
         .collect())
 }
 
-pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
-    // A stopped session must still be able to restore its previous output.
-    request_endpoint(flow, current, target, || Ok(()))?;
+pub(super) fn switch_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    before_write: impl Fn() -> Result<()>,
+) -> Result<()> {
+    request_endpoint(flow, current, target, before_write)?;
     confirm_endpoint(flow, current, target)
 }
 

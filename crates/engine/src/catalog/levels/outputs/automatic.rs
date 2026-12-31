@@ -84,13 +84,21 @@ impl Settings {
 
     pub fn valid(&self) -> bool {
         [
-            &self.playback,
-            &self.capture,
-            &self.gaming_playback,
-            &self.gaming_capture,
+            (&self.playback, &self.gaming_playback),
+            (&self.capture, &self.gaming_capture),
         ]
         .into_iter()
-        .all(Rules::valid)
+        .all(|(normal, gaming)| {
+            // The Gaming Mode card selects from the normal list, preserving
+            // both the order and the original receiver identity.
+            let mut normal_entries = normal.order.iter();
+            normal.valid()
+                && gaming.valid()
+                && gaming
+                    .order
+                    .iter()
+                    .all(|entry| normal_entries.any(|n| n == entry))
+        })
     }
 
     pub fn empty(&self) -> bool {
@@ -287,6 +295,7 @@ mod tests {
         let mut settings = Settings::default();
         assert!(!settings.gaming_enabled());
         settings.playback = rules();
+        settings.capture = rules();
         settings.gaming_capture = rules();
         let old = serde_json::to_string(&settings).unwrap();
         assert!(!old.contains("gaming_enabled"));
@@ -415,6 +424,24 @@ mod tests {
         headsets.clear();
         // Windows keeping the endpoint active must not imply headset connected.
         assert!(p.observe(&rules, &list, |_| panic!(), &headsets).is_none());
+    }
+
+    #[test]
+    fn gaming_rules_cannot_introduce_new_or_reordered_endpoints() {
+        let mut settings = Settings {
+            playback: rules(),
+            gaming_playback: rules(),
+            ..Default::default()
+        };
+        assert!(settings.valid());
+        settings.gaming_playback.order.reverse();
+        assert!(!settings.valid());
+        settings.gaming_playback.order.remove(0);
+        assert!(settings.valid());
+        settings.gaming_playback.order[0].pid = None;
+        assert!(!settings.valid());
+        settings.gaming_playback.order.clear();
+        assert!(settings.valid());
     }
 
     #[test]
