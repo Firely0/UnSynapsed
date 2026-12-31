@@ -1,4 +1,4 @@
-//! Opt-in system audio routing. Only hashed endpoint identities are saved.
+//! Opt-in system audio routing. Preferences keep hashes and display labels, never raw OS device paths.
 //! An unknown receiver state is not a disconnect; never skip it for a fallback.
 use super::{Key, List, Output};
 use serde::{Deserialize, Serialize};

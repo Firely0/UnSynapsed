@@ -9,6 +9,19 @@ pub struct ModeRules<'a> {
     pub active: Option<bool>,
 }
 
+impl ModeRules<'_> {
+    /// Only the list currently allowed to change the system default can
+    /// request receiver checks. An unreadable mode is not normal mode.
+    pub fn effective_order(&self) -> &[Entry] {
+        let rules = match (self.gaming.active(), self.active) {
+            (true, Some(true)) => self.gaming,
+            (true, None) => return &[],
+            _ => self.normal,
+        };
+        if rules.active() { &rules.order } else { &[] }
+    }
+}
+
 #[derive(Default)]
 pub struct ModePolicy {
     normal: Policy,
@@ -34,8 +47,14 @@ impl ModePolicy {
         self.run.is_some()
     }
 
-    pub fn previous_pid(&self) -> Option<u16> {
-        self.run.as_ref()?.previous.as_ref()?.pid
+    /// A verified return to the pre-game default can also need a link
+    /// sample. Do not check that link all through the game or on Keep.
+    pub fn restore_pid(&self, rules: &ModeRules<'_>) -> Option<u16> {
+        let run = self.run.as_ref()?;
+        if rules.keep || rules.active != Some(false) || run.manual || run.owned.is_none() {
+            return None;
+        }
+        run.previous.as_ref()?.pid
     }
 
     pub fn paused(&self, gaming: bool) -> bool {
@@ -252,6 +271,36 @@ mod tests {
             enabled: true,
             order: vec![Entry::from(&list(1).available[n - 1])],
         }
+    }
+
+    #[test]
+    fn inactive_rules_and_ignored_restore_targets_do_not_request_receiver_reads() {
+        let mut normal = rules(1);
+        normal.enabled = false;
+        let gaming = rules(2);
+        let mut mode = ModeRules {
+            normal: &normal,
+            gaming: &gaming,
+            keep: false,
+            active: None,
+        };
+        let mut policy = ModePolicy::default();
+        let mut audio = list(1);
+        audio.available[0].pid = Some(0x568);
+        assert!(mode.effective_order().is_empty());
+        mode.active = Some(false);
+        assert!(mode.effective_order().is_empty());
+        mode.active = Some(true);
+        assert_eq!(mode.effective_order(), gaming.order);
+        let mut scan = || policy.observe(&mode, &audio, |_| Some(true), &Headsets::new());
+        assert!(scan().is_none());
+        let target = scan().unwrap().target;
+        policy.confirmed(target);
+        assert_eq!(policy.restore_pid(&mode), None);
+        mode.active = Some(false);
+        assert_eq!(policy.restore_pid(&mode), Some(0x568));
+        mode.keep = true;
+        assert_eq!(policy.restore_pid(&mode), None);
     }
 
     #[test]

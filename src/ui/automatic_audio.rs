@@ -61,16 +61,8 @@ impl Drop for Pending {
 }
 
 fn selected_receivers(rules: &ModeRules<'_>) -> BTreeSet<Key> {
-    let effective = match (rules.gaming.active(), rules.active) {
-        (true, Some(true)) => rules.gaming,
-        (true, None) => return BTreeSet::new(),
-        _ => rules.normal,
-    };
-    if !effective.active() {
-        return BTreeSet::new();
-    }
-    effective
-        .order
+    rules
+        .effective_order()
         .iter()
         .filter(|entry| entry.hs80)
         .map(|entry| entry.key)
@@ -206,7 +198,8 @@ impl Direction {
         presence: impl Fn(u16) -> Option<(Instant, bool)>,
     ) {
         let mode = rules.gaming.active().then_some(rules.active).flatten();
-        let active = rules.normal.active() || rules.gaming.active() || self.policy.in_session();
+        let active =
+            !rules.effective_order().is_empty() || self.policy.in_session() && mode == Some(false);
         let enabled = allowed && active;
         if let Some(pending) = &self.pending
             && (pending.mode != mode || (pending.guarded && !enabled))
@@ -465,27 +458,27 @@ impl App {
         } else {
             None
         };
-        let targets = [
-            &settings.playback,
-            &settings.capture,
-            gaming_playback,
-            gaming_capture,
-        ]
-        .into_iter()
-        .filter(|rules| allowed && rules.active())
-        .flat_map(|rules| &rules.order)
-        .filter_map(|entry| entry.pid)
-        .chain(
-            [
-                self.automatic_audio.playback.policy.previous_pid(),
-                self.automatic_audio.capture.policy.previous_pid(),
-            ]
+        let playback = ModeRules {
+            normal: &settings.playback,
+            gaming: gaming_playback,
+            keep: settings.keep_after_gaming,
+            active: mode,
+        };
+        let capture = ModeRules {
+            normal: &settings.capture,
+            gaming: gaming_capture,
+            keep: settings.keep_after_gaming,
+            active: mode,
+        };
+        let targets = [&playback, &capture]
             .into_iter()
-            .flatten(),
-        )
-        .filter(|&pid| allowed && audio_presence::supported(pid))
-        .filter_map(|pid| self.audio_unit(pid).map(|unit| (pid, unit)))
-        .collect::<BTreeMap<_, _>>();
+            .flat_map(ModeRules::effective_order)
+            .filter_map(|entry| entry.pid)
+            .chain(self.automatic_audio.playback.policy.restore_pid(&playback))
+            .chain(self.automatic_audio.capture.policy.restore_pid(&capture))
+            .filter(|&pid| allowed && audio_presence::supported(pid))
+            .filter_map(|pid| self.audio_unit(pid).map(|unit| (pid, unit)))
+            .collect::<BTreeMap<_, _>>();
         let state = &mut self.automatic_audio;
         state
             .samples
@@ -515,32 +508,12 @@ impl App {
             let (time, result) = samples.get(unit)?;
             (time.elapsed() < FRESH).then_some((*time, (*result)?))
         };
-        state.playback.tick(
-            ctx,
-            Flow::Playback,
-            ModeRules {
-                normal: &settings.playback,
-                gaming: gaming_playback,
-                keep: settings.keep_after_gaming,
-                active: mode,
-            },
-            visible,
-            allowed,
-            presence,
-        );
-        state.capture.tick(
-            ctx,
-            Flow::Capture,
-            ModeRules {
-                normal: &settings.capture,
-                gaming: gaming_capture,
-                keep: settings.keep_after_gaming,
-                active: mode,
-            },
-            visible,
-            allowed,
-            presence,
-        );
+        state
+            .playback
+            .tick(ctx, Flow::Playback, playback, visible, allowed, presence);
+        state
+            .capture
+            .tick(ctx, Flow::Capture, capture, visible, allowed, presence);
         if state.probe.is_some() || !targets.is_empty() {
             ctx.request_repaint_after(INTERVAL);
         }
