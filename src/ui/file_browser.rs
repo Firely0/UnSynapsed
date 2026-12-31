@@ -21,6 +21,7 @@ pub(super) enum Kind {
     Lighting,
     Animation,
     Backup,
+    Synapse3,
     Macros,
     Folder,
 }
@@ -35,6 +36,7 @@ impl Kind {
             Self::Animation => tr("Open a Chroma animation"),
             Self::Lighting => tr("Open lighting effects"),
             Self::Backup => tr("Preview restore"),
+            Self::Synapse3 => tr("Open a Synapse 3 archive"),
             Self::Macros => tr("Open a macro file"),
             Self::Folder => tr("Choose a folder"),
             Self::Running => tr("Running programs"),
@@ -57,6 +59,7 @@ impl Kind {
             Self::Animation => &["chroma"],
             Self::Lighting => &["ChromaEffects", "unsynapsed-lighting"],
             Self::Backup => &[crate::profile_file::backup::EXTENSION],
+            Self::Synapse3 => &["synapse3"],
             Self::Macros => crate::synapse::sources::EXTENSIONS,
             Self::Folder | Self::Running => &[],
         }
@@ -212,13 +215,33 @@ impl Browser {
     }
 
     pub fn import_row(&mut self, ui: &mut Ui, text: &mut String) -> bool {
+        self.source_row(
+            ui,
+            text,
+            &[
+                (Kind::Macros, tr("Choose file…")),
+                (Kind::Folder, tr("Choose folder…")),
+            ],
+        )
+    }
+
+    pub fn setup_row(&mut self, ui: &mut Ui, text: &mut String) -> bool {
+        self.source_row(
+            ui,
+            text,
+            &[
+                (Kind::Profiles, tr("Open a profile")),
+                (Kind::Macros, tr("Open a macro file")),
+                (Kind::Folder, tr("Choose folder…")),
+            ],
+        )
+    }
+
+    fn source_row(&mut self, ui: &mut Ui, text: &mut String, choices: &[(Kind, &str)]) -> bool {
         let changed =
             path_field(ui, text, tr("Local file or folder"), ui.available_width()).changed();
         ui.horizontal_wrapped(|ui| {
-            for (mode, label) in [
-                (Kind::Macros, tr("Choose file…")),
-                (Kind::Folder, tr("Choose folder…")),
-            ] {
+            for &(mode, label) in choices {
                 if command(
                     ui,
                     if self.kind() == Some(mode) {

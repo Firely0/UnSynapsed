@@ -7,6 +7,12 @@ use crate::product::{Assignment, Profiles, function_row::Row as FunctionRow};
 mod maps;
 mod unlink;
 use unlink::{MouseLink, Removal};
+
+pub(super) enum SavedInput<'a> {
+    Dedicated,
+    Catalog(&'a Product, Option<&'a crate::product::Input>, bool),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum DesktopPlayback {
     Unavailable,
@@ -19,6 +25,19 @@ impl DesktopPlayback {
             Some(b) if b.requires_macro_shortcut(p) => Self::Required,
             Some(b) if b.macro_shortcut(p) => Self::Optional,
             _ => Self::Unavailable,
+        }
+    }
+    // A local key mapping plays events directly. It cannot inherit text,
+    // clipboard or device access from a separately approved app shortcut.
+    fn issue(self, review: &routes::Review, local: bool) -> Option<&str> {
+        if local {
+            review.mapping.as_ref().err().map(String::as_str)
+        } else if self == Self::Unavailable {
+            review.onboard.as_ref().err().map(String::as_str)
+        } else if self == Self::Required || review.onboard.is_err() {
+            review.desktop.as_ref().err().map(String::as_str)
+        } else {
+            None
         }
     }
 }
@@ -167,7 +186,7 @@ fn assignment_tile(
     device: &str,
     profile: &str,
     label: &str,
-    action: &Binding,
+    playback: &str,
     draw: impl FnOnce(&Ui, Rect),
 ) -> Tile {
     let (tile, response) = ui.allocate_exact_size(vec2(290., 230.), Sense::click());
@@ -184,9 +203,10 @@ fn assignment_tile(
         .painter()
         .with_clip_rect(tile.shrink(6.).intersect(ui.clip_rect()));
     for (y, s, size, color) in [
-        (46., device.to_uppercase(), 14., INK),
-        (65., trf!("Profile · {0}", profile), 12., SOFT),
-        (83., label.to_owned(), 12., SOFT),
+        (42., device.to_uppercase(), 14., INK),
+        (61., trf!("Profile · {0}", profile), 12., SOFT),
+        (79., label.to_owned(), 12., SOFT),
+        (97., playback.to_owned(), 12., SOFT),
     ] {
         let ink = if response.hovered() { GREEN } else { color };
         let row = input_line(ui, &s, size, tile.width() - 22., ink);
@@ -214,10 +234,7 @@ fn assignment_tile(
     }
     if response
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!(
-            "{device} · {profile}\n{label} · {}",
-            editing::playback(action)
-        ))
+        .on_hover_text(format!("{device} · {profile}\n{label}\n{playback}"))
         .clicked()
     {
         Tile::Edit
@@ -260,6 +277,45 @@ fn buttons(model: &Model) -> Vec<(u8, String)> {
 }
 
 impl App {
+    // Describe the saved assignment, not an assertion about the active slot.
+    // The separate On Mouse section is based on a real device read.
+    pub(super) fn saved_playback(
+        &self,
+        name: &str,
+        action: &Binding,
+        source: SavedInput<'_>,
+    ) -> String {
+        if action.kind == ActionKind::Shortcut
+            && let Some((_, label)) = self.macro_shortcut_labels(name).find(|(b, _)| b == action)
+        {
+            return format!("{} · {label}", tr("App shortcuts"));
+        }
+        let detail = editing::playback(action);
+        if !action.kind.is_macro() {
+            return detail;
+        }
+        if let SavedInput::Catalog(product, input, shift) = source {
+            let Some(input) = input.filter(|b| b.accepts_macro(product, shift)) else {
+                return trf!("Draft · {0}", detail);
+            };
+            if input.requires_macro_shortcut(product) {
+                return trf!("Draft · {0}", detail);
+            }
+            if crate::catalog::onboard::inputs::route(product, input).is_some_and(|r| r.local())
+                || crate::game_keys::assignments::available(product, input)
+            {
+                return format!("{} · {detail}", tr("Local playback"));
+            }
+            if !crate::device::MacroStorage::supported(product.pid) {
+                return trf!("Draft · {0}", detail);
+            }
+        }
+        if action.kind == ActionKind::MacroQueue {
+            return trf!("Draft · {0}", detail);
+        }
+        trf!("For device · {0}", detail)
+    }
+
     pub(super) fn macro_blocker(&self, name: &str) -> Option<String> {
         self.deletion_blocker(&[name].into())
     }
@@ -315,8 +371,11 @@ impl App {
                             .filter(|n| deleting.contains(n))
                             .map(|n| (key, n))
                     }) {
-                        let product = PRODUCTS.get(&id);
-                        let device = product.map_or(tr("Device"), |p| p.name);
+                        let product = self.bind_product(id);
+                        let device = product.map_or_else(
+                            || tr("Device").to_owned(),
+                            |p| profiles::editor_name(p.pid),
+                        );
                         let label = product
                             .and_then(|p| {
                                 p.layout()
@@ -381,12 +440,19 @@ impl App {
         None
     }
 
+    // A catalog profile is keyed by model. Its editor can be a different
+    // connection, including Bluetooth for a dedicated USB mouse.
+    pub(super) fn bind_product(&self, model: u16) -> Option<&'static Product> {
+        self.hardware
+            .profile_connection(model)
+            .and_then(|pid| PRODUCTS.get(&pid))
+    }
+
     fn bind_products(&self) -> Vec<&'static Product> {
         let mut products: Vec<_> = self
             .profile_models()
             .into_iter()
-            .filter_map(|model| self.hardware.profile_connection(model))
-            .filter_map(|pid| PRODUCTS.get(&pid))
+            .filter_map(|model| self.bind_product(model))
             .filter(|p| {
                 p.can_assign()
                     && (p.layout().buttons.iter().any(|b| b.accepts_macro(p, false))
@@ -408,13 +474,14 @@ impl App {
         &self,
         ui: &mut Ui,
         draft: &mut Choice,
+        review: &routes::Review,
         host: DesktopPlayback,
         local: bool,
         hold: bool,
     ) -> bool {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width().clamp(200., 290.));
-            self.playback_column(ui, draft, host, local, hold)
+            self.playback_column(ui, draft, review, host, local, hold)
         })
         .inner
     }
@@ -422,6 +489,7 @@ impl App {
         &self,
         ui: &mut Ui,
         draft: &mut Choice,
+        review: &routes::Review,
         host: DesktopPlayback,
         local: bool,
         hold: bool,
@@ -431,21 +499,26 @@ impl App {
             caption(ui, tr("Save this macro in My Macros before assigning it."));
             return false;
         };
-        let playable =
-            (local || host != DesktopPlayback::Unavailable) && self.allows_desktop_macro(name);
-        let available = host != DesktopPlayback::Unavailable && playable;
-        // Preserve valid onboard-only assignments. A control requiring
-        // desktop playback needs the actual reason the saved rows failed.
-        if !playable
-            && (required
-                || local
-                || (host == DesktopPlayback::Optional
-                    && self.seq.encode_in(&self.library.macros).is_err()))
+        if let Some(issue) = host.issue(review, local) {
+            caption(ui, notice(issue));
+            return false;
+        }
+        let available = !local
+            && host != DesktopPlayback::Unavailable
+            && review.desktop.is_ok()
+            && self.allows_desktop_macro(name);
+        if !local
+            && !available
+            && (required || review.onboard.is_err())
             && let Err(error) =
                 crate::catalog::onboard::local::desktop::revision(name, &self.library.macros)
         {
             caption(ui, notice(format!("{error:#}")));
             return false;
+        }
+        if local {
+            ui.colored_label(GREEN, tr("Local key remapping"));
+            crate::ui::shortcuts::macro_notice(ui);
         }
         let queue = available || local;
         let mut method = Playback::from_binding(&draft.action);
@@ -477,7 +550,15 @@ impl App {
             }
             caption(ui, tr("Queue plays in UnSynapsed. Keep the app running."));
         } else {
-            self.desktop_option(ui, &mut draft.desktop, available && !local, required);
+            Self::desktop_option(
+                ui,
+                &mut draft.desktop,
+                available,
+                required || review.onboard.is_err(),
+            );
+        }
+        if review.text {
+            caption(ui, crate::ui::shortcuts::text_route(draft.desktop));
         }
         true
     }
@@ -492,12 +573,12 @@ impl App {
         }
         false
     }
-    fn desktop_option(&self, ui: &mut Ui, desktop: &mut bool, available: bool, required: bool) {
+    fn desktop_option(ui: &mut Ui, desktop: &mut bool, available: bool, required: bool) {
         if !available {
             *desktop = false;
             return;
         }
-        if required || self.seq.encode_in(&self.library.macros).is_err() {
+        if required {
             *desktop = true;
             ui.colored_label(GREEN, tr("Play in UnSynapsed"));
         } else {
@@ -514,6 +595,7 @@ impl App {
 
     fn catalog_binding(&mut self, ui: &mut Ui, product: &Product, draft: &mut Choice) -> bool {
         use crate::catalog::onboard::inputs::{Route, route};
+        let review = self.playback_routes();
         let fallback = Profiles::default();
         let profiles = self
             .library
@@ -589,7 +671,8 @@ impl App {
                     && !crate::game_keys::assignments::momentary(product, b)
                     && !matches!(b.input.as_str(), "ScrollUp" | "ScrollDown")
             });
-            valid_playback = self.bind_playback(ui, draft, desktop_ok, local, hold);
+            valid_playback =
+                input.is_none() || self.bind_playback(ui, draft, &review, desktop_ok, local, hold);
         });
         if !valid_playback {
             return self.edit_failed_playback(ui);
@@ -731,7 +814,7 @@ impl App {
                         product.name,
                         profile,
                         stand.label,
-                        &Binding::new(ActionKind::MacroRepeat),
+                        &format!("{} · {}", tr("Local playback"), tr("Play once")),
                         |ui, rect| {
                             self.photos.draw(ui, pid, rect);
                         },
@@ -764,7 +847,8 @@ impl App {
                         };
                         let layer = if key >= 256 { "Hypershift" } else { tr("Standard") };
                         let label = format!("{layer} · {label}");
-                        let tile = assignment_tile(ui, model.name, &p.name, &label, action, |ui, rect| {
+                        let playback = self.saved_playback(name, action, SavedInput::Dedicated);
+                        let tile = assignment_tile(ui, model.name, &p.name, &label, &playback, |ui, rect| {
                             self.artwork.draw(ui, "v3", rect.shrink2(vec2(49.5, 0.)))
                         });
                         if tile == Tile::Remove {
@@ -807,16 +891,11 @@ impl App {
                                 let mode = if layer == 1 { "Hypershift" } else { tr("Standard") };
                                 let label = input.map_or_else(
                                     || format!("{mode} · {key}"),
-                                    |(_, b)| {
-                                        let label = format!("{mode} · {}", input_location(product,b));
-                                        if action.binding.kind.is_macro() && b.requires_macro_shortcut(product) {
-                                            trf!("Draft · {0}", label)
-                                        } else {
-                                            label
-                                        }
-                                    },
+                                    |(_, b)| format!("{mode} · {}", input_location(product,b)),
                                 );
-                                let tile = assignment_tile(ui, product.name, profile, &label, &action.binding, |ui, rect| {
+                                let source = SavedInput::Catalog(product, input.map(|(_, b)| b), layer == 1);
+                                let playback = self.saved_playback(name, &action.binding, source);
+                                let tile = assignment_tile(ui, &profiles::editor_name(product.pid), profile, &label, &playback, |ui, rect| {
                                     if !self.photos.draw(ui, product.model, rect) {
                                         self.artwork.device_symbol(ui, product.family, rect.center(), 60.);
                                     }
@@ -908,11 +987,11 @@ impl App {
                                 }
                                 let mut selected = draft.catalog;
                                 let label = match selected {
-                                    None if mouse => model.name,
+                                    None if mouse => model.name.to_owned(),
                                     _ => products
                                         .iter()
                                         .find(|p| Some(p.model) == selected)
-                                        .map_or(tr("Choose a device"), |p| p.name),
+                                        .map_or_else(|| tr("Choose a device").to_owned(), |p| profiles::editor_name(p.pid)),
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(tr("Device"));
@@ -925,7 +1004,7 @@ impl App {
                                                 ui.selectable_value(&mut selected, None, model.name);
                                             }
                                             for p in &products {
-                                                ui.selectable_value(&mut selected, Some(p.model), p.name);
+                                                ui.selectable_value(&mut selected, Some(p.model), profiles::editor_name(p.pid));
                                             }
                                         });
                                 });
@@ -966,6 +1045,7 @@ impl App {
         options: &[(u8, String)],
         close: &mut bool,
     ) {
+        let review = self.playback_routes();
         let mut valid_playback = false;
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
@@ -1029,6 +1109,7 @@ impl App {
             valid_playback = self.bind_playback(
                 ui,
                 draft,
+                &review,
                 if assignment::mouse_kind(key, ActionKind::Shortcut) {
                     DesktopPlayback::Optional
                 } else {
@@ -1153,6 +1234,178 @@ mod tests {
             assert!(app.macro_blocker("Jump").unwrap().contains("Caller"));
         }
     }
+}
+
+#[test]
+fn queued_macros_on_device_only_buttons_stay_drafts_and_slot_links_are_targets() {
+    let app = App::workspace(&Context::default());
+    let bind = |kind| Binding {
+        value: 0,
+        ..Binding::new(kind)
+    };
+    let queue = bind(ActionKind::MacroQueue);
+    assert_eq!(
+        app.saved_playback("Save", &queue, SavedInput::Dedicated),
+        "Draft · Queue · local name"
+    );
+    let mut held = bind(ActionKind::MacroHeld);
+    assert_eq!(
+        app.saved_playback("Save", &held, SavedInput::Dedicated),
+        "For device · While held · local name"
+    );
+    held.value = 7;
+    assert_eq!(
+        app.saved_playback("Save", &held, SavedInput::Dedicated),
+        "For device · While held · onboard slot 7"
+    );
+    let ble = &PRODUCTS[&switching::NAGA_BLE];
+    let input = ble
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.accepts_macro(ble, false))
+        .unwrap();
+    held.value = 0;
+    assert_eq!(
+        app.saved_playback("Save", &held, SavedInput::Catalog(ble, Some(input), false)),
+        "Draft · While held · local name"
+    );
+    assert_eq!(
+        app.saved_playback("Save", &held, SavedInput::Catalog(ble, None, true)),
+        "Draft · While held · local name"
+    );
+}
+
+#[test]
+fn device_target_tiles_translate_without_changing_the_profile_name() {
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 270.))),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(1.5);
+    let app = App::workspace(&Context::default());
+    let held = Binding {
+        value: 0,
+        ..Binding::new(ActionKind::MacroHeld)
+    };
+    for &language in Language::ALL {
+        language.activate();
+        let ctx = Context::default();
+        let playback = app.saved_playback("Save", &held, SavedInput::Dedicated);
+        if language != Language::English {
+            assert!(!playback.starts_with("For device · "), "{playback}");
+        }
+        let frame = crate::ui::offscreen_frame(&ctx, input.clone(), |ui| {
+            assignment_tile(
+                ui,
+                PRODUCTS[&WIRED].name,
+                "Save",
+                tr("Standard"),
+                &playback,
+                |_, _| {},
+            );
+        });
+        let mut text = Vec::new();
+        for s in frame.shapes {
+            if let Shape::Text(t) = s.shape {
+                let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                assert!(bounds.left() >= 0. && bounds.right() <= 320., "{playback}");
+                text.push(t.galley.text().to_owned());
+            }
+        }
+        assert!(text.contains(&trf!("Profile · {0}", "Save")));
+        assert!(text.contains(&playback), "{playback}");
+    }
+    Language::English.activate();
+}
+
+#[test]
+fn saved_bindings_distinguish_host_only_triggers_local_inputs_and_device_actions() {
+    let app = App::workspace(&Context::default());
+    let binding = Binding {
+        value: 0,
+        ..Binding::new(ActionKind::MacroHeld)
+    };
+    let mut routes = [false; 4];
+    for product in PRODUCTS
+        .values()
+        .filter(|p| p.can_assign() && !p.dedicated())
+    {
+        for input in product
+            .layout()
+            .buttons
+            .iter()
+            .filter(|b| b.accepts_macro(product, false))
+        {
+            let label = app.saved_playback(
+                "Side",
+                &binding,
+                SavedInput::Catalog(product, Some(input), false),
+            );
+            if input.requires_macro_shortcut(product) {
+                assert!(label.starts_with("Draft · "), "{label}");
+                routes[0] = true;
+            } else if crate::game_keys::assignments::available(product, input)
+                || crate::catalog::onboard::inputs::route(product, input)
+                    .is_some_and(|route| route.local())
+            {
+                assert!(label.starts_with("Local playback · "), "{label}");
+                routes[1] = true;
+            } else if crate::device::MacroStorage::supported(product.pid) {
+                assert_eq!(label, trf!("For device · {0}", editing::playback(&binding)));
+                routes[2] = true;
+            } else {
+                assert!(label.starts_with("Draft · "), "{label}");
+                routes[3] = true;
+            }
+        }
+    }
+    assert_eq!(routes, [true; 4]);
+}
+
+#[test]
+fn compatible_desktop_text_does_not_authorize_a_local_key_mapping_or_the_reverse() {
+    let mut app = App::workspace(&Context::default());
+    let mut child = Sequence {
+        name: "Child".into(),
+        steps: vec![Step::Text("☺".into())],
+    };
+    app.seq = Sequence {
+        name: "Root".into(),
+        steps: vec![Step::Macro(child.name.clone()), Step::HorizontalWheel(true)],
+    };
+    app.library.macros.push(child.clone());
+    let desktop = app.playback_routes();
+    assert!(desktop.text && desktop.summary().contains("App shortcuts"));
+    assert!(DesktopPlayback::Required.issue(&desktop, false).is_none());
+    assert!(DesktopPlayback::Optional.issue(&desktop, false).is_none());
+    assert!(
+        DesktopPlayback::Unavailable
+            .issue(&desktop, false)
+            .is_some()
+    );
+    assert!(
+        DesktopPlayback::Optional
+            .issue(&desktop, true)
+            .unwrap()
+            .contains("Child · Row 1")
+    );
+    child.steps = vec![Step::Text("z".repeat(251))];
+    app.library.macros[0] = child;
+    app.macro_library_changed();
+    let mapping = app.playback_routes();
+    assert!(mapping.text && mapping.summary().contains("Local key remapping"));
+    assert!(DesktopPlayback::Required.issue(&mapping, false).is_some());
+    assert!(DesktopPlayback::Optional.issue(&mapping, true).is_none());
+    app.seq.steps.pop();
+    let onboard = app.playback_routes();
+    assert!(onboard.onboard.is_ok() && onboard.desktop.is_err());
+    assert!(DesktopPlayback::Optional.issue(&onboard, false).is_none());
+    assert!(app.global_links().is_empty() && app.pending.is_none());
 }
 
 #[test]

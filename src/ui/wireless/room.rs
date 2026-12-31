@@ -6,13 +6,21 @@ use crate::wifi::{
     strip,
 };
 use std::collections::BTreeMap;
+mod live;
 mod panel;
+mod screen;
+use live::RoomTab;
+pub(super) use live::wave_hint;
 
 #[derive(Default)]
 pub(super) struct Room {
+    pub(super) scenes: wifi::scenes::Scenes,
+    review: Option<String>,
     last_error: Option<String>,
     controllers: BTreeMap<String, Control>,
-    advanced: bool,
+    tab: RoomTab,
+    live: Option<live::Draft>,
+    screen: screen::Editor,
     rules_preview: Option<Options>,
 }
 impl Room {
@@ -33,13 +41,55 @@ impl Room {
             c.stop();
         }
     }
-    fn reset_view(&mut self) {
+    pub(super) fn reset_view(&mut self) {
         self.rules_preview = None;
-        self.advanced = false;
+        self.tab = RoomTab::Quick;
+        self.screen.clear();
+        self.live = None;
+        self.review = None;
     }
 }
 
 impl WifiDialog {
+    pub(in crate::ui) fn controlled_lights(&self) -> impl Iterator<Item = &Control> {
+        self.room
+            .controllers
+            .values()
+            .filter(|c| self.lights.contains(&c.light))
+    }
+    pub(in crate::ui) fn controlled_light(
+        &mut self,
+        id: wifi::room::Instance,
+    ) -> Option<&mut Control> {
+        self.room
+            .controllers
+            .values_mut()
+            .find(|c| c.instance() == id && self.lights.contains(&c.light))
+    }
+    pub(in crate::ui) fn shortcut_show(
+        &mut self,
+        name: &str,
+        timeline: &crate::studio::Timeline,
+    ) -> Option<wifi::scenes::Show> {
+        self.room.scenes.play(name, timeline).ok()
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn attach_light(&mut self, control: Control) {
+        self.lights.remember(control.light);
+        self.room.controllers.insert(control.light.key(), control);
+    }
+    pub(in crate::ui) fn timelines_changed(
+        &mut self,
+        saved: &BTreeMap<String, crate::studio::Timeline>,
+    ) {
+        self.room.scenes.changed(saved);
+        self.room.review = None;
+    }
+    pub(super) fn open_live(&mut self, light: Light) {
+        if self.selected == Some(light) && crate::catalog::room_lights::supports_stream(light.pid) {
+            self.room.tab = RoomTab::Live;
+        }
+    }
     pub(in crate::ui) fn light_error(&mut self) -> Option<String> {
         self.room.last_error.take()
     }
@@ -104,7 +154,13 @@ impl WifiDialog {
         self.room.reset_view();
         self.message.clear();
         if let Some(c) = self.room.controllers.get(&l.key()) {
-            self.room.advanced = c.playing.is_some();
+            if let Some(track) = c.playing.as_ref() {
+                self.room.tab = if track.effect().is_some() {
+                    RoomTab::Live
+                } else {
+                    RoomTab::Studio
+                };
+            }
         } else {
             self.start(ctx, Request::Read(l));
         }
@@ -174,12 +230,15 @@ impl App {
             .truncate()
             .selected_text(current.map_or_else(
                 || tr("Select light").to_string(),
-                |l| format!("{} · {}", l.name(), l.suffix()),
+                |l| self.wifi.lights.title(l),
             ))
             .show_ui(&mut select, |ui| {
                 for l in self.wifi.lights.iter().filter(|l| l.pid == pid) {
                     if ui
-                        .selectable_label(Some(*l) == current, format!("{} · {}", l.suffix(), l.ip))
+                        .selectable_label(
+                            Some(*l) == current,
+                            format!("{} · {} · {}", self.wifi.lights.label(*l), l.suffix(), l.ip),
+                        )
                         .clicked()
                     {
                         pick = Some(*l);
@@ -209,7 +268,11 @@ impl App {
             for i in 0..self.wifi.lights.len() {
                 let l = self.wifi.lights[i];
                 if l.pid == pid
-                    && command(ui, format!("{} · {}   {}", l.name(), l.suffix(), l.ip)).clicked()
+                    && command(
+                        ui,
+                        format!("{} · {}   {}", self.wifi.lights.label(l), l.suffix(), l.ip),
+                    )
+                    .clicked()
                 {
                     self.wifi.show_unit(ui.ctx(), l);
                     self.open_section(0);
@@ -230,6 +293,19 @@ impl App {
             return;
         };
         let key = l.key();
+        let sharing = self.wifi.room_screen_status(ui);
+        if self
+            .wifi
+            .room
+            .controllers
+            .get(&key)
+            .and_then(Control::screen)
+            .is_some()
+        {
+            // The Stop control above stays available during setup or teardown.
+            self.wifi.preview = None;
+            return;
+        }
         let active = self.wifi.room.controllers.get(&key);
         let owns = active.is_some();
         let stopping = active.is_some_and(Control::stopping);
@@ -241,6 +317,15 @@ impl App {
         };
         let mut opts = self.room_options(l);
         let mut job = None;
+        let mut linked = None;
+        let mut ready = true;
+        if self.wifi.has_links(l) {
+            card(ui, |ui| {
+                ui.add_enabled_ui(!waiting, |ui| {
+                    ready = self.wifi.linked_keys(ui, l, &mut linked);
+                });
+            });
+        }
         let mut control = owns;
         let mut lighting_tab = false;
         ui.push_id(&key, |ui| {
@@ -248,7 +333,7 @@ impl App {
                 card(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.add_enabled_ui(
-                            !stopping && self.wifi.pending.is_none() && (owns || controls.as_ref().is_some_and(|s| s.power.is_some())),
+                            !stopping && self.wifi.pending.is_none() && (owns || controls.as_ref().is_some_and(|s| s.power.is_some() && s.mode_warning(pid).is_none())),
                             |ui| {
                                 field_switch(ui, &mut control, tr("UnSynapsed OVERRIDE"));
                             },
@@ -261,7 +346,7 @@ impl App {
                     caption(
                         ui,
                         if owns {
-                            tr("UnSynapsed controls this light until you turn off override or exit the app.")
+                            tr("Override ends when you stop it, exit the app, lock the desktop or put the computer to sleep.")
                         } else {
                             tr("Enable override to use Studio effects or identify sections. Direct changes to the lamp’s own settings stay on the lamp.")
                         },
@@ -273,7 +358,11 @@ impl App {
                     }
                 });
             }
-            ui.add_enabled_ui(!waiting && control == owns, |ui| {
+            let locked = controls.as_ref().is_some_and(|c| lighting::locked(ui, pid, c));
+            if locked {
+                self.wifi.preview = None;
+            }
+            ui.add_enabled_ui(!waiting && ready && !locked && control == owns, |ui| {
                 let Some(c) = controls.as_ref() else { return };
                 if layout {
                     let mut edit = self.wifi.room.rules_preview.unwrap_or(opts);
@@ -300,6 +389,10 @@ impl App {
                         job: &mut job,
                     };
                     panel.draw(ui, self.desk.room_timelines());
+                    if pid != wifi::KEY_LIGHT && self.wifi.room.tab == RoomTab::Ambient && !sharing
+                        && job.is_none() && opts==self.room_options(l) {
+                        self.wifi.screen_editor(ui);
+                    }
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -312,7 +405,8 @@ impl App {
                 if command(ui, tr("Read settings")).clicked() && !waiting {
                     job = Some(Action::Refresh);
                 }
-                if command(ui, tr("Identify")).clicked() && !waiting {
+                let available = !waiting && !locked && (pid != wifi::KEY_LIGHT || controls.is_some());
+                if ui.add_enabled_ui(available, |ui| command(ui, tr("Identify"))).inner.clicked() {
                     job = Some(Action::Identify);
                 }
                 if command(ui, tr("Manage lights")).clicked() {
@@ -328,7 +422,9 @@ impl App {
         {
             self.open_section(i);
         }
-        if owns != control {
+        if let Some(request) = linked {
+            self.wifi.start(ui.ctx(), request);
+        } else if owns != control {
             if !control {
                 self.wifi.room.stop_light(l);
             } else {

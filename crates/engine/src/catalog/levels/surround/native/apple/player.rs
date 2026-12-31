@@ -207,7 +207,7 @@ mod tests {
             &selected
         ));
         assert!(!eligible(hdmi, &[9, 10], &selected));
-        for n in 2..=8 {
+        for n in (2..=8).chain([12]) {
             selected.map = Map::example(n);
             assert!(eligible(hdmi, &[9], &selected));
         }

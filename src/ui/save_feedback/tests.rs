@@ -4,6 +4,193 @@ use super::*;
 use crate::worker::script::Script;
 mod dedicated;
 
+fn receiver(pid: u16, first: bool) -> crate::pairing::Inventory {
+    let [hi, lo] = pid.to_be_bytes();
+    let mut dock = unsynapsed_engine::simulation::dock(if first {
+        [2, 1, hi, lo, 0, 255, 255]
+    } else {
+        [2, 0, 255, 255, 1, hi, lo]
+    });
+    let directory = crate::pairing::Inventory::read(&mut dock).unwrap();
+    assert_eq!(directory.awake_slot(pid), Some((usize::from(!first), 2)));
+    directory
+}
+
+#[test]
+fn only_the_reviewed_catalog_unit_can_gain_an_onboard_profile_link() {
+    use crate::catalog::onboard::{Request, Response};
+    use unsynapsed_engine::simulation::{
+        mock_with_inventory, with_control_links, with_library_root,
+    };
+    for replaced in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        with_library_root(dir.path(), || {
+            let mut app = App::workspace(&Context::default());
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            app.test_desktop(&dir);
+            let pid = NAGA_V2;
+            let unit = Unit::new(pid, b"catalog", 1);
+            app.hardware.connected.push(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            app.hardware.inventory_current = true;
+            app.open_product(pid);
+            let profiles = app.library.products.entry(pid).or_default();
+            let name = profiles.selected.clone();
+            profiles.entries.get_mut(&name).unwrap()[0].insert(
+                "ScrollButton".into(),
+                crate::product::Assignment {
+                    binding: Binding::default(),
+                    name: None,
+                },
+            );
+            app.library
+                .save(route(app.pid).model, &Library::default())
+                .unwrap();
+            let original = app.library.clone();
+            let source =
+                product_page::memory::named_source(&app.library, &PRODUCTS[&pid], &name).unwrap();
+            let mut mock = mock_with_inventory();
+            mock.pid = pid;
+            let result = with_control_links(vec![mock], || {
+                crate::catalog::Session::default().memory(
+                    &Default::default(),
+                    Request::Review(Box::new(source), 1, false),
+                )
+            })
+            .unwrap();
+            let Response::Preview(plan) = result else {
+                panic!("expected a mock preview")
+            };
+            app.send(Job::Memory(Request::Store(plan)));
+            let Some((id, Job::Memory(Request::Store(plan)), _)) = script.next_request() else {
+                panic!("expected a scripted slot transfer")
+            };
+            script.deliver(
+                None,
+                Reply::Memory(
+                    pid,
+                    Ok(Response::Stored(
+                        plan.inventory.clone(),
+                        name.clone(),
+                        1,
+                        None,
+                    )),
+                ),
+            );
+            app.replies();
+            assert_eq!(app.library, original);
+            assert!(app.pending.is_some());
+            if replaced {
+                app.hardware
+                    .arrivals
+                    .insert(pid, Unit::new(pid, b"catalog", 2));
+                app.recheck_device_context();
+                app.hardware.arrivals.insert(pid, unit);
+            }
+            script.deliver(
+                Some(id),
+                Reply::Memory(
+                    pid,
+                    Ok(Response::Stored(plan.inventory, name.clone(), 1, None)),
+                ),
+            );
+            app.replies();
+            if replaced {
+                assert!(app.library.products[&pid].onboard.is_empty());
+                assert_eq!(app.library, original);
+                assert_ne!(app.hardware.message, "Waiting for the device…");
+            } else {
+                assert_eq!(app.library.products[&pid].onboard[&1], name);
+            }
+            assert!(app.pending.is_none() && script.next_request().is_none());
+        });
+    }
+}
+
+#[test]
+fn a_catalog_button_reply_cannot_repopulate_a_replaced_receiver_child() {
+    let dir = tempfile::tempdir().unwrap();
+    unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+        let mut app = App::workspace(&Context::default());
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        app.test_desktop(&dir);
+        let pid = 0xea;
+        let unit = Unit::new(DOCK, b"receiver", 1);
+        app.hardware.refresh(
+            Ok(crate::worker::Inventory {
+                usb: vec![DOCK],
+                arrivals: [(DOCK, unit)].into(),
+                radios: [(pid, DOCK)].into(),
+                receiver_slots: [(DOCK, receiver(pid, true))].into(),
+                ..Default::default()
+            }),
+            false,
+        );
+        app.open_product(pid);
+        app.hardware.select(pid);
+        app.catalog_slot(pid, 1, Some(Slot::named(1, "Default")));
+        app.hardware.started(pid);
+        app.hardware.received(pid, Ok(vec![]));
+        let target = buttons::Target {
+            pid,
+            id: 4,
+            shift: false,
+        };
+        let old = [2, 2, 0, 30, 0, 0, 0];
+        let next = [2, 2, 0, 31, 0, 0, 0];
+        for write in [false, true] {
+            let edit = write.then(|| buttons::Edit {
+                old,
+                binding: Binding::from_report(&next).unwrap(),
+                sequence: None,
+                upload: None,
+                profile: "Default".into(),
+                overlay: None,
+            });
+            app.send_catalog_button(Job::Button(target, edit, None));
+            let Some((id, Job::Button(..), Some(arrival))) = script.next_request() else {
+                panic!("expected button request")
+            };
+            assert_eq!(arrival, unit);
+            app.hardware
+                .receiver_slots
+                .insert(DOCK, receiver(pid, false));
+            app.recheck_device_context();
+            app.hardware
+                .receiver_slots
+                .insert(DOCK, receiver(pid, true));
+            script.deliver(Some(id), Reply::Button(target, Ok(next), write, None));
+            app.replies();
+            assert!(!app.product.current_button(target, next));
+            assert!(app.last_save_summary(pid, None).is_none());
+            assert_eq!(
+                app.hardware.message,
+                "The device or profile changed. Read controls again."
+            );
+            assert!(app.pending.is_none());
+        }
+        app.send_catalog_button(Job::Button(target, None, None));
+        let (id, _, _) = script.next_request().unwrap();
+        script.deliver(Some(id), Reply::Button(target, Ok(old), false, None));
+        app.replies();
+        assert!(app.product.current_button(target, old));
+        assert!(app.last_save_summary(pid, None).is_none());
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, receiver(pid, false));
+        app.recheck_device_context();
+        assert!(!app.product.current_button(target, old));
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, receiver(pid, true));
+        app.recheck_device_context();
+        assert!(!app.product.current_button(target, old));
+        assert!(script.next_request().is_none());
+    });
+}
+
 fn editor(ctx: &Context, dir: &tempfile::TempDir) -> (App, Script, Change) {
     let mut app = App::workspace(ctx);
     let (worker, script) = Worker::scripted();
@@ -513,6 +700,7 @@ fn a_manual_mouse_switch_needs_the_same_dock_and_a_verified_slot() {
             active.slot = 2;
             active.named_slot = Some(slot.clone());
             let mut result = Switched {
+                overlay: None,
                 previous,
                 selected: slot,
                 active: Active::Mouse(Box::new(active)),

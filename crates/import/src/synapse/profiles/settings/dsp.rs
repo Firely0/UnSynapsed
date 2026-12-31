@@ -295,6 +295,7 @@ fn seiren_broadcaster_import_distinguishes_dial_and_both_gain_modules() {
     let p = &PRODUCTS[&PID];
     let mut d = serde_json::json!({
         "dialControl":0,"isMultiFunctionEnabled":false,"radioVoiceEQ":true,"noiseGate":false,
+        "isHighPassFilterEnabled":true,
         "indicatorEffect":{"peaking":{"isEnabled":true},"mute":{"isEnabled":false},"microphoneAdjustment":true,"headphoneAdjustment":false},
         "advanceGainSettings":{"isEnabled":true,"module":1}
     });
@@ -306,6 +307,7 @@ fn seiren_broadcaster_import_distinguishes_dial_and_both_gain_modules() {
         (F::Gain, 2),
         (F::Radio, 1),
         (F::Gate, 0),
+        (F::HighPass, 1),
         (F::Peak, 1),
         (F::Mute, 0),
         (F::Mic, 1),

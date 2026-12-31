@@ -229,8 +229,8 @@ mod tests {
         ));
         assert_eq!(grouped.duration_ms(), 224);
         assert_eq!(
-            grouped.expand_with(&Default::default(), true)?,
-            raw.expand_with(&Default::default(), true)?
+            grouped.local_steps(&[], |_, _| Ok(()))?,
+            raw.local_steps(&[], |_, _| Ok(()))?
         );
         assert!(grouped.encode().is_err() && raw.encode().is_err());
         assert!(grouped.same_import(&raw));
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(p.retimed(0).retimed(1).duration(), 1);
         let s = seq(raw);
         assert!(s.expanded_steps().is_err());
-        assert_eq!(s.expand_with(&Default::default(), true)?, flat);
+        assert_eq!(s.local_steps(&[], |_, _| Ok(()))?, flat);
         let roundtrip: Sequence = serde_json::from_slice(&serde_json::to_vec(&s)?)?;
         assert_eq!(s, roundtrip);
         Ok(())
@@ -297,7 +297,7 @@ mod tests {
         p.samples.resize(8200, p.samples[0]);
         let s = seq(vec![Path(p.into())]);
         assert!(s.validate_structure().is_ok());
-        assert!(s.expand_with(&Default::default(), true).is_err());
+        assert!(s.local_steps(&[], |_, _| Ok(())).is_err());
         assert!(
             seq(vec![s.steps[0].clone(); 13])
                 .validate_structure()

@@ -22,9 +22,19 @@ impl Animation {
     /// Set a playable duration. Quantize only this sample, as for a new
     /// file. Reapplying the displayed hold preserves a shorter raw sample.
     pub fn set_duration(&mut self, index: usize, hold: Duration) -> Result<()> {
+        self.update_duration(index, hold, false)
+    }
+
+    /// Edit the requested file value even when the new and old samples
+    /// both play back for 33 ms. Only the effective duration moves the clock.
+    pub fn set_source_duration(&mut self, index: usize, hold: Duration) -> Result<()> {
+        self.update_duration(index, hold, true)
+    }
+
+    fn update_duration(&mut self, index: usize, hold: Duration, source: bool) -> Result<()> {
         let old = self.frame_duration(index).context(INDEX)?;
         ensure!(
-            (MIN_FRAME_DURATION..=MAX_DURATION).contains(&hold),
+            hold <= MAX_DURATION && (source || hold >= MIN_FRAME_DURATION),
             "Invalid Chroma frame duration."
         );
         let seconds = file_seconds(hold);
@@ -33,9 +43,11 @@ impl Animation {
             self.duration - old + hold.max(new) <= MAX_DURATION,
             "Chroma animation exceeds one hour."
         );
-        if old != new {
+        if old != new || source && self.frames[index].seconds != seconds {
             Arc::make_mut(&mut self.frames)[index].seconds = seconds;
-            self.shift(index, old, new);
+            if old != new {
+                self.shift(index, old, new);
+            }
         }
         Ok(())
     }
@@ -257,6 +269,50 @@ mod tests {
         assert!(edit.swap_adjacent(1).is_err());
         assert!(Arc::ptr_eq(&full.frames, &edit.frames));
         check_timeline(&edit, &[half, half]);
+    }
+
+    #[test]
+    fn native_player_budget_checks_exact_file_geometry_at_the_boundary() -> Result<()> {
+        for (kind, rows, cols) in Animation::canvases() {
+            let mut clip = Animation::from_frames(
+                kind,
+                rows,
+                cols,
+                (0..NATIVE_MAX_FRAMES).map(|_| (D::from_millis(10), vec![[0; 3]; rows * cols])),
+            )?;
+            assert!(clip.fits_native_player());
+            assert!(clip.encode().len() <= 790_538);
+            clip.insert_after(0, false)?;
+            assert!(!clip.fits_native_player());
+            assert_eq!(parse(&clip.encode())?.frame_count(), NATIVE_MAX_FRAMES + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn editing_a_short_source_sample_keeps_the_clock_and_the_other_samples() -> Result<()> {
+        let mut clip = Animation::from_frames(
+            Kind::Link,
+            1,
+            5,
+            [10, 125].map(|ms| (D::from_millis(ms), vec![[0; 3]; 5])),
+        )?;
+        assert_eq!(clip.duration(), D::from_millis(158));
+        assert_eq!(clip.source_duration(0), Some(D::from_millis(10)));
+        let original = clip.encode();
+        clip.set_source_duration(0, D::from_millis(20))?;
+        assert_eq!(clip.duration(), D::from_millis(158));
+        assert_eq!(clip.source_duration(0), Some(D::from_millis(20)));
+        assert_eq!(clip.frame_duration(0), Some(D::from_millis(33)));
+        assert_eq!(clip.source_duration(1), Some(D::from_millis(125)));
+        assert_eq!(clip.encode()[14..], original[14..]);
+        clip.set_source_duration(0, D::from_millis(10))?;
+        assert_eq!(parse(&clip.encode())?.encode(), original);
+        clip.set_source_duration(0, D::from_millis(33))?;
+        assert_eq!(clip.source_duration(0), Some(D::from_millis(33)));
+        clip.set_source_duration(0, D::from_millis(55))?;
+        assert_eq!(clip.duration(), D::from_millis(180));
+        Ok(())
     }
 
     #[test]

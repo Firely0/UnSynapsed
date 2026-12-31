@@ -1,3 +1,4 @@
+mod startup;
 use super::*;
 use crate::{
     catalog::{Control, PRODUCTS},
@@ -12,6 +13,9 @@ struct Laptop {
     mask: u8,
     fixed: bool,
     support: bool,
+    power: u8,
+    power_reads: usize,
+    change_at: Option<usize>,
     mode_reads: usize,
     empty_sku: bool,
     ignore: bool,
@@ -22,27 +26,39 @@ impl Transport for Bus {
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         let mut d = self.0.borrow_mut();
         let mut r = *b;
-        assert_eq!((b[1], b[6]), (31, 13));
+        assert_eq!(b[1], 31);
         if b[7] < 128 {
             d.writes.push(b[7..8 + b[5] as usize].to_vec());
         }
-        match (b[7], b[5]) {
-            (137, 2) => [r[8], r[9]] = [2, d.mode],
-            (138, 2) => [r[8], r[9]] = [2, d.mask],
-            (139, 2) => [r[8], r[9]] = [2, 0x50 | u8::from(d.fixed)],
-            (142, 1) => {
+        match (b[6], b[7], b[5]) {
+            (7, 143, 1) => {
+                d.power_reads += 1;
+                if d.change_at == Some(d.power_reads) {
+                    d.power ^= 4;
+                }
+                r[8] = d.power;
+            }
+            (7, 15, 1) => {
+                if !d.ignore {
+                    d.power = b[8];
+                }
+            }
+            (13, 137, 2) => [r[8], r[9]] = [2, d.mode],
+            (13, 138, 2) => [r[8], r[9]] = [2, d.mask],
+            (13, 139, 2) => [r[8], r[9]] = [2, 0x50 | u8::from(d.fixed)],
+            (13, 142, 1) => {
                 d.mode_reads += 1;
                 r[8] = d.resolution;
             }
-            (143, 1) if d.empty_sku => r[5] = 0,
-            (143, 1) => r[8] = u8::from(d.support) * 2,
-            (9, 2) => {
+            (13, 143, 1) if d.empty_sku => r[5] = 0,
+            (13, 143, 1) => r[8] = u8::from(d.support) * 2,
+            (13, 9, 2) => {
                 assert_eq!(b[8], 0);
                 if !d.ignore {
                     d.mode = b[9]
                 }
             }
-            (14, 1) => {
+            (13, 14, 1) => {
                 if !d.ignore {
                     d.resolution = b[8]
                 }
@@ -77,6 +93,8 @@ fn system_controls_follow_laptop_tabs_and_stay_out_of_profiles() {
     for (field, count) in [
         (Field::Gpu, 25),
         (Field::Resolution, 8),
+        (Field::LocalDimming, 5),
+        (Field::Startup, 5),
         (
             Field::Trackpad,
             if cfg!(target_os = "macos") { 0 } else { 15 },
@@ -93,6 +111,20 @@ fn system_controls_follow_laptop_tabs_and_stay_out_of_profiles() {
             assert!(field.available(pid));
             assert!(c.live_only());
             assert!(crate::catalog::saved::starting_value(pid, c).is_none());
+            if field == Field::Startup {
+                // This conditional card is in a separate Lighting chunk
+                // and is absent from the static layouts.
+                assert_eq!(field.tab(pid), "Lighting");
+                assert!(p.tabs().contains(&"Lighting"));
+                continue;
+            }
+            if field == Field::LocalDimming {
+                assert!(
+                    crate::panels::layout::plan(p.model, field.tab(pid))
+                        .is_some_and(|layout| layout.names().any(|name| name == field.label()))
+                );
+                continue;
+            }
             if field == Field::Resolution && !matches!(pid, 711 | 737) {
                 continue;
             }
@@ -175,6 +207,103 @@ fn blade_18_2024_keeps_os_refresh_without_exposing_a_firmware_switch() {
     );
     assert_eq!(d.borrow().mode_reads, 0);
     assert!(d.borrow().writes.is_empty());
+}
+
+#[test]
+fn dimming_and_native_switches_are_independent_capabilities() -> Result<()> {
+    use Field::LocalDimming as dim;
+    for (pid, dimming, native) in [
+        (0x02b6, false, false),
+        (0x02b7, true, true),
+        (0x02b8, true, false),
+        (0x02c5, true, true),
+        (0x02c6, true, true),
+        (0x02c7, false, true),
+        (0x02e0, true, true),
+        (0x02e1, false, true),
+    ] {
+        let (mut l, d) = link(pid);
+        assert_eq!(dim.available(pid), dimming);
+        assert_eq!(Field::Resolution.available(pid), native);
+        if dimming {
+            let v = Setting::LocalDimming(None);
+            assert!(v.choices().is_none());
+            assert_eq!(dim.simulated(&mut l)?, Value::Laptop(v));
+            assert!(commit(&mut l, dim, v, Setting::LocalDimming(Some(true))).is_err());
+            d.borrow_mut().empty_sku = true;
+            assert!(dim.simulated(&mut l).is_err());
+            d.borrow_mut().empty_sku = false;
+        }
+        assert_eq!(d.borrow().power_reads, 0);
+        d.borrow_mut().support = true;
+        if dimming {
+            let off = Setting::LocalDimming(Some(false));
+            assert_eq!(dim.simulated(&mut l)?, Value::Laptop(off));
+            assert!(off.choices().is_some());
+        } else {
+            assert!(dim.simulated(&mut l).is_err());
+            assert!(
+                commit(
+                    &mut l,
+                    dim,
+                    Setting::LocalDimming(Some(false)),
+                    Setting::LocalDimming(Some(true))
+                )
+                .is_err()
+            );
+            assert_eq!(d.borrow().power_reads, 0);
+        }
+        assert_eq!(d.borrow().mode_reads, 0);
+        assert_eq!(Field::Resolution.simulated(&mut l).is_ok(), native);
+        assert_eq!(d.borrow().mode_reads, usize::from(native));
+        assert!(d.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn mini_led_edits_preserve_all_other_power_bits_and_check_readback() -> Result<()> {
+    use Field::LocalDimming as dim;
+    for pid in [0x02b7, 0x02b8, 0x02c5, 0x02c6, 0x02e0] {
+        for before in 0..=u8::MAX {
+            let (mut l, d) = link(pid);
+            d.borrow_mut().support = true;
+            d.borrow_mut().power = before;
+            let a = Setting::LocalDimming(Some(before & 8 != 0));
+            let b = Setting::LocalDimming(Some(before & 8 == 0));
+            assert_eq!(dim.simulated(&mut l)?, Value::Laptop(a));
+            commit(&mut l, dim, a, b)?;
+            assert_eq!(d.borrow().writes, [vec![15, before ^ 8]]);
+            assert_eq!(dim.simulated(&mut l)?, Value::Laptop(b));
+            assert_eq!(d.borrow().mode_reads, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dimming_never_restarts_consumed_charge_or_retries_an_uncertain_change() {
+    use Field::LocalDimming as dim;
+    let off = Setting::LocalDimming(Some(false));
+    let on = Setting::LocalDimming(Some(true));
+    for (support, flags, drift, ignore, writes) in [
+        (false, 4, None, false, 0),
+        (true, 12, None, false, 0),
+        (true, 4, Some(2), false, 0),
+        (true, 4, Some(3), false, 1),
+        (true, 4, None, true, 1),
+    ] {
+        let (mut l, d) = link(0x02b8);
+        d.borrow_mut().support = support;
+        d.borrow_mut().power = flags;
+        d.borrow_mut().change_at = drift;
+        d.borrow_mut().ignore = ignore;
+        assert!(commit(&mut l, dim, off, on).is_err());
+        assert_eq!(d.borrow().writes.len(), writes);
+        if drift.is_some() {
+            assert_eq!(d.borrow().power & 4, 0);
+        }
+    }
 }
 
 #[test]

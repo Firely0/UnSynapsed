@@ -140,7 +140,7 @@ impl Guard {
     fn wayland(keys: Keys, unit: crate::catalog::units::Unit) -> Result<Self> {
         use super::super::linux::wayland::Mask;
         use crate::catalog::onboard::local::physical::{Inputs, Route, Switch};
-        let requested = Mask::sources(keys).map(|k| (k, unit.pid)).collect();
+        let requested = Mask::sources(keys).map(|k| (k, unit)).collect();
         let inputs = Inputs::prepare(&requested, &[])?;
         ensure!(inputs.matches(unit), "Input device changed");
         let (tx, rx) = mpsc::sync_channel(1);

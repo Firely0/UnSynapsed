@@ -7,6 +7,8 @@ use crate::launcher::Launch;
 mod apps;
 mod assignments;
 mod brightness;
+mod camera;
+mod check;
 pub(super) mod combined;
 pub(super) mod keymaps;
 #[cfg(any(windows, target_os = "linux"))]
@@ -15,10 +17,15 @@ use crate::bindings::combined::Combined;
 mod controls;
 pub(super) mod dials;
 mod launch;
+mod local;
+pub(super) use local::Initiator;
 mod play;
 use crate::bindings::playback::Playback;
 mod on_the_fly;
+mod pad;
 mod presets;
+mod room;
+mod search;
 pub(super) mod sensitivity;
 mod sound;
 pub(super) mod stand;
@@ -47,6 +54,7 @@ pub(super) enum Destination {
     WheelButton(Box<sensitivity::WheelButton>),
     Mic(crate::catalog::levels::MicAction),
     Speakers(crate::catalog::levels::outputs::Action),
+    Local(Box<crate::bindings::switch::Local>),
     Profile {
         model: u16,
         slot: Slot,
@@ -61,6 +69,9 @@ pub(super) enum Destination {
         model: u16,
         action: Adjustment,
     },
+    NextPad {
+        blade: u16,
+    },
     GlobalBrightness(backlight::Action),
     Backlight {
         model: u16,
@@ -68,6 +79,10 @@ pub(super) enum Destination {
     },
     Hypershift {
         pid: u16,
+    },
+    LocalKeymap {
+        pid: u16,
+        action: MapAction,
     },
     Keymap {
         pid: u16,
@@ -78,6 +93,7 @@ pub(super) enum Destination {
     Room(studio::Choose),
     Mixer(u32),
     AudioEq(crate::catalog::speakers::presets::Action),
+    CameraView(crate::catalog::camera::shortcut::Action),
     Lighting {
         target: crate::studio::Output,
         name: String,
@@ -100,15 +116,45 @@ pub(super) struct Link {
 fn keypad_target(pid: u16) -> bool {
     PRODUCTS
         .get(&pid)
-        .is_some_and(|p| crate::product::keymaps::supported(p.model))
+        .is_some_and(|p| crate::catalog::onboard::inputs::layer_target(p.model))
         && crate::catalog::onboard::local::supported(pid)
 }
 
 fn shift_title(pid: u16) -> String {
     trf!("{0} · Hold Hypershift", games::device_name(pid))
 }
+fn local_map_title(pid: u16, action: MapAction) -> String {
+    format!(
+        "{} · {} · {}",
+        games::device_name(pid),
+        tr("Local playback"),
+        notice(action.label())
+    )
+}
 
 impl Link {
+    pub(super) fn targets_local_profile(&self, model: u16, name: &str) -> bool {
+        matches!(&self.action, Destination::Local(l) if l.model == model && l.name == name)
+    }
+
+    pub(super) fn local_switch_trigger(&self, model: u16, name: &str) -> Option<String> {
+        self.targets_local_profile(model, name)
+            .then(|| self.chord.label())
+    }
+
+    pub(super) fn macro_name(&self) -> Option<&str> {
+        match &self.action {
+            Destination::Macro { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    pub(super) fn camera_view(&self) -> Option<(Chord, &crate::catalog::camera::shortcut::Action)> {
+        match &self.action {
+            Destination::CameraView(action) => Some((self.chord, action)),
+            _ => None,
+        }
+    }
     fn mouse6(&self) -> bool {
         matches!(self.action, Destination::MouseButton6 { .. })
     }
@@ -123,6 +169,12 @@ impl Link {
             .collect()
     }
     pub(super) fn rename_scene(&mut self, old: &str, new: &str) {
+        if let Destination::Local(local) = &mut self.action
+            && let Some(scene) = &mut local.scene
+            && scene.name == old
+        {
+            scene.name = new.into();
+        }
         if let Destination::Lighting { name, .. }
         | Destination::Room(studio::Choose::Specific(name))
         | Destination::Profile {
@@ -136,10 +188,12 @@ impl Link {
     }
     pub(super) fn uses_scene(&self, scene: &str) -> bool {
         matches!(&self.action,Destination::Room(studio::Choose::Specific(name))|Destination::Lighting{name,..}|Destination::Profile{scene:Some((_,name)),..} if name==scene)
+            || matches!(&self.action, Destination::Local(target) if target.scene.as_ref().is_some_and(|s| s.name == scene))
     }
     pub(super) fn uses_output(&self, o: crate::studio::Output) -> bool {
         self.enabled
             && (matches!(&self.action, Destination::Room(_))
+                || matches!(&self.action, Destination::Local(target) if target.scene.as_ref().is_some_and(|s| s.target == o))
                 || matches!(&self.action,Destination::Lighting{target,..}|Destination::Profile{scene:Some((target,_)),..} if *target==o))
     }
     pub(super) fn valid(links: &[Self]) -> bool {
@@ -149,10 +203,15 @@ impl Link {
                 e.chord.valid()
                     && seen.insert(e.chord)
                     && match &e.action {
+                        Destination::Local(local) => local.validate().is_ok(),
                         Destination::Profile { slot, scene, .. } => {
                             slot.id > 0 && scene.as_ref().is_none_or(|(_, s)| !s.trim().is_empty())
                         }
                         Destination::Hypershift { pid } => e.chord.mods == 0 && keypad_target(*pid),
+                        Destination::LocalKeymap { pid, action } => {
+                            crate::product::keymaps::isolated(*pid)
+                                && MapAction::STEPS.contains(action)
+                        }
                         Destination::Keymap { pid, slot, action } => {
                             *pid == crate::catalog::onboard::joystick::PID
                                 && slot.id > 0
@@ -163,6 +222,10 @@ impl Link {
                         Destination::Room(_) => true,
                         Destination::Mixer(id) => *id != 0,
                         Destination::AudioEq(a) => a.valid(),
+                        Destination::CameraView(a) => a.valid() && links.iter().filter(|l| {
+                            matches!(&l.action, Destination::CameraView(b) if a.same_slot(b))
+                        }).count() == 1,
+                        Destination::NextPad { blade } => pad::supported(*blade),
                         Destination::Speakers(action) => {
                             !matches!(action, crate::catalog::levels::outputs::Action::Speaker(_))
                                 && action.valid()
@@ -228,9 +291,20 @@ pub(super) fn macro_notice(ui: &mut Ui) {
     );
 }
 
+pub(super) fn text_route(desktop: bool) -> &'static str {
+    if !desktop {
+        tr("Onboard macros and local key mappings type text using a US keyboard layout.")
+    } else if cfg!(target_os = "linux") {
+        tr("Desktop macro shortcuts replace the clipboard and paste text with Ctrl+V.")
+    } else {
+        tr("Desktop macro shortcuts send literal text without changing the clipboard.")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub registry: Registry,
+    tester: Option<crate::hotkeys::Tester>,
     #[cfg(target_os = "linux")]
     source_choice: Option<crate::catalog::units::Unit>,
     #[cfg(any(windows, target_os = "linux"))]
@@ -255,10 +329,14 @@ pub(super) struct State {
     button6: Option<playback::Session>,
     fly: Option<on_the_fly::Gesture>,
     device_step: Option<(RequestId, playback::controls::Request)>,
+    arrivals: controls::Arrivals,
     devices: controls::Devices,
     queue: play::Queue,
     waiting: VecDeque<Waiting>,
     levels: brightness::Pending,
+    pad: pad::Status,
+    camera: BTreeMap<Chord, camera::Registration>,
+    room: room::Grants,
     pub(super) speakers:
         Option<Result<std::sync::Arc<crate::catalog::levels::outputs::List>, String>>,
     speaker_watch: sound::Watch,
@@ -270,6 +348,7 @@ pub(super) struct State {
 #[derive(Default)]
 struct Revisions {
     hashes: BTreeMap<String, [u8; 32]>,
+    text: BTreeSet<[u8; 32]>,
     #[cfg(target_os = "linux")]
     access: BTreeMap<[u8; 32], crate::hotkeys::wayland::Kind>,
 }
@@ -289,6 +368,8 @@ impl State {
     }
     #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn sensitivity_power_changed(&mut self) {
+        self.pad = Default::default();
+        self.camera.clear();
         // A resume or lost listener invalidates even a queued press or a
         // live button read completed against the previous power state.
         self.fly = None;
@@ -306,6 +387,7 @@ impl State {
     }
 
     fn discard_pending(&mut self) {
+        self.tester = None;
         self.waiting.clear();
         self.levels.clear();
         self.registry.discard_pending();
@@ -315,6 +397,9 @@ impl State {
     // them also discards queued input before another workspace claims a key.
     // This is independent of the window's visibility and local device playback.
     pub(super) fn suspend(&mut self) {
+        self.tester = None;
+        self.pad = Default::default();
+        self.camera.clear();
         self.revoke_launches();
         self.cancel_playback();
         self.cancel_button6();
@@ -397,6 +482,8 @@ struct Draft {
     key: Chord,
     action: Option<Destination>,
     picker: Option<launch::Picker>,
+    query: String,
+    lights: room::Edit,
 }
 #[derive(Clone)]
 pub(super) struct OptionRow {
@@ -485,6 +572,9 @@ impl App {
             for m in &self.library.macros {
                 if let Ok(review) = playback::review(&m.name, &self.library.macros) {
                     data.hashes.insert(m.name.clone(), review.hash);
+                    if review.contains_text {
+                        data.text.insert(review.hash);
+                    }
                     #[cfg(target_os = "linux")]
                     data.access.insert(review.hash, review.access);
                 }
@@ -495,6 +585,14 @@ impl App {
 
     fn revisions(&self) -> &BTreeMap<String, [u8; 32]> {
         &self.reviewed_macros().hashes
+    }
+
+    pub(super) fn macro_uses_text(&self, name: &str) -> bool {
+        let reviewed = self.reviewed_macros();
+        reviewed
+            .hashes
+            .get(name)
+            .is_some_and(|id| reviewed.text.contains(id))
     }
 
     #[cfg(target_os = "linux")]
@@ -524,12 +622,16 @@ impl App {
         playback::Session::supports_button6() && self.shortcut_model_online(model)
     }
     fn shortcut_model_online(&self, model: u16) -> bool {
-        (model == WIRED && self.online)
-            || self.hardware.connected.iter().any(|pid| {
+        if model == WIRED {
+            return self.online;
+        }
+        crate::catalog::Product::catalog_model(model).is_some_and(|id| {
+            self.hardware.connected.iter().any(|pid| {
                 PRODUCTS
                     .get(pid)
-                    .is_some_and(|p| p.model == model && !p.dedicated())
+                    .is_some_and(|p| p.model == id && !p.dedicated() && p.variant != "Shared")
             })
+        })
     }
     // A registered key can go to the global listener instead of the field
     // or recorder. Keep portal grants, but discard their events.
@@ -544,6 +646,7 @@ impl App {
             self.active_shortcuts()
         };
         self.shortcuts.sensitivity = held;
+        self.refresh_camera_shortcuts(&keys, capturing);
         #[cfg(any(windows, target_os = "linux"))]
         let keys = if !capturing || portal {
             keys.union(&self.shortcuts.media_row.keys)
@@ -574,6 +677,43 @@ impl App {
             .map(|l| l.chord)
             .collect()
     }
+    pub(super) fn keypad_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        if !crate::product::keymaps::isolated(pid)
+            || self.hardware.inventory_failed()
+            || self
+                .hardware
+                .connected
+                .iter()
+                .filter(|&&id| id == pid)
+                .count()
+                != 1
+            || self.hardware.radios.contains_key(&pid)
+        {
+            return None;
+        }
+        let unit = self.hardware.arrival(pid)?;
+        (unit.pid == pid
+            && !unit.bluetooth
+            && match self.devices.current {
+                Some((current, _)) => current == unit,
+                None => !self.hardware.units.iter().any(|u| u.pid == pid),
+            })
+        .then_some(unit)
+    }
+    fn local_maps_available(&self, pid: u16) -> bool {
+        use crate::product::keymaps;
+        self.keypad_arrival(pid).is_some()
+            && self.library.products.get(&pid).is_some_and(|set| {
+                let mut seen = BTreeSet::new();
+                set.entries
+                    .keys()
+                    .filter_map(|n| keymaps::member(set, n))
+                    .any(|m| {
+                        !seen.insert(&m.bank)
+                            && keymaps::members(set, &m.bank).is_ok_and(|v| v.len() > 1)
+                    })
+            })
+    }
     fn active_shortcuts(&self) -> (BTreeSet<Chord>, BTreeMap<Chord, sensitivity::Registration>) {
         let mut held = BTreeMap::new();
         let keys = self
@@ -586,7 +726,13 @@ impl App {
                         Destination::Keymap { pid, .. } | Destination::Hypershift { pid } => {
                             self.hardware.connected.contains(pid)
                         }
+                        Destination::LocalKeymap { pid, .. } => {
+                            self.keypad_arrival(*pid).is_some_and(|unit| {
+                                self.playback.get(pid).is_some_and(|s| s.can_step(unit))
+                            })
+                        }
                         Destination::MouseButton6 { model } => self.button6_available(*model),
+                        Destination::Local(local) => self.shortcut_model_online(local.model),
                         Destination::HorizontalScroll { model, .. } => {
                             self.shortcut_model_online(*model)
                         }
@@ -594,6 +740,8 @@ impl App {
                             self.mixer_available() && self.mixer_presets().presets.contains_key(id)
                         }
                         Destination::AudioEq(a) => self.hardware.connected.contains(&a.target.pid),
+                        Destination::NextPad { blade } => self.pad_enabled(*blade),
+                        Destination::CameraView(a) => self.camera_target(a).is_some(),
                         Destination::Sensitivity { .. } | Destination::WheelButton(_) => {
                             let Some(scope) = self.registration_scope(l) else {
                                 return false;
@@ -718,7 +866,7 @@ impl App {
                         slot: s.slot.clone(),
                         scene: None,
                     },
-                    format!("{name} · {}", s.name),
+                    format!("{name} · {}", s.stored_label()),
                 ));
             }
             if choices.iter().filter(|s| s.model == model).count() > 1 {
@@ -743,7 +891,7 @@ impl App {
         for action in crate::catalog::levels::MicAction::ALL {
             items.push((Mic(action), tr(action.name()).into()));
         }
-        if !self.brightness_targets().is_empty() {
+        if !self.brightness_targets().is_empty() || self.has_live_light() {
             for action in backlight::Action::ALL {
                 items.push((
                     GlobalBrightness(action),
@@ -762,26 +910,14 @@ impl App {
             }
         }
         for s in self.sensors() {
-            use Adjustment::*;
-            for action in [
-                Next,
-                Previous,
-                CycleUp,
-                CycleDown,
-                Increase,
-                Decrease,
-                Clutch([800; 2]),
-                OnTheFly,
-            ] {
-                if s.accepts(action) {
-                    items.push((
-                        Sensitivity {
-                            model: s.model,
-                            action,
-                        },
-                        sensitivity::label(s.model, action),
-                    ));
-                }
+            for action in sensitivity::choices(s, true, true) {
+                items.push((
+                    Sensitivity {
+                        model: s.model,
+                        action,
+                    },
+                    sensitivity::label(s.model, action),
+                ));
             }
         }
         for pid in self
@@ -793,6 +929,11 @@ impl App {
         {
             if keypad_target(pid) {
                 items.push((Hypershift { pid }, shift_title(pid)));
+            }
+            if self.local_maps_available(pid) {
+                for action in MapAction::STEPS {
+                    items.push((LocalKeymap { pid, action }, local_map_title(pid, action)));
+                }
             }
         }
         let pid = crate::catalog::onboard::joystick::PID;
@@ -873,7 +1014,9 @@ impl App {
             || matches!(
                 action,
                 Destination::Launch(_)
+                    | Destination::Local(_)
                     | Destination::Hypershift { .. }
+                    | Destination::LocalKeymap { .. }
                     | Destination::Macro { .. }
                     | Destination::Combined(_)
                     | Destination::Text(_)
@@ -896,6 +1039,15 @@ impl App {
             return;
         }
         let selected = match action {
+            Local(local) => {
+                if let Err(e) = self
+                    .local_origin(key)
+                    .and_then(|source| self.run_local_shortcut(*local, source, at, expected))
+                {
+                    self.info(format!("{e:#}"));
+                }
+                return;
+            }
             Profile { model, slot, scene } => {
                 let mut matched = self
                     .stored_choices()
@@ -914,6 +1066,10 @@ impl App {
                 self.choose_mixer_preset(id);
                 return;
             }
+            CameraView(action) => {
+                self.run_camera_shortcut(key, action, at);
+                return;
+            }
             AudioEq(action) => {
                 self.send(Job::SpeakerPreset(action));
                 return;
@@ -926,8 +1082,12 @@ impl App {
                 self.send(Job::Mic(action));
                 return;
             }
+            NextPad { blade } => {
+                self.run_pad_shortcut(key, blade, at);
+                return;
+            }
             GlobalBrightness(action) => {
-                self.queue_brightness(key, action);
+                self.queue_brightness(key, action, at);
                 return;
             }
             Backlight { model, action } => {
@@ -937,6 +1097,12 @@ impl App {
                         pid,
                         action,
                         expected,
+                        identity: self
+                            .switching
+                            .identities
+                            .get(&pid)
+                            .filter(|key| Some(key.id) == expected)
+                            .and_then(Slot::stable_identity),
                     }));
                 }
                 return;
@@ -955,6 +1121,14 @@ impl App {
                 }
                 return;
             }
+            LocalKeymap { pid, action } => {
+                if let Some(unit) = self.keypad_arrival(pid)
+                    && let Some(session) = self.playback.get(&pid)
+                {
+                    session.step_keymap(&self.library, unit, at, action);
+                }
+                return;
+            }
             Keymap { pid, slot, action } => {
                 if action.valid(key.mods) && self.hardware.connected.contains(&pid) {
                     self.send(Job::SelectMap(pid, slot, action, key.usage));
@@ -962,7 +1136,7 @@ impl App {
                 return;
             }
             Room(choice) => {
-                self.choose_scene(choice);
+                self.choose_scene(key, choice, at);
                 return;
             }
             Lighting { target, name } => {
@@ -1023,7 +1197,7 @@ impl App {
                 self.play_link(
                     play::Request {
                         key,
-                        devices: self.macro_devices(&name),
+                        devices: self.macro_devices(&name, at),
                         name,
                         revision,
                         method,
@@ -1043,7 +1217,9 @@ impl App {
         }
     }
     pub(super) fn poll_shortcuts(&mut self, ctx: &Context) {
+        self.retire_pad_shortcut();
         if self.closing || self.stopped {
+            self.shortcuts.stop_test();
             self.shortcuts.fly = None;
             return;
         }
@@ -1052,6 +1228,7 @@ impl App {
             return;
         }
         if self.recorder.is_some() || self.editor.game_take.is_some() {
+            self.shortcuts.stop_test();
             self.shortcuts.cancel_playback();
             self.shortcuts.cancel_button6();
         }
@@ -1166,6 +1343,15 @@ impl App {
             || self.desk.assignment
             || (self.page == Screen::Product && self.product.assigning())
             || (self.page == Screen::Shortcuts && self.shortcuts.editing.is_some());
+        if self.shortcuts.tester.is_some() {
+            // No dispatch, playback, queued device action or target lookup
+            // can consume a press used to check the listener.
+            self.poll_speakers(ctx, true);
+            self.poll_stand(ctx, true);
+            self.shortcuts
+                .poll_test(!blocked && self.page == Screen::Shortcuts && ctx.input(|i| i.focused));
+            return;
+        }
         if blocked {
             // We discard presses while an editor or confirmation is open.
             // A toggle must not outlive its user's ability to stop it.
@@ -1238,13 +1424,20 @@ impl App {
                 .iter()
                 .find(|l| l.enabled && l.conflicts(key, false))
             {
-                if link.action.sensitivity().is_some() && !self.shortcuts.registry.registered(key) {
+                if (link.action.sensitivity().is_some()
+                    || matches!(
+                        link.action,
+                        Destination::NextPad { .. } | Destination::CameraView(_)
+                    ))
+                    && !self.shortcuts.registry.registered(key)
+                {
                     continue;
                 }
                 if own_window
                     && matches!(
                         link.action,
-                        Destination::Macro { .. }
+                        Destination::Local(_)
+                            | Destination::Macro { .. }
                             | Destination::HorizontalScroll { .. }
                             | Destination::Combined(_)
                             | Destination::Text(_)
@@ -1289,7 +1482,8 @@ impl App {
                     // the original window through startup and queue playback.
                     let needs_window = matches!(
                         link.action,
-                        Destination::Macro { .. }
+                        Destination::Local(_)
+                            | Destination::Macro { .. }
                             | Destination::HorizontalScroll { .. }
                             | Destination::Combined(_)
                             | Destination::Text(_)
@@ -1362,27 +1556,40 @@ impl App {
         let mut next = self.global_links().to_vec();
         let record = self.editor.record.shortcut;
         let reserved = self.record_reservations();
-        let actions = self.destinations();
         #[cfg(target_os = "linux")]
         let portal = crate::hotkeys::wayland::session();
         #[cfg(not(target_os = "linux"))]
         let portal = false;
-        #[cfg(target_os = "linux")]
-        let actions = if portal {
-            actions
-                .into_iter()
-                .filter(|(a, _)| a.portal_kind().is_some())
-                .collect()
-        } else {
-            actions
+        let choices = || {
+            let mut actions = self.destinations();
+            let active_pad = self.pad_destination(&mut actions);
+            self.camera_destinations(&mut actions);
+            #[cfg(target_os = "linux")]
+            if portal {
+                actions.retain(|(a, _)| a.portal_kind().is_some());
+            }
+            (actions, active_pad)
         };
+        let (actions, active_pad) = choices();
+        let aliases =
+            if Language::current() != Language::English && self.shortcuts.editing.is_some() {
+                Language::English.labels(choices).0
+            } else {
+                Vec::new()
+            };
         let mixer = self.mixer_presets().clone();
+        let local_programs = self
+            .game_links()
+            .iter()
+            .filter_map(|(id, game)| Some((game.shortcut_id()?, game.title(id).to_owned())))
+            .collect::<BTreeMap<_, _>>();
         let available = |a: &Destination| {
             actions
                 .iter()
                 .find(|(d, _)| d == a)
                 .map(|(_, n)| n.clone())
                 .unwrap_or_else(|| match a {
+                    Destination::Local(local) => local::title(local, local_programs.get(&local.program).map(String::as_str)),
                     Destination::Profile {
                         model,
                         slot,
@@ -1412,6 +1619,9 @@ impl App {
                         |p| trf!("Stream Mixer · {0} · Unavailable", p.name),
                     ),
                     Destination::AudioEq(a) => notice(a.choice.label()),
+                    Destination::CameraView(a) => trf!("{0} · Unavailable", camera::title(a)),
+                    Destination::NextPad { blade } if active_pad == Some(*blade) => pad::title(*blade),
+                    Destination::NextPad { blade } => trf!("{0} · Unavailable", pad::title(*blade)),
                     Destination::Speakers(action) => tr(action.label()).to_owned(),
                     Destination::Combined(c) => combined::title(c),
                     Destination::HorizontalScroll {model,right} => format!("{} · {}", games::device_name(*model),assignment::scroll_label(*right)),
@@ -1428,6 +1638,7 @@ impl App {
                         trf!("Lighting · {0} · Unavailable", name)
                     }
                     Destination::Hypershift { pid } => trf!("{0} · Unavailable", shift_title(*pid)),
+                    Destination::LocalKeymap {pid, action} => trf!("{0} · Unavailable", local_map_title(*pid, *action)),
                     Destination::Keymap { action, .. } => trf!("{0} · Unavailable", notice(action.label())),
                     Destination::Macro { name, revision, method } => {
                         if actions
@@ -1444,8 +1655,10 @@ impl App {
                 })
         };
         let mut remove = None;
+        let mut save_lights = None;
         compact_card(ui, |ui| {
             heading(ui, tr("Global shortcuts"));
+            self.pad_shortcut_card(ui);
             #[cfg(target_os = "linux")]
             if portal {
                 self.wayland_sources(ui);
@@ -1469,6 +1682,9 @@ impl App {
                         "Use a keyboard shortcut or the same Hotkey on a Stream Deck. Keep UnSynapsed running, even in the tray.",
                     ),
                 );
+            }
+            if self.shortcuts.show_test(ui, &next) {
+                return;
             }
             if next
                 .iter()
@@ -1512,6 +1728,8 @@ impl App {
                                 key: l.chord,
                                 action: Some(l.action.clone()),
                                 picker: None,
+                                query: String::new(),
+                                lights: Default::default(),
                             });
                         }
                         if small(ui, tr("Remove")).clicked() {
@@ -1520,6 +1738,7 @@ impl App {
                     });
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     self.wheel_access_option(ui, l);
+                    self.shortcut_lights_status(ui,l);
                     if let Some(report) = &self.shortcuts.last_macro
                         && let Some(message) = report.message(l)
                     {
@@ -1545,7 +1764,34 @@ impl App {
                 next.remove(i);
                 self.shortcuts.editing = None;
             }
-            if let Some(d) = &mut self.shortcuts.editing {
+            if self.shortcuts.editing.is_some()
+                && let Some(local) = self.local_profile_picker(
+                    ui,
+                    self.shortcuts
+                        .editing
+                        .as_ref()
+                        .and_then(|d| match &d.action {
+                            Some(Destination::Local(target)) => Some(target.as_ref()),
+                            _ => None,
+                        }),
+                    None,
+                )
+                && let Some(d) = &mut self.shortcuts.editing
+            {
+                d.action = Some(Destination::Local(local));
+                d.picker = None;
+            }
+            let local_ok = self.shortcuts.editing.as_ref().is_none_or(|d| {
+                if let Some(Destination::Local(target)) = &d.action
+                    && let Err(err) = self.check_local_profile(target, Some(d.key))
+                {
+                    caption(ui, notice(format!("{err:#}")));
+                    return false;
+                }
+                true
+            });
+            if let Some(mut draft) = self.shortcuts.editing.take() {
+                let d = &mut draft;
                 ui.separator();
                 let mut close = false;
                 if let Some((usage, mods)) =
@@ -1578,21 +1824,13 @@ impl App {
                     ComboBox::from_id_salt("global-action")
                         .width(ui.available_width().clamp(1., 330.))
                         .truncate()
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                         .selected_text(
                             d.action
                                 .as_ref()
                                 .map_or_else(|| tr("Choose a device action").into(), &available),
                         )
-                        .show_ui(ui, |ui| {
-                            if ui.button(tr("Text Function")).clicked() {
-                                d.action = Some(Destination::Text(Default::default()));
-                                d.picker = None;
-                                ui.close();
-                            }
-                            for (a, n) in &actions {
-                                ui.selectable_value(&mut d.action, Some(a.clone()), n);
-                            }
-                        });
+                        .show_ui(ui, |ui| search::choose(ui, d, &actions, &aliases));
                 });
                 if let Some(Destination::Profile { scene, .. }) = &mut d.action {
                     assignments::with_lighting(ui, scene, &actions);
@@ -1686,7 +1924,19 @@ impl App {
                         ),
                     );
                 }
-                let approved = if let Some(Destination::Keymap { action, .. }) = &d.action {
+                let approved = if let Some(action @ Destination::CameraView(view)) = &d.action {
+                    caption(ui, tr(camera::RECALL));
+                    let duplicate = next.iter().any(|l| {
+                        Some(l.chord) != d.old
+                            && matches!(&l.action, Destination::CameraView(v) if view.same_slot(v))
+                    });
+                    if duplicate {
+                        caption(ui, tr("Edit the existing shortcut for this view."));
+                    }
+                    !duplicate && actions.iter().any(|(a, _)| a == action)
+                } else if let Some(action @ Destination::NextPad { .. }) = &d.action {
+                    actions.iter().any(|(a, _)| a == action)
+                } else if let Some(Destination::Keymap { action, .. }) = &d.action {
                     if matches!(action, MapAction::Hold(_)) {
                         caption(
                             ui,
@@ -1704,7 +1954,7 @@ impl App {
                     caption(
                         ui,
                         tr(
-                            "Save Hypershift assignments on the keypad. This shortcut holds that layer during local playback.",
+                            "Save Hypershift assignments on this device. This shortcut holds that layer during local playback.",
                         ),
                     );
                     d.key.mods == 0
@@ -1714,11 +1964,15 @@ impl App {
                     !macro_action || (d.key.mods == 0 && macro_approved)
                 };
                 if macro_action {
-                    #[cfg(target_os = "linux")]
-                    caption(
-                        ui,
-                        tr("Unicode text rows replace the clipboard and paste with Ctrl+V."),
-                    );
+                    if let Some(Destination::Macro { revision, .. }) = &d.action
+                        && self
+                            .shortcuts
+                            .revisions
+                            .get()
+                            .is_some_and(|r| r.text.contains(revision))
+                    {
+                        caption(ui, text_route(true));
+                    }
                     caption(
                         ui,
                         tr(
@@ -1754,32 +2008,44 @@ impl App {
                     approved
                 };
                 #[cfg(target_os = "linux")]
+                if portal && d.key.mods != 0 && matches!(d.action, Some(Destination::Local(_))) {
+                    caption(ui, tr("Choose a function key without modifiers."));
+                }
+                #[cfg(target_os = "linux")]
                 let approved = approved
                     && (!portal
                         || d.action
                             .as_ref()
                             .and_then(Destination::portal_kind)
                             .is_some_and(|kind| kind.accepts(d.key)));
+                let scope = d.lights.draw(self, ui, d.key, d.action.as_ref());
                 ui.horizontal_wrapped(|ui| {
                     close = command(ui, tr("Cancel")).clicked();
-                    if primary(
-                        ui,
-                        tr("Save"),
-                        d.picker.is_none()
-                            && valid_clutch
-                            && text_ok
-                            && approved
-                            && d.key.valid()
-                            && !used
-                            && !recording
-                            && d.action.is_some(),
-                    ) && let Some(a) = &d.action
+                    if ui
+                        .push_id(scope, |ui| {
+                            primary(
+                                ui,
+                                tr("Save"),
+                                d.picker.is_none()
+                                    && local_ok
+                                    && valid_clutch
+                                    && text_ok
+                                    && approved
+                                    && d.key.valid()
+                                    && !used
+                                    && !recording
+                                    && d.action.is_some(),
+                            )
+                        })
+                        .inner
+                        && let Some(a) = &d.action
                     {
                         let l = Link {
                             chord: d.key,
                             enabled: true,
                             action: a.clone(),
                         };
+                        save_lights = Some((l.clone(), std::mem::take(&mut d.lights)));
                         if let Some(i) = next
                             .iter()
                             .position(|existing| Some(existing.chord) == d.old)
@@ -1791,8 +2057,8 @@ impl App {
                         close = true;
                     }
                 });
-                if close {
-                    self.shortcuts.editing = None;
+                if !close {
+                    self.shortcuts.editing = Some(draft);
                 }
             } else if next.len() < 64
                 && ui
@@ -1815,11 +2081,22 @@ impl App {
                     key,
                     action: None,
                     picker: None,
+                    query: String::new(),
+                    lights: Default::default(),
                 });
             }
         });
-        if next != self.global_links() && Link::valid(&next) && self.save_global_links(next) {
+        if next != self.global_links() {
+            if !Link::valid(&next) || !self.save_global_links(next) {
+                return;
+            }
             self.shortcuts.sequences.clear();
+        }
+        if let Some((link, lights)) = save_lights
+            && self.global_links().contains(&link)
+        {
+            self.shortcuts.levels.clear();
+            self.shortcuts.room.commit(link, lights);
         }
     }
 }
@@ -1855,6 +2132,7 @@ impl Destination {
             Self::MouseButton6 { .. } => Some(Kind::Mouse),
             Self::Launch(_) => Some(Kind::Launch),
             Self::Text(_) => Some(Kind::Text),
+            Self::Local(_) => Some(Kind::Commands),
             Self::Profile { .. } | Self::Cycle { .. } => Some(Kind::Profile),
             Self::Room(_)
             | Self::Lighting { .. }
@@ -1866,7 +2144,10 @@ impl Destination {
             | Self::Mic(_)
             | Self::Speakers(_)
             | Self::AudioEq(_)
+            | Self::CameraView(_)
+            | Self::NextPad { .. }
             | Self::Hypershift { .. }
+            | Self::LocalKeymap { .. }
             | Self::Keymap { .. } => Some(Kind::Device),
         }
     }
@@ -1941,6 +2222,38 @@ impl Waiting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_disclosures_follow_nested_rows_and_the_selected_language() {
+        let mut app = App::workspace(&Context::default());
+        app.library.macros = vec![
+            Sequence {
+                name: "Save".into(),
+                steps: vec![Step::Macro("child".into())],
+            },
+            Sequence {
+                name: "child".into(),
+                steps: vec![Step::Text("zy@".into())],
+            },
+        ];
+        assert!(app.macro_uses_text("Save"));
+        let host = text_route(true);
+        let physical = text_route(false);
+        assert_eq!(host.contains("Ctrl+V"), cfg!(target_os = "linux"));
+        assert!(physical.contains("US keyboard"));
+        for lang in Language::ALL {
+            lang.activate();
+            if Language::current() != Language::English {
+                assert_ne!(host, text_route(true));
+                assert_ne!(physical, text_route(false));
+            }
+            assert!(app.macro_uses_text("Save"));
+        }
+        Language::English.activate();
+        app.library.macros[1].steps = vec![Step::Down(4), Step::Up(4)];
+        app.macro_library_changed();
+        assert!(!app.macro_uses_text("Save"));
+    }
     #[test]
     fn host_blockers_and_linked_profiles_reserve_both_sides_of_hotkey_modifiers() {
         use crate::game_input::blocking::Keys;
@@ -2117,6 +2430,72 @@ mod tests {
         }
     }
     #[test]
+    fn local_keymap_steps_are_separate_from_slots_and_need_one_current_keypad() {
+        use crate::{
+            catalog::units::Unit,
+            product::keymaps::{self, Member},
+        };
+        let mut app = App::workspace(&Context::default());
+        for pid in [0x22b, 0x244, 0x2eb] {
+            let unit = Unit::new(pid, b"keypad", 1);
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            assert!(!app.local_maps_available(pid));
+            let set = app.library.products.entry(pid).or_default();
+            for (id, name) in [(3, "Default"), (6, "Other")] {
+                set.entries.entry(name.into()).or_default();
+                keymaps::attach(
+                    set,
+                    name,
+                    Some(Member {
+                        id,
+                        bank: "Test".into(),
+                    }),
+                )
+                .unwrap();
+            }
+            assert!(set.stored_slots.is_empty());
+            assert!(app.local_maps_available(pid));
+            let dests = app.destinations();
+            for action in MapAction::STEPS {
+                let entry = Destination::LocalKeymap { pid, action };
+                assert!(dests.iter().any(|(d, _)| d == &entry));
+                assert!(App::dispatch_ready(&entry, true, false));
+            }
+            assert!(
+                !dests
+                    .iter()
+                    .any(|(d, _)| matches!(d, Destination::Keymap { .. }))
+            );
+            for action in [
+                MapAction::Next,
+                MapAction::CycleDown,
+                MapAction::Select(6),
+                MapAction::Hold(3),
+            ] {
+                let link = Link {
+                    chord: Chord {
+                        usage: 104,
+                        mods: 0,
+                    },
+                    action: Destination::LocalKeymap { pid, action },
+                    enabled: true,
+                };
+                let saved = serde_json::to_vec(&link).unwrap();
+                assert_eq!(
+                    Link::valid(&[serde_json::from_slice(&saved).unwrap()]),
+                    MapAction::STEPS.contains(&action)
+                );
+            }
+            app.hardware.units = vec![unit, Unit::new(pid, b"other", 2)];
+            assert!(!app.local_maps_available(pid));
+            app.hardware.units.clear();
+            app.hardware.connected.clear();
+            assert!(!app.local_maps_available(pid));
+        }
+    }
+
+    #[test]
     fn linked_shift_needs_a_held_key_and_a_connected_keypad() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -2124,14 +2503,14 @@ mod tests {
             usage: 104,
             mods: 0,
         };
-        for pid in [0x22b, 0x244, 0x50, 0x53, 0xe7] {
+        for pid in [0x22b, 0x244, 0x50, 0x53, 0x2eb, 0xe7] {
             let action = Destination::Hypershift { pid };
             let mut link = Link {
                 chord: key,
                 enabled: true,
                 action: action.clone(),
             };
-            let supported = matches!(pid, 0x22b | 0x244);
+            let supported = matches!(pid, 0x22b | 0x244 | 0x50 | 0x53 | 0x2eb);
             assert_eq!(Link::valid(std::slice::from_ref(&link)), supported);
             link.chord.mods = 1;
             assert!(!Link::valid(&[link]));

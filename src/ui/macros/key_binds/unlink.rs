@@ -42,9 +42,17 @@ pub(super) enum Removal {
 impl Removal {
     fn title(&self, app: &App) -> String {
         let (device, profile, label) = match self {
-            Self::Catalog(l) => (PRODUCTS[&l.model].name, &l.profile, l.label.as_str()),
-            Self::Mouse(l) => (route(app.pid).model.name, &l.profile, l.label.as_str()),
-            Self::Stand(l) => (PRODUCTS[&l.pid].name, &l.profile, l.label),
+            Self::Catalog(l) => (
+                profiles::editor_name(app.bind_product(l.model).map_or(l.model, |p| p.pid)),
+                &l.profile,
+                l.label.as_str(),
+            ),
+            Self::Mouse(l) => (
+                route(app.pid).model.name.to_owned(),
+                &l.profile,
+                l.label.as_str(),
+            ),
+            Self::Stand(l) => (profiles::editor_name(l.pid), &l.profile, l.label),
         };
         format!("{device} · {profile} · {label}")
     }
@@ -164,6 +172,42 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bluetooth_removal_names_the_correct_editor_even_when_offline() {
+        let app = App::workspace(&Context::default());
+        let expected = Assignment {
+            binding: Binding::new(ActionKind::MacroHeld),
+            name: Some("Save".into()),
+        };
+        let profile = "Save".to_owned();
+        let label = "Standard".to_owned();
+        let ble = Removal::Catalog(OldAssignment {
+            model: WIRED,
+            profile: profile.clone(),
+            layer: 0,
+            key: "ScrollButton".into(),
+            label: label.clone(),
+            expected: expected.clone(),
+        });
+        let usb = Removal::Mouse(MouseLink {
+            profile,
+            label,
+            key: 3,
+            expected,
+        });
+        for language in Language::ALL {
+            language.activate();
+            let title = ble.title(&app);
+            assert!(
+                title.starts_with(&profiles::editor_name(switching::NAGA_BLE)),
+                "{title}"
+            );
+            assert!(title.contains(" · Save · "));
+            assert_ne!(title, usb.title(&app));
+        }
+        Language::English.activate();
+    }
+
     #[test]
     fn unlinking_a_keypad_macro_revokes_only_the_chosen_layers_approval() -> Result<()> {
         use crate::catalog::onboard::local::Automatic;

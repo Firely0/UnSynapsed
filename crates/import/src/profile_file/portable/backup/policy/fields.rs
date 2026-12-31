@@ -18,6 +18,16 @@ use unsynapsed_engine::studio::quick;
 
 const MAX_AUDIO_GAIN: i32 = unsynapsed_engine::studio::MAX_AUDIO_GAIN as i32;
 
+#[test]
+fn voice_gate_scale_stays_with_the_wide_override_only() {
+    let key = preference_key("Mic", "Microphone", crate::panels::GATE_SCALE);
+    for pid in [0x0520, 0x0554] {
+        assert!(allowed(pid, &key, &Preference::Number(100)));
+        assert!(!allowed(pid, &key, &Preference::Number(5)));
+    }
+    assert!(!allowed(0x0521, &key, &Preference::Number(100)));
+}
+
 // Shared preferences belong to a model, even when only a receiver or a
 // cable connection offers the corresponding editor.
 fn routes(model: u16) -> impl Iterator<Item = &'static catalog::Product> {
@@ -29,6 +39,12 @@ fn routes(model: u16) -> impl Iterator<Item = &'static catalog::Product> {
 pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
     if key.len() > 512 {
         return false;
+    }
+    if model == crate::product::hue::MODEL {
+        return crate::product::hue::allowed(key, value);
+    }
+    if model == catalog::emote::PID && catalog::emote::reference::allowed(key, value) {
+        return true;
     }
     if matches!(key, sensitivity::FLY_ENABLED | sensitivity::FLY_STEP) {
         return routes(model)
@@ -113,6 +129,10 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
                 .any(|dial| dial.modes.contains(&choice.as_str()));
         }
     }
+    if key == polling::imported_switch() {
+        return matches!(value, Preference::Toggle(_))
+            && routes(model).any(|p| p.family == "Mouse" && p.switching());
+    }
     if tab == "Performance"
         && title == "Polling Rate"
         && let Preference::Number(n) = value
@@ -154,10 +174,16 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
     }
     let panel = crate::panels::for_tab(model, tab)
         .iter()
+        .chain(adaptive::companion_switch(model).filter(|_| tab == "Lighting"))
         .find(|p| preference_key(tab, &p.title, label) == key);
     let Some(panel) = panel else {
         return false;
     };
+    if label == crate::panels::GATE_SCALE {
+        return tab == "Mic"
+            && panel.fields.iter().any(crate::panels::Field::wide_gate)
+            && matches!(value, Preference::Number(100));
+    }
     if let Some(f) = panel.fields.iter().find(|f| f.label == label) {
         match (f.kind.as_str(), value) {
             ("choice", Preference::Choice(s)) if f.options.contains(s) => return true,
@@ -176,14 +202,7 @@ pub(super) fn allowed(model: u16, key: &str, value: &Preference) -> bool {
 fn adaptive_field(model: u16, title: &str, label: &str, value: &Preference) -> bool {
     match (title, label, value) {
         ("Switch Off Lighting", "Sleep or Shutdown", Preference::Toggle(_)) => {
-            routes(model).any(|p| {
-                adaptive::candidate(p.pid)
-                    && !catalog::system::dual_power(p.pid)
-                    && (adaptive::idle_range(p.pid).is_some()
-                        || crate::panels::for_tab(model, "Lighting")
-                            .iter()
-                            .any(|g| g.title == title))
-            })
+            routes(model).any(|p| adaptive::power_rule(p.pid))
         }
         ("Switch Off Lighting", "Idle", Preference::Toggle(_))
         | ("Switch Off Lighting", "Idle Timeout", Preference::Number(1..=15)) => {

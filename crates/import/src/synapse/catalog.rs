@@ -5,7 +5,11 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeMap, collections::BTreeSet, fs, path::Path};
 
-const INDEX: &[u8] = b"https://apps.razer.com/synapse/dashboard/AvailableDevices.json";
+const INDEX: &[u8] = if cfg!(target_os = "macos") {
+    b"https://apps-mac.razer.com/synapse/dashboard/AvailableDevices.json"
+} else {
+    b"https://apps.razer.com/synapse/dashboard/AvailableDevices.json"
+};
 pub fn check(path: Option<&str>) -> Result<String> {
     let bytes = if let Some(path) = path {
         ensure!(
@@ -14,12 +18,8 @@ pub fn check(path: Option<&str>) -> Result<String> {
         );
         fs::read(path)?
     } else {
-        let store = super::default_store()?;
-        let folder = store
-            .parent()
-            .and_then(Path::parent)
-            .context("Missing Razer device cache")?
-            .join("Service Worker/CacheStorage");
+        let folder = super::installed_location(super::sources::app_cache)
+            .context("Missing Razer device cache")?;
         cached(&folder)?
     };
     compare(&serde_json::from_slice::<Vec<Value>>(
@@ -143,6 +143,49 @@ fn compare(data: &[Value]) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn cache_comparison_accepts_only_the_current_platforms_dashboard_origin() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let group = temp.path().join("first/second");
+        fs::create_dir_all(&group)?;
+        let entry = |origin: &[u8]| {
+            let mut b = vec![0; 24];
+            b[12..16].copy_from_slice(&(origin.len() as u32).to_le_bytes());
+            b.extend_from_slice(origin);
+            b.extend_from_slice(br#"[{"productId":167}]"#);
+            b.extend_from_slice(&[216, 65, 13, 151, 69, 111, 250, 244]);
+            b
+        };
+        let windows = b"https://apps.razer.com/synapse/dashboard/AvailableDevices.json".as_slice();
+        let mac = b"https://apps-mac.razer.com/synapse/dashboard/AvailableDevices.json".as_slice();
+        let (local, other) = if cfg!(target_os = "macos") {
+            (mac, windows)
+        } else {
+            (windows, mac)
+        };
+        fs::write(group.join("other_0"), entry(other))?;
+        assert!(cached(temp.path()).is_err());
+        fs::write(group.join("actual_0"), entry(local))?;
+        assert_eq!(cached(temp.path())?, br#"[{"productId":167}]"#);
+        Ok(())
+    }
+
+    #[test]
+    fn mac_dashboard_primary_ids_are_known_without_inventing_connection_aliases() {
+        // Public Mac dashboard index, SHA-256 a4191e9ca7be45f1…
+        let entries = [
+            0x02a5, 0x028d, 0x02cd, 0x0287, 0x02b0, 0x02d0, 0x02cf, 0x02b3, 0x02c4, 0x02cc, 0x02d7,
+            0x02d8, 0x00c0, 0x00de, 0x00aa, 0x00b6, 0x00c2, 0x00cb, 0x00cc, 0x00d0, 0x00d6, 0x00a7,
+            0x00af, 0x00be, 0x00d3, 0x00c7, 0x00e5, 0x0c08, 0x00a4, 0x00b3, 0x0f52, 0x02d4, 0x0e0b,
+        ]
+        .map(|pid| json!({"productId":pid}));
+        assert!(
+            compare(&entries)
+                .unwrap()
+                .starts_with("33 products, 33 distinct IDs")
+        );
+    }
+
     #[test]
     fn wifi_and_pairing_only_entries_count_as_hardware() {
         let records = [

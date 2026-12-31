@@ -1,7 +1,7 @@
-//! Scope by USB arrival and by the capabilities of the opened event
+//! Scope by physical source and by the capabilities of the opened event
 //! node. Never guess between a boot and a second keyboard collection.
 use super::*;
-use crate::keycodes::code;
+use crate::{game_keys::mouse_ports, keycodes::code};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
@@ -44,14 +44,39 @@ fn source(pid: u16, u: u8, key: impl Fn(u16) -> bool, rel: impl Fn(u16) -> bool)
     (k != POWER && key(k)).then_some(Source::Key(k))
 }
 
-fn choose(
+// A sibling interface can advertise ordinary typing keys too.
+// Require the exact interface both before opening and for each control if
+// the same profile requests a mix of pointer and thumb-pad inputs.
+pub(super) fn interface(unit: units::Unit, path: &Path) -> Option<u16> {
+    if !mouse_ports::wayland(unit.pid) {
+        return None;
+    }
+    let parent = units::sysfs::hid(unit, path)?.parent()?;
+    if usb_number(parent, "bInterfaceClass") != Some(3) {
+        return None;
+    }
+    usb_number(parent, "bInterfaceNumber")
+}
+
+fn matches_port(pid: u16, u: u8, port: Option<u16>) -> bool {
+    mouse_ports::interface(pid, u)
+        .is_none_or(|required| mouse_ports::wayland(pid) && port == Some(required.into()))
+}
+
+pub(super) fn candidate(caps: &Caps, pid: u16, u: u8) -> Option<Source> {
+    if !matches_port(pid, u, caps.interface) {
+        return None;
+    }
+    source(pid, u, |v| caps.key.contains(&v), |v| caps.rel.contains(&v))
+}
+
+pub(super) fn choose(
     candidates: &[Caps],
     pid: u16,
     u: u8,
     preference: Option<[usize; 2]>,
 ) -> Result<(usize, Source)> {
-    let matches =
-        |caps: &Caps| source(pid, u, |v| caps.key.contains(&v), |v| caps.rel.contains(&v));
+    let matches = |caps: &Caps| candidate(caps, pid, u);
     let mapped = keyboard_macro(pid, u).map(Source::Key);
     let kernel = mapped.is_some() && candidates.iter().any(|c| matches(c) == mapped);
     let mut options = candidates.iter().enumerate().filter_map(|(i, c)| {
@@ -69,6 +94,7 @@ fn choose(
     if options.next().is_none()
         && first.1 == second.1
         && matches!(first.1, Source::Key(k) if k < MACRO1)
+        && !mouse_ports::eligible(pid, u)
         && !Button::source(u)
         && u != SLEEP
         && typing(&candidates[first.0])
@@ -116,30 +142,40 @@ pub(super) fn allowed(caps: &Caps, types: &[u16]) -> bool {
             .all(|r| matches!(*r, 0 | 1 | HWHEEL | WHEEL | WHEEL_HI | HWHEEL_HI))
 }
 
-/// Verify both the USB parent and the opened file. The predicate is only
+/// Verify both the device identity and the opened file. The predicate is only
 /// a filter on advertised capabilities, never evidence of device identity.
 pub(super) fn matching(
     unit: units::Unit,
     wanted: impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<(File, Caps, bool)>> {
+    matching_source(units::sysfs::Input::usb(unit)?, |_, keys, rel| {
+        wanted(keys, rel)
+    })
+}
+
+fn matching_source(
+    device: units::sysfs::Input,
+    wanted: impl Fn(Option<u16>, &str, &str) -> bool,
+) -> Result<Vec<(File, Caps, bool)>> {
     ensure!(
         !crate::TEST_SUPPORT,
         "Linux input is unavailable during tests"
     );
-    let pid = unit.pid;
     let mut candidates = Vec::new();
-    for (name, path) in units::sysfs::events(unit)? {
+    for (name, path) in device.events()? {
         let capabilities = path
             .parent()
             .context("No Linux input node")?
             .join("capabilities");
         let keys = fs::read_to_string(capabilities.join("key"))?;
         let rel = fs::read_to_string(capabilities.join("rel"))?;
-        if !wanted(&keys, &rel) {
+        let port = interface(device.unit(), &path);
+        if !wanted(port, &keys, &rel) {
             continue;
         }
-        let (file, c) = open_input(pid, name.as_ref(), &path)?;
-        let hid = units::sysfs::hid(unit, &path).context("Input device changed")?;
+        let (file, mut c) = open_input(device.evdev_id(), name.as_ref(), &path)?;
+        c.interface = port;
+        let hid = device.hid(&path).context("Input device changed")?;
         let kernel = hid
             .join("driver")
             .canonicalize()
@@ -149,14 +185,16 @@ pub(super) fn matching(
     Ok(candidates)
 }
 
-pub(super) fn nodes(unit: units::Unit, requested: &[u8]) -> Result<Group> {
+pub(super) fn nodes(device: units::sysfs::Input, requested: &[u8]) -> Result<Group> {
+    let unit = device.unit();
     let pid = unit.pid;
     let mut files = Vec::new();
     let mut caps = Vec::new();
-    for (file, c, kernel) in matching(unit, |keys, rel| {
-        requested
-            .iter()
-            .any(|&u| source(pid, u, |c| advertised(keys, c), |c| advertised(rel, c)).is_some())
+    for (file, c, kernel) in matching_source(device, |port, keys, rel| {
+        requested.iter().any(|&u| {
+            matches_port(pid, u, port)
+                && source(pid, u, |c| advertised(keys, c), |c| advertised(rel, c)).is_some()
+        })
     })? {
         files.push((file, kernel));
         caps.push(c);
@@ -183,6 +221,7 @@ pub(super) fn nodes(unit: units::Unit, requested: &[u8]) -> Result<Group> {
         );
         let mirror = caps[i].mirror(fd, b"UnSynapsed local controls")?;
         nodes.push(Node {
+            identity: identity::Identity::checked_source(device, &file)?,
             file,
             mirror,
             frame,
@@ -200,12 +239,41 @@ mod tests {
     use super::*;
     fn keys(k: &[u16]) -> Caps {
         Caps {
+            interface: None,
             key: k.into(),
             abs: vec![],
             rel: vec![],
             msc: vec![],
         }
     }
+    #[test]
+    fn mouse_button_sessions_require_the_exact_pointer_and_thumb_usb_interfaces() {
+        let node = |interface| Caps {
+            interface,
+            rel: vec![WHEEL],
+            ..keys(&[code(30).unwrap(), 0x111])
+        };
+        let all = [node(Some(2)), node(None), node(Some(1)), node(Some(0))];
+        let pick = |count, pid, usage| choose(&all[..count], pid, usage, None).map(|(i, _)| i);
+        for pid in [0x15, 0x1f, mouse_ports::EPIC_WIRED, mouse_ports::EPIC_DOCK] {
+            assert!(pick(2, pid, 30).is_err());
+            assert_eq!(pick(4, pid, 30).unwrap(), 2);
+            assert!(choose(&[node(Some(1)), node(Some(1))], pid, 30, None).is_err());
+        }
+        assert_eq!(pick(4, 0x40, 30).unwrap(), 0);
+        for pid in [0x2e, 0x36] {
+            assert!(pick(4, pid, 30).is_err());
+        }
+        for u in [Button::Right as u8, Button::Up as u8] {
+            for pid in [0x25, mouse_ports::EPIC_DOCK, 0x45] {
+                assert!(pick(3, pid, u).is_err());
+                assert_eq!(pick(4, pid, u).unwrap(), 3);
+            }
+            assert_eq!(pick(1, mouse_ports::EPIC_WIRED, u).unwrap(), 0);
+        }
+        assert_eq!(pick(1, 0x0228, 30).unwrap(), 0);
+    }
+
     #[test]
     fn require_a_unique_switch_on_one_safe_device() {
         let a = code(4).unwrap();

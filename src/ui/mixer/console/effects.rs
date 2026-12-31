@@ -65,7 +65,6 @@ impl App {
             .filter(|(n, _)| *n == name)
             .map_or(original, |(_, v)| v);
         let mut form = Adjust::default();
-        let current = state.desk.surface.as_ref().and_then(|s| s.previous);
         let active = state.session.as_ref().is_some_and(|s| s.pid == PID);
         ui.add_space(14.);
         let available = (ui.available_width() - 32.).max(1.);
@@ -80,15 +79,28 @@ impl App {
                 if active && command(ui, tr("Stop mixer")).clicked() {
                     state.close_desk();
                 }
-                caption(
-                    ui,
-                    tr("Start the desktop mix on the Mixer tab. Device switches control the hardware separately."),
-                );
+                if !active {
+                    caption(
+                        ui,
+                        tr("Start the desktop mix on the Mixer tab. Device switches control the hardware separately."),
+                    );
+                }
             });
             ui.add_space(8.);
+            let mut routes = Vec::new();
+            if let Some(session) = &state.session
+                && let Some(Ok(devices)) = &state.devices
+            {
+                for (bus, key) in BUSES.into_iter().zip(session.mic_destinations()) {
+                    if let Some(key) = key {
+                        let name = devices.outputs.label_or(key, tr("Unavailable"));
+                        routes.push(format!("{} · {} → {}", tr("Mixer live"), tr(bus), name));
+                    }
+                }
+            }
             ui.add_enabled_ui(!state.desk.waiting(), |ui| {
                 shared_card_columns(ui, 2, split, |ui, column| match (tab, column) {
-                    ("Mic", 0) => form.mic(ui, self, current, &mut c),
+                    ("Mic", 0) => form.mic(ui, self, &mut state.desk, &mut c, &routes),
                     ("Mic", _) => form.speech(ui, self, &mut c.effects),
                     (_, 0) => form.voice(ui, self, &mut c.effects),
                     (_, _) => form.line(ui, self, &mut c.effects),
@@ -244,12 +256,13 @@ impl Adjust {
         &mut self,
         ui: &mut Ui,
         app: &mut App,
-        status: Option<crate::catalog::mixer::surface::Snapshot>,
+        desk: &mut Desk,
         c: &mut Console,
+        routes: &[String],
     ) {
         processing_card(ui, "mic-setup", |ui| {
             heading(ui, tr("Mic Setup"));
-            if let Some(s) = status {
+            if let Some(s) = desk.mic_status(ui, app) {
                 ui.label(if s.mic_jack {
                     tr("Mic In connected")
                 } else {
@@ -273,7 +286,13 @@ impl Adjust {
             {
                 app.info(e.to_string());
             }
-            self.slider(ui, "Mic level", &mut c.inputs[0].value, 0..=100, "%");
+            self.slider(
+                ui,
+                "Mic level · local mix",
+                &mut c.inputs[0].value,
+                0..=100,
+                "%",
+            );
         });
         processing_card(ui, "mic-monitor", |ui| {
             Self::switch(
@@ -292,6 +311,28 @@ impl Adjust {
         });
         processing_card(ui, "mic-equalizer", |ui| {
             heading(ui, tr("Mic Equalizer"));
+            if !app.hardware.connected.contains(&PID) {
+                caption(ui, tr("Connect the Audio Mixer to start mixing."));
+            } else if routes.is_empty() {
+                caption(
+                    ui,
+                    tr(
+                        "To hear this EQ, route Mic to an output in the desktop mixer and check the levels.",
+                    ),
+                );
+            } else {
+                for route in routes {
+                    caption(ui, route);
+                }
+            }
+            if command(ui, tr("Mixer")).clicked()
+                && let Some(index) = crate::catalog::PRODUCTS[&PID]
+                    .tabs()
+                    .iter()
+                    .position(|t| *t == "Mixer")
+            {
+                app.open_section(index);
+            }
             self.mic_eq(ui, &mut c.effects.eq);
         });
     }

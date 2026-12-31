@@ -33,12 +33,18 @@ float file_seconds(uint32_t raw) {
     // ordering. Exclude negative values, infinities and signaling NaNs
     // before doing any floating-point arithmetic on untrusted input.
     static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
-    if (raw == 0x80000000u) raw = 0; // Negative zero.
-    if (raw > std::bit_cast<uint32_t>(3600.f)) throw Error{USC_INVALID_DATA};
-    return std::bit_cast<float>(std::max(raw, std::bit_cast<uint32_t>(0.033f)));
+    if (raw != 0x80000000u && raw > std::bit_cast<uint32_t>(3600.f)) throw Error{USC_INVALID_DATA};
+    // Preserve every accepted sample, including signed zero, for queries
+    // and file export. Sample::interval still limits display updates.
+    return std::bit_cast<float>(raw);
 }
 
 std::chrono::nanoseconds file_duration(float seconds) {
+    // The host counts a minimum 33 ms against its one-hour playback
+    // budget. Do not use the shorter source value to bypass that limit.
+    const auto bits = std::bit_cast<uint32_t>(seconds);
+    if (bits == 0x80000000u || bits <= std::bit_cast<uint32_t>(0.033f))
+        return std::chrono::milliseconds(33);
     // As in the host importer, keep exact millisecond boundaries when
     // they round-trip through the file's float. For example 750 frames
     // of 4.8f must fit exactly within the one-hour limit.
@@ -794,7 +800,7 @@ bool USC_CALL PluginIsPlayingType(int type, int device) {
     return query(false, [=](Session& s) {
         const auto& target = registered(s, type, device);
         for (const auto& entry : s.player.clips)
-            if (entry.second.playing && entry.second.target == target) return true;
+            if (entry.second.playing && entry.second.target.mask == target.mask) return true;
         return false;
     });
 }

@@ -23,8 +23,11 @@ const BLUEZ: &str = "org.bluez";
 const DEVICE: &str = "org.bluez.Device1";
 const SERVICE: &str = "org.bluez.GattService1";
 const CHARACTERISTIC: &str = "org.bluez.GattCharacteristic1";
+#[path = "bluez/input.rs"]
+mod input;
+pub(crate) use input::InputPeer;
 type Props = HashMap<String, OwnedValue>;
-struct Tree(ManagedObjects);
+pub(super) struct Tree(ManagedObjects);
 fn flag(p: &Props, name: &str) -> bool {
     p.get(name).and_then(|v| bool::try_from(v).ok()) == Some(true)
 }
@@ -40,6 +43,7 @@ fn usable(p: &Props) -> bool {
 
 impl Tree {
     fn read(bus: &Bus) -> Result<Self> {
+        deadline::check()?;
         let manager = Proxy::new(bus, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager")?;
         Ok(Self(manager.call("GetManagedObjects", &())?))
     }
@@ -70,6 +74,12 @@ impl Tree {
         }
         out
     }
+
+    pub(super) fn active(&self, key: &Path, family: Family) -> bool {
+        self.objects(DEVICE)
+            .any(|(device, props)| device == key && usable(props))
+            && self.child(key, SERVICE, family.ids()[0]).is_ok()
+    }
     fn child<'a>(
         &'a self,
         path: &Path,
@@ -91,6 +101,13 @@ impl Tree {
         );
         Ok(item)
     }
+
+    fn acquired(&self, key: &Path, family: Family) -> Result<bool> {
+        let [service, _, rx] = family.ids();
+        let (path, _) = self.child(key, SERVICE, service)?;
+        let (_, props) = self.child(path, CHARACTERISTIC, rx)?;
+        Ok(flag(props, "NotifyAcquired"))
+    }
 }
 
 pub(super) struct Target {
@@ -99,26 +116,76 @@ pub(super) struct Target {
     bus: Bus,
 }
 impl Target {
+    // Known peers share one BlueZ bus. Keep one property read for a lone
+    // device and one bounded object query for all peers on the dashboard.
+    pub(super) fn presence(&self, multiple: bool) -> Result<impl Fn(&Self) -> bool + use<>> {
+        let tree = multiple.then(|| Tree::read(&self.bus)).transpose()?;
+        let single = !multiple && self.status()?;
+        Ok(move |target: &Self| {
+            tree.as_ref()
+                .map_or(single, |t| t.active(&target.key, target.family))
+        })
+    }
+
+    // Another editor may have acquired this exact notification stream.
+    // Inspect the current peer without consuming any of its packets.
+    pub(super) fn numbered(&self, unit: Unit) -> Option<Result<()>> {
+        numbered::verified(unit, self.key.as_str(), || {
+            let tree = Tree::read(&self.bus)?;
+            ensure!(
+                tree.acquired(&self.key, self.family)?,
+                "Bluetooth notifications unavailable"
+            );
+            if self.family != Family::Kitty {
+                let (info, _) = tree.child(&self.key, SERVICE, INFO)?;
+                let (pnp, _) = tree.child(info, CHARACTERISTIC, PNP)?;
+                ensure!(
+                    identity(&self.bus, pnp, self.family)? == unit.pid,
+                    "Bluetooth product changed"
+                );
+            }
+            ensure!(self.active(), "Bluetooth disconnected");
+            Ok(())
+        })
+    }
+
     pub(super) fn active(&self) -> bool {
-        let Ok(p) = Proxy::new(
+        self.status().unwrap_or(false)
+    }
+
+    fn status(&self) -> Result<bool> {
+        deadline::check()?;
+        let p = Proxy::new(
             &self.bus,
             BLUEZ,
             self.key.as_str(),
             "org.freedesktop.DBus.Properties",
-        ) else {
-            return false;
-        };
-        p.call::<_, _, Props>("GetAll", &(DEVICE,))
-            .is_ok_and(|props| usable(&props))
+        )?;
+        match p.call::<_, _, Props>("GetAll", &(DEVICE,)) {
+            Ok(props) => Ok(usable(&props)),
+            // A removed BlueZ object can no longer implement GetAll.
+            Err(zbus::Error::MethodError(name, ..))
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.UnknownObject"
+                        | "org.freedesktop.DBus.Error.UnknownMethod"
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
+fn system_bus() -> Result<Bus> {
+    zbus::blocking::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")?
+        .method_timeout(Duration::from_secs(3))
+        .build()
+        .context("Open the system bus for Bluetooth")
+}
 pub(super) fn candidates(wanted: Option<Family>) -> Result<Vec<Target>> {
-    let bus =
-        zbus::blocking::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")?
-            .method_timeout(Duration::from_secs(3))
-            .build()
-            .context("Open the system bus for Bluetooth")?;
+    let bus = system_bus()?;
     let tree = Tree::read(&bus).context("Check that BlueZ is running")?;
     Ok(tree
         .routes(wanted)
@@ -147,11 +214,13 @@ fn options() -> HashMap<&'static str, Variant<'static>> {
     HashMap::new()
 }
 fn identity(bus: &Bus, pnp: &Path, family: Family) -> Result<u16> {
+    deadline::check()?;
     let b: Vec<u8> = characteristic(bus, pnp)?.call("ReadValue", &(options(),))?;
     parse_pnp(&b, family)
 }
 
 pub(super) struct Connection {
+    stream: Stream,
     bus: Bus,
     family: Family,
     tx: Path,
@@ -159,6 +228,8 @@ pub(super) struct Connection {
     pnp: Option<Path>,
     command: bool,
     rx: UnixDatagram,
+    numbered: Option<numbered::Subscription>,
+    startup: protocol30::StartupStatus,
     mtu: u16,
     pub(super) pid: u16,
 }
@@ -192,12 +263,17 @@ impl Connection {
             let pn = tree.child(info, CHARACTERISTIC, PNP)?.0;
             (identity(bus, pn, family)?, Some(pn.clone()))
         };
+        deadline::check()?;
         let (fd, mtu): (zbus::zvariant::OwnedFd, u16) = characteristic(bus, rx)?
             .call("AcquireNotify", &(options(),))
             .context("Could not open a private BlueZ notification stream")?;
         ensure!(mtu >= 23, "Invalid Bluetooth MTU");
         let rx = UnixDatagram::from(OwnedFd::from(fd));
+        // D-Bus may pass a nonblocking SOCK_SEQPACKET descriptor. Poll it
+        // explicitly so both descriptor modes use the same bounded wait.
+        rx.set_nonblocking(true)?;
         let mut io = Self {
+            stream: Stream::default(),
             bus: bus.clone(),
             device: device.clone(),
             family,
@@ -205,13 +281,36 @@ impl Connection {
             command,
             pnp,
             rx,
+            numbered: None,
             mtu,
             pid,
+            startup: Default::default(),
         };
+        io.startup.subscribe(pid);
         if family == Family::Kitty {
             io.pid = kitty_id(&io)?
         }
         Ok(io)
+    }
+    pub(super) fn register(&mut self, unit: Unit, path: &str) -> Result<()> {
+        // The duplicate is used only for a zero-time poll. It never reads
+        // notifications, and the ownership map has just a weak reference.
+        let observer = self.rx.try_clone()?;
+        pending(&observer)?;
+        self.numbered = numbered::Subscription::new(unit, path, move || pending(&observer).is_ok());
+        Ok(())
+    }
+
+    pub(super) fn unbroken(&self) -> bool {
+        // POLLHUP on our own fd still rules out reuse when the peer has
+        // reappeared at the same path with somebody else's subscription.
+        self.numbered.as_ref().map_or_else(
+            || pending(&self.rx).is_ok(),
+            numbered::Subscription::current,
+        )
+    }
+    pub(super) fn subscribed(&self) -> Result<bool> {
+        Ok(self.unbroken() && Tree::read(&self.bus)?.acquired(&self.device, self.family)?)
     }
     pub(super) fn product(&self, family: Family) -> Result<u16> {
         ensure!(family == self.family, "Bluetooth service changed");
@@ -222,14 +321,18 @@ impl Connection {
         )
     }
 }
-fn pending(rx: &UnixDatagram) -> Result<bool> {
+fn pending(rx: &impl AsRawFd) -> Result<bool> {
+    readable(rx, Duration::ZERO)
+}
+
+fn readable(rx: &impl AsRawFd, timeout: Duration) -> Result<bool> {
     let mut p = libc::pollfd {
         fd: rx.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: a single initialized pollfd borrowing a live packet socket.
-    let n = unsafe { libc::poll(&mut p, 1, 0) };
+    let n = unsafe { libc::poll(&mut p, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
     if n < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -237,44 +340,63 @@ fn pending(rx: &UnixDatagram) -> Result<bool> {
         p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0,
         "Bluetooth disconnected"
     );
-    Ok(n > 0)
+    Ok(n > 0 && p.revents & libc::POLLIN != 0)
 }
-fn next(rx: &UnixDatagram, family: Family, waiting: bool) -> Result<Option<Vec<u8>>> {
-    let end = Instant::now() + Duration::from_millis(1500);
+fn next(
+    rx: &UnixDatagram,
+    family: Family,
+    startup: &protocol30::StartupStatus,
+    waiting: bool,
+) -> Result<Option<Vec<u8>>> {
+    let end = Instant::now() + deadline::remaining(Duration::from_millis(1500))?;
     for _ in 0..32 {
-        if !waiting && !pending(rx)? {
-            return Ok(None);
-        }
         let left = end
             .checked_duration_since(Instant::now())
             .context("Bluetooth timeout")?;
-        rx.set_read_timeout(Some(left))?;
+        if !readable(rx, if waiting { left } else { Duration::ZERO })? {
+            ensure!(!waiting, "No Bluetooth reply");
+            return Ok(None);
+        }
         let mut data = [0; 513];
         let n = rx.recv(&mut data).context("No Bluetooth reply")?;
         ensure!((1..=512).contains(&n), "Invalid Bluetooth packet length");
-        if !is_headset_event(family, &data[..n]) {
+        if !startup.consume(&data[..n]) && !is_headset_event(family, &data[..n]) {
             return Ok(Some(data[..n].to_vec()));
         }
     }
     bail!("Too many Bluetooth notifications")
 }
 impl Channel for Connection {
-    fn send(&self, data: &[u8]) -> Result<()> {
+    fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    fn transmit(&self, data: &[u8]) -> Result<()> {
+        ensure!(
+            self.numbered
+                .as_ref()
+                .is_none_or(numbered::Subscription::current),
+            "Bluetooth connection changed. Stop playback and scan again."
+        );
         ensure!(
             !data.is_empty() && data.len() <= usize::from(self.mtu - 3),
             "Bluetooth packet exceeds the link limit"
         );
         ensure!(
-            next(&self.rx, self.family, false)?.is_none(),
+            next(&self.rx, self.family, &self.startup, false)?.is_none(),
             "Unexpected pending Bluetooth notification"
         );
         let mode = if self.command { "command" } else { "request" };
         let opts = HashMap::from([("type", Variant::from(mode))]);
+        deadline::check()?;
         characteristic(&self.bus, &self.tx)?.call::<_, _, ()>("WriteValue", &(data, opts))?;
         Ok(())
     }
-    fn receive(&self) -> Result<Vec<u8>> {
-        next(&self.rx, self.family, true)?.context("Missing Bluetooth reply")
+    fn next_packet(&self) -> Result<Vec<u8>> {
+        let packet =
+            next(&self.rx, self.family, &self.startup, true)?.context("Missing Bluetooth reply")?;
+        ensure!(self.unbroken(), "Bluetooth disconnected");
+        Ok(packet)
     }
 }
 impl Connection {

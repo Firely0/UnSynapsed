@@ -21,6 +21,8 @@ impl Preferences {
     fn remove_timeline(&mut self, name: &str) {
         self.timelines.remove(name);
         self.hue.retarget(name, None);
+        self.imported_games
+            .retain_mut(|g| g.follow_scene(name, None));
         self.startup_lighting.retain(|_, s| s.name != name);
         self.global.retain(|link| !link.uses_scene(name));
         for game in self.games.values_mut() {
@@ -44,6 +46,8 @@ impl Preferences {
                 "The original timeline has changed."
             );
             self.hue.retarget(old, Some(name));
+            self.imported_games
+                .retain_mut(|g| g.follow_scene(old, Some(name)));
             for scene in self.startup_lighting.values_mut().filter(|s| s.name == old) {
                 scene.name = name.into();
             }
@@ -380,6 +384,7 @@ impl App {
 
     pub(in super::super) fn studio_editor(&mut self, ui: &mut Ui) {
         let zones = self.studio_zones();
+        let mice = self.scene_mice();
         let maps = zones
             .keys()
             .filter_map(|&t| self.studio_map(t).map(|layout| (t, layout)))
@@ -404,7 +409,7 @@ impl App {
             .max_height(144.)
             .show(ui, |ui| {
                 self.scene_stop_controls(ui);
-                self.studio.panel_status(ui);
+                self.panel_status(ui);
             });
         ScrollArea::both()
             .id_salt("studio-workspace")
@@ -429,6 +434,7 @@ impl App {
                         original,
                         viewport.height(),
                         Palette {
+                            mice: &mice,
                             swatches: &mut swatches,
                             studio: &mut self.studio,
                         },

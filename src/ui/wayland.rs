@@ -8,7 +8,7 @@ use crate::catalog::{
     onboard::local::physical::{keyboard, record::Sources},
     units::{Scope, Unit},
 };
-pub(super) use setup::Setup;
+pub(super) use setup::{Setup, input_row, permission};
 
 pub(super) fn input_choice(
     ui: &mut Ui,
@@ -46,6 +46,39 @@ pub(super) fn receiver_notice(ui: &mut Ui, sources: impl IntoIterator<Item = Opt
     }
 }
 impl App {
+    pub(super) fn usb_input_available(&self, unit: &Unit, mouse: bool) -> bool {
+        if !self.hardware.inventory_current || !Sources::eligible(*unit, mouse) {
+            return false;
+        }
+        if unit.pid == crate::pairing::HYPERPOLLING {
+            return self.hardware.arrivals.get(&unit.pid) == Some(unit)
+                && self
+                    .hardware
+                    .receiver_slots
+                    .get(&unit.pid)
+                    .is_some_and(|slots| {
+                        slots.receiver == unit.pid
+                            && slots.known()
+                            && slots.hyperpolling_mode()
+                                == Some(if mouse {
+                                    crate::pairing::Kind::Mouse
+                                } else {
+                                    crate::pairing::Kind::Keyboard
+                                })
+                            && slots.devices().any(|d| d.awake)
+                    });
+        }
+        // A bundled receiver can expose the other input class only
+        // while the reviewed radio actually routes an awake child.
+        !crate::pairing::original::host(unit.pid)
+            || crate::pairing::keyboard(unit.pid) != mouse
+            || self.hardware.radios.iter().any(|(&pid, &host)| {
+                host == unit.pid
+                    && crate::pairing::keyboard(pid) != mouse
+                    && self.hardware.arrival(pid) == Some(*unit)
+            })
+    }
+
     pub(super) fn usb_inputs(&self, mouse: bool) -> Vec<(Unit, String)> {
         if !self.hardware.inventory_current {
             return Vec::new();
@@ -58,7 +91,7 @@ impl App {
             .values()
             .chain(&self.hardware.units)
             .copied()
-            .filter(|u| Sources::eligible(*u, mouse))
+            .filter(|unit| self.usb_input_available(unit, mouse))
             .collect::<Vec<_>>();
         units
             .iter()
@@ -164,6 +197,46 @@ fn keyboard_choice(ui: &mut Ui, choices: &[(Unit, String)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hyperpolling_offers_only_the_installed_input_class_on_wayland() {
+        use crate::pairing::{HYPERPOLLING, Inventory};
+        let mut app = App::workspace(&Context::default());
+        let unit = Unit::new(HYPERPOLLING, b"HyperPolling", 1);
+        app.hardware.inventory_current = true;
+        app.hardware.arrivals.insert(unit.pid, unit);
+        assert!(app.usb_inputs(true).is_empty() && app.usb_inputs(false).is_empty());
+        for (kind, active, hi, lo) in [(true, 1, 0, 0xe8), (false, 1, 2, 0xd2), (false, 0, 2, 0xd2)]
+        {
+            let mut link =
+                unsynapsed_engine::simulation::receiver(unit.pid, [1, active, hi, lo, 0, 0, 0]);
+            app.hardware
+                .receiver_slots
+                .insert(unit.pid, Inventory::read(&mut link).unwrap());
+            assert_eq!(app.usb_inputs(kind).len(), active as usize);
+            assert!(app.usb_inputs(!kind).is_empty());
+            assert_eq!(app.usb_input_available(&unit, kind), active != 0);
+            assert!(!app.usb_input_available(&unit, !kind));
+        }
+        app.hardware.arrivals.clear();
+        assert!(app.usb_inputs(true).is_empty() && app.usb_inputs(false).is_empty());
+    }
+
+    #[test]
+    fn a_bundled_mouse_stops_offering_keyboard_input_when_the_child_leaves() {
+        let mut app = App::workspace(&Context::default());
+        let unit = Unit::new(0x00b8, b"dongle", 1);
+        app.hardware.inventory_current = true;
+        app.hardware.arrivals.insert(unit.pid, unit);
+        app.hardware.radios.insert(0x02da, unit.pid);
+        app.hardware.connected.extend([unit.pid, 0x02da]);
+        assert!(app.usb_input_available(&unit, false));
+        app.hardware.radios.clear();
+        assert!(!app.usb_input_available(&unit, false));
+        assert!(app.usb_input_available(&unit, true));
+        app.hardware.inventory_current = false;
+        assert!(!app.usb_input_available(&unit, true));
+    }
+
     #[test]
     fn keyboard_check_names_the_right_device_and_never_picks_between_twins() {
         let units = [

@@ -135,8 +135,18 @@ fn cumulative_rounding_short_loops_and_empty_or_over_budget_clips() -> Result<()
     let timeline = d.timeline(&clip)?;
     assert_eq!(timeline.length, 1000);
     assert_eq!(d.render(&timeline)?.duration(), Duration::from_secs(1));
-    let long = solids([(300001, [12; 3])]);
-    assert_eq!(d.timeline(&long).unwrap_err().to_string(), COMPLEX);
+    let long = solids([(3_599_000, [12; 3]), (1_000, [42; 3])]);
+    let timeline = d.timeline(&long)?;
+    assert_eq!(timeline.length, MAX_LENGTH);
+    assert!(!d.reduced_rate(&timeline));
+    let exported = d.render(&timeline)?;
+    assert_eq!(exported.frame_count(), 2);
+    assert_eq!(exported.duration(), crate::chroma::animation::MAX_DURATION);
+    assert_eq!(
+        exported.frame_duration(0),
+        Some(Duration::from_millis(3_599_000))
+    );
+    assert_eq!(exported.colors(1).unwrap()[0], [42; 3]);
     let dense = solids((0..34).map(|i| (1100, [i + 1; 3])));
     assert_eq!(d.timeline(&dense).unwrap_err().to_string(), COMPLEX);
     let unlit = Animation::from_frames(
@@ -151,6 +161,65 @@ fn cumulative_rounding_short_loops_and_empty_or_over_budget_clips() -> Result<()
     assert_eq!(d.timeline(&unlit).unwrap_err().to_string(), EMPTY);
     let dark = solids([(350, [0; 3])]);
     assert_eq!(d.timeline(&dark)?.layers.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn finite_layer_exports_the_exact_stop_with_delay_and_pause() -> Result<()> {
+    let mut timeline = Timeline::default();
+    let mut layer = Layer::new(Kind::Static, timeline.length);
+    layer.start = 75;
+    layer.motion.period = Some(175);
+    layer.motion.pause = 32;
+    layer.motion.cycles = 2;
+    layer.stops = [(0, [5, 90, 7]), (1000, [5, 90, 7])].into();
+    timeline.layers = vec![layer];
+    for kind in [Kind::Static, Kind::Gradient] {
+        timeline.layers[0].kind = kind;
+        let clip = dock().render(&timeline)?;
+        assert_eq!(clip.frame_count(), 3);
+        assert_eq!(clip.frame_duration(0), Some(Duration::from_millis(75)));
+        assert_eq!(clip.frame_duration(1), Some(Duration::from_millis(414)));
+        assert_eq!(clip.colors(1).unwrap()[0], [5, 90, 7]);
+        assert_eq!(clip.colors(2).unwrap()[0], [0; 3]);
+    }
+    timeline.layers[0].end = 360;
+    let clipped = dock().render(&timeline)?;
+    assert_eq!(clipped.frame_duration(1), Some(Duration::from_millis(285)));
+    timeline.layers[0].motion.period = Some(12);
+    timeline.layers[0].motion.pause = 0;
+    assert!(dock().render(&timeline).is_err());
+    timeline.layers[0].kind = Kind::Wave;
+    timeline.layers[0].motion.speed = Some(0);
+    timeline.layers[0].motion.pause = 40;
+    let stationary = dock().render(&timeline)?;
+    assert_eq!(
+        stationary.frame_duration(1),
+        Some(Duration::from_millis(285))
+    );
+    Ok(())
+}
+
+#[test]
+fn hour_export_bounds_work_and_keeps_late_dynamic_boundaries() -> Result<()> {
+    let d = dock();
+    let mut t = Timeline {
+        length: MAX_LENGTH,
+        ..Default::default()
+    };
+    t.layers[0].end = MAX_LENGTH - 500;
+    t.layers[0].motion.period = Some(7_000);
+    let mut tail = Layer::new(Kind::Static, MAX_LENGTH);
+    tail.start = MAX_LENGTH - 500;
+    tail.stops = [(0, [1, 2, 3]), (1000, [1, 2, 3])].into();
+    t.layers.push(tail);
+    assert!(d.reduced_rate(&t));
+    let clip = d.render(&t)?;
+    assert!(clip.frame_count() <= crate::chroma::animation::MAX_FRAMES);
+    assert_eq!(clip.duration(), Duration::from_secs(3600));
+    let last = clip.frame_count() - 1;
+    assert_eq!(clip.frame_duration(last), Some(Duration::from_millis(500)));
+    assert_eq!(clip.colors(last).unwrap()[0], [1, 2, 3]);
     Ok(())
 }
 

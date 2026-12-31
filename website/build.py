@@ -71,8 +71,13 @@ def usb_alias(c, kind):
 def pairing_features(c):
     if not c["pairing_receiver"]:
         return []
+    if c.get("pairing_by_firmware") and c.get("mouse_pairing") and c.get("keyboard_pairing"):
+        return ["Mouse or keyboard pairing (firmware dependent)"]
     # Earlier native inventories only identified mouse pairing.
-    return ["Mouse pairing", "Keyboard pairing"] if c.get("keyboard_pairing") else ["Mouse pairing"]
+    features = ["Mouse pairing"] if c.get("mouse_pairing", True) else []
+    if c.get("keyboard_pairing"):
+        features.append("Keyboard pairing")
+    return features
 
 
 def snap_tap(names, access, backend=UNREPORTED):
@@ -85,8 +90,8 @@ def snap_tap(names, access, backend=UNREPORTED):
         return names, access
     if backend == "firmware":
         names.append("Snap Tap (on device)")
-    elif backend == "software":
-        names.append("Snap Tap (linked game)")
+    elif backend in ("software", "edit-only"):
+        names.append("Snap Tap (linked game)" if backend == "software" else "Snap Tap (editing only)")
         if access == "id":
             access = "local"
     else:
@@ -94,18 +99,58 @@ def snap_tap(names, access, backend=UNREPORTED):
     return names, access
 
 
+def mouse_session(path, platform, record):
+    """Separate per-mouse sessions from ordinary desktop triggers."""
+    scope = record["mouse_session"]
+    buttons = scope["inputs"]
+    local = record["desktop_inputs"]
+    if (path["kind"] != "USB" or record["connection"] != "USB 1532:" + path["pid"]
+            or not buttons or len(set(buttons)) != len(buttons) or not set(buttons) <= set(local)
+            or path.get("desktop") != len(local) or type(scope["wayland"]) is not bool
+            or type(scope["switch_123"]) is not bool):
+        raise ValueError(f"Invalid mouse session for {path['pid']}")
+    count = len(buttons)
+    path["mouseInputs"] = count
+    if scope["switch_123"]:
+        path["switch123"] = True
+    if count == len(local):
+        del path["desktop"]
+        path["features"] = [s for s in path["features"] if s not in ("Local button playback", "Local macros")]
+    else:
+        path["desktop"] -= count
+    if platform == "windows":
+        label = "Extra button actions and macros"
+    elif platform == "linux" and scope["wayland"]:
+        if record.get("wayland_usb_game_input") is not True:
+            raise ValueError(f"Missing Wayland mouse route for {path['pid']}")
+        path["mouseWayland"] = True
+        label = "Button remapping and macros on Wayland"
+    else:
+        label = "Offline button editing only"
+    path["features"].append(f"{label} ({count})")
+
+
 def game_input(path, platform, record, software_pair):
-    # Keep the name common to all platforms. The Linux release inventory
-    # (including older X11-only releases) determines the extra setup note.
+    if record and "mouse_session" in record:
+        mouse_session(path, platform, record)
+        if not path.get("desktop"):
+            return
+    # The Linux release inventory (including older X11-only releases)
+    # determines the extra setup note.
     if platform != "linux":
         return
     # Modern profiles can link assignments on devices that have their own
     # onboard editor. They need neither a desktop-only layout nor Snap Tap.
-    if record and record.get("wayland_usb_game_input") is True:
+    if record and record.get("wayland_bluetooth_game_input") is True:
+        if (record["connection"] != "Bluetooth " + path["pid"] or record["transport"] != "BLE"
+                or record.get("wayland_usb_game_input")):
+            raise ValueError(f"Invalid Wayland Bluetooth connection for {path['pid']}")
+        path["gameInput"] = "bluetooth-or-x11"
+    elif record and record.get("wayland_usb_game_input") is True:
         if record["connection"] != "USB 1532:" + path["pid"] or record["transport"] == "Shared":
             raise ValueError(f"Invalid Wayland input connection for {path['pid']}")
         path["gameInput"] = "usb-or-x11"
-    elif software_pair or path.get("desktop"):
+    elif software_pair or path.get("desktop") or (record or {}).get("assignment_support", {}).get("linked"):
         path["gameInput"] = "x11"
 
 
@@ -126,11 +171,33 @@ def media_features(names, c):
         names.append("Chroma game lighting (requires live zones)")
     if c.get("chroma_link_stream"):
         names.append("Chroma Link during a manually started stream")
-    audio = c.get("pipewire_app_audio", [])
-    if "playback" in audio:
-        names.append("Playback effects for apps (PipeWire)")
-    if "microphone" in audio:
-        names.append("Mic effects for apps (PipeWire)")
+    for field, via in (("pipewire_app_audio", "PipeWire"),
+                       ("installed_cable_app_audio", "requires a virtual audio cable")):
+        audio = c.get(field, [])
+        if "playback" in audio:
+            names.append(f"Playback effects for apps ({via})")
+        if "microphone" in audio:
+            names.append(f"Mic effects for apps ({via})")
+
+
+def assignment_features(c, names, access):
+    """Use the released editor's eligibility checks. One input may have several routes."""
+    counts = c.get("assignment_support")
+    if counts is None:
+        return access
+    keys = {"inputs", "device", "local", "linked", "offline"}
+    if (set(counts) != keys or any(type(n) is not int or n < 0 for n in counts.values())
+            or not counts["inputs"] or counts["inputs"] > c["editable_inputs"]
+            or sum(counts[k] for k in keys - {"inputs"}) < counts["inputs"]
+            or max(counts["device"], counts["linked"], counts["local"])
+            + counts["offline"] > counts["inputs"]
+            or (counts["device"] and not c["writable"])):
+        raise ValueError(f"Conflicting assignment routes for {c['pid']}")
+    for key, label in (("device", "On-device mapping"), ("local", "Local playback"),
+                       ("linked", "Linked Games"), ("offline", "Offline editing only")):
+        if counts[key]:
+            names.append(f"{label} ({counts[key]})")
+    return "local" if access == "id" else access
 
 
 def route(c, model, notes):
@@ -149,6 +216,10 @@ def route(c, model, notes):
     else:
         access = "id"
     names = list(c["controls"])
+    if c.get("input_test"):
+        names.append("Optional input test (read only)")
+        if access == "id":
+            access = "read"
     # Dedicated editors expose no individual generic controls in --audit-catalog.
     if c["dedicated"]:
         if c["requires_paired_id"]:
@@ -165,7 +236,9 @@ def route(c, model, notes):
     if c["hue_bridge"]:
         names += ["Light selection", "Power", "Brightness on dimmable lights"]
     if profile == "ble-selection":
-        names.append("Profile switching" if ready else "Profile inventory (read only)")
+        # A writable lighting preset says nothing about slot selection.
+        selection = ready and ob["slots"] > 1
+        names.append("Profile switching" if selection else "Profile inventory (read only)")
     if c["naga_v2_wheel"]:
         names.append("Scroll wheel settings")
     if c["automatic_polling"] and c["polling_rates"] and not c["requires_paired_id"]:
@@ -191,8 +264,9 @@ def route(c, model, notes):
         names.extend(field.split(" / ")[-1] for field in c["onboard_tuning"])
         if ob["stored_macros"]:
             names.append("Onboard macros")
-    if c["local_playback"]:
+    if c["local_playback"] and "assignment_support" not in c:
         names.append("Local playback")
+    access = assignment_features(c, names, access)
     names.extend(c["separate_actions"])
     names, access = snap_tap(names, access, c.get("snap_tap", UNREPORTED))
     if not names and ready:
@@ -242,10 +316,17 @@ def extra_route(pid, shared, desc, record):
         return path
     if record["reports"] != desc or (record["transport"] == "Shared") != shared:
         raise ValueError(f"Conflicting release details for {pid}")
-    if record["transport"] in ("BLE", "Bluetooth"):
+    if record["transport"] in ("BLE", "Bluetooth") or (
+            shared and record["connection"].startswith("Bluetooth ")):
         if record["connection"] != f"Bluetooth {pid}":
             raise ValueError(f"Conflicting Bluetooth address for {pid}")
         path["kind"] = "Bluetooth"
+    if shared and (record["input_test"] or record["has_controls"] or record["desktop_inputs"]):
+        raise ValueError(f"Ambiguous control route for {pid}")
+    if "fixed_children" in record:
+        if path["kind"] != "Shared ID" or record["connection"] != f"USB 1532:{pid}":
+            raise ValueError(f"Invalid shared receiver {pid}")
+        path["children"] = record["fixed_children"]
     if record["input_test"]:
         path.update(access="read", features=["Optional input test (read only)"])
     elif not record["has_controls"]:
@@ -271,6 +352,17 @@ def load(source, platform, records, art, notes):
             paths.append(path)
         model = dict(id=key, name=" ".join(item["name"].strip("| ").split()), family=item["family"],
                      art=key in art, paths=sorted(paths, key=lambda p: p["pid"] != key))
+        for path, c in zip(paths, item["connections"]):
+            if "pc_connections" not in c:
+                continue
+            ids = c["pc_connections"]
+            valid = {q["pid"] for q in item["connections"]
+                     if q["writable"] and q["pid"] != c["pid"]
+                     and q["transport"] in ("Main", "USB", "Receiver")
+                     and not q["connection"].startswith("Bluetooth ")}
+            if not ids or set(ids) != valid or len(ids) != len(valid):
+                raise ValueError(f"Invalid PC connection for {c['pid']}")
+            path["pc"] = ids
         if memory["slots"]:
             model["memory"] = dict(slots=memory["slots"], macros=memory["stored_macros"],
                                    switch=memory["hardware_switch"], navigation=memory["navigation"] != "-")
@@ -311,6 +403,10 @@ def load(source, platform, records, art, notes):
         desc = re.sub(r" · \d+ inputs$", "", matches[0])
         shared = flavor == "Shared"
         path = extra_route(pid, shared, desc, record)
+        if record and record.get("snap_tap") == "edit-only":
+            if pid in legacy_pairs or pid not in legacy_ids:
+                raise ValueError(f"Conflicting Snap Tap support for {pid}")
+            path["features"], path["access"] = snap_tap(path["features"], path["access"], "edit-only")
         if pid in legacy_pairs:
             path["features"], path["access"] = snap_tap(path["features"], path["access"], "software")
         game_input(path, platform, record, pid in legacy_pairs)
@@ -321,6 +417,7 @@ def load(source, platform, records, art, notes):
             or not set(notes) <= set(pids)):
         raise ValueError(f"Connection inventory mismatch for {platform}")
     check_components(models, pids)
+    link_fixed_receivers(models)
     by_pid = {p["pid"]: m for m in models for p in m["paths"]}
     for model in models:
         for path in model["paths"]:
@@ -333,6 +430,27 @@ def load(source, platform, records, art, notes):
     print(platform,
           doc["products"], "products,", len(extras), "additional IDs,", len(pids), "total connections")
     return models
+
+
+def link_fixed_receivers(models):
+    """Show both child editors. The radio itself has no controls."""
+    routes = {p["pid"]: (m, p) for m in models for p in m["paths"]}
+    for pid, (_, path) in routes.items():
+        if "children" not in path:
+            continue
+        ids = path["children"]
+        if not isinstance(ids, list) or len(ids) != 2:
+            raise ValueError(f"Expected a mouse and keyboard for {pid}")
+        path["children"] = []
+        for family, child in zip(("Mouse", "Keyboard"), ids):
+            if not isinstance(child, str) or child not in routes:
+                raise ValueError(f"Unknown device for {pid}")
+            model, route = routes[child]
+            if (model["family"] != family or model["id"] != child or "extra" in model
+                    or "fixedReceiver" in route):
+                raise ValueError(f"Ambiguous {family} for {pid}")
+            path["children"].append(dict(pid=child, name=model["name"]))
+            route["fixedReceiver"] = pid
 
 
 def check_components(models, pids):

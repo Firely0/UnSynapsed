@@ -102,7 +102,7 @@ pub(super) struct Hanbo(hidapi::HidDevice);
 #[cfg(not(target_os = "macos"))]
 impl Hanbo {
     fn open() -> Result<Self> {
-        let api = hidapi::HidApi::new()?;
+        let api = crate::catalog::units::usb_hid_api()?;
         let mut matches = api
             .device_list()
             .filter(|d| crate::catalog::units::hid(d))
@@ -117,7 +117,7 @@ impl Hanbo {
             matches.all(|other| other.path() == d.path()),
             "Multiple Hanbo interfaces"
         );
-        Ok(Self(crate::catalog::units::open_hid(d, &api)?))
+        Ok(Self(crate::catalog::units::open_usb_hid(d, &api)?))
     }
     fn frame(&mut self, command: u8, args: &[u8]) -> Result<()> {
         ensure!(args.len() <= 62, "Invalid cooler report");

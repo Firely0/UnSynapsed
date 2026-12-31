@@ -13,12 +13,17 @@ pub struct Motion {
     pub width: u16,
     /// Origin in thousandths of the device's width and height.
     pub center: [u16; 2],
+    /// An absolute center shared by layers on different devices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canvas_center: Option<[i16; 2]>,
     pub palette: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub random_color: bool,
     /// Only the user's trigger choice persists. A new session starts dark.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub toggle_on_keys: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Trigger>,
     pub density: u8,
     pub gain: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,9 +39,11 @@ impl Default for Motion {
             split: false,
             width: 100,
             center: [500; 2],
+            canvas_center: None,
             palette: false,
             random_color: false,
             toggle_on_keys: false,
+            trigger: None,
             density: 1,
             gain: 100,
             extra_gain: None,
@@ -44,6 +51,12 @@ impl Default for Motion {
     }
 }
 impl Motion {
+    // A stationary effect has no advancing cycle clock. For a moving
+    // effect the final pause belongs to the last repeat, just as in preview.
+    pub(super) fn finite_duration(&self, period: u32) -> Option<u32> {
+        (self.cycles != 0 && period != 0).then(|| (period + self.pause) * u32::from(self.cycles))
+    }
+
     pub fn audio_gain(&self) -> u16 {
         self.gain
             .saturating_add(self.extra_gain.unwrap_or_default())
@@ -63,13 +76,16 @@ impl Motion {
             );
         }
         ensure!(
-            self.period.is_none_or(|p| (1..=300000).contains(&p))
+            self.period.is_none_or(|p| (1..=MAX_LENGTH).contains(&p))
                 && self.pause <= 60000
                 && self.cycles <= 100
                 && self
                     .speed
                     .is_none_or(|v| k.speed().is_some_and(|r| r.contains(&v)))
                 && self.center.iter().all(|&n| n <= 1000)
+                && self
+                    .canvas_center
+                    .is_none_or(|c| k.has_center() && c.iter().all(|v| (-1000..=1000).contains(v)))
                 && (10..=400).contains(&self.width)
                 && (1..=10).contains(&self.density)
                 && valid_audio_gain(self.gain, self.extra_gain)
@@ -120,6 +136,8 @@ impl Layer {
         self.blend = Blend::default();
         self.reverse = false;
         self.motion = default.motion;
+        self.pulse = None;
+        self.random_phase = None;
         self.stops = default.stops;
     }
     pub fn period(&self) -> u32 {
@@ -144,11 +162,20 @@ impl Layer {
             return Some(0.);
         }
         let elapsed = ms.saturating_sub(self.start);
-        let total = period + self.motion.pause;
-        if self.motion.cycles != 0 && elapsed / total >= u32::from(self.motion.cycles) {
+        if self
+            .motion
+            .finite_duration(period)
+            .is_some_and(|end| elapsed >= end)
+        {
             return None;
         }
-        Some(((elapsed % total) as f32 / period as f32).min(1.))
+        let total = period + self.motion.pause;
+        let offset = if self.motion.trigger == Some(Trigger::Random) {
+            self.random_phase.unwrap_or(total / 3) % total
+        } else {
+            0
+        };
+        Some((((elapsed + offset) % total) as f32 / period as f32).min(1.))
     }
     pub(super) fn spectrum(&self, t: f32) -> Rgb {
         if self.motion.palette {

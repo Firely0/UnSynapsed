@@ -14,9 +14,14 @@ mod headset;
 pub(super) use headset::audio_mapping;
 mod devices;
 mod dsp;
+mod emote;
+pub(super) use emote::emote_reference;
 mod fans;
+mod hue;
 mod lighting_ports;
 mod pad;
+mod power;
+pub(super) use power::{ON as POLLING_ON, polling_state};
 mod surfaces;
 mod switches;
 pub(super) use switches::dynamic;
@@ -31,9 +36,49 @@ pub(super) struct Settings {
     axes: BTreeMap<u16, StageOptions>,
     pub(super) local: Preferences,
     pub(super) skipped: usize,
+    pub(super) empty_headset_gestures: bool,
 }
 
 impl Settings {
+    // Shared by the actual import and the read-only explanation. Assignment
+    // resolution, macro dependencies and library merging happen separately.
+    pub(super) fn draft(
+        p: &Product,
+        data: &Value,
+        map: Option<&Value>,
+    ) -> (Self, Option<crate::product::boss::Action>, bool) {
+        use crate::product::boss;
+        let mut settings = Self::read(p, data);
+        let boss_action = (p.model == boss::MODEL)
+            .then(|| boss::Action::from_id(data["bossKey"].as_u64().unwrap_or(0)))
+            .flatten();
+        if let Some(act) = boss_action
+            && data.get("bossKey").is_some()
+        {
+            settings
+                .local
+                .insert(boss::Action::key(), Preference::Choice(act.label().into()));
+        }
+        let switches = settings.switches(p, data, map);
+        let customized = (p.family == "Keypad" && settings.keypad(data, map)) || switches;
+        (settings, boss_action, customized)
+    }
+
+    pub(super) fn retains_more_than(&self, reduced: &Self) -> bool {
+        self.connections.iter().any(|(pid, fields)| {
+            fields.iter().any(|(key, value)| {
+                reduced.connections.get(pid).and_then(|f| f.get(key)) != Some(value)
+            })
+        }) || self
+            .local
+            .iter()
+            .any(|(k, v)| reduced.local.get(k) != Some(v))
+            || self
+                .axes
+                .iter()
+                .any(|(pid, value)| reduced.axes.get(pid) != Some(value))
+    }
+
     // Preserve a chosen game, never import Synapse's transient isEnabled.
     pub(super) fn turn(
         &mut self,
@@ -246,6 +291,14 @@ impl Settings {
         {
             return out;
         }
+        if p.model == crate::product::hue::MODEL {
+            out.hue(d);
+            return out;
+        }
+        if p.model == crate::catalog::emote::PID {
+            out.emote_references(d);
+            return out;
+        }
         out.lighting_ports(d);
         if crate::catalog::levels::surround::supported(p.pid)
             && let Some(combo) = d.get("comboMode")
@@ -267,29 +320,7 @@ impl Settings {
             .iter()
             .any(|c| matches!(c, Control::Timer(..)));
         if timers {
-            out.copy_fields(
-                d,
-                "Power",
-                "Dim Lighting",
-                &[
-                    ("Enabled", "/dimLighting/isEnabled"),
-                    ("Timeout", "/dimLighting/value"),
-                ],
-            );
-            for title in ["Wireless Power Saving", "Power Saving"] {
-                out.copy_fields(
-                    d,
-                    "Power",
-                    title,
-                    &[
-                        ("Enabled", "/powerSaving/isEnabled"),
-                        ("Timeout", "/powerSaving/value"),
-                    ],
-                );
-                if d["powerSaving"]["value"].is_null() {
-                    out.property("Power", title, "Timeout", &d["powerSavingValue"]);
-                }
-            }
+            out.timer_fields(d);
         }
         if p.family == "Mouse" {
             out.common(d);
@@ -687,8 +718,7 @@ impl Settings {
     }
 
     fn hardware(&mut self, d: &Value) {
-        let surface = self.surfaces(&d["calibration"]);
-        let tracking = self.tracking(&d["calibration"]["smartTracking"]);
+        let (tracking, surface) = self.calibration(&d["calibration"]);
         let wheel = &d["scrollWheel"];
         let table = &d["dpiStages"];
         // The Atheris edits the low-battery LED percentage. Other mice
@@ -700,6 +730,7 @@ impl Settings {
         };
         // The primary profile carries both rates. Never copy one transport's
         // polling rate to another or manufacture a BLE hardware control.
+        let mut game_rate = false;
         for product in PRODUCTS.values().filter(|q| {
             q.model == self.model
                 && q.family == "Mouse"
@@ -761,6 +792,7 @@ impl Settings {
                             crate::catalog::polling::preference(pid),
                             Preference::Number(i32::from(rate)),
                         );
+                        game_rate = true;
                     } else {
                         self.skipped += 1;
                     }
@@ -780,6 +812,7 @@ impl Settings {
                     }
                     Control::Tracking if tracking.is_some() => tracking,
                     Control::Surface => surface,
+                    Control::SurfaceTracking if surface.is_some() => surface,
                     Control::SurfaceTracking
                         if d["calibration"]["calibrationTrackingMode"].is_boolean() =>
                     {
@@ -908,6 +941,9 @@ impl Settings {
                 }
             }
         }
+        if game_rate {
+            self.retain_polling_state(d);
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -916,21 +952,54 @@ impl Settings {
 
     // Backfill a legacy button-only import under its original name. Any edited
     // value is a collision: keep it untouched and find a numbered copy.
+    pub(super) fn matches_map(&self, profiles: &Profiles, name: &str) -> bool {
+        use crate::product::keymaps::FIELD;
+        profiles.settings.get(name).map_or_else(
+            || self.connections.is_empty(),
+            |values| values == &self.connections,
+        ) && profiles
+            .stage_options
+            .get(name)
+            .map_or_else(|| self.axes.is_empty(), |values| values == &self.axes)
+            && profiles.preferences.get(name).is_some_and(|values| {
+                values.contains_key(FIELD)
+                    && values.len() == self.local.len() + 1
+                    && self.local.iter().all(|(k, v)| values.get(k) == Some(v))
+            })
+    }
+
+    #[cfg(test)]
     pub(super) fn merge(
         self,
         profiles: &mut Profiles,
         base: &str,
         layers: Layers,
     ) -> (String, bool, usize, usize) {
-        let mut name = base.to_owned();
-        let mut n = 2;
-        let added = loop {
+        self.merge_with(profiles, base, layers, &Names::default(), |_| true)
+    }
+
+    pub(super) fn merge_with(
+        self,
+        profiles: &mut Profiles,
+        base: &str,
+        layers: Layers,
+        names: &Names,
+        compatible: impl Fn(&str) -> bool,
+    ) -> (String, bool, usize, usize) {
+        let mut candidates = names.candidates(base, base);
+        let (name, added) = loop {
+            let name = candidates.next().expect("unbounded numbered names");
             let old = profiles.settings.get(&name);
             let local = profiles.preferences.get(&name);
             let axes = profiles.stage_options.get(&name);
             match profiles.entries.get(&name) {
-                None if old.is_none() && local.is_none() && axes.is_none() => break true,
-                Some(current) if *current == layers => {
+                None if old.is_none() && local.is_none() && axes.is_none() => break (name, true),
+                Some(current)
+                    if *current == layers
+                        && compatible(&name)
+                        && self.local.get(crate::product::keymaps::FIELD)
+                            == local.and_then(|m| m.get(crate::product::keymaps::FIELD)) =>
+                {
                     // New importers can fill fields earlier versions did not know
                     // about, but a change to any saved value creates a new copy.
                     // A portable export can omit shared device fields (e.g.
@@ -962,13 +1031,11 @@ impl Settings {
                             map.iter().all(|(pid, v)| self.axes.get(pid) == Some(v))
                         })
                     {
-                        break false;
+                        break (name, false);
                     }
                 }
                 _ => {}
             }
-            name = format!("{base} ({n})");
-            n += 1;
         };
         if added {
             profiles.entries.insert(name.clone(), layers);

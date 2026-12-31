@@ -3,8 +3,10 @@
 use super::*;
 use crate::catalog::onboard::{Inventory as Slots, Request, Response};
 use crate::link::commands;
+mod overlay;
 mod polling;
 use anyhow::{bail, ensure};
+pub use overlay::Overlay;
 pub(super) use polling::RatePolicy;
 use polling::activate_rate;
 
@@ -98,6 +100,7 @@ impl Local {
 
 #[derive(Clone, Debug)]
 pub struct Switch {
+    pub overlay: Option<Box<Overlay>>,
     pub pid: u16,
     pub target: Slot,
     pub from: Option<Slot>,
@@ -112,6 +115,7 @@ pub enum Active {
 }
 
 pub struct Switched {
+    pub overlay: Option<Box<Overlay>>,
     pub previous: Slot,
     pub selected: Slot,
     pub active: Active,
@@ -201,6 +205,19 @@ fn supported_rule(p: &Profile, route: Route, limit: u16) -> bool {
 }
 
 impl Session {
+    pub(super) fn read_macro_storage(&mut self, pid: u16) -> Result<crate::device::MacroStorage> {
+        ensure!(
+            crate::device::MacroStorage::supported(pid),
+            "No stored macros on this device"
+        );
+        if matches!(pid, WIRED | DONGLE | DOCK) {
+            let link = self.link.as_mut().context("Connect the mouse first")?;
+            ensure!(link.pid == pid, "Mouse connection changed");
+            return link.macro_storage();
+        }
+        crate::pairing::radio::controls(pid, &self.radios)?.macro_storage()
+    }
+
     // A directory read must not open an editor, release a local profile,
     // toggle driver mode, or read/upload the contents of any macro.
     pub(super) fn read_slots(&mut self, pid: u16) -> Result<Vec<Slot>> {
@@ -238,6 +255,10 @@ impl Session {
     }
 
     pub(super) fn switch_profile(&mut self, mut ticket: Switch) -> Result<Switched> {
+        ensure!(
+            !ticket.mouse || ticket.overlay.is_none(),
+            "The active local profile changed"
+        );
         if !ticket.mouse {
             let pid = ticket.pid;
             let _connection = crate::catalog::onboard::bluetooth(pid)
@@ -254,6 +275,12 @@ impl Session {
             let previous = inv.key(inv.active)?;
             let selected = inv.key(ticket.target.id)?;
             ticket.check(&previous, &selected)?;
+            let mut overlay = ticket.overlay.take();
+            let returning = if let Some(overlay) = &mut overlay {
+                overlay.prepare(self, &ticket, &previous)?
+            } else {
+                false
+            };
             let next = if previous == selected {
                 if !ticket.resume_only
                     && let Some(local) = self.extra.local.get(&pid)
@@ -276,11 +303,22 @@ impl Session {
                 "Unexpected profile after switching"
             );
             self.extra.local.remove(&pid);
+            // The slot is already confirmed. An outside edit to an input
+            // must leave it untouched, without an attempted second switch.
+            let mut warning = None;
+            if returning
+                && let Some(held) = &mut overlay
+                && let Err(e) = held.restore(self, &selected)
+            {
+                warning = Some(format!("{e:#}"));
+                overlay = None;
+            }
             return Ok(Switched {
+                overlay,
                 previous,
                 selected,
                 active: Active::Catalog(next),
-                warning: None,
+                warning,
             });
         }
         let l = self.link.as_mut().context("Connect the mouse first")?;
@@ -380,7 +418,7 @@ impl Session {
             && current.needs_receiver_restart()
             && rule.hz == current.hz
             && snap.stored_hz == Some(current.hz)
-            && rule.desired(snap.battery, snap.charging, false, "") == current.hz
+            && rule.desired(snap.battery, snap.charging, false, "") == Some(current.hz)
             && (!rule.smart || rule.game_hz == current.hz)
             && let Err(e) = l.restart_receiver(current, &selected)
         {
@@ -443,6 +481,7 @@ impl Session {
         self.live.overlay(&mut snap.profile);
         self.overlay_policy(&mut snap);
         Ok(Switched {
+            overlay: None,
             previous,
             selected,
             active: Active::Mouse(Box::new(snap)),
@@ -510,6 +549,7 @@ mod tests {
             ..Default::default()
         };
         let switch = Switch {
+            overlay: None,
             pid: DOCK,
             target: Slot::named(2, "Games"),
             from: Some(Slot::named(1, "Default")),

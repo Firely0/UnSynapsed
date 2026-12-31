@@ -1,12 +1,17 @@
 //! Layered lighting. The editor, game links and live effects all sample the
-//! same timeline. No HID requests or configuration I/O occur in this module.
+//! same timeline. Live button input is isolated in `trigger::session`.
 pub mod ambient;
+mod audio;
 mod layers;
 mod motion;
+mod orientation;
+pub use orientation::{Instance, Orientation};
 mod preset;
 pub use preset::Playback;
 mod reactive;
 pub use reactive::{Press, REACTIVE_DURATIONS};
+pub mod trigger;
+pub use trigger::Trigger;
 pub mod quick;
 use motion::Motion;
 pub mod exchange;
@@ -18,6 +23,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Rgb = [u8; 3];
+
+/// One hour, matching the Chroma animation file limit. Playback evaluates
+/// the current frame directly and never expands the timeline into samples.
+pub const MAX_LENGTH: u32 = 3_600_000;
+const LEGACY_LENGTH: u32 = 300_000;
 
 /// Audio Meter gain in percent. A peak of 1/8 reaches full scale at 800%.
 pub const MAX_AUDIO_GAIN: u16 = 800;
@@ -172,6 +182,17 @@ pub struct Layer {
     /// Never overwrite the user's gradient or serialize sampled screen colors.
     #[serde(skip)]
     pub(crate) ambient_average: Option<Rgb>,
+    /// A synthetic or live activation time is never persisted.
+    #[serde(skip)]
+    pub(crate) pulse: Option<Press>,
+    #[serde(skip)]
+    binding: Option<trigger::Binding>,
+    #[serde(skip)]
+    random_phase: Option<u32>,
+    /// Default center and drawing count for the routed desk, never a
+    /// playback source, identifier or stored metering preference.
+    #[serde(skip)]
+    audio_origin: Option<(i16, u16)>,
     /// Live consent is scoped to a physical display, never a saved selector.
     #[serde(skip)]
     pub(crate) display: crate::catalog::scenes::AmbientDisplay,
@@ -191,6 +212,10 @@ pub struct Layer {
     pub target: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<layout::Selection>,
+    /// Additional imported device instances share the model's live output.
+    /// Their visual coordinates stay separate without storing a hardware ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Instance>,
     #[serde(default)]
     pub angle: u16,
     #[serde(default, skip_serializing_if = "Motion::plain")]
@@ -202,6 +227,34 @@ pub struct Layer {
     pub stops: BTreeMap<u16, Rgb>,
 }
 impl Layer {
+    fn live_model(model: u16) -> bool {
+        static LIVE: std::sync::LazyLock<BTreeSet<u16>> = std::sync::LazyLock::new(|| {
+            crate::catalog::PRODUCTS
+                .values()
+                .filter(|p| {
+                    !p.dedicated()
+                        && p.variant != "Shared"
+                        && crate::catalog::scenes::candidate(p.pid)
+                })
+                .map(|p| p.model)
+                .collect()
+        });
+        LIVE.contains(&model)
+    }
+
+    /// A native backup may name a model without carrying a pixel map.
+    /// The existence of a drawing says nothing about a live transport.
+    pub fn preview_only(&self) -> bool {
+        let Some(Output::Product(model)) = self.target else {
+            return false;
+        };
+        !Self::live_model(model)
+            || self
+                .pixels
+                .as_ref()
+                .is_some_and(|p| layout::find(model, p.layout).is_none())
+    }
+
     pub fn new(kind: Kind, end: u32) -> Self {
         Self {
             name: kind.label().into(),
@@ -210,12 +263,17 @@ impl Layer {
             preset_rate: None,
             projection: None,
             ambient_average: None,
+            pulse: None,
+            binding: None,
+            random_phase: None,
+            audio_origin: None,
             display: Default::default(),
             visible: true,
             cleared_visibility: None,
             folder: None,
             target: None,
             pixels: None,
+            instance: None,
             angle: 0,
             motion: if kind == Kind::Reactive {
                 Motion {
@@ -274,6 +332,7 @@ impl Layer {
     }
     pub fn copy_selection(&mut self, from: &Self) {
         self.target = from.target;
+        self.instance = from.instance;
         if from.selection_cleared() {
             self.clear_selection();
         } else {
@@ -287,6 +346,10 @@ impl Layer {
     }
     pub fn contains(&self, zone: u8) -> bool {
         self.enabled() && (self.mask.is_empty() || self.mask.contains(&zone))
+    }
+    /// A room projection cannot reuse live samples or a capture request.
+    pub fn has_screen_data(&self) -> bool {
+        self.screen().is_some() || self.projection.is_some() || self.ambient_average.is_some()
     }
     /// The live source is fixed at Start, independent of later editor changes.
     pub fn ambient_display(&self) -> crate::catalog::scenes::AmbientDisplay {
@@ -399,6 +462,8 @@ pub struct Timeline {
     /// Older scenes keep their physical aspect ratios and original centers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extents: ambient::Extents,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub orientations: BTreeMap<Output, Orientation>,
     /// Optional controls for the next manual Start, ignored by playback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambient: Option<ambient::Preset>,
@@ -411,6 +476,7 @@ impl Default for Timeline {
             layers: vec![Layer::new(Kind::Gradient, 4000)],
             positions: BTreeMap::new(),
             extents: BTreeMap::new(),
+            orientations: BTreeMap::new(),
             ambient: None,
         }
     }
@@ -424,6 +490,13 @@ pub(crate) struct KeyFrame<'a> {
 }
 
 impl Timeline {
+    pub fn has_extended_playback(&self) -> bool {
+        self.length > LEGACY_LENGTH
+            || self.layers.iter().any(|l| {
+                l.motion.period.is_some_and(|ms| ms > LEGACY_LENGTH) || l.motion.trigger.is_some()
+            })
+    }
+
     pub fn has_ambient_settings(&self) -> bool {
         !self.extents.is_empty() || self.ambient.is_some()
     }
@@ -457,10 +530,10 @@ impl Timeline {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            (100..=300000).contains(&self.length)
+            (100..=MAX_LENGTH).contains(&self.length)
                 && self.level <= 100
                 && (1..=32).contains(&self.layers.len()),
-            "Choose a duration of 0.1 to 300 seconds and 1 to 32 layers."
+            "Choose a duration of 0.1 to 3600 seconds and 1 to 32 layers."
         );
         ensure!(
             self.layers.iter().any(|layer| !layer.selection_cleared()),
@@ -471,6 +544,7 @@ impl Timeline {
             "Enable at least one layer."
         );
         ambient::validate_arrangement(&self.positions, &self.extents)?;
+        self.check_geometry()?;
         if let Some(preset) = self.ambient {
             preset.validate()?;
         }
@@ -478,6 +552,10 @@ impl Timeline {
         layout::validate(&self.layers)?;
         for l in &self.layers {
             l.motion.validate(l.kind)?;
+            ensure!(
+                l.motion.trigger.as_ref().is_none_or(|t| t.check(l)),
+                "Invalid lighting trigger."
+            );
             ensure!(
                 !l.motion.toggle_on_keys || !l.enabled() || l.can_toggle_keys(),
                 "Select mapped keys on a keyboard or keypad to toggle this layer."
@@ -500,6 +578,7 @@ impl Timeline {
         self.layers.retain(|l| l.target.is_none_or(|t| t == target));
         self.positions.retain(|&t, _| t == target);
         self.extents.retain(|&t, _| t == target);
+        self.orientations.retain(|&t, _| t == target);
     }
     pub fn selected(&self, target: Output) -> std::borrow::Cow<'_, Self> {
         if self
@@ -508,6 +587,7 @@ impl Timeline {
             .all(|l| l.target.is_none_or(|t| t == target))
             && self.positions.keys().all(|&t| t == target)
             && self.extents.keys().all(|&t| t == target)
+            && self.orientations.keys().all(|&t| t == target)
         {
             return std::borrow::Cow::Borrowed(self);
         }
@@ -516,7 +596,12 @@ impl Timeline {
         std::borrow::Cow::Owned(selected)
     }
     fn phase(&self, l: &Layer, phase: f32) -> f32 {
-        let Some(&[x, y]) = self.positions.values().next() else {
+        let Some([x, y]) = l
+            .instance
+            .and_then(|d| d.placement)
+            .map(|p| p.center)
+            .or_else(|| self.positions.values().next().copied())
+        else {
             return phase;
         };
         if !matches!(l.kind, Kind::Wave | Kind::Tidal | Kind::Ripple | Kind::Fire) {
@@ -545,7 +630,7 @@ impl Timeline {
         zone: u8,
         layout: &layout::Layout,
         cell: &layout::Cell,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal>,
     ) -> Result<Rgb> {
         self.pixel_with_press(ms, zone, layout, cell, peak, None)
     }
@@ -555,7 +640,7 @@ impl Timeline {
         zone: u8,
         layout: &layout::Layout,
         cell: &layout::Cell,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal>,
         press: Option<Press>,
     ) -> Result<Rgb> {
         self.pixel_with_keys(
@@ -576,13 +661,17 @@ impl Timeline {
         zone: u8,
         layout: &layout::Layout,
         cell: &layout::Cell,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal>,
         keys: KeyFrame<'_>,
     ) -> Result<Rgb> {
+        let signal = peak.into();
+        let peak = signal.peak();
         let now = ms % self.length.max(1);
-        let [x, y, _, _] = cell.bounds;
         let mut rgb = [0; 3];
         for (index, l) in self.layers.iter().enumerate().rev() {
+            let Some((now, pulse)) = l.clock(now, self.length)? else {
+                continue;
+            };
             let now = if l.motion.toggle_on_keys {
                 let age = match keys.elapsed {
                     Some(times) => times.get(index).copied().flatten(),
@@ -602,7 +691,7 @@ impl Timeline {
                 continue;
             }
             if l.kind == Kind::Reactive {
-                if let Some(press) = keys.press {
+                if let Some(press) = pulse.or(keys.press) {
                     rgb = l.react(rgb, press, now, self.length);
                 }
                 continue;
@@ -610,11 +699,13 @@ impl Timeline {
             let Some(elapsed) = l.progress(now) else {
                 continue;
             };
-            let phase = self.phase(l, elapsed);
+            let phase = if l.motion.canvas_center.is_some() {
+                elapsed
+            } else {
+                self.phase(l, elapsed)
+            };
             let p = if l.reverse { 1. - phase } else { phase };
-            let [cx, cy] = l.motion.center;
-            let x = (x as f32 - layout.size[0] as f32 * cx as f32 / 1000.) / 4096.;
-            let y = (y as f32 - layout.size[1] as f32 * cy as f32 / 1000.) / 4096.;
+            let [x, y] = self.offset(l, layout, cell.bounds);
             let next = match l.kind {
                 Kind::Static if l.projection.is_some() => l
                     .projection
@@ -645,8 +736,18 @@ impl Timeline {
                         .powi(3),
                 ),
                 Kind::Audio => {
-                    let fill = layout.meter_fill(cell, l.audio_level(peak));
-                    lerp([0; 3], l.sample(phase, 0, None, peak)?, fill)
+                    let turn = self.layer_orientation(l);
+                    let [x, _, w, _] = turn.cell(layout.size, cell.bounds);
+                    let size = turn.size(layout.size);
+                    let peak = self.band(l, signal.cell(x, w, size[0]), size);
+                    let level = l.audio_level(peak);
+                    let fill = layout.meter_fill(cell, level, turn);
+                    let color = if let Some(energy) = signal.energy() {
+                        energy.color(level)
+                    } else {
+                        l.sample(phase, 0, None, peak)?
+                    };
+                    lerp([0; 3], color, fill)
                 }
                 Kind::Fire => {
                     let (s, c) = (l.angle as f32).to_radians().sin_cos();
@@ -672,25 +773,50 @@ impl Timeline {
         id: u8,
         index: usize,
         battery: Option<u8>,
-        peak: f32,
+        peak: impl Into<crate::meter::Signal>,
     ) -> Result<Rgb> {
+        let signal = peak.into();
         let now = ms % self.length.max(1);
         let mut rgb = [0; 3];
         for l in self.layers.iter().rev() {
-            if l.uses_keys()
+            let Some((now, pulse)) = l.clock(now, self.length)? else {
+                continue;
+            };
+            if (l.uses_keys() && !l.button_trigger())
                 || l.pixels.is_some()
                 || !l.contains(id)
                 || !(l.start..l.end).contains(&now)
             {
                 continue;
             }
+            if l.kind == Kind::Reactive {
+                if let Some(press) = pulse {
+                    rgb = l.react(rgb, press, now, self.length);
+                }
+                continue;
+            }
             let Some(elapsed) = l.progress(now) else {
                 continue;
             };
             let phase = self.phase(l, elapsed);
-            rgb = l
-                .blend
-                .composite(rgb, l.sample(phase, index, battery, peak)?, l.opacity);
+            let level = if l.kind == Kind::Audio {
+                self.band(l, signal, [1, 1])
+            } else {
+                signal.peak()
+            };
+            let next = if l.kind == Kind::Audio
+                && let Some(energy) = signal.energy()
+            {
+                energy.color(l.audio_level(level))
+            } else if l.kind == Kind::Audio
+                && level == 0.0
+                && signal.mode() != crate::meter::Mode::Peak
+            {
+                [0; 3]
+            } else {
+                l.sample(phase, index, battery, level)?
+            };
+            rgb = l.blend.composite(rgb, next, l.opacity);
         }
         Ok(rgb)
     }
@@ -798,7 +924,7 @@ impl Program {
                     && (!self.screen()
                         || (crate::catalog::scenes::ambient_available() && t.zone_capture(dock)))
                     && (!self.audio() || crate::meter::AVAILABLE)
-                    && (!t.reactive() || (!dock && t.native_reactive().is_some()))
+                    && (!t.local_reactive() || (!dock && t.native_reactive().is_some()))
             }
         }
     }
@@ -887,10 +1013,19 @@ pub struct Group {
 }
 impl Group {
     pub fn route(&mut self) -> Result<()> {
+        let phases = std::hash::RandomState::new();
+        let desk = self.audio_origins();
         for (&target, p) in &mut self.targets {
             if let Program::Layers(t) = p {
+                let drawings = t.positions.len().max(desk.len()).clamp(1, 512) as u16;
                 t.select_output(target);
                 t.validate()?;
+                for l in &mut t.layers {
+                    if l.kind == Kind::Audio {
+                        l.audio_origin = desk.get(&target).map(|&[x, _]| (x, drawings));
+                    }
+                    l.choose_random_start(&phases);
+                }
             }
         }
         Ok(())
@@ -986,7 +1121,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
     fn audio_meter_sensitivity_also_drives_whole_zone_preset_colors() -> Result<()> {
         let mut light = Light {

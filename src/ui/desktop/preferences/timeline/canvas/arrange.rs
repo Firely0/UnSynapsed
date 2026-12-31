@@ -2,7 +2,105 @@
 //! peripheral, or starting capture. Only a deliberate edit enters the draft.
 use super::*;
 use crate::studio::ambient::{Placement, default_extent};
+use crate::studio::{Instance, Orientation};
 use crate::ui::style::input_line;
+
+/// Multiple drawings of one model have separate visual positions. Playback,
+/// zone ownership and Ambient capture keep the single verified output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(super) struct Drawing {
+    pub target: Output,
+    number: u16,
+}
+
+impl Drawing {
+    pub(super) fn primary(target: Output) -> Self {
+        Self { target, number: 1 }
+    }
+    pub(super) fn of(l: &Layer) -> Option<Self> {
+        Some(Self {
+            target: l.target?,
+            number: l.instance.map_or(1, |d| d.number),
+        })
+    }
+    pub(super) fn all(t: &Timeline, origins: &BTreeMap<Output, [i16; 2]>) -> BTreeSet<Self> {
+        origins
+            .keys()
+            .copied()
+            .map(Self::primary)
+            .chain(t.layers.iter().filter_map(Self::of))
+            .collect()
+    }
+    pub(super) fn name(self) -> String {
+        let name = output_name(self.target);
+        if self.number == 1 {
+            name.to_owned()
+        } else {
+            format!("{name} #{}", self.number)
+        }
+    }
+    fn extra(self, t: &Timeline) -> Option<Instance> {
+        (self.number != 1)
+            .then(|| {
+                t.layers
+                    .iter()
+                    .find(|l| Self::of(l) == Some(self))?
+                    .instance
+            })
+            .flatten()
+    }
+    fn edit(self, t: &mut Timeline, mut change: impl FnMut(&mut Instance)) {
+        for layer in &mut t.layers {
+            if Self::of(layer) == Some(self)
+                && let Some(extra) = &mut layer.instance
+            {
+                change(extra);
+            }
+        }
+    }
+    pub(super) fn center(self, t: &Timeline, origins: &BTreeMap<Output, [i16; 2]>) -> [i16; 2] {
+        self.extra(t)
+            .and_then(|i| i.placement)
+            .map_or(origins[&self.target], |p| p.center)
+    }
+    fn extent(self, t: &Timeline) -> Option<[u16; 2]> {
+        if let Some(extra) = self.extra(t) {
+            extra.placement.map(|p| p.extent)
+        } else {
+            t.extents.get(&self.target).copied()
+        }
+    }
+    pub(super) fn orientation(self, t: &Timeline) -> Orientation {
+        self.extra(t)
+            .map_or_else(|| t.orientation(self.target), |i| i.orientation)
+    }
+    fn rotate(self, t: &mut Timeline, turn: Orientation) {
+        if self.number == 1 {
+            t.rotate(self.target, turn);
+        } else {
+            self.edit(t, |i| {
+                i.orientation = i.orientation.then(turn);
+                if let Some(p) = &mut i.placement {
+                    p.extent = turn.size(p.extent);
+                    *p = p.constrained();
+                }
+            });
+        }
+    }
+    fn store(
+        self,
+        t: &mut Timeline,
+        origins: &BTreeMap<Output, [i16; 2]>,
+        p: Placement,
+        sized: bool,
+    ) {
+        if self.number == 1 {
+            record(t, origins, self.target, p, sized);
+        } else {
+            self.edit(t, |i| i.placement = Some(p.constrained()));
+        }
+    }
+}
 
 fn bounds(board: Rect, place: Placement) -> Rect {
     let scale = board.size() / 2000.;
@@ -129,27 +227,31 @@ fn field<T: eframe::egui::emath::Numeric>(
 impl Canvas {
     pub(super) fn arrange(&mut self, ui: &mut Ui, t: &mut Timeline, zones: &Zones, maps: &Maps) {
         let mut origins = self.origins(t, zones);
-        let Some(&first) = origins.keys().next() else {
+        let drawings = Drawing::all(t, &origins);
+        let Some(&first) = drawings.first() else {
             return;
         };
         let mut focus = self
             .placement
-            .or(self.current)
-            .filter(|id| origins.contains_key(id))
+            .or(self.current.map(Drawing::primary))
+            .filter(|id| drawings.contains(id))
             .unwrap_or(first);
         ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt("placement")
                 .width(ui.available_width().min(225.))
                 .truncate()
-                .selected_text(output_name(focus))
+                .selected_text(focus.name())
                 .show_ui(ui, |ui| {
-                    for &id in origins.keys() {
-                        ui.selectable_value(&mut focus, id, output_name(id));
+                    for &id in &drawings {
+                        ui.selectable_value(&mut focus, id, id.name());
                     }
                 });
             if small(ui, tr("Reset positions")).clicked() {
                 t.positions.clear();
                 t.extents.clear();
+                for i in t.layers.iter_mut().filter_map(|l| l.instance.as_mut()) {
+                    i.placement = None;
+                }
                 origins = self.origins(t, zones);
             }
             let mut show = !self.no_names;
@@ -158,22 +260,35 @@ impl Canvas {
             }
         });
         self.placement = Some(focus);
+        if drawings.len() > origins.len() {
+            ui.weak(tr("Instances of the same model share a lighting output."));
+        }
         let count = origins.len();
-        let extent = |target, t: &Timeline| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Rotate"));
+            for (label, turn) in [
+                (tr("Counterclockwise"), crate::studio::Orientation::Left),
+                (tr("Clockwise"), crate::studio::Orientation::Right),
+            ] {
+                if small(ui, label).clicked() {
+                    focus.rotate(t, turn);
+                    origins = self.origins(t, zones);
+                }
+            }
+            ui.weak(format!("{}°", focus.orientation(t).degrees()));
+        });
+        let extent = |drawing: Drawing, t: &Timeline| {
             default_extent(
-                self.arrangement_map(target, maps, t)
-                    .map_or([1, 1], |m| m.size),
+                self.arrangement_map(drawing.target, maps, t)
+                    .map_or([1, 1], |m| drawing.orientation(t).size(m.size)),
                 count,
             )
         };
-        let mut current = Placement {
-            center: origins[&focus],
-            extent: t
-                .extents
-                .get(&focus)
-                .copied()
-                .unwrap_or_else(|| extent(focus, t)),
+        let placement = |drawing: Drawing, t: &Timeline, origins: &BTreeMap<_, _>| Placement {
+            center: drawing.center(t, origins),
+            extent: drawing.extent(t).unwrap_or_else(|| extent(drawing, t)),
         };
+        let mut current = placement(focus, t, &origins);
         ui.horizontal_wrapped(|ui| {
             let mut adjust = false;
             let mut size = false;
@@ -184,14 +299,19 @@ impl Canvas {
                 size |= field(ui, tr(key), &mut current.extent[i], 1..=2000);
             }
             if size || adjust {
-                let sized = size || t.extents.contains_key(&focus);
-                record(t, &origins, focus, current, sized);
-                if let Some(&center) = t.positions.get(&focus) {
-                    origins.insert(focus, center);
+                let sized = size || focus.extent(t).is_some();
+                focus.store(t, &origins, current, sized);
+                if let Some(&center) = t.positions.get(&focus.target) {
+                    origins.insert(focus.target, center);
                 }
             }
-            if t.extents.contains_key(&focus) && small(ui, tr("Reset size")).clicked() {
-                t.extents.remove(&focus);
+            if focus.extent(t).is_some() && small(ui, tr("Reset size")).clicked() {
+                if focus.number == 1 {
+                    t.extents.remove(&focus.target);
+                } else {
+                    current.extent = extent(focus, t);
+                    focus.store(t, &origins, current, true);
+                }
             }
         });
         ui.weak(tr("Drag devices to set the path of waves and ripples."));
@@ -211,10 +331,7 @@ impl Canvas {
         );
         let board = board(
             available,
-            origins.iter().map(|(&id, &center)| Placement {
-                center,
-                extent: t.extents.get(&id).copied().unwrap_or_else(|| extent(id, t)),
-            }),
+            drawings.iter().map(|&id| placement(id, t, &origins)),
         );
         for i in 0..=10 {
             let frac = i as f32 / 10.;
@@ -226,21 +343,18 @@ impl Canvas {
         }
         // Draw the selected device last. Overlapping or narrow strips can
         // always be selected with the menu, including at high DPI.
-        let mut order: Vec<_> = origins.keys().copied().filter(|&id| id != focus).collect();
+        let mut order: Vec<_> = drawings.into_iter().filter(|&id| id != focus).collect();
         order.push(focus);
         let mut next = focus;
         let mut names = Vec::new();
         let mut taken = Vec::new();
         for id in order {
-            let place = Placement {
-                center: origins[&id],
-                extent: t.extents.get(&id).copied().unwrap_or_else(|| extent(id, t)),
-            };
+            let place = placement(id, t, &origins);
             let rect = bounds(board, place);
             // Very thin strips and older scenes with an edge at the canvas
             // border need a reachable hit area, independent of LED geometry.
             let (body, grip) = handles(rect, canvas);
-            let name = output_name(id);
+            let name = id.name();
             let handle = ui
                 .interact(
                     body.intersect(canvas),
@@ -248,7 +362,7 @@ impl Canvas {
                     Sense::click_and_drag(),
                 )
                 .on_hover_cursor(CursorIcon::Grab)
-                .on_hover_text(name);
+                .on_hover_text(&name);
             let resize = ui
                 .interact(
                     grip.intersect(canvas),
@@ -275,10 +389,10 @@ impl Canvas {
                         .or_else(|| ui.ctx().pointer_interact_pos())
                 {
                     let delta = (at - origin) * 2000. / scale;
-                    let sized = t.extents.contains_key(&id);
+                    let sized = id.extent(t).is_some();
                     let changed = moved(start, delta, resizing);
                     if changed != place {
-                        record(t, &origins, id, changed, sized || resizing);
+                        id.store(t, &origins, changed, sized || resizing);
                     }
                 }
                 if response.drag_stopped() {
@@ -289,14 +403,15 @@ impl Canvas {
             let edge = if on { GREEN } else { SOFT };
             painter.rect_filled(rect, 3., Color32::from_gray(if on { 37 } else { 26 }));
             if let Some(layout) = self
-                .arrangement_map(id, maps, t)
+                .arrangement_map(id.target, maps, t)
                 .filter(|l| !l.size.contains(&0))
             {
-                let scale =
-                    rect.size() / vec2(f32::from(layout.size[0]), f32::from(layout.size[1]));
+                let turn = id.orientation(t);
+                let [w, h] = turn.size(layout.size).map(f32::from);
+                let scale = rect.size() / vec2(w, h);
                 let clipped = painter.with_clip_rect(rect.intersect(canvas));
                 for cell in layout.visible() {
-                    let [x, y, w, h] = cell.bounds.map(f32::from);
+                    let [x, y, w, h] = turn.cell(layout.size, cell.bounds).map(f32::from);
                     let size = (vec2(w, h) * scale - Vec2::splat(1.)).max(Vec2::splat(1.));
                     let tile = Rect::from_center_size(rect.min + vec2(x, y) * scale, size);
                     clipped.rect_filled(
@@ -318,7 +433,7 @@ impl Canvas {
         // text, its tooltip and the device selector still show its full name.
         for (rect, name) in names.into_iter().rev() {
             let max_width = (canvas.width() - 10.).clamp(1., 192.);
-            let label = input_line(ui, name, 12., max_width, INK);
+            let label = input_line(ui, &name, 12., max_width, INK);
             if let Some(bg) = label_rect(canvas, rect, label.size(), &taken) {
                 painter.rect_filled(bg, 2., Color32::from_black_alpha(224));
                 painter.galley(bg.min + Vec2::splat(1.), label, INK);
@@ -333,6 +448,62 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn moving_an_extra_drawing_updates_all_its_layers_without_retargeting() {
+        let target = Output::Product(0x26c);
+        let mut editor = Canvas::default();
+        let mut t = Timeline {
+            positions: [(target, [-500, 0])].into(),
+            extents: [(target, [600, 400])].into(),
+            ..Default::default()
+        };
+        t.layers[0].target = Some(target);
+        let mut copy = t.layers[0].clone();
+        copy.instance = Some(Instance {
+            number: 2,
+            orientation: Orientation::Right,
+            placement: Some(Placement {
+                center: [400, 0],
+                extent: [300, 450],
+            }),
+        });
+        t.layers.extend([copy.clone(), copy]);
+        let origins = editor.origins(&t, &Zones::new());
+        let all = Drawing::all(&t, &origins);
+        assert_eq!(all.len(), 2);
+        let id = Drawing::of(&t.layers[1]).unwrap();
+        editor.locate(&t.layers[1], &Zones::new());
+        assert_eq!(editor.placement, Some(id));
+        id.rotate(&mut t, Orientation::Right);
+        assert_eq!(id.orientation(&t), Orientation::Inverted);
+        assert_eq!(id.extent(&t), Some([450, 300]));
+        id.store(
+            &mut t,
+            &origins,
+            Placement {
+                center: [800, 800],
+                extent: [800, 600],
+            },
+            true,
+        );
+        assert_eq!(id.center(&t, &origins), [600, 700]);
+        assert!(t.layers.iter().all(|l| l.target == Some(target)));
+        assert_eq!(t.layers[1].instance, t.layers[2].instance);
+        assert_eq!(t.orientation(target), Orientation::Upright);
+        assert_eq!(t.positions[&target], [-500, 0]);
+        assert_eq!(t.extents[&target], [600, 400]);
+        editor.clipboard = vec![t.layers[0].clone()];
+        editor.paste(&mut t, 1, None, false);
+        assert_eq!(Drawing::of(&t.layers[1]), Some(id));
+        editor.clipboard = vec![t.layers[1].clone()];
+        editor.paste(&mut t, 0, Some(Output::Dock), false);
+        assert_eq!(
+            Drawing::of(&t.layers[0]),
+            Some(Drawing::primary(Output::Dock))
+        );
+        t.validate().unwrap();
+    }
+
     #[test]
     fn a_narrow_device_can_use_free_space_but_never_hides_a_neighbor() {
         let canvas = Rect::from_min_size(Pos2::ZERO, vec2(300., 220.));

@@ -1,6 +1,7 @@
 //! One Synapse 4 document per macro. Stage the entire dependency closure in
 //! a private directory and re-parse it before exposing any files to the user.
 use super::{Canvas, Sequence, Step, parse_at, resolve, virtual_key};
+mod standalone;
 use crate::model::folders::Folders;
 use anyhow::{Context, Result, bail, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -219,39 +220,10 @@ pub fn write(dir: &Path, macros: &[Sequence], folders: &Folders) -> Result<PathB
 }
 
 fn write_at(dir: &Path, macros: &[Sequence], canvas: Canvas, folders: &Folders) -> Result<PathBuf> {
-    ensure!(
-        (1..=4096).contains(&macros.len()),
-        "Export 1–4096 macros at a time"
-    );
-    let group = Sequence::dependency_order(macros, macros)?;
-    ensure!(group.len() == macros.len(), "Duplicate macro names");
-    let mut ids = BTreeMap::new();
-    for (i, m) in group.iter().enumerate() {
-        m.validate_structure()?;
-        ensure!(
-            ids.insert(m.name.as_str(), (i, guid()?)).is_none(),
-            "Duplicate XML macro name “{}”",
-            m.name
-        );
-    }
     let out = tempfile::Builder::new()
         .prefix("macros-xml-")
         .tempdir_in(dir)?;
-    let mut check = vec![];
-    for (i, m) in group.iter().enumerate() {
-        let xml = Document {
-            ids: &ids,
-            canvas,
-            mask: 0,
-            mode: 0,
-        }
-        .render(m, &ids[m.name.as_str()].1, folders.delay_mode(&m.name))?;
-        ensure!(
-            xml.len() <= 32 * 1024 * 1024,
-            "XML for {} exceeds 32 MiB",
-            m.name
-        );
-        check.extend(parse_at(xml.as_bytes(), || canvas)?);
+    render(macros, canvas, folders, |i, m, xml| {
         let stem: String = m
             .name
             .chars()
@@ -267,6 +239,65 @@ fn write_at(dir: &Path, macros: &[Sequence], canvas: Canvas, folders: &Folders) 
         let mut file = std::fs::File::create_new(path)?;
         file.write_all(xml.as_bytes())?;
         file.sync_all()?;
+        Ok(())
+    })?;
+    Ok(out.keep())
+}
+
+/// Resolve only the calls, retaining authored loop counts and motion
+/// buffers. Render and import the proposed documents before the user can
+/// choose to write them. Never invoke any action to compare two drafts.
+pub fn standalone(
+    macros: &[Sequence],
+    folders: &Folders,
+    current: Option<&str>,
+) -> Result<Vec<Sequence>> {
+    let mut flat = standalone::build(macros)?;
+    if let Some(name) = current {
+        flat.retain(|m| m.name == name);
+        ensure!(flat.len() == 1, "Select a macro");
+    }
+    render(&flat, Canvas::local(), folders, |_, _, _| Ok(()))?;
+    Ok(flat)
+}
+
+fn render(
+    macros: &[Sequence],
+    canvas: Canvas,
+    folders: &Folders,
+    mut stage: impl FnMut(usize, &Sequence, &str) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        (1..=4096).contains(&macros.len()),
+        "Export 1–4096 macros at a time"
+    );
+    let group = Sequence::dependency_order(macros, macros)?;
+    ensure!(group.len() == macros.len(), "Duplicate macro names");
+    let mut ids = BTreeMap::new();
+    for (i, m) in group.iter().enumerate() {
+        m.validate_structure()?;
+        ensure!(
+            ids.insert(m.name.as_str(), (i, guid()?)).is_none(),
+            "Duplicate XML macro name “{}”",
+            m.name
+        );
+    }
+    let mut check = vec![];
+    for (i, m) in group.iter().enumerate() {
+        let xml = Document {
+            ids: &ids,
+            canvas,
+            mask: 0,
+            mode: 0,
+        }
+        .render(m, &ids[m.name.as_str()].1, folders.delay_mode(&m.name))?;
+        ensure!(
+            xml.len() <= 32 * 1024 * 1024,
+            "XML for {} exceeds 32 MiB",
+            m.name
+        );
+        check.extend(parse_at(xml.as_bytes(), || canvas)?);
+        stage(i, m, &xml)?;
     }
     ensure!(
         check
@@ -275,7 +306,7 @@ fn write_at(dir: &Path, macros: &[Sequence], canvas: Canvas, folders: &Folders) 
             && resolve(check)?.iter().eq(group),
         "XML did not preserve every event"
     );
-    Ok(out.keep())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -386,6 +417,40 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn a_second_screen_gesture_round_trips_to_a_different_display_and_scale() -> Result<()> {
+        use serde_json::json;
+        for (mode, x, y) in [(1, -1920, -100), (3, -30, 15)] {
+            let record = json!({
+                "sourceScreen":[1920,1080], "sourceScale":1.5, "sourceOrigin":[-1920,-100],
+                "macroEvents":[
+                    {"Type":"actionBar","recordProfile":{"mmtSetting":mode}},
+                    {"Type":3,"MouseEvent":{"Buffer":[
+                        {"x":x,"y":y,"time":15},{"x":x+960,"y":y+540,"time":37}
+                    ]}}
+                ]
+            });
+            let m = crate::synapse::from_engine("Stroke", &record, &[])?;
+            let target = Canvas {
+                screen: Some([2560, 1440]),
+                scale: 2.,
+            };
+            render(&[m], target, &Folders::default(), |_, seq, xml| {
+                assert!(xml.contains(if mode == 1 {
+                    "<x>0</x><y>0</y>"
+                } else {
+                    "<x>-40</x><y>20</y>"
+                }));
+                assert_eq!(
+                    resolve(parse_at(xml.as_bytes(), || target)?)?,
+                    std::slice::from_ref(seq)
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn movement_modes_round_trip_without_losing_precision() -> Result<()> {
         let dir = tempfile::tempdir()?;

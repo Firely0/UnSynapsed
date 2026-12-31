@@ -171,6 +171,12 @@ pub fn binding(model: u16, id: &str, shift: bool) -> Option<Binding> {
     if !super::legacy::includes(model, id) {
         return None;
     }
+    if let Some(usage) = crate::game_keys::mouse_ports::number(model, id) {
+        return Some(Binding {
+            value: u16::from(usage),
+            ..Binding::new(ActionKind::Shortcut)
+        });
+    }
     if let Some(value) = super::legacy::mouse_button(model, id) {
         return Some(Binding {
             value,
@@ -196,6 +202,16 @@ pub fn menu(model: u16, id: &str) -> Option<Menu> {
     if !super::legacy::includes(model, id) {
         return None;
     }
+    if crate::game_keys::mouse_ports::number(model, id).is_some()
+        || (crate::game_keys::mouse_ports::dock(model)
+            && super::legacy::mouse_button(model, id).is_some())
+    {
+        // An additional action cannot suppress the original desktop event.
+        return Some(Menu {
+            names: "DEFAULT,KEYBOARD_FUNCTION,MOUSE_FUNCTION,MACRO,RAZER_HYPERSHIFT,MULTIMEDIA",
+            locked: false,
+        });
+    }
     let locked = if let Some((layout, native)) = keyboard_template(model) {
         Some(ORIGINAL.get(&layout)?.get(id)?.menu.locked && native)
     } else {
@@ -204,7 +220,11 @@ pub fn menu(model: u16, id: &str) -> Option<Menu> {
     if let Some(locked) = locked {
         // Only offer actions the local player can execute.
         return Some(Menu {
-            names: "DEFAULT,KEYBOARD_FUNCTION,MOUSE_FUNCTION,MACRO,RAZER_HYPERSHIFT,MULTIMEDIA,DISABLE",
+            names: if super::keymaps::desktop(model) {
+                "DEFAULT,KEYBOARD_FUNCTION,MOUSE_FUNCTION,SWITCH_KEYMAP,MACRO,RAZER_HYPERSHIFT,MULTIMEDIA,DISABLE"
+            } else {
+                "DEFAULT,KEYBOARD_FUNCTION,MOUSE_FUNCTION,MACRO,RAZER_HYPERSHIFT,MULTIMEDIA,DISABLE"
+            },
             locked,
         });
     }
@@ -258,6 +278,19 @@ pub fn stage_options(p: &Product) -> Vec<(u16, &'static str)> {
 }
 
 pub fn controller_name(p: &Product, v: u16) -> Option<&'static str> {
+    // The keypad profile engine writes a single controller code. Curves and
+    // extra keyboard output stay in the local switch-travel editor.
+    if p.pid == crate::catalog::onboard::joystick::PID {
+        return match v {
+            32..=41 | 44..=47 | 52 | 53 | 128..=135
+                if crate::catalog::onboard::spec(p.pid)
+                    .is_some_and(|s| s.feature("controllerGroup")) =>
+            {
+                input::controller_name(v, false)
+            }
+            _ => None,
+        };
+    }
     if p.family != "Gamepad"
         || !MODELS
             .get(&p.model)
@@ -290,7 +323,9 @@ pub fn allows_extra(p: &Product, id: &str, shift: bool, a: &Binding) -> bool {
             matches!(p.family, "Keyboard" | "Keypad" | "Laptop")
                 && binding(p.model, id, shift).as_ref() == Some(a)
         }
-        ActionKind::HyperShift if super::keymaps::supported(p.model) => {
+        // On the V2 Pro only the digital stick uses local map switching.
+        // Its native analog keys keep the device's own Hypershift support.
+        ActionKind::HyperShift if matches!(p.model, 0x22b | 0x244) => {
             !shift
                 && p.layout()
                     .buttons
@@ -300,7 +335,13 @@ pub fn allows_extra(p: &Product, id: &str, shift: bool, a: &Binding) -> bool {
                     .is_some_and(|r| r.local_layers(p.model) && !r.pulse())
         }
         ActionKind::Perfect180 => crate::catalog::turn::eligible(p, id, shift),
-        ActionKind::Controller => controller_name(p, a.value).is_some(),
+        ActionKind::Controller => {
+            controller_name(p, a.value).is_some()
+                && (p.family == "Gamepad"
+                    || (menu(p.model, id).is_some_and(|m| m.offers(a.kind))
+                        && a.mods == 0
+                        && a.count == 1))
+        }
         ActionKind::ScrollStage => stage_options(p).iter().any(|&(v, _)| a.value == v),
         ActionKind::WheelMode => has_wheel_mode(p),
         _ => true,

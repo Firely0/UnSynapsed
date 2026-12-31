@@ -54,6 +54,19 @@ impl Device {
         Ok(channels)
     }
 
+    /// The file limit depends on the color plane. Warn before the user
+    /// starts a long export that will need a lower sampling rate.
+    pub fn reduced_rate(&self, t: &Timeline) -> bool {
+        let (rows, cols) = self.dimensions();
+        let Some(limit) = Animation::frame_limit(self.kind, rows, cols) else {
+            return false;
+        };
+        t.length > 300_000
+            && t.validate().is_ok()
+            && boundaries(&t.selected(self.output))
+                .is_ok_and(|(cuts, dynamic)| dynamic && needs_reduction(&cuts, limit))
+    }
+
     /// Sample one chosen output with no hardware brightness baked into RGB.
     pub fn render(&self, timeline: &Timeline) -> Result<Animation> {
         timeline.validate()?;
@@ -66,6 +79,11 @@ impl Device {
         );
         let (cuts, dynamic) = boundaries(&t)?;
         let (rows, cols) = self.dimensions();
+        let cap = Animation::frame_limit(self.kind, rows, cols).context(MISMATCH)?;
+        let reduce = dynamic && needs_reduction(&cuts, cap);
+        // Reserve one frame at every exact boundary, then distribute
+        // the remaining budget proportionally. Bound work before sampling.
+        let budget = cap.checked_sub(cuts.len() - 1).context(COMPLEX)? as u64;
         let channels = self.channels(&lights)?;
         let mut frames: Vec<(Duration, Vec<Rgb>)> = Vec::new();
         let mut sample = |ms: u32, hold: u32| -> Result<()> {
@@ -97,16 +115,16 @@ impl Device {
         };
         for times in cuts.windows(2) {
             let span = times[1] - times[0];
-            let count = if dynamic {
-                ((span * 30 + 500) / 1000).clamp(1, (span / 33).max(1))
-            } else {
-                1
-            };
+            let mut count = if dynamic { samples(span) } else { 1 };
+            if reduce {
+                count = count.min(1 + (u64::from(span) * budget / u64::from(t.length)) as u32);
+            }
             // Distribute fractional milliseconds across the interval and
             // preserve its final boundary, including at the loop seam.
+            let point = |n: u32| (u64::from(span) * u64::from(n) / u64::from(count)) as u32;
             for i in 0..count {
-                let start = span * i / count;
-                sample(times[0] + start, span * (i + 1) / count - start)?;
+                let start = point(i);
+                sample(times[0] + start, point(i + 1) - start)?;
             }
         }
         ensure!(
@@ -119,6 +137,17 @@ impl Device {
     }
 }
 
+fn samples(span: u32) -> u32 {
+    ((span * 30 + 500) / 1000).clamp(1, (span / 33).max(1))
+}
+
+fn needs_reduction(cuts: &[u32], limit: usize) -> bool {
+    cuts.windows(2)
+        .map(|w| samples(w[1] - w[0]) as usize)
+        .sum::<usize>()
+        > limit
+}
+
 fn boundaries(t: &Timeline) -> Result<(Vec<u32>, bool)> {
     let mut cuts = BTreeSet::from([0, t.length]);
     let mut dynamic = false;
@@ -126,13 +155,21 @@ fn boundaries(t: &Timeline) -> Result<(Vec<u32>, bool)> {
         ensure!(
             !matches!(layer.kind, Kind::Reactive | Kind::Audio | Kind::Battery)
                 && !layer.motion.toggle_on_keys
+                && layer.motion.trigger.is_none()
                 && layer.quick.is_none()
                 && layer.projection.is_none()
                 && layer.ambient_average.is_none(),
             LIVE
         );
-        cuts.extend([layer.start, layer.end]);
-        if layer.kind == Kind::Static && layer.motion.cycles == 0 {
+        // The last repeat can finish between sample ticks, long before
+        // the clip ends. Preserve the actual transition even at a reduced rate.
+        let period = layer.period();
+        let end = layer
+            .motion
+            .finite_duration(period)
+            .map_or(layer.end, |span| (layer.start + span).min(layer.end));
+        cuts.extend([layer.start, end]);
+        if layer.kind == Kind::Static {
             continue;
         }
         // A gradient with adjacent holds, as emitted by the importer,
@@ -140,15 +177,15 @@ fn boundaries(t: &Timeline) -> Result<(Vec<u32>, bool)> {
         let stops = layer.stops.iter().collect::<Vec<_>>();
         if layer.kind == Kind::Gradient
             && !layer.reverse
-            && layer.period() == 1000
-            && layer.end - layer.start <= 1000
+            && period == 1000
+            && end - layer.start <= 1000
             && stops
                 .windows(2)
                 .all(|p| p[0].1 == p[1].1 || p[1].0 - p[0].0 == 1)
         {
             for pair in stops.windows(2) {
                 let time = layer.start + u32::from(*pair[1].0);
-                if time < layer.end && pair[0].1 != pair[1].1 {
+                if time < end && pair[0].1 != pair[1].1 {
                     cuts.insert(time);
                 }
             }

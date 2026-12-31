@@ -13,6 +13,7 @@ pub enum Kind {
     Commands,
     Scroll,
     Media,
+    Productivity,
     Combined,
     Text,
     Mouse,
@@ -59,7 +60,7 @@ impl Kind {
     // with this exact action before a player can use it.
     pub(super) fn input(self) -> u32 {
         match self {
-            Self::Media | Self::Text | Self::KeyMacro { .. } => KEYBOARD,
+            Self::Media | Self::Productivity | Self::Text | Self::KeyMacro { .. } => KEYBOARD,
             Self::Mouse | Self::Scroll | Self::MouseMacro { .. } => POINTER,
             Self::Macro | Self::Timeline { .. } | Self::Combined => KEYBOARD | POINTER,
             _ => 0,
@@ -73,7 +74,7 @@ impl Kind {
         self.remote() || self == Self::Commands
     }
     pub(super) fn windowed(self) -> bool {
-        self.playback() && self != Self::Media || self == Self::Record
+        self.playback() && !matches!(self, Self::Media | Self::Productivity) || self == Self::Record
     }
 
     pub(super) fn text(self) -> bool {
@@ -93,6 +94,7 @@ impl Kind {
         key.valid()
             && (!(self.playback() || self == Self::Record) || key.mods == 0)
             && (self != Self::Media || (58..=68).contains(&key.usage))
+            && (self != Self::Productivity || (58..=67).contains(&key.usage))
             && (self != Self::Mouse || (104..=115).contains(&key.usage))
     }
 
@@ -120,6 +122,7 @@ impl Kind {
             Self::Timeline { text: false, .. } => "macro_pointer",
             Self::Timeline { .. } => "macro_text",
             Self::Media => return format!("media_{}", key.usage),
+            Self::Productivity => "productivity",
             Self::Mouse => "mouse6",
             Self::Combined => "combined",
             Self::Text => "text",
@@ -148,6 +151,7 @@ impl Kind {
             Self::Timeline { text: false, .. } => "macro with pointer positions",
             Self::Timeline { .. } => "macro with clipboard",
             Self::Media => "multimedia key",
+            Self::Productivity => "productivity keyboard shortcut",
             Self::Mouse => "mouse button 6",
             Self::Combined => "key and mouse combination",
             Self::Text => "text shortcut",

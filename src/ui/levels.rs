@@ -2,8 +2,129 @@
 //! product. The user chooses between them. Never pick the default device.
 use super::*;
 pub(super) mod defaults;
+mod emote;
 use crate::catalog::levels::{Binding, Change, Channels, Edit, Flow, Request};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+/// One metadata request at a time. No stream or saved setting here.
+#[derive(Default)]
+pub(super) struct Scan<T> {
+    pending: Option<std::thread::JoinHandle<anyhow::Result<T>>>,
+    pub result: Option<Result<T, String>>,
+}
+
+impl<T: Send + 'static> Scan<T> {
+    pub fn start(&mut self, read: impl FnOnce() -> anyhow::Result<T> + Send + 'static) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.result = None;
+        match std::thread::Builder::new()
+            .name("app-audio-scan".into())
+            .spawn(crate::catalog::units::scoped(read))
+        {
+            Ok(handle) => self.pending = Some(handle),
+            Err(e) => self.result = Some(Err(e.to_string())),
+        }
+    }
+    pub fn poll(&mut self, ui: &mut Ui) -> bool {
+        if self.pending.as_ref().is_some_and(|h| !h.is_finished()) {
+            ui.spinner();
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return true;
+        }
+        if let Some(handle) = self.pending.take() {
+            self.result = Some(match handle.join() {
+                Ok(r) => r.map_err(|e| format!("{e:#}")),
+                Err(_) => {
+                    Err("Audio devices changed. Refresh and choose the endpoint again.".into())
+                }
+            });
+        }
+        false
+    }
+}
+
+/// One requested metadata snapshot. Drop results and outstanding requests
+/// when the route stops or the page is hidden long enough to go stale.
+#[derive(Default)]
+pub(super) struct RouteCheck {
+    pub scan: Scan<Vec<String>>,
+    pub checked: Option<Instant>,
+}
+impl RouteCheck {
+    pub fn expire(&mut self) {
+        if self
+            .checked
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(8))
+        {
+            *self = Self::default();
+        }
+    }
+    pub fn start(&mut self, read: impl FnOnce() -> anyhow::Result<Vec<String>> + Send + 'static) {
+        self.checked = Some(Instant::now());
+        self.scan.start(read);
+    }
+    pub fn requested(&mut self, ui: &mut Ui) -> bool {
+        self.expire();
+        if self.scan.poll(ui) {
+            return false;
+        }
+        if command(ui, tr("Check app routing")).clicked() {
+            ui.ctx().request_repaint();
+            return true;
+        }
+        match &self.scan.result {
+            Some(Ok(names)) if !names.is_empty() => {
+                caption(ui, trf!("Apps seen on this route · {0}", names.join(", ")));
+            }
+            Some(Ok(_)) => caption(
+                ui,
+                tr("No active app confirmed. Check the device in your app."),
+            ),
+            Some(Err(_)) => caption(ui, tr("Could not check app routing on this system.")),
+            None => {}
+        }
+        false
+    }
+}
+
+// Consent is scoped to one live session. It can never be restored,
+// shared with a preview or inherited after reconnecting.
+pub(super) struct AppSession {
+    inner: crate::catalog::levels::surround::Session,
+    pub keep_mic: bool,
+    pub device: String,
+    pub clients: RouteCheck,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub cable: Option<crate::catalog::levels::surround::cable::Cable>,
+}
+impl From<crate::catalog::levels::surround::Session> for AppSession {
+    fn from(inner: crate::catalog::levels::surround::Session) -> Self {
+        Self {
+            inner,
+            keep_mic: false,
+            device: String::new(),
+            clients: Default::default(),
+            #[cfg(any(windows, target_os = "macos"))]
+            cable: None,
+        }
+    }
+}
+impl std::ops::Deref for AppSession {
+    type Target = crate::catalog::levels::surround::Session;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl std::ops::DerefMut for AppSession {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State(BTreeMap<(u16, Flow), Panel>);
@@ -14,6 +135,37 @@ struct Panel {
     result: Option<Channels>,
     selected: Option<String>,
     percent: Option<u8>,
+    updated: Option<Instant>,
+}
+
+impl Panel {
+    // Poll only while the page is visible. Do not replace a slider or
+    // number draft during a drag, a keyboard edit, or an open picker.
+    fn refresh(&self, ui: &Ui, ready: bool) -> bool {
+        let Some(updated) = self.updated else {
+            return false;
+        };
+        if !ready || !ui.input(|i| i.focused) {
+            return false;
+        }
+        let wait = Duration::from_secs(1).saturating_sub(updated.elapsed());
+        if !wait.is_zero() {
+            ui.ctx().request_repaint_after(wait);
+            return false;
+        }
+        !Popup::is_any_open(ui.ctx())
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !ui.input(|i| {
+                i.pointer.any_down()
+                    || i.pointer.any_released()
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Cut
+                        )
+                    })
+            })
+    }
 }
 
 #[derive(Default)]
@@ -26,7 +178,6 @@ impl State {
     pub fn disconnected(&mut self, pid: u16) {
         self.0.retain(|&(id, _), _| id != pid);
     }
-    #[cfg(target_os = "linux")]
     pub fn mic_still_selected(&self, route: crate::catalog::levels::surround::Route) -> bool {
         let Some(panel) = self.0.get(&(route.pid, Flow::Capture)) else {
             return false;
@@ -54,6 +205,7 @@ impl State {
     pub fn received(&mut self, pid: u16, flow: Flow, result: Channels) {
         if let Some(panel) = self.0.get_mut(&(pid, flow)) {
             panel.percent = None;
+            panel.updated = result.is_ok().then(Instant::now);
             panel.result = Some(result);
         }
     }
@@ -114,6 +266,9 @@ impl State {
                 return None;
             }
         };
+        if panel.refresh(ui, ready) {
+            shown.request = Some(request.clone());
+        }
         ui.horizontal_wrapped(|ui| {
             caption(ui, tr("System audio"));
             if small(ui, tr("Refresh levels")).clicked() && ready {
@@ -178,10 +333,39 @@ impl State {
         else {
             return shown;
         };
+        if b.flow == Flow::Capture && crate::catalog::levels::separate_mic(pid) {
+            caption(
+                ui,
+                tr(
+                    "USB microphone adjusts device gain and mute. Your system mixer may link these controls.",
+                ),
+            );
+            // A hardware-backed Windows fader may be the only one. Keep
+            // the system preference portable without offering a duplicate
+            // slider, switch or restore button.
+            let missing = |ui: &mut Ui, label: &str, value: Option<String>| {
+                caption(ui, format!("{} · {}", tr(label), tr("Unavailable")));
+                if let Some(value) = value {
+                    caption(ui, format!("{} · {value}", tr("Saved model preferences")));
+                }
+            };
+            if active.percent().is_none() {
+                shown.level = true;
+                missing(ui, b.level, saved.0.map(|v| format!("{v}%")));
+            }
+            if b.enable_key.is_some() && active.system_mute().is_none() {
+                shown.enabled = true;
+                missing(
+                    ui,
+                    "Microphone on",
+                    saved.1.map(|v| tr(if v { "On" } else { "Off" }).to_owned()),
+                );
+            }
+        }
         let mut change = None;
         ui.add_enabled_ui(ready && shown.request.is_none(), |ui| {
             if b.enable_key.is_some()
-                && let Some(muted) = active.muted
+                && let Some(muted) = active.system_mute()
             {
                 shown.enabled = true;
                 let mut on = !muted;
@@ -434,6 +618,7 @@ impl App {
             ui.add_space(20.);
             ui.vertical_centered(|ui| {
                 ui.set_max_width(ui.available_width().min(560.));
+                self.emote_audio_references(ui, p.pid, false);
                 for flow in [Flow::Playback, Flow::Capture] {
                     let Some(b) = binding(p, flow).filter(|b| b.tab == SYSTEM_AUDIO) else {
                         continue;
@@ -493,6 +678,7 @@ mod tests {
     fn mic_route_survives_panel_refresh_but_never_follows_a_new_input() {
         let mut state = State::default();
         let channel = |id: &str| Channel {
+            usb: Default::default(),
             id: id.into(),
             label: "Headset".into(),
             levels: vec![0.2],
@@ -560,6 +746,105 @@ mod tests {
     }
 
     #[test]
+    fn hardware_capture_fields_keep_unavailable_saved_system_levels_inert() {
+        for pid in [0x529, 0x52d, 0x58c] {
+            let ctx = Context::default();
+            let mut state = State::default();
+            let b = binding(&PRODUCTS[&pid], Flow::Capture).unwrap();
+            let pair = (pid, b.flow);
+            state.0.entry(pair).or_default();
+            state.received(
+                pid,
+                b.flow,
+                Ok(vec![Channel {
+                    usb: crate::catalog::levels::UsbControls {
+                        volume: true,
+                        mute: true,
+                        #[cfg(windows)]
+                        sidetone: None,
+                    },
+                    id: "usb".into(),
+                    label: "Microphone".into(),
+                    levels: vec![0.45],
+                    muted: Some(true),
+                }]),
+            );
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                let shown = state.show(ui, pid, b, true, (Some(23), Some(false)), (false, None));
+                assert!(shown.request.is_none());
+                assert!(shown.level);
+                assert_eq!(shown.enabled, pid != 0x529);
+            });
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains("23%")))
+            );
+            assert_eq!(state.0[&pair].percent, None);
+        }
+    }
+
+    #[test]
+    fn visible_levels_follow_system_changes_without_writes_or_interrupted_gestures() {
+        let ctx = Context::default();
+        let pid = 0xf20;
+        let b = binding(&PRODUCTS[&pid], Flow::Playback).unwrap();
+        let pair = (pid, b.flow);
+        let mut state = State::default();
+        let draw = |state: &mut State, ready, events| {
+            let mut shown = Shown::default();
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    shown = state.show(ui, pid, b, ready, (Some(10), Some(false)), (false, None));
+                },
+            );
+            shown.request
+        };
+        let read = |percent: u8, muted| {
+            Ok(vec![Channel {
+                usb: Default::default(),
+                id: "adapter".into(),
+                label: "Base Station".into(),
+                levels: vec![f32::from(percent) / 100.],
+                muted: Some(muted),
+            }])
+        };
+        assert!(draw(&mut state, true, vec![]).unwrap().edit.is_none());
+        state.received(pid, b.flow, read(51, false));
+        assert!(draw(&mut state, true, vec![]).is_none());
+        let panel = state.0.get_mut(&pair).unwrap();
+        assert_eq!(panel.percent, Some(51));
+        panel.updated = Instant::now().checked_sub(Duration::from_secs(2));
+        let button = |pressed| Event::PointerButton {
+            pos: pos2(500., 500.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        for pressed in [true, false] {
+            assert!(draw(&mut state, true, vec![button(pressed)]).is_none());
+        }
+        assert!(draw(&mut state, false, vec![]).is_none());
+        let poll = draw(&mut state, true, vec![]).unwrap();
+        assert_eq!((poll.pid, poll.flow), pair);
+        assert!(poll.edit.is_none());
+        state.received(pid, b.flow, read(25, true));
+        assert!(draw(&mut state, true, vec![]).is_none());
+        let panel = &state.0[&pair];
+        assert_eq!(panel.percent, Some(25));
+        assert_eq!(
+            panel.result.as_ref().unwrap().as_ref().unwrap()[0].muted,
+            Some(true)
+        );
+    }
+
+    #[test]
     fn tournament_controller_never_chooses_between_game_and_chat() {
         let ctx = Context::default();
         let b = binding(&PRODUCTS[&INLINE], Flow::Playback).unwrap();
@@ -578,6 +863,7 @@ mod tests {
         assert_eq!((query.pid, query.flow), pair);
         assert!(query.edit.is_none());
         let channels = ["Game", "Chat"].map(|name| Channel {
+            usb: Default::default(),
             id: name.to_owned(),
             label: format!("Razer USB Audio Controller - {name} (Kraken Tournament Edition)"),
             levels: vec![0.5],

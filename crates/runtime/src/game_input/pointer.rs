@@ -60,6 +60,126 @@ mod tests {
         product::{Assignment, Profiles},
     };
     #[test]
+    fn epic_chroma_new_buttons_never_become_a_desktop_or_linked_number_row() {
+        use crate::{
+            catalog::units::Unit,
+            game_keys::mouse_ports::{EPIC_DOCK as DOCK, EPIC_WIRED as WIRED},
+            games::Game,
+        };
+        for pid in [WIRED, DOCK] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layer = &mut set.entries.get_mut("Default").unwrap()[0];
+            for (id, value) in [("RightClick", 4), ("KEY_1", 6), ("KEY_EQUAL", 7)] {
+                layer.insert(
+                    id.into(),
+                    Assignment {
+                        binding: Binding {
+                            value,
+                            ..Binding::new(ActionKind::Shortcut)
+                        },
+                        name: None,
+                    },
+                );
+            }
+            layer.insert(
+                "KEY_3".into(),
+                Assignment {
+                    binding: Binding::new(ActionKind::Disabled),
+                    name: None,
+                },
+            );
+            let mut device = Config::physical_buttons(p, Some(&set), &[]).unwrap();
+            assert!(device.requires_physical_buttons());
+            assert!(device.uses(30) && device.uses(46) && !device.uses(32));
+            assert_eq!(device.uses(Button::Right as u8), pid == DOCK);
+            assert!(device.live_buttons.is_none() && device.live_dpi.is_none());
+            assert_eq!(device.skipped().len(), 1);
+            assert!(device.approval(&Game::new_link()).is_err());
+            let mut after = device.clone();
+            device
+                .bind_input(pid, Unit::new(pid, b"USB", 4), None)
+                .unwrap();
+            after
+                .bind_input(pid, Unit::new(pid, b"USB", 5), None)
+                .unwrap();
+            assert_ne!(device, after);
+            assert!(Config::default().with_mouse(device).is_err());
+            let regular = Config::reviewed(p, Some(&set), &[]).unwrap();
+            assert!(!regular.uses(30) && !regular.uses(46) && !regular.uses(32));
+            assert_eq!(regular.uses(Button::Right as u8), pid == WIRED);
+            for linked in [
+                Config::linked(p, &set, &[], Default::default()),
+                Config::shortcut(p, &set, &[], Default::default()),
+            ] {
+                if pid == DOCK {
+                    assert!(linked.is_err());
+                } else {
+                    let cfg = linked.unwrap();
+                    assert!(cfg.uses(Button::Right as u8));
+                    assert!(!cfg.uses(30) && !cfg.uses(46) && !cfg.uses(32));
+                    assert_eq!(cfg.skipped().len(), 3);
+                }
+            }
+        }
+        for pid in [0x21, 0x31, 0x41, 0x50, 0x53] {
+            assert!(
+                Config::physical_buttons(&PRODUCTS[&pid], Some(&Profiles::default()), &[]).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn old_pointer_profiles_never_gain_mouse_button_sessions_by_inheritance() -> anyhow::Result<()>
+    {
+        use crate::game_keys::mouse_ports;
+        for p in PRODUCTS.values().filter(|p| mouse_ports::model(p)) {
+            let bind = |value| Assignment {
+                binding: Binding {
+                    value,
+                    ..Binding::new(ActionKind::Shortcut)
+                },
+                name: None,
+            };
+            let mut set = Profiles::default();
+            if !mouse_ports::dock(p.pid) {
+                set.entries.get_mut("Default").unwrap()[0].insert("Button4".into(), bind(12));
+            }
+            let before = Config::reviewed(p, Some(&set), &[])?;
+            assert!(Config::physical_buttons(p, Some(&set), &[])?.empty());
+            let layer = &mut set.entries.get_mut("Default").unwrap()[0];
+            for b in &p.layout().buttons {
+                if b.editable(p) && mouse_ports::physical_only(p, b) {
+                    layer.insert(b.id.clone(), bind(9));
+                }
+            }
+            let regular = Config::reviewed(p, Some(&set), &[])?;
+            assert_eq!(regular, before);
+            let manual = Config::physical_buttons(p, Some(&set), &[])?;
+            assert!(!manual.empty());
+            assert!(
+                manual
+                    .sources()
+                    .all(|u| !regular.uses(*u) && mouse_ports::eligible(p.pid, *u))
+            );
+            for attempt in [
+                Config::linked(p, &set, &[], Default::default()),
+                Config::shortcut(p, &set, &[], Default::default()),
+            ] {
+                if mouse_ports::dock(p.pid) {
+                    assert!(attempt.is_err());
+                } else {
+                    let linked = attempt?;
+                    assert_eq!(linked.assigned(), before.assigned());
+                    assert!(linked.uses(Button::Back as u8));
+                    assert!(manual.sources().all(|u| !linked.uses(*u)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_mouse_sources_match_only_unstored_usb_switches() {
         let (mut models, mut count) = (0, 0);
         let (mut legacy, mut local) = (0, 0);
@@ -70,7 +190,9 @@ mod tests {
             let mut set = Profiles::default();
             let layer = &mut set.entries.get_mut(&set.selected).unwrap()[0];
             for b in &p.layout().buttons {
-                if !assignments::available(p, b) {
+                if !assignments::available(p, b)
+                    || crate::game_keys::mouse_ports::physical_only(p, b)
+                {
                     continue;
                 }
                 assert!(b.enabled && b.input != "LeftClick");
@@ -91,6 +213,11 @@ mod tests {
                 );
             }
             let n = layer.len();
+            if crate::game_keys::mouse_ports::dock(p.pid) {
+                assert_eq!(n, 0);
+                assert!(Config::reviewed(p, Some(&set), &[]).unwrap().empty());
+                continue;
+            }
             if p.variant == "Other" {
                 legacy += 1;
                 local += n;

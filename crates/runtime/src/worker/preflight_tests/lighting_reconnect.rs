@@ -127,6 +127,84 @@ fn a_lighting_opt_out_preserves_the_nonlighting_part_of_a_reconnect() -> Result<
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+#[test]
+fn pending_sleep_preserves_non_lighting_settings_and_reports_deferred_rules() -> Result<()> {
+    use scenes::adaptive;
+    let unit = Unit::new(KEYBOARD, b"desk", 2);
+    let mut state = Session {
+        usb: vec![unit.pid],
+        arrivals: [(unit.pid, unit)].into(),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // An unrelated mouse already requested the shared logind delay.
+        let post = state.adaptive.simulate_power();
+        let (delay, _) = std::os::unix::net::UnixStream::pair()?;
+        post(Some(delay.into()));
+        state
+            .adaptive
+            .power_event(&mut state.panels, false, true, |_| {})?;
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    state
+        .adaptive
+        .desktop_power_event(&mut state.panels, true, false, false)?;
+    assert!(state.adaptive.power_preparing());
+    for (mixed, skipped) in [(false, true), (true, true), (true, false)] {
+        let inspected = Rc::new(Cell::new(false));
+        let read = inspected.clone();
+        let links = mixed
+            .then(|| {
+                keyboard(2, 127, move |d| {
+                    assert!(d[7] >= 128, "SET during reconnect");
+                    // A mixed restore reads the device once to verify its profile.
+                    // The lighting-only case gets no simulated connection at all.
+                    if d[6..8] == [3, 0x80] {
+                        read.set(true);
+                    }
+                })
+            })
+            .into_iter()
+            .collect();
+        let mut job = restore_level(unit, mixed);
+        let Job::RestoreSettings(request) = &mut job else {
+            unreachable!()
+        };
+        if skipped {
+            request.rules.lighting = Some(adaptive::Settings {
+                profile: "Work".into(),
+                slot: request.rules.slot.clone(),
+                options: adaptive::Options {
+                    sleep: true,
+                    ..Default::default()
+                },
+            });
+        } else {
+            assert!(request.skip_lighting());
+        }
+        state.before_lighting_change(&job)?;
+        let reply =
+            with_control_links(links, || state.dispatch_editor(job, &|_| unreachable!()).0)?;
+        let Reply::SettingsRestored(u, result, None) = reply else {
+            panic!("Missing restore completion")
+        };
+        assert_eq!(u, unit);
+        assert_eq!(
+            result,
+            if skipped {
+                Err(LIGHTING_PAUSED.to_owned())
+            } else {
+                Ok(0)
+            }
+        );
+        assert_eq!(inspected.get(), mixed);
+        assert!(state.adaptive.status().is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn stale_brightness_rearms_only_the_same_panel_without_applying_a_draft() -> Result<()> {
     use crate::catalog::WriteEvidence;
@@ -232,6 +310,7 @@ fn keyboard_shortcuts_pin_the_direct_or_paired_usb_arrival() {
                 pid,
                 action: backlight::Action::Up,
                 expected: None,
+                identity: None,
             });
             assert_eq!(job.arrival_pid(), Some(pid));
             assert_eq!(job.lighting_pid(None), Some(pid));
@@ -280,6 +359,7 @@ fn opt_out_during_shortcut_read_cancels_the_toggle() -> Result<()> {
         pid: KEYBOARD,
         action: backlight::Action::Toggle,
         expected: Some(2),
+        identity: None,
     });
     state.before_lighting_change(&job)?;
     let reply = on_unit(Some(unit), || {

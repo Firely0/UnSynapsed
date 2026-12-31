@@ -6,7 +6,7 @@
 //! Packet fields: <https://gitlab.com/OpenRGBDevelopers/OpenRGB-Wiki/-/issues/1>
 //! Color order and availability: OpenRGB ASRockPolychromeUSBController,
 //! ReadConfigTables, GetZoneConfig and WriteZone.
-use super::{Change, Control, Readings, Value};
+use super::{Change, Control, Readings, Value, board_ports};
 use anyhow::{Context, Result, bail, ensure};
 use hidapi::{BusType, DeviceInfo, HidApi, HidDevice};
 
@@ -143,8 +143,8 @@ fn led_counts(device: &dyn Reports) -> Result<[u8; 2]> {
     ensure!(
         counts == &second[4..12]
             && counts.iter().any(|&n| n != 0)
-            && counts[2] <= 80
-            && counts[3] <= 80,
+            && counts[2] <= board_ports::LIMIT
+            && counts[3] <= board_ports::LIMIT,
         "Invalid or changing ASRock LED counts"
     );
     Ok([counts[2], counts[3]])
@@ -175,7 +175,7 @@ impl StaticColor {
         // 0x1e is also the missing-port sentinel. Never treat that as a
         // writable 30-LED strip, even if the presence bitmap is set.
         ensure!(
-            !matches!(count, 0 | 0x1e) && query(device, 0x14, 1)?[4] & (1 << zone) != 0,
+            board_ports::confirmed(count) && query(device, 0x14, 1)?[4] & (1 << zone) != 0,
             "ARGB header unavailable or LED count ambiguous"
         );
         let swap = query(device, 0x14, 3)?[4] & (1 << zone) != 0;
@@ -232,10 +232,27 @@ pub(super) struct Session {
 
 impl Session {
     fn read(device: Box<dyn Reports>) -> Result<(Self, Readings)> {
-        let counts = led_counts(device.as_ref())?;
+        // Counts outside the presence bitmap can be stale. Check the
+        // two physical headers on either side of the count reads. Never
+        // expose another row as a substitute or report the 0x1e sentinel.
+        let available = || query(device.as_ref(), 0x14, 1).map(|v| v[4] & 0x0c);
+        let presence = available()?;
+        let reported = led_counts(device.as_ref())?;
+        ensure!(
+            presence == available()?,
+            "Invalid or changing ASRock LED counts"
+        );
+        let counts = std::array::from_fn(|i| {
+            let n = reported[i];
+            if presence & (1 << board_ports::ZONES[i]) != 0 && board_ports::confirmed(n) {
+                n
+            } else {
+                0
+            }
+        });
         let mut rows = vec![(Control::BoardLeds, Ok(Value::BoardLeds(counts)))];
         let mut colors = Vec::new();
-        for zone in [2, 3] {
+        for zone in board_ports::ZONES {
             let value = StaticColor::read(device.as_ref(), zone, counts).map(|state| {
                 colors.push(state);
                 Value::BoardColor(state.rgb)
@@ -392,6 +409,51 @@ mod tests {
         assert!(led_counts(&Pair(RefCell::new([first, changed]))).is_err());
         let zone = board().borrow().zones[0];
         assert!(led_counts(&Pair(RefCell::new([zone; 2]))).is_err());
+    }
+
+    #[test]
+    fn only_stable_present_headers_contribute_layouts_and_no_read_changes_the_board() {
+        for (zone, count, present) in [(2, 30, true), (3, 0, true), (3, 14, false)] {
+            let device = board();
+            let mut expected = [24, 80];
+            expected[zone - 2] = 0;
+            device.borrow_mut().counts[zone] = count;
+            if !present {
+                device.borrow_mut().available &= !(1 << zone);
+            }
+            let (session, rows) = Session::read(Box::new(device.clone())).unwrap();
+            assert_eq!(rows[0].1, Ok(Value::BoardLeds(expected)));
+            assert!(rows[zone - 1].1.is_err());
+            assert!(session.apply(change(zone as u8)).is_err());
+            assert!(device.borrow().writes.is_empty());
+        }
+
+        // A non-static header can still have a stable geometry. Keep
+        // that separate from the single allowed color change.
+        let device = board();
+        device.borrow_mut().zones[0][4] = 2;
+        let (session, rows) = Session::read(Box::new(device.clone())).unwrap();
+        assert_eq!(rows[0].1, Ok(Value::BoardLeds([24, 80])));
+        assert!(rows[1].1.is_err() && rows[2].1.is_ok());
+        assert!(session.apply(change(2)).is_err());
+        assert!(device.borrow().writes.is_empty());
+    }
+
+    #[test]
+    fn a_changing_presence_bitmap_rejects_even_matching_counts() {
+        struct Changing(Rc<RefCell<Board>>);
+        impl Reports for Changing {
+            fn exchange(&self, packet: &[u8; 65]) -> Result<[u8; 64]> {
+                let answer = self.0.exchange(packet)?;
+                if packet[1] == 0x14 && packet[3] == 1 {
+                    self.0.borrow_mut().available ^= 1 << 3;
+                }
+                Ok(answer)
+            }
+        }
+        let device = board();
+        assert!(Session::read(Box::new(Changing(device.clone()))).is_err());
+        assert!(device.borrow().writes.is_empty());
     }
 
     #[test]

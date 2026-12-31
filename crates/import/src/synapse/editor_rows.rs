@@ -12,7 +12,7 @@ fn number(v: &Value) -> Result<f64> {
     ensure!(n.is_finite(), "Invalid number");
     Ok(n)
 }
-fn natural(v: &Value) -> Result<u32> {
+pub(super) fn natural(v: &Value) -> Result<u32> {
     let n = number(v)?;
     ensure!(
         (0.0..=f64::from(u32::MAX)).contains(&n) && n.fract() == 0.,
@@ -124,7 +124,11 @@ pub(super) fn motion_groups(steps: &[Step], rows: &Value) -> Option<Vec<Step>> {
     source.next().is_none().then_some(grouped)
 }
 
-pub(super) fn decode(name: &str, m: &Value, records: &[Value]) -> Result<Sequence> {
+pub(super) fn decode(
+    name: &str,
+    m: &Value,
+    resolve: impl Fn(&str) -> Result<Step>,
+) -> Result<Sequence> {
     use Step::*;
     let rows = m["macroEvents"].as_array().context("Missing editor rows")?;
     ensure!(rows.len() <= 100_000, "Too many editor rows");
@@ -151,14 +155,15 @@ pub(super) fn decode(name: &str, m: &Value, records: &[Value]) -> Result<Sequenc
     }
     let mut media = super::multimedia::Press::default();
     let mut mask = 0;
-    let mut refs = None;
     let mut steps = Vec::new();
+    let origin = serde_json::from_value::<[i32; 2]>(m["sourceOrigin"].clone()).unwrap_or_default();
     let canvas = std::cell::LazyCell::new(|| {
-        if let Ok(screen) = serde_json::from_value::<[i32; 2]>(m["sourceScreen"].clone())
-            && screen.iter().all(|n| (1..=131072).contains(n))
-        {
+        if let Ok(screen) = serde_json::from_value::<[i32; 2]>(m["sourceScreen"].clone()) {
             Canvas {
-                screen: Some(screen),
+                screen: screen
+                    .iter()
+                    .all(|n| (1..=131072).contains(n))
+                    .then_some(screen),
                 scale: m["sourceScale"]
                     .as_f64()
                     .filter(|s| (0.25..=8.0).contains(s))
@@ -245,7 +250,16 @@ pub(super) fn decode(name: &str, m: &Value, records: &[Value]) -> Result<Sequenc
                         let start = steps.len();
                         let mut remainder = 0.;
                         for p in samples {
-                            steps.push(canvas.decode(mode, number(&p["x"])?, number(&p["y"])?)?);
+                            let mut x = number(&p["x"])?;
+                            let mut y = number(&p["y"])?;
+                            // Only desktop coordinates include the monitor's
+                            // top-left corner. Cursor offsets and positions in
+                            // the focused window already have their own origin.
+                            if mode == 1 {
+                                x -= f64::from(origin[0]);
+                                y -= f64::from(origin[1]);
+                            }
+                            steps.push(canvas.decode(mode, x, y)?);
                             sample_delay(number(&p["time"])?, &mut remainder, &mut steps)?;
                         }
                         crate::bindings::motion::collect(&mut steps, start, true);
@@ -258,18 +272,9 @@ pub(super) fn decode(name: &str, m: &Value, records: &[Value]) -> Result<Sequenc
                         _ => bail!("Invalid loop"),
                     }),
                     7 => {
-                        let names = refs.get_or_insert_with(|| {
-                            MacroNames::new(
-                                records
-                                    .iter()
-                                    .map(|r| (r["guid"].as_str(), r["name"].as_str())),
-                            )
-                        });
-                        steps.push(
-                            names.resolve(
-                                row["guid"].as_str().context("Missing macro reference")?,
-                            )?,
-                        );
+                        steps.push(resolve(
+                            row["guid"].as_str().context("Missing macro reference")?,
+                        )?);
                     }
                     kind @ (8 | 11) => steps.push(super::review_switch(kind == 11, row.clone())?),
                     9 => {
@@ -308,33 +313,45 @@ pub(super) fn decode(name: &str, m: &Value, records: &[Value]) -> Result<Sequenc
     checked(name, steps)
 }
 
-// Synapse inserts pause markers into the playback copy. The XML and
-// .synapse4 editor rows don't include them. Never infer that a user delay
-// is generated when reading an existing macro or a native backup.
+// Only the requested Standard editor-row conversion gets compatibility
+// pauses. Text expands to a clipboard action and a 500 ms wait in Synapse.
+// Preserve adjacent authored waits as separate rows. A generated appEngine
+// timeline, XML and native backups never go through this conversion.
 fn playback_timing(steps: Vec<Step>) -> Vec<Step> {
     let mut out = Vec::with_capacity(steps.len());
     let mut run = 0;
     let mut remaining = steps.into_iter().peekable();
     while let Some(step) = remaining.next() {
+        if matches!(step, Step::Text(_)) {
+            out.push(step);
+            out.push(Step::Delay(500));
+            run = 0;
+            continue;
+        }
         run += 1;
         let pause = if remaining.peek().is_none() {
             (!matches!(step, Step::Delay(3..))
                 && !matches!(&step,Step::Path(s) if s.samples.last().is_some_and(|p|p.wait>=3)))
             .then_some(20)
+        } else if matches!(
+            step,
+            Step::Delay(_)
+                | Step::RandomDelay(..)
+                | Step::Path(_)
+                | Step::Cursor(..)
+                | Step::Foreground(..)
+                | Step::Offset(..)
+        ) {
+            run = 0;
+            None
         } else if run == 5 {
             run = 0;
-            (!matches!(remaining.peek(), Some(Step::Delay(_)))).then_some(3)
+            (!matches!(
+                remaining.peek(),
+                Some(Step::Delay(_) | Step::RandomDelay(..))
+            ))
+            .then_some(3)
         } else {
-            if matches!(
-                step,
-                Step::Delay(_)
-                    | Step::Path(_)
-                    | Step::Cursor(..)
-                    | Step::Foreground(..)
-                    | Step::Offset(..)
-            ) {
-                run = 0;
-            }
             None
         };
         out.push(step);
@@ -370,6 +387,65 @@ mod tests {
         assert_eq!(playback_timing(vec![Delay(1)]), [Delay(1), Delay(20)]);
     }
     #[test]
+    fn compatibility_text_waits_once_per_action_without_retiming_generated_rows() -> Result<()> {
+        let mut m = json!({"macroEvents":[
+            {"Type":4,"Text":"First"},
+            {"Type":4,"Text":"Second"},
+            {"Type":1,"KeyEvent":{"Makecode":13}},
+            {"Type":0,"Number":0.025}
+        ]});
+        let read = |m: &Value| from_engine("Text", m, &[]).map(|seq| seq.steps);
+        assert_eq!(
+            read(&m)?,
+            [
+                Text("First".into()),
+                Text("Second".into()),
+                Down(40),
+                Up(40),
+                Delay(25),
+            ]
+        );
+        m["playbackTiming"] = json!(true);
+        assert_eq!(
+            read(&m)?,
+            [
+                Text("First".into()),
+                Delay(500),
+                Text("Second".into()),
+                Delay(500),
+                Down(40),
+                Up(40),
+                Delay(25),
+            ]
+        );
+        m["appEngine"] = json!({"events":[
+            {"type":"clipboard","id":"text","text":"First"},
+            {"type":"delay","ms":500},
+            {"type":"delay","ms":25},
+            {"type":"clipboard","id":"text","text":"Second"},
+            {"type":"delay","ms":500}
+        ]});
+        assert_eq!(
+            read(&m)?,
+            [
+                Text("First".into()),
+                Delay(500),
+                Delay(25),
+                Text("Second".into()),
+                Delay(500),
+            ]
+        );
+        assert_eq!(
+            playback_timing(vec![Text("A".into()), Delay(25)]),
+            [Text("A".into()), Delay(500), Delay(25)]
+        );
+        assert_eq!(
+            playback_timing(vec![Text("B".into())]),
+            [Text("B".into()), Delay(500)]
+        );
+        Ok(())
+    }
+    #[test]
     fn raw_editor_preserves_repeats_right_keys_and_passive_actions() -> Result<()> {
         let mut m = json!({"macroEvents":[{"Type":"actionBar","recordProfile":{}},
             {"Type":6,"Number":"2","LoopEvent":{"State":0}},
@@ -380,7 +456,7 @@ mod tests {
             {"Type":6,"LoopEvent":{"State":1}},
             {"Type":5,"TextCommand":"ignored"},{"Type":4,"Text":"hello"}
         ]});
-        let seq = decode("test", &m, &[])?;
+        let seq = from_engine("test", &m, &[])?;
         assert_eq!(
             seq.steps,
             [
@@ -395,7 +471,7 @@ mod tests {
             ]
         );
         m["legacyWheel"] = json!(true);
-        assert_eq!(decode("test", &m, &[])?.steps[2], Wheel(true));
+        assert_eq!(from_engine("test", &m, &[])?.steps[2], Wheel(true));
         Ok(())
     }
 }

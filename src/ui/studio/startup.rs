@@ -26,6 +26,13 @@ pub(in crate::ui) struct Scope {
 }
 
 impl Startup {
+    pub(in crate::ui) fn follow(&mut self, old: &str, new: Option<&str>) -> bool {
+        if self.scope.profile.as_deref() != Some(old) {
+            return true;
+        }
+        self.scope.profile = new.map(str::to_owned);
+        new.is_some()
+    }
     // Empty names are forbidden for saved timelines. Reserve this versioned
     // marker for an explicit opt-in to the approved ARGB profile's live presets.
     // Old builds will discard it as an orphan, not play a different timeline.
@@ -72,8 +79,19 @@ impl Startup {
         if !selected.startup_safe(target) {
             return None;
         }
-        let bytes =
-            serde_json::to_vec(&(target, t.length, t.level, &t.layers, &t.positions)).ok()?;
+        // Keep existing approvals valid only for the original unrotated
+        // geometry. With a room center the device extent affects playback.
+        let legacy = (target, t.length, t.level, &t.layers, &t.positions);
+        let bytes = if t.has_orientation() {
+            serde_json::to_vec(&(
+                legacy,
+                &t.orientations,
+                t.has_canvas_center().then_some(&t.extents),
+            ))
+        } else {
+            serde_json::to_vec(&legacy)
+        }
+        .ok()?;
         digest(&SHA256, &bytes).as_ref().try_into().ok()
     }
 }
@@ -129,6 +147,7 @@ impl State {
 }
 
 impl App {
+    #[cfg(test)]
     pub(in crate::ui) fn follow_startup_profile(
         &mut self,
         model: u16,
@@ -139,14 +158,9 @@ impl App {
         if let Some(approval) = self.startup_lighting().get(&target)
             && approval.scope.profile.as_deref() == Some(old)
         {
-            self.save_startup_lighting(
-                target,
-                new.map(|name| {
-                    let mut renamed = approval.clone();
-                    renamed.scope.profile = Some(name.into());
-                    renamed
-                }),
-            );
+            let mut renamed = approval.clone();
+            let keep = renamed.follow(old, new);
+            self.save_startup_lighting(target, keep.then_some(renamed));
         }
     }
 

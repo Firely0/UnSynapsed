@@ -139,6 +139,7 @@ mod tests {
                     origin: [0, y],
                     size: [100, 1],
                     union: [100, 240],
+                    turn: Default::default(),
                 },
                 map,
             )

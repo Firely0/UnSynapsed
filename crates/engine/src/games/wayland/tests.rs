@@ -342,6 +342,52 @@ fn focus_switches_only_linked_outputs_and_preserves_running_rules() {
 }
 
 #[test]
+fn diagnostics_and_restarted_helpers_cannot_grant_or_restore_a_focus_token() {
+    let mut focus = Focus::default();
+    let sample = |id| Sample {
+        at: Some(Instant::now()),
+        view: Some(View {
+            pid: 42,
+            id: Some(8),
+            fullscreen: None,
+        }),
+        pointer: None,
+        window: Window {
+            program: Some(Arc::new("/games/app".into())),
+            id,
+            fullscreen: None,
+        },
+    };
+    let (tx, rx) = watch::channel(sample(Some(2)));
+    focus.updates = Some(rx);
+    let info = FocusInfo {
+        program: true,
+        window: true,
+        fullscreen: false,
+    };
+    assert_eq!(focus.info(), Some(info));
+    assert!(!focus.demand.lock().unwrap().wants_input());
+    let publisher = Publisher {
+        requests: Default::default(),
+        tx,
+        demand: focus.demand.clone(),
+        unlocked: false.into(),
+    };
+    assert_eq!(focus.sample(true, None).unwrap().id, Some(2));
+    publisher.revoke();
+    assert_eq!(focus.info(), Some(info));
+    assert!(focus.sample(true, None).unwrap().id.is_none());
+    drop(publisher);
+    assert!(focus.info().is_none());
+    let (helper, rx) = watch::channel(sample(None));
+    focus.updates = Some(rx);
+    assert_eq!(focus.info(), Some(info));
+    assert!(focus.sample(true, None).unwrap().id.is_none());
+    helper.send_replace(sample(Some(3)));
+    assert_eq!(focus.sample(true, None).unwrap().id, Some(3));
+}
+
+#[test]
 fn stale_disconnected_or_unconfirmed_windows_never_grant_input() {
     let mut focus = Focus::default();
     let (tx, rx) = watch::channel(Sample::default());

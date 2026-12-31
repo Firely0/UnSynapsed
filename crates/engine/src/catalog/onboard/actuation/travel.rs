@@ -19,10 +19,7 @@ pub struct Source {
 impl Source {
     pub fn read(l: &mut Link, requested: Selection) -> Result<Self> {
         let p = PRODUCTS.get(&l.pid).context("Unknown keyboard")?;
-        ensure!(
-            p.pid == p.model && !p.bluetooth && crate::game_keys::pad::supported(p.pid),
-            "Connect an analogue keyboard over USB"
-        );
+        ensure!(depth::live(p), "Connect an analogue keyboard over USB");
         if p.pid == 0x244 {
             // The keypad has fixed outputs and no writable slots. Validate
             // each selected USB usage against the published keypad positions.

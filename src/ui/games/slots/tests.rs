@@ -27,6 +27,298 @@ fn connect(app: &mut App, pid: u16) -> Reader {
 }
 
 #[test]
+fn same_slot_game_returns_the_active_local_profile_only_with_unchanged_approval()
+-> anyhow::Result<()> {
+    same_slot_scenarios(&[
+        "return", "newer", "manual", "revoked", "replug", "slot", "nested",
+    ])
+}
+
+#[test]
+fn same_slot_return_rechecks_stage_options_even_when_dpi_is_unchanged() -> anyhow::Result<()> {
+    same_slot_scenarios(&["table", "metadata"])
+}
+
+#[test]
+fn editor_selection_survives_game_exit_and_late_switch_replies() -> anyhow::Result<()> {
+    same_slot_scenarios(&["editor", "queued", "entry_pending", "return_pending"])
+}
+
+#[test]
+fn dispatched_return_rechecks_saved_stage_options_and_approval() -> anyhow::Result<()> {
+    same_slot_scenarios(&["pending_metadata", "pending_revoke", "pending_other"])
+}
+
+fn same_slot_scenarios(cases: &[&str]) -> anyhow::Result<()> {
+    use crate::catalog::{PRODUCTS, Value};
+    use crate::worker::script::same_slot_overlay;
+    for &case in cases {
+        let dir = tempfile::tempdir()?;
+        with_library_root(dir.path(), || -> anyhow::Result<()> {
+            let mut app = App::workspace(&Context::default());
+            app.test_desktop(&dir);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            let pid = 0xa7;
+            let unit = connect(&mut app, pid).unit;
+            let p = &PRODUCTS[&pid];
+            let model = p.model;
+            let mut library = app.library.clone();
+            let set = library.products.entry(model).or_default();
+            set.onboard.insert(1, "Default".into());
+            set.entries.insert("Desktop".into(), Default::default());
+            set.entries.insert("Other".into(), Default::default());
+            set.selected = "Desktop".into();
+            set.settings
+                .entry("Desktop".into())
+                .or_default()
+                .entry(pid)
+                .or_default()
+                .insert("DPI".into(), Value::Dpi(1200, 1200));
+            if matches!(case, "metadata" | "table" | "pending_metadata") {
+                set.settings
+                    .get_mut("Desktop")
+                    .unwrap()
+                    .get_mut(&pid)
+                    .unwrap()
+                    .insert(
+                        "DPI stages".into(),
+                        Value::Stages {
+                            active: 1,
+                            count: 2,
+                            dpi: [[1200, 1200], [2400, 2400], [0; 2], [0; 2], [0; 2]],
+                        },
+                    );
+                set.stage_options
+                    .entry("Desktop".into())
+                    .or_default()
+                    .insert(
+                        pid,
+                        crate::product::StageOptions {
+                            split: vec![false, false],
+                            ..Default::default()
+                        },
+                    );
+            }
+            app.commit_library(library)?;
+            let verify_editor = |app: &App| -> anyhow::Result<()> {
+                assert_eq!(app.library.products[&model].selected, "Other");
+                assert_eq!(
+                    Library::load(route(app.pid).model)?.products[&model].selected,
+                    "Other"
+                );
+                assert!(app.games.pending_overlay(model).is_none());
+                assert_eq!(app.active_catalog_slot(pid), Some(1));
+                assert!(!app.live_catalog_profile(pid));
+                Ok(())
+            };
+            app.catalog_slot(pid, 1, Some(key(1)));
+            let plan = app.manual_plan(p, "Desktop")?.unwrap();
+            assert!(
+                app.game_overlay(pid).is_none(),
+                "a preview cannot authorize a return"
+            );
+            app.live_buttons_applied(plan);
+            assert!(app.game_overlay(pid).is_some());
+            let game = Game {
+                devices: [(model, key(1))].into(),
+                ..Game::new_link()
+            };
+            assert!(app.save_game_links([("game.exe".into(), game)].into()));
+            app.games.active.push("game.exe".into());
+            let launch = app.next_game_slots().remove(0);
+            app.begin_switch(launch);
+            let Some((id, Job::Switch(ticket), arrival)) = script.next_request() else {
+                panic!("game entry")
+            };
+            assert_eq!(arrival, Some(unit));
+            assert!(ticket.overlay.is_some());
+            let result = same_slot_overlay(unit, ticket)?;
+            assert_eq!(result.previous, result.selected);
+            if case == "nested" {
+                let mut copy = State::default();
+                let mut action = app.catalog_slot_selection(p, 1).unwrap();
+                action.origin = Origin::Game("first".into());
+                copy.confirmed(&action, &result);
+                let mut second = unsynapsed_engine::simulation::mock_with_inventory();
+                second.pid = pid;
+                let mut inv = crate::catalog::onboard::inspect(&mut second)?;
+                inv.slots.insert(2, "Second".into());
+                let next = inv.key(2)?;
+                action.origin = Origin::Game("second".into());
+                action.slot = next.clone();
+                copy.confirmed(
+                    &action,
+                    &Switched {
+                        overlay: None,
+                        previous: key(1),
+                        selected: next.clone(),
+                        active: crate::worker::profiles::Active::Catalog(inv),
+                        warning: None,
+                    },
+                );
+                let exit = copy
+                    .transitions(BTreeMap::new(), &app.game_choices())
+                    .remove(0);
+                assert_eq!(exit.from, Some(next));
+                assert_eq!(exit.slot, key(1));
+                assert!(copy.pending_overlay(model).is_some());
+            }
+            if case == "entry_pending" {
+                app.preview_catalog_profile(p, "Other");
+            }
+            script.deliver(Some(id), Reply::Switched(Ok(result)));
+            app.replies();
+            if case == "entry_pending" {
+                verify_editor(&app)?;
+                app.games.active.clear();
+                assert!(app.next_game_slots().is_empty() && script.next_request().is_none());
+                return Ok(());
+            }
+            assert!(!app.live_catalog_profile(pid));
+            assert_eq!(app.library.products[&model].selected, "Default");
+            assert!(script.next_request().is_none());
+            let change_metadata = |app: &mut App| -> anyhow::Result<()> {
+                let mut edited = app.library.clone();
+                edited
+                    .products
+                    .get_mut(&model)
+                    .unwrap()
+                    .stage_options
+                    .get_mut("Desktop")
+                    .unwrap()
+                    .get_mut(&pid)
+                    .unwrap()
+                    .split[1] = true;
+                app.commit_library(edited)
+            };
+            match case {
+                "metadata" => change_metadata(&mut app)?,
+                "editor" => app.preview_catalog_profile(p, "Other"),
+                "manual" => app.games.manual(model),
+                "newer" => {
+                    app.library
+                        .products
+                        .get_mut(&model)
+                        .unwrap()
+                        .settings
+                        .get_mut("Desktop")
+                        .unwrap()
+                        .get_mut(&pid)
+                        .unwrap()
+                        .insert("DPI".into(), Value::Dpi(1600, 1600));
+                }
+                "revoked" => app.clear_resume(pid),
+                "replug" => {
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::new(pid, b"game-slots", 12));
+                }
+                "slot" => {
+                    app.switching.identities.insert(pid, key(2));
+                }
+                _ => {}
+            }
+            app.games.active.clear();
+            let mut actions = app.next_game_slots();
+            if case == "editor" {
+                verify_editor(&app)?;
+                assert!(actions.is_empty() && script.next_request().is_none());
+                return Ok(());
+            }
+            if case == "manual" {
+                assert!(actions.is_empty());
+                return Ok(());
+            }
+            assert_eq!(actions.len(), 1);
+            let back = actions.remove(0);
+            assert_eq!(back.origin, Origin::Restore);
+            assert_eq!(back.from.as_ref(), Some(&back.slot));
+            if case == "queued" {
+                app.request_switch(back);
+                assert!(app.switching_busy());
+                app.preview_catalog_profile(p, "Other");
+                verify_editor(&app)?;
+                assert!(!app.switching_busy() && script.next_request().is_none());
+                return Ok(());
+            }
+            app.begin_switch(back);
+            if !matches!(
+                case,
+                "return"
+                    | "nested"
+                    | "table"
+                    | "return_pending"
+                    | "pending_metadata"
+                    | "pending_revoke"
+                    | "pending_other"
+            ) {
+                assert!(
+                    script.next_request().is_none(),
+                    "{case} should cancel the return"
+                );
+                assert!(app.games.pending_overlay(model).is_none());
+                return Ok(());
+            }
+            let Some((id, Job::Switch(ticket), arrival)) = script.next_request() else {
+                panic!("expected return")
+            };
+            assert_eq!(arrival, Some(unit));
+            match case {
+                "pending_metadata" => change_metadata(&mut app)?,
+                "pending_revoke" => app.clear_resume(pid),
+                "pending_other" => {
+                    let mut edited = app.library.clone();
+                    edited
+                        .products
+                        .get_mut(&model)
+                        .unwrap()
+                        .settings
+                        .entry("Other".into())
+                        .or_default()
+                        .entry(pid)
+                        .or_default()
+                        .insert("DPI".into(), Value::Dpi(1500, 1500));
+                    app.commit_library(edited)?;
+                }
+                _ => {}
+            }
+            if matches!(case, "pending_metadata" | "pending_revoke") {
+                let error = crate::worker::script::cancelled_same_slot_overlay(unit, ticket)
+                    .err()
+                    .expect("stale approvals must cancel before opening live settings");
+                assert_eq!(error.to_string(), "The active local profile changed");
+                script.deliver(Some(id), Reply::Switched(Err(error.to_string())));
+                app.replies();
+                assert!(app.games.pending_overlay(model).is_none());
+                assert!(!app.live_catalog_profile(pid));
+                assert_eq!(app.library.products[&model].selected, "Default");
+                assert!(app.next_game_slots().is_empty() && script.next_request().is_none());
+                return Ok(());
+            }
+            let result = same_slot_overlay(unit, ticket)?;
+            assert!(result.overlay.as_ref().is_some_and(|o| o.restored()));
+            if case == "return_pending" {
+                app.preview_catalog_profile(p, "Other");
+            }
+            script.deliver(Some(id), Reply::Switched(Ok(result)));
+            app.replies();
+            if case == "return_pending" {
+                verify_editor(&app)?;
+                assert!(app.next_game_slots().is_empty() && script.next_request().is_none());
+                return Ok(());
+            }
+            assert_eq!(app.library.products[&model].selected, "Desktop");
+            assert_eq!(app.live_button_owner(pid), Some("Desktop"));
+            assert!(app.live_catalog_profile(pid));
+            assert!(app.next_game_slots().is_empty() && script.next_request().is_none());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_library_can_link_a_device_bank_across_restarts_and_restore_after_alt_tab() {
     for pid in [WIRED, DONGLE, DOCK, 0x00a7, 0x0290] {
         let dir = tempfile::tempdir().unwrap();
@@ -85,6 +377,8 @@ fn fresh_library_can_link_a_device_bank_across_restarts_and_restore_after_alt_ta
             let launch = actions.pop().unwrap();
             assert_eq!(launch.slot, key(3));
             assert!(app.direct_game_slot(&launch));
+            assert!(app.game_owns_profile(pid));
+            assert!(app.queued_game_slot_current(&launch));
             assert!(app.next_game_slots().is_empty());
             app.begin_switch(launch.clone());
             let Some((_, Job::Switch(change), unit)) = script.next_request() else {
@@ -99,6 +393,7 @@ fn fresh_library_can_link_a_device_bank_across_restarts_and_restore_after_alt_ta
             app.games.confirmed(
                 &launch,
                 &Switched {
+                    overlay: None,
                     previous: key(1),
                     selected: key(3),
                     active: crate::worker::profiles::Active::Mouse(Box::default()),
@@ -160,10 +455,174 @@ fn an_old_link_does_not_gain_independent_switching_when_its_local_profile_is_mis
         assert!(app.save_game_links([("test.exe".to_owned(), game)].into()));
         app.games.active = vec!["test.exe".into()];
         assert!(app.next_game_slots().is_empty());
+        assert!(!app.game_owns_profile(DONGLE));
         let mut slot = reader.choice(&key(2));
         slot.origin = Origin::Game("test.exe".into());
         assert!(!app.direct_game_slot(&slot));
     });
+}
+
+#[test]
+fn replacing_a_named_slot_releases_ownership_and_preserves_the_link_for_repair() {
+    for pid in [WIRED, DONGLE, DOCK, 0x00a7, 0x0290] {
+        let dir = tempfile::tempdir().unwrap();
+        with_library_root(dir.path(), || {
+            let mut app = App::workspace(&Context::default());
+            app.test_desktop(&dir);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            let model = connect(&mut app, pid).model;
+            let old = key(2);
+            let new = Slot {
+                identity: Some([47; 16]),
+                ..old.clone()
+            };
+            if model == WIRED {
+                app.library.profiles.push(Profile {
+                    name: "Desk".into(),
+                    ..Default::default()
+                });
+                app.library.onboard.insert(2, "Desk".into());
+                app.library.stored_slots.insert(2, old.clone());
+            } else {
+                let set = app.library.products.entry(model).or_default();
+                set.entries.insert("Desk".into(), Default::default());
+                set.onboard.insert(2, "Desk".into());
+                set.stored_slots.insert(2, old.clone());
+            }
+            let game = Game {
+                devices: [(model, old.clone())].into(),
+                ..Game::new_link()
+            };
+            assert!(app.save_game_links([("play.exe".into(), game.clone())].into()));
+            app.games.active = vec!["play.exe".into()];
+            assert!(profile_linked(&game, &app.library, model, "Desk"));
+            assert!(app.game_owns_profile(pid));
+            let selection = app.next_game_slots().remove(0);
+            assert_eq!(selection.slot, old);
+            assert!(app.queued_game_slot_current(&selection));
+            app.games.manual(model);
+            assert!(!app.game_owns_profile(pid));
+            assert!(!app.queued_game_slot_current(&selection));
+            app.games.active.clear();
+            assert!(app.next_game_slots().is_empty());
+            app.games.active.push("play.exe".into());
+            assert!(app.game_owns_profile(pid));
+            if model == WIRED {
+                app.library.stored_slots.insert(2, new.clone());
+            } else {
+                app.library
+                    .products
+                    .get_mut(&model)
+                    .unwrap()
+                    .stored_slots
+                    .insert(2, new.clone());
+            }
+            assert!(!profile_linked(&game, &app.library, model, "Desk"));
+            assert!(!app.game_owns_profile(pid));
+            assert!(!app.queued_game_slot_current(&selection));
+            assert!(app.next_game_slots().is_empty());
+            assert_eq!(app.game_links()["play.exe"].devices[&model], old);
+            if model == WIRED {
+                app.snap.slot = 2;
+                app.snap.named_slot = Some(new);
+                app.remember_physical(pid);
+                assert_eq!(app.active_profiles().len(), 1);
+            }
+            assert!(script.next_request().is_none());
+        });
+    }
+}
+
+#[test]
+fn a_direct_link_ignores_the_library_but_releases_a_known_hardware_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        connect(&mut app, WIRED);
+        let game = Game {
+            devices: [(WIRED, key(2))].into(),
+            direct_slots: [WIRED].into(),
+            ..Game::new_link()
+        };
+        assert!(app.save_game_links([("play.exe".into(), game)].into()));
+        app.games.active = vec!["play.exe".into()];
+        let selection = app.next_game_slots().remove(0);
+        assert!(app.game_owns_profile(WIRED));
+        app.snap.slot = 2;
+        app.snap.named_slot = Some(Slot {
+            identity: Some([99; 16]),
+            ..key(2)
+        });
+        assert!(!app.game_owns_profile(WIRED));
+        assert!(!app.direct_game_slot(&selection));
+        assert!(!app.queued_game_slot_current(&selection));
+        assert!(app.next_game_slots().is_empty());
+    });
+}
+
+#[test]
+fn local_input_blocks_a_legacy_slot_on_the_same_device_even_through_an_alias() {
+    use crate::games::LocalKeys;
+    let app = App::workspace(&Context::default());
+    for (pid, model) in [
+        (WIRED, WIRED),
+        (switching::NAGA_BLE, WIRED),
+        (0x00a7, 0x00a7),
+    ] {
+        let mut rule = Game {
+            devices: [(model, key(2))].into(),
+            mouse: Some(LocalKeys {
+                model: pid,
+                profile: "Local".into(),
+            }),
+            program: Some(std::env::temp_dir().join("game.exe")),
+            ..Game::new_link()
+        };
+        assert!(rule.valid("game.exe"));
+        assert!(rule.uses_local_device(model));
+        let reader = Reader {
+            model,
+            pid: model,
+            unit: Unit::new(model, b"key", 1),
+        };
+        let readers = [(model, reader)].into();
+        rule.direct_slots.insert(model);
+        assert!(!rule.valid("game.exe"));
+        assert!(app.game_slot(&rule, model, &[], &readers).is_none());
+        rule.mouse.as_mut().unwrap().model = if model == WIRED { 0x00a7 } else { WIRED };
+        assert!(rule.valid("game.exe"));
+        assert!(app.game_slot(&rule, model, &[], &readers).is_some());
+    }
+}
+
+#[test]
+fn a_catalog_bluetooth_pick_stays_number_only_without_degrading_a_usb_key() {
+    let p = &PRODUCTS[&0x00a9]; // Naga V2 Pro
+    assert!(onboard::bluetooth(p.pid));
+    let mut app = App::workspace(&Context::default());
+    app.hardware.connected = vec![p.pid];
+    let set = app.library.products.entry(p.model).or_default();
+    set.onboard.insert(2, "Default".into());
+    set.stored_slots.insert(2, key(2));
+    let number = Slot::named(2, "Profile 2");
+    let choices = app.game_choices();
+    let mut game = Game {
+        devices: [(p.model, number.clone())].into(),
+        ..Game::new_link()
+    };
+    assert_eq!(bank_name(&game, &app.library, p.model), Some("Default"));
+    let pick = |game: &Game| app.game_slot(game, p.model, &choices, &BTreeMap::new());
+    assert_eq!(pick(&game).unwrap().slot, number);
+    game.mouse = Some(crate::games::LocalKeys {
+        model: p.model,
+        profile: "Separate".into(),
+    });
+    assert!(pick(&game).is_none());
+    game.mouse = None;
+    game.devices.insert(p.model, key(2));
+    assert!(pick(&game).is_none());
 }
 
 #[test]

@@ -258,6 +258,7 @@ fn prefix(k: &[u8]) -> Option<(u64, u64, u64, &[u8])> {
 // Check the file set before and after reading. Chromium may be writing to the
 // active log or replacing tables during compaction.
 fn inventory(dir: &Path) -> Result<BTreeMap<String, (u64, std::time::SystemTime)>> {
+    ensure!(super::sources::directory(dir), "Unexpected database link");
     let mut list = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -268,8 +269,11 @@ fn inventory(dir: &Path) -> Result<BTreeMap<String, (u64, std::time::SystemTime)
                 .iter()
                 .any(|ext| name.ends_with(ext))
         {
-            ensure!(entry.file_type()?.is_file(), "Unexpected database link");
-            let info = entry.metadata()?;
+            let info = fs::symlink_metadata(entry.path())?;
+            ensure!(
+                info.is_file() && !super::vendors::link(&info),
+                "Unexpected database link"
+            );
             list.insert(name, (info.len(), info.modified()?));
         }
     }
@@ -285,23 +289,46 @@ impl std::fmt::Display for SnapshotChanged {
 }
 impl std::error::Error for SnapshotChanged {}
 
-pub(super) fn read_store(
-    dir: &Path,
-    store: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<Value>> {
-    let mut notes = Vec::new();
-    let documents = retry_snapshot(|| {
-        notes.clear();
-        snapshot(dir, store, &mut notes)
-    })?;
-    if documents.is_empty() && !notes.is_empty() {
-        bail!("Could not read any matching records. {}", notes.join("\n"));
-    }
-    warnings.extend(notes);
-    Ok(documents)
+pub(super) struct Reader<'a> {
+    dir: &'a Path,
+    rows: Rows,
+    blobs: external::Blobs,
+    budget: usize,
+    changed: bool,
 }
-fn retry_snapshot(mut read: impl FnMut() -> Result<Vec<Value>>) -> Result<Vec<Value>> {
+
+impl Reader<'_> {
+    pub(super) fn read(&mut self, store: &str, warnings: &mut Vec<String>) -> Result<Vec<Value>> {
+        let mut notes = Vec::new();
+        let rows = documents(
+            self.dir,
+            &self.rows,
+            store,
+            &mut self.blobs,
+            &mut self.budget,
+            &mut notes,
+        );
+        // A caller can treat an unavailable folder or macro as an optional
+        // omission, but must still retry all stores if the source changed.
+        self.changed |= rows.as_ref().is_err_and(|e| e.is::<SnapshotChanged>());
+        let rows = rows?;
+        if rows.is_empty() && !notes.is_empty() {
+            bail!("Could not read any matching records. {}", notes.join("\n"));
+        }
+        warnings.extend(notes);
+        Ok(rows)
+    }
+}
+
+/// Every preview uses one manifest, one WAL replay and one combined size
+/// limit. Keep effects outside this closure: a retry discards the whole read.
+pub(super) fn capture<T>(
+    dir: &Path,
+    mut inspect: impl FnMut(&mut Reader<'_>) -> Result<T>,
+) -> Result<T> {
+    retry_snapshot(|| snapshot(dir, &mut inspect))
+}
+fn retry_snapshot<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
     // A running Synapse can append to its WAL while we take a snapshot.
     // Retry complete reads only. Never combine records from two snapshots.
     for attempt in 0..3 {
@@ -314,7 +341,7 @@ fn retry_snapshot(mut read: impl FnMut() -> Result<Vec<Value>>) -> Result<Vec<Va
     }
     unreachable!()
 }
-fn snapshot(dir: &Path, store: &str, notes: &mut Vec<String>) -> Result<Vec<Value>> {
+fn snapshot<T>(dir: &Path, inspect: impl FnOnce(&mut Reader<'_>) -> Result<T>) -> Result<T> {
     let list = inventory(dir).context("Could not open the Synapse 4 database folder")?;
     let mut remaining = LIMIT;
     let mut load = |name: &str| -> Result<Vec<u8>> {
@@ -322,7 +349,12 @@ fn snapshot(dir: &Path, store: &str, notes: &mut Vec<String>) -> Result<Vec<Valu
         remaining = remaining
             .checked_sub(len)
             .context("Razer database exceeds 128 MiB")?;
-        let data = fs::read(dir.join(name))?;
+        let path = dir.join(name);
+        ensure!(super::vendors::regular(&path), SnapshotChanged);
+        let mut data = Vec::with_capacity(len.min(1 << 20));
+        fs::File::open(path)?
+            .take(len as u64 + 1)
+            .read_to_end(&mut data)?;
         ensure!(data.len() == len, SnapshotChanged);
         Ok(data)
     };
@@ -353,10 +385,20 @@ fn snapshot(dir: &Path, store: &str, notes: &mut Vec<String>) -> Result<Vec<Valu
         }
     }
     ensure!(list == inventory(dir)?, SnapshotChanged);
-    let documents = documents(dir, &rows, store, &mut remaining, &mut budget, notes)?;
+    let mut reader = Reader {
+        dir,
+        rows,
+        blobs: external::Blobs::new(remaining),
+        budget,
+        changed: false,
+    };
+    let result = inspect(&mut reader);
     // The browser may have replaced a blob reference while we read its file.
-    ensure!(list == inventory(dir)?, SnapshotChanged);
-    Ok(documents)
+    ensure!(
+        !reader.changed && reader.blobs.unchanged() && list == inventory(dir)?,
+        SnapshotChanged
+    );
+    result
 }
 
 // IndexedDB string keys contain a type tag and a count of UTF-16 code units.
@@ -400,7 +442,7 @@ fn documents(
     dir: &Path,
     rows: &Rows,
     category: &str,
-    remaining: &mut usize,
+    blobs: &mut external::Blobs,
     budget: &mut usize,
     notes: &mut Vec<String>,
 ) -> Result<Vec<Value>> {
@@ -450,7 +492,7 @@ fn documents(
             continue;
         }
         let data = value::unpack(v, budget, |size| {
-            external::read(dir, rows, k, db, key.len(), size, remaining)
+            blobs.read(dir, rows, k, db, key.len(), size)
         });
         if !filter.is_empty()
             && path.is_none()
@@ -464,7 +506,11 @@ fn documents(
         match data.and_then(|bytes| value::decode_record(&bytes, budget)) {
             Ok(doc) if name == "nodes" => result.push(effective(doc)),
             Ok(doc) => result.push(doc),
-            Err(e) if e.is::<SnapshotChanged>() => return Err(e),
+            // Invalid individual records are reviewable. An exhausted
+            // snapshot budget cannot safely identify what comes later.
+            Err(e) if e.is::<SnapshotChanged>() || e.is::<super::json::TooLarge>() => {
+                return Err(e);
+            }
             Err(e) => {
                 skipped += 1;
                 if skipped <= 8 {
@@ -496,13 +542,13 @@ mod tests {
             if attempts == 1 {
                 return Err(SnapshotChanged).context("Reading local profiles");
             }
-            Ok(vec![])
+            Ok(())
         })
         .unwrap();
         assert_eq!(attempts, 2);
         attempts = 0;
         assert!(
-            retry_snapshot(|| {
+            retry_snapshot::<()>(|| {
                 attempts += 1;
                 bail!("Source database changed during import")
             })

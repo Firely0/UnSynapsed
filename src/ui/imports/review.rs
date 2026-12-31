@@ -4,6 +4,10 @@ use super::*;
 use crate::model::reuse::{self, Choices, Match};
 use anyhow::ensure;
 use std::collections::{BTreeMap, BTreeSet};
+mod fields;
+pub(in crate::ui) use fields::Panel as Fields;
+mod installed;
+mod stick;
 
 pub(in crate::ui) enum Data {
     Macros(synapse::Group),
@@ -23,6 +27,7 @@ impl Data {
         model: &Model,
         before: &Library,
         choices: &Choices,
+        fields: &mut synapse::profiles::FieldReview,
     ) -> Result<(Library, String)> {
         match self {
             Self::Macros(group) => synapse::merge_selected(before, group, choices),
@@ -31,8 +36,13 @@ impl Data {
                 product,
                 profiles,
                 macros,
-            } => snapshot.preview(dir, before, *product, *profiles, *macros, choices),
-            Self::Profiles(file) => file.merge_selected(before, model, choices),
+            } => {
+                let change =
+                    snapshot.preview(dir, before, *product, *profiles, *macros, choices)?;
+                *fields = std::mem::take(&mut snapshot.fields);
+                Ok(change)
+            }
+            Self::Profiles(file) => file.merge_reviewed(before, model, choices, Some(fields)),
         }
     }
 }
@@ -52,7 +62,17 @@ impl Original {
     }
 
     fn new(data: Data, after: &Library) -> Self {
-        let calls = after
+        let mut original = Self {
+            data,
+            folders: Default::default(),
+            calls: BTreeMap::new(),
+        };
+        original.reset_matching(after);
+        original
+    }
+
+    fn reset_matching(&mut self, after: &Library) {
+        self.calls = after
             .macros
             .iter()
             .filter_map(|m| {
@@ -60,11 +80,7 @@ impl Original {
                 (!children.is_empty()).then(|| (m.name.clone(), children))
             })
             .collect();
-        Self {
-            data,
-            folders: after.folders.clone(),
-            calls,
-        }
+        self.folders.clone_from(&after.folders);
     }
 
     // A same-name caller can now resolve to its previously saved copy.
@@ -103,13 +119,106 @@ impl Original {
     }
 }
 
+/// Both portable files and Synapse databases can contain a valid action
+/// that is too wide for an older analog slot. Keep it editable locally.
+struct OversizedKey {
+    device: &'static crate::catalog::Product,
+    profile: String,
+    shift: bool,
+    key: &'static crate::product::Input,
+}
+
+// Include only new or changed dual steps. Leaving this out of the summary
+// would make a pair of local outputs look like one onboard assignment.
+fn dual_steps(before: &Library, after: &Library) -> Vec<String> {
+    use crate::game_keys::depth::{Mappings, stages};
+    let mut rows = Vec::new();
+    for (&model, set) in &after.products {
+        let Some(p) = crate::catalog::PRODUCTS.get(&model) else {
+            continue;
+        };
+        for (name, prefs) in &set.preferences {
+            let Some(current) = Mappings::get(prefs) else {
+                continue;
+            };
+            let previous = before
+                .products
+                .get(&model)
+                .and_then(|s| s.preferences.get(name))
+                .and_then(Mappings::get);
+            for (key, rule) in &current.0 {
+                let Some(pair) = rule.stages() else { continue };
+                if previous.and_then(|m| m.0.get(key)) == Some(rule) {
+                    continue;
+                }
+                let Some(input) = p.layout().buttons.iter().find(|b| b.id == *key) else {
+                    continue;
+                };
+                let points = pair.stages.map(|s| {
+                    format!(
+                        "{}  ↓{:.1}  ↑{:.1} mm",
+                        notice(s.output.summary()),
+                        f32::from(stages::tenths(model, s.press)) / 10.,
+                        f32::from(stages::tenths(model, s.release)) / 10.
+                    )
+                });
+                rows.push(format!(
+                    "{} · {name} · {} · {}",
+                    p.name,
+                    input_location(p, input),
+                    points.join("  →  ")
+                ));
+            }
+        }
+    }
+    rows
+}
+
+fn oversized_keys(before: &Library, after: &Library) -> Vec<OversizedKey> {
+    let mut issues = Vec::new();
+    for (&model, set) in &after.products {
+        let Some(p) = crate::catalog::PRODUCTS.get(&model) else {
+            continue;
+        };
+        for (profile, layers) in &set.entries {
+            let old = before
+                .products
+                .get(&model)
+                .and_then(|s| s.entries.get(profile));
+            for (i, layer) in layers.iter().enumerate() {
+                for (id, a) in layer {
+                    if a.binding.kind == ActionKind::TurboKey
+                        && old.and_then(|layers| layers[i].get(id)) != Some(a)
+                        && let Some(key) = p.layout().buttons.iter().find(|b| b.id == *id)
+                        && crate::catalog::buttons::exceeds_payload(p, key, &a.binding)
+                    {
+                        issues.push(OversizedKey {
+                            device: p,
+                            profile: profile.clone(),
+                            shift: i == 1,
+                            key,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    issues
+}
+
 pub(in crate::ui) struct Change {
     pub model: &'static Model,
     pub before: Library,
     pub after: Library,
     pub report: String,
     pub macros_only: bool,
+    oversized: Vec<OversizedKey>,
+    dual: Vec<String>,
+    sticks: Vec<stick::Review>,
     selection: selection::Selection,
+    picker: installed::Picker,
+    fields: fields::Panel,
+    switches: profiles::pending::Review,
     original: Option<Box<Original>>,
     rows: Vec<Match>,
     match_page: usize,
@@ -147,7 +256,8 @@ impl Change {
         dir: Option<&std::path::Path>,
     ) -> Result<Self> {
         let choices = Choices::default();
-        let (after, report) = data.stage(dir, model, &before, &choices)?;
+        let mut fields = fields::Panel::default();
+        let (after, report) = data.stage(dir, model, &before, &choices, &mut fields.review)?;
         let mut rows = reuse::matches(&before, &after);
         if !rows.is_empty() {
             references(&before, &after, &mut rows);
@@ -162,14 +272,22 @@ impl Change {
                     ..
                 }
         );
-        let original = (!rows.is_empty()).then(|| Box::new(Original::new(data, &after)));
+        let picker = installed::Picker::new(&data, dir);
+        let original =
+            (!rows.is_empty() || picker.available).then(|| Box::new(Original::new(data, &after)));
         Ok(Self {
+            oversized: oversized_keys(&before, &after),
+            dual: dual_steps(&before, &after),
+            sticks: stick::reviews(&before, &after),
             model,
             before,
             after,
             report,
             macros_only,
             selection: Default::default(),
+            picker,
+            fields,
+            switches: Default::default(),
             original,
             rows,
             match_page: 0,
@@ -180,14 +298,14 @@ impl Change {
     }
 
     pub(in crate::ui) fn pending(&self) -> bool {
-        self.choices != self.applied
+        self.picker.pending || self.choices != self.applied
     }
 
     pub(in crate::ui) fn can_refresh(&self) -> bool {
-        self.invalid.is_none()
+        self.invalid.is_none() && self.picker.ready()
     }
     pub(in crate::ui) fn can_save(&self) -> bool {
-        !self.pending() && self.invalid.is_none() && self.selection.ready()
+        !self.pending() && self.can_refresh() && self.selection.ready()
     }
 
     pub(in crate::ui) fn apply_selection(&mut self) -> Result<()> {
@@ -199,12 +317,27 @@ impl Change {
             self.selection
                 .apply(&self.before, &mut self.after, &mut self.report)?;
         }
+        for review in &self.sticks {
+            review.apply(&mut self.after)?;
+        }
+
+        self.switches
+            .apply(&mut self.after, self.before.pending_switches.len())?;
         Ok(())
     }
 
     pub(in crate::ui) fn refresh(mut self) -> Result<Self> {
         self.refresh_in_place()?;
         Ok(self)
+    }
+
+    pub(super) fn refresh_dialog(self) -> Result<Self> {
+        if !self.picker.pending {
+            return self.refresh();
+        }
+        let (mut change, error) = self.refresh_recoverable();
+        change.invalid = error;
+        Ok(change)
     }
 
     // Keep the last preview and the user's choices on a recoverable error.
@@ -214,12 +347,14 @@ impl Change {
     }
 
     fn refresh_in_place(&mut self) -> Result<()> {
+        ensure!(self.picker.ready(), "Select at least one profile");
         let original = self.original.as_mut().context("No import to review")?;
         original.check(&self.choices)?;
+        let mut fields = Default::default();
         let (mut after, mut report) =
             original
                 .data
-                .stage(None, self.model, &self.before, &self.choices)?;
+                .stage(None, self.model, &self.before, &self.choices, &mut fields)?;
         for (source, target) in &self.choices.0 {
             ensure!(
                 !after.macros.iter().any(|m| &m.name == source)
@@ -229,6 +364,12 @@ impl Change {
             report.push_str(&format!("\nReuse · {source} → {target}"));
         }
         let added = &after.macros[self.before.macros.len()..];
+        if self.picker.pending {
+            // Selecting fewer profiles can change which GUID gets a
+            // particular local name. Forget the previous collision graph.
+            original.reset_matching(&after);
+            self.picker.pending = false;
+        }
         self.selection.redirect(&self.choices.0);
         self.selection.refresh(added);
         original.update_calls(added, &self.choices);
@@ -247,13 +388,37 @@ impl Change {
         self.rows
             .retain(|row| self.choices.0.contains_key(&row.incoming));
         self.rows.extend(available);
+        // Names can be reassigned across account roots or by a different
+        // macro reuse choice. Never redirect an earlier manual destination.
+        if after.pending_switches != self.after.pending_switches
+            || after.products != self.after.products
+            || after.profiles != self.after.profiles
+        {
+            self.switches = Default::default();
+        }
+        self.fields.review = fields;
         self.report = report;
+        self.oversized = oversized_keys(&self.before, &after);
+        self.dual = dual_steps(&self.before, &after);
+        self.sticks = stick::reviews(&self.before, &after);
         self.after = after;
         self.applied = self.choices.clone();
         Ok(())
     }
 
     pub(in crate::ui) fn show(&mut self, ui: &mut Ui) {
+        if let Some(source) = self.picker.source {
+            caption(ui, source);
+        }
+        if let Some(original) = &mut self.original
+            && self.picker.show(ui, &mut original.data)
+        {
+            self.choices.0.clear();
+            self.applied.0.clear();
+            self.rows.clear();
+            self.match_page = 0;
+            self.invalid = None;
+        }
         if self.macros_only && !self.pending() {
             self.selection
                 .show(ui, &self.after.macros[self.before.macros.len()..]);
@@ -353,13 +518,58 @@ impl Change {
             }
             ui.separator();
         }
-        if let Some(error) = &self.invalid {
+        if !self.picker.ready() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                tr("Select at least one profile"),
+            );
+        } else if let Some(error) = &self.invalid {
             ui.colored_label(Color32::LIGHT_RED, notice(error));
         } else if self.pending() {
             ui.label(tr(
                 "Update the preview to check the final names and assignments before saving.",
             ));
         } else {
+            if !self.oversized.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, assignment::turbo_key_limit());
+                for issue in &self.oversized {
+                    let layer = if issue.shift {
+                        "Hypershift"
+                    } else {
+                        tr("Standard")
+                    };
+                    caption(
+                        ui,
+                        format!(
+                            "{} · {} · {layer} · {}",
+                            issue.device.name,
+                            issue.profile,
+                            input_location(issue.device, issue.key)
+                        ),
+                    );
+                }
+            }
+            if !self.dual.is_empty() {
+                ui.strong(tr("Dual-step actuation"));
+                caption(
+                    ui,
+                    tr(
+                        "Local profile only. Choose a game and test the switches in Customize → Local key playback. The keyboard keeps its normal action when playback is off.",
+                    ),
+                );
+                for row in &self.dual {
+                    ui.add(Label::new(row).wrap());
+                }
+                ui.separator();
+            }
+            let expanded = self.sticks.len() <= 2;
+            for review in &mut self.sticks {
+                review.show(ui, &self.after, expanded);
+            }
+
+            self.switches
+                .show(ui, &self.after, self.before.pending_switches.len(), true);
+            self.fields.show(ui);
             let details = self.selection.details(&self.report);
             if !details.is_empty() {
                 ui.add(Label::new(notice(details)).wrap());
@@ -469,6 +679,49 @@ mod tests {
             name: name.into(),
             steps,
         }
+    }
+
+    #[test]
+    fn portable_review_identifies_only_new_oversized_keys_and_keeps_the_action() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut source = Library::default();
+        let mut layers = crate::product::Layers::default();
+        for (layer, kind) in layers
+            .iter_mut()
+            .zip([ActionKind::TurboMouse, ActionKind::TurboKey])
+        {
+            layer.insert(
+                "KEY_A".into(),
+                Assignment {
+                    name: None,
+                    binding: Binding::new(kind),
+                },
+            );
+        }
+        let pid = 0x0266;
+        source
+            .products
+            .entry(pid)
+            .or_default()
+            .entries
+            .insert("Scene".into(), layers.clone());
+        let path = File::library(&source, pid)?.export(dir.path())?;
+        let change = Change::read(
+            Library::default(),
+            route(WIRED).model,
+            Data::Profiles(Box::new(File::open(&path, None)?)),
+            None,
+        )?;
+        assert_eq!(change.oversized.len(), 1);
+        let issue = &change.oversized[0];
+        assert_eq!(
+            (issue.profile.as_str(), issue.key.id.as_str(), issue.shift),
+            ("Scene", "KEY_A", true)
+        );
+        assert_eq!(change.after.products[&pid].entries["Scene"], layers);
+        assert!(change.can_save());
+        assert!(oversized_keys(&change.after, &change.after).is_empty());
+        Ok(())
     }
 
     #[test]

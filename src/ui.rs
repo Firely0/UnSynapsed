@@ -175,11 +175,9 @@ pub struct App {
     surround: Option<crate::catalog::levels::surround::Session>,
     audio_route: audio_route::State,
     game_lights: game_lighting::State,
-    #[cfg(target_os = "linux")]
-    app_audio: std::collections::BTreeMap<
-        crate::catalog::levels::Flow,
-        crate::catalog::levels::surround::Session,
-    >,
+    app_audio: std::collections::BTreeMap<crate::catalog::levels::Flow, levels::AppSession>,
+    #[cfg(any(windows, target_os = "macos"))]
+    audio_cables: product_page::settings::CablePicker,
     playback: std::collections::BTreeMap<u16, crate::catalog::onboard::local::Session>,
     mouse_shifts: product_page::MouseShifts,
     playback_errors: std::collections::BTreeMap<u16, (String, String)>,
@@ -230,6 +228,7 @@ pub struct App {
     plate: usize,
     emote_stream: std::sync::Weak<crate::chroma::GameLink>,
     freyja: crate::catalog::freyja::Playback,
+    game_haptics: hardware::game_haptics::Panel,
     wheel_monitor: Option<u16>,
     shift: bool,
     selected: u8,
@@ -296,8 +295,9 @@ impl App {
             surround: None,
             audio_route: Default::default(),
             game_lights: Default::default(),
-            #[cfg(target_os = "linux")]
             app_audio: Default::default(),
+            #[cfg(any(windows, target_os = "macos"))]
+            audio_cables: Default::default(),
             playback: Default::default(),
             mouse_shifts: Default::default(),
             playback_errors: Default::default(),
@@ -361,6 +361,7 @@ impl App {
             plate: default_route().model.plates.len(),
             emote_stream: Default::default(),
             freyja: Default::default(),
+            game_haptics: Default::default(),
             wheel_monitor: None,
             shift: false,
             selected: 2,
@@ -395,8 +396,12 @@ impl App {
                 self.library = Library::default()
             }
         }
+        self.recheck_game_returns();
     }
     fn resolve_confirmation(&mut self, yes: bool) {
+        if yes {
+            self.recheck_saves();
+        }
         if yes && self.hardware.inventory_failed() {
             return;
         }
@@ -416,6 +421,16 @@ impl App {
             }
             return;
         }
+        if let Job::ControllerLed(request) = &mut job
+            && !self.approve_controller_led(request)
+        {
+            return;
+        }
+        if let Job::ReturnXbox(request) = &mut job
+            && !self.approve_xbox_return(request)
+        {
+            return;
+        }
         if let Job::StoreButton(plan) = &mut job {
             plan.approve(&self.library);
         }
@@ -423,7 +438,7 @@ impl App {
             request.approve();
         }
         if let Job::QuickLighting(plan) = &mut job {
-            plan.approve_storage();
+            plan.approve_review();
         }
         if !matches!(job, Job::Tracking(..)) || self.save_profile_tracking() {
             self.send(job);
@@ -447,6 +462,11 @@ impl App {
         self.worker.submit_on(job, arrival)
     }
     fn send(&mut self, job: Job) {
+        if !matches!(job, Job::ControllerPulse(_))
+            && job.arrival_pid() == Some(crate::catalog::gamepad::lighting::PID)
+        {
+            self.stop_controller_pulse();
+        }
         // A new UI operation invalidates a held wheel gesture. Its own
         // request temporarily takes the gesture out of Shortcuts.
         self.stop_fly();
@@ -559,6 +579,7 @@ impl App {
                 | Job::CalibrateKeys(_)
                 | Job::Actuation(_)
                 | Job::PowerLight(_)
+                | Job::Indicators(_)
                 | Job::Cooling(_)
                 | Job::Fans(_)
                 | Job::Screen(_)
@@ -566,12 +587,17 @@ impl App {
                 | Job::Change(_)
                 | Job::ManualRate(..)
                 | Job::Controller(..)
+                | Job::ReturnXbox(_)
+                | Job::ControllerLed(_)
+                | Job::ControllerPulse(_)
                 | Job::Oled(_)
                 | Job::Emote(_)
                 | Job::Switchblade(..)
                 | Job::Freyja(_)
                 | Job::SampleSurface(_)
                 | Job::ReviewStaticColor(_)
+                | Job::ReviewHeadsetLighting(..)
+                | Job::TestHeadsetColors(_)
                 | Job::QuickLighting(_)
                 | Job::Boss(_)
                 | Job::Button(..)
@@ -593,12 +619,13 @@ impl App {
             return;
         }
         let sampling = matches!(job, Job::Controller(..));
+        let paired_scan = matches!(job, Job::ScanBluetooth) && self.devices.current.is_none();
         let opened = matches!(job, Job::Open(_));
         let keys = matches!(job, Job::ReadKeys(..));
         let preparing = matches!(job, Job::PrepareDelete(_));
         let reviewing = matches!(job, Job::ReviewOnboard(_) | Job::ExportOnboard(..));
         let storing = matches!(job, Job::StoreOnboard(_));
-        let scan = matches!(job, Job::Upload(..))
+        let scan = matches!(job, Job::Upload(..) | Job::ReadMacroStorage(_))
             || matches!(&job, Job::Apply(_, _, local) if !local.is_empty());
         let importing = matches!(job, Job::Import(_));
         let inspect = if let Job::Inspect(pid) = &job {
@@ -756,6 +783,7 @@ impl App {
             }
             _ => None,
         };
+        let levels_read = matches!(&job, Job::SystemAudio(r) if r.edit.is_none());
         let save = self.save_request(&job, mouse_edit.as_ref());
         self.prepare_report(&job);
         let Ok(id) = self.submit(job) else {
@@ -768,12 +796,17 @@ impl App {
         self.reconnect.rule = rule_edit;
         self.switching.dock_write = dock_write;
         self.pending = Some(id);
+        if paired_scan {
+            self.devices.paired_scan = Some(id);
+            self.devices.paired_checks.clear();
+            self.devices.paired_error = None;
+        }
         self.saves.begin(save);
         #[cfg(windows)]
         if let Some(pid) = hybrid_request_pid {
             self.bind_hybrid_request(pid, id);
         }
-        if sampling {
+        if sampling || levels_read || paired_scan {
             return;
         }
         if browser {
@@ -814,8 +847,12 @@ impl App {
         self.pending = None;
         self.hardware.oled_progress = None;
         self.scan = None;
+        self.devices.paired_scan = None;
+        self.devices.paired_checks.clear();
+        self.devices.paired_error = None;
         self.online = false;
         self.editor.loading = false;
+        self.editor.storage = None;
         let reason = "Device worker stopped. Reopen UnSynapsed to reconnect.";
         self.firmware.stopped(reason);
         self.hardware.receiver_slots.clear();
@@ -876,7 +913,9 @@ impl App {
         }
         self.pid = pid;
         self.online = true;
+        self.refresh_shortcut_inputs();
         self.snap = snapshot;
+        self.remember_mouse_read();
         self.set_library(library);
         self.show_device_settings();
         self.select_after_read();
@@ -895,8 +934,9 @@ impl App {
         self.games.disconnected(self.pid);
         self.online = false;
         self.snap.battery = None;
-        self.snap.charging = false;
+        self.snap.charging = crate::catalog::Charge::Unavailable;
         self.snap.shared_hz = None;
+        self.snap.shared_2k_peer = None;
         self.snap.rules.clear();
         self.writes = Default::default();
         if matches!(
@@ -925,13 +965,13 @@ impl App {
         if pid == crate::catalog::emote::PID {
             self.emote_stream = Default::default();
         }
-        #[cfg(target_os = "linux")]
         for session in self.app_audio.values().filter(|s| s.route.pid == pid) {
             session.stop();
         }
         self.notices.disconnected(pid);
         self.studio.disconnected(pid);
         self.disconnect_stand(pid);
+        self.disconnect_pad_shortcut(pid);
         if let Some(session) = &self.surround
             && session.route.pid == pid
         {
@@ -964,6 +1004,8 @@ impl App {
             Some(Job::Polling(r, _)) => Some(r.pid),
             Some(Job::Memory(r)) => Some(r.pid()),
             Some(Job::Wheel(id, ..)) => Some(*id),
+            Some(Job::ControllerLed(r)) => Some(r.unit().pid),
+            Some(Job::ReturnXbox(r)) => Some(r.unit().pid),
             Some(Job::QuickLighting(v)) => Some(v.pid),
             _ => None,
         };
@@ -983,6 +1025,7 @@ impl App {
         self.studio.refresh_panel(pid);
         let review = match self.confirmation.as_ref() {
             Some(Job::Change(c)) if c.control.device_lighting() => Some(c.pid),
+            Some(Job::ControllerLed(r)) => Some(r.unit().pid),
             Some(Job::QuickLighting(plan)) => Some(plan.pid),
             Some(Job::PowerLight(request)) => Some(request.pid),
             _ => None,
@@ -1064,7 +1107,10 @@ impl App {
             } else {
                 None
             };
-            event.finish(&mut self.scan);
+            if event.finish(&mut self.scan) && self.hardware.message == "Checking USB devices…" {
+                self.hardware.message.clear();
+            }
+            let paired_scan = event.finish(&mut self.devices.paired_scan) && completed && !stale;
             self.finish_rate_edit(completed, checked);
             let dedicated_edit = completed && self.saves.is_dedicated_edit();
             let save = self.finish_save(completed, &event);
@@ -1087,6 +1133,7 @@ impl App {
                         && self.hardware.selected == Some(pid)
                         && self.hardware.connected.contains(&pid)
                     {
+                        let report = self.hardware.record_input_check(pid, report);
                         self.info(self.windows_input_report(pid, report));
                     }
                 }
@@ -1117,9 +1164,26 @@ impl App {
                 Reply::OnboardReview(review) => self.onboard_reviewed(completed, review),
                 Reply::OnboardStored(review) => self.remember_onboard(*review),
                 Reply::Panel(pid, result) => self.panel_result(pid, result),
-                Reply::LightingRules { adaptive, reset } => {
+                Reply::HeadsetLighting(pid, result) => {
+                    if completed && !stale {
+                        self.reviewed_headset(pid, result);
+                    }
+                }
+                Reply::HeadsetTest(pid, result) => {
+                    if completed && !stale {
+                        self.tested_headset(pid, result);
+                    } else if let Err(error) = result {
+                        self.info(error);
+                    }
+                }
+                Reply::LightingRules {
+                    adaptive,
+                    reset,
+                    classic,
+                } => {
                     self.hardware.lighting_rules = adaptive;
                     self.hardware.game_lighting_holds = reset;
+                    self.hardware.classic_lights = classic;
                 }
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 Reply::DesktopPowerCapabilities(caps) => {
@@ -1131,8 +1195,15 @@ impl App {
                     generation,
                 } => self.hybrid_power_changed(blocked, generation),
                 Reply::PowerRules(status) => self.hardware.power_rules = status,
+                Reply::Indicators(result) => self.receive_indicators(result),
                 Reply::Cooling(status) => self.hardware.fan_rules = status,
                 Reply::Fans(status) => self.hardware.fan_sessions = status,
+                Reply::PadShortcut(generation, result) => {
+                    if completed && !stale {
+                        self.receive_pad_shortcut(generation, result);
+                    }
+                }
+                Reply::DisplayConnections(links) => self.hardware.display_connections(links),
                 Reply::ScreenStatus(pid, value) => {
                     if self.hardware.selected == Some(pid) {
                         self.hardware.screen = Some(value);
@@ -1169,7 +1240,17 @@ impl App {
                 }
                 Reply::Scene(result) => self.scene_result(result),
                 Reply::SceneTokens(tokens) => self.studio.tokens(&tokens),
+                Reply::SceneTimings(samples) => {
+                    for sample in samples {
+                        self.remember_frame_timing(sample);
+                    }
+                }
                 Reply::Slots(pid, result) => self.linked_slots_read(pid, result),
+                Reply::MacroStorage(pid, result) => {
+                    if completed {
+                        self.macro_storage_read(pid, result);
+                    }
+                }
                 Reply::Switched(result) => self.switched(result),
                 Reply::ObservedDpi(change) => self.notify_dpi(change.pid, change.slot, change.dpi),
                 Reply::CalibrateKeys(pid, result) => self.switch_calibration_reply(pid, result),
@@ -1220,7 +1301,7 @@ impl App {
                         && self.confirmation.is_none()
                         && self.current_catalog_activation(&request)
                     {
-                        self.confirmation = Some(Job::ActivateButtons(request));
+                        self.confirm_macro_change(Job::ActivateButtons(request));
                     } else {
                         self.info("The profile changed. Select it again to review macro uploads.");
                     }
@@ -1233,7 +1314,7 @@ impl App {
                         && self.current_activation(&request)
                         && self.confirmation.is_none()
                     {
-                        self.confirmation = Some(Job::Activate(request, true));
+                        self.confirm_macro_change(Job::Activate(request, true));
                     } else {
                         self.info("The profile changed. Select it again to review macro uploads.");
                     }
@@ -1280,6 +1361,7 @@ impl App {
                     let changed = self.current_mouse_slot().is_some()
                         && self.current_mouse_slot() != snapshot.active_key();
                     self.slot_changed(*snapshot);
+                    self.refresh_shortcut_inputs();
                     self.recheck_device_context();
                     if changed {
                         self.remember_physical(self.pid);
@@ -1291,6 +1373,7 @@ impl App {
                         && self.confirmation.is_none()
                         && self.current_button_upload(t, &edit)
                     {
+                        self.remember_button_review(t);
                         self.confirmation = Some(Job::Button(t, Some(*edit), None));
                         self.hardware.message =
                             "Saved locally. The device needs a new macro.".into();
@@ -1304,7 +1387,7 @@ impl App {
                         && self.confirmation.is_none()
                         && self.current_assignment(&request)
                     {
-                        self.confirmation = Some(Job::Assign(request, true));
+                        self.confirm_macro_change(Job::Assign(request, true));
                     } else {
                         self.info("The profile or connection changed. Save the assignment again to write it.");
                     }
@@ -1391,6 +1474,7 @@ impl App {
                     self.snap.profile.tracking = now.clone();
                     self.snap.tracking = Some(now);
                 }
+                Reply::DockSleep(check) => self.remember_dock_sleep(check),
                 Reply::LightingStopped(rules, msg) => {
                     self.snap.rules = rules;
                     self.msg = msg;
@@ -1432,7 +1516,28 @@ impl App {
                 Reply::Products(result, explicit) => {
                     self.pair
                         .retain_review(&self.hardware, result.as_ref().ok());
+                    if result.is_err() {
+                        self.devices.paired_checks.clear();
+                    }
                     if let Ok(scan) = &result {
+                        self.devices.bluetooth_unavailable = scan.bluetooth_unavailable;
+                        if scan.bluetooth_unavailable {
+                            self.devices.paired_checks.clear();
+                            if let Some(warning) = &scan.headset_warning {
+                                self.info(warning);
+                            }
+                            if paired_scan && explicit {
+                                self.devices.paired_error =
+                                    Some("Bluetooth service unavailable".into());
+                            }
+                        } else if paired_scan && explicit {
+                            self.devices.paired_checks = scan
+                                .units
+                                .iter()
+                                .copied()
+                                .filter(|unit| unit.bluetooth)
+                                .collect();
+                        }
                         #[cfg(windows)]
                         for (&pid, &owner) in &scan.owners {
                             if self.hardware.connected.contains(&pid)
@@ -1468,6 +1573,13 @@ impl App {
                                     .is_ok_and(|r| !self.hardware.same_connection(*pid, r)))
                     });
                     self.hardware.refresh(result, detect);
+                    if paired_scan && explicit && self.hardware.inventory_failed() {
+                        // Keep the actionable error with its scan button. A retry
+                        // must also clear it if the inventory stays unchanged.
+                        self.devices.paired_error =
+                            Some(std::mem::take(&mut self.hardware.message));
+                    }
+                    self.refresh_shortcut_inputs();
                     self.recheck_device_context();
                     self.retain_wheel_sources();
                     if self.online {
@@ -1556,6 +1668,8 @@ impl App {
                     }
                 }
                 Reply::SpeakerPreset(pid, result) => self.preset_received(pid, result),
+                Reply::CameraDefaults(unit, result) => self.camera_defaults_received(unit, result),
+                Reply::CameraView(unit, result) => self.camera_view_received(unit, result),
                 Reply::Speakers(write, result) => self.speakers_received(write, result),
                 Reply::Mic(result) => match result {
                     Ok(message) => self.msg = message,
@@ -1591,8 +1705,17 @@ impl App {
                 Reply::GamePresets(changes) => self.game_preset_results(changes),
                 Reply::OledStatus(screens) => self.hardware.displays = screens,
                 Reply::Oled(pid, writing, result) => self.oled_received(pid, writing, result),
+                Reply::ControllerPulse(tag, result) => self.controller_pulse_received(tag, result),
                 Reply::Freyja(result) => {
-                    self.hardware.message = result.map(String::from).unwrap_or_else(|e| e);
+                    if matches!(result, Ok(crate::catalog::freyja::IMPACT_ENABLED))
+                        && self.freyja.impact_active().is_none()
+                    {
+                        if self.hardware.message == "Waiting for the device…" {
+                            self.hardware.message = "Audio pulses stopped.".into();
+                        }
+                    } else {
+                        self.hardware.message = result.map(String::from).unwrap_or_else(|e| e);
+                    }
                 }
                 Reply::Switchblade(unit, result) => {
                     let message = match result {
@@ -1636,10 +1759,10 @@ impl App {
                 },
                 Reply::UnconfirmedRate(pid, message) => {
                     self.verify_keyboard_blocks(pid, None);
-                    self.hardware.received(pid, Err(message));
+                    self.profile_controls_received(pid, Err(message), false);
                 }
                 Reply::RefreshedAfterError(pid, rows, message) => {
-                    self.hardware.received(pid, Ok(rows));
+                    self.profile_controls_received(pid, Ok(rows), true);
                     if self.hardware.selected == Some(pid) {
                         self.hardware.message = message;
                     }
@@ -1648,8 +1771,13 @@ impl App {
                     self.verify_keyboard_blocks(pid, result.as_ref().ok());
                     if crate::catalog::strips::spec(pid).is_some() {
                         self.studio.refresh_panel(pid);
+                    } else if let Ok(rows) = &result
+                        && self.hardware.selected == Some(pid)
+                        && self.hardware.allows_lighting(pid)
+                    {
+                        self.studio.check_panel_effects(pid, rows);
                     }
-                    self.hardware.received(pid, result);
+                    self.profile_controls_received(pid, result, true);
                 }
                 Reply::MapStatus(pid, id, held) => {
                     self.msg = if held {
@@ -1685,8 +1813,12 @@ impl App {
                         self.polling_profile_selected(pid);
                     }
                 }
+                Reply::XboxReturn(unit, result) => self.xbox_return_received(unit, result),
+                Reply::ControllerLed(unit, writing, result) => {
+                    self.controller_led_received(unit, writing, result)
+                }
                 Reply::UsbMode(pid, mode) => {
-                    self.hardware.received(pid, Ok(vec![]));
+                    self.profile_controls_received(pid, Ok(vec![]), false);
                     if self.hardware.selected == Some(pid) {
                         self.hardware.message = format!(
                             "{} mode requested. Refresh controls when your controller reconnects.",
@@ -1696,7 +1828,7 @@ impl App {
                 }
                 Reply::StreamLevel(pid, n, result) => {
                     let ok = result.is_ok();
-                    self.hardware.received(pid, result);
+                    self.profile_controls_received(pid, result, false);
                     if ok && self.hardware.selected == Some(pid) {
                         self.hardware.message = format!(
                             "Controller acknowledged brightness {n}/10. Check the display to confirm."
@@ -1725,9 +1857,9 @@ impl App {
                 Reply::UnverifiedLighting(pid, slot, result) => {
                     let ok = result.is_ok();
                     if ok && slot.is_none() {
-                        self.studio.preview_succeeded(pid);
+                        self.studio.retry_failed_panel(pid);
                     }
-                    self.hardware.received(pid, result);
+                    self.profile_controls_received(pid, result, false);
                     if ok && self.hardware.selected == Some(pid) {
                         self.hardware.message = if slot.is_some() {
                             "The mouse acknowledged the command. With UnSynapsed closed, turn the mouse off and on to check the color."
@@ -1740,9 +1872,9 @@ impl App {
                     use save_feedback::Disposition::*;
                     let ok = result.is_ok();
                     if ok && matches!(save, Matched | Stored | Ordinary) {
-                        self.studio.preview_succeeded(pid);
+                        self.studio.retry_failed_panel(pid);
                     }
-                    self.hardware.received(pid, result);
+                    self.profile_controls_received(pid, result, true);
                     if ok && self.hardware.selected == Some(pid) {
                         self.hardware.message = match (save, slot) {
                             (Different, _) => "The device reported a different value.".into(),
@@ -1860,7 +1992,7 @@ impl App {
                             "The onboard macro changed. Refresh the mouse before deleting.".into();
                     } else {
                         self.msg = "Review the onboard macro before deleting it.".into();
-                        self.confirmation = Some(Job::Delete(ticket));
+                        self.confirm_macro_change(Job::Delete(ticket));
                     }
                 }
                 Reply::Imported(id, seq) => {
@@ -1897,6 +2029,7 @@ impl App {
                     self.hardware.message.clone_from(&msg);
                     self.msg = msg;
                 }
+                Reply::Error(msg) if paired_scan => self.devices.paired_error = Some(msg),
                 Reply::Error(msg) => {
                     let msg = if dedicated_edit {
                         self.saved_message(msg, None)
@@ -1921,6 +2054,7 @@ impl App {
                     self.msg = msg;
                 }
                 Reply::Tick(power, charging, rate, status) => {
+                    self.desk.mouse_unavailable = power.is_none();
                     self.snap.battery = power;
                     self.snap.charging = charging;
                     self.snap.update_polling(rate);
@@ -2022,7 +2156,7 @@ impl App {
                 }
                 _ => {}
             }
-            app.action_options(ui, model.max_dpi);
+            app.action_options(ui, model.max_dpi, &types);
             app.assignment_buttons(ui, footer, key);
         }) && !self.defer_assignment(assignment::Leave::Close)
         {
@@ -2031,7 +2165,7 @@ impl App {
         }
     }
 
-    fn action_options(&mut self, ui: &mut Ui, max_dpi: u16) {
+    fn action_options(&mut self, ui: &mut Ui, max_dpi: u16, types: &[ActionKind]) {
         use ActionKind::*;
         let key = u16::from(self.selected) + 256 * u16::from(self.shift);
         if let Some(original) = crate::product::defaults::mouse(key) {
@@ -2098,7 +2232,7 @@ impl App {
                     local_mouse = assignment::mouse_output(
                         ui,
                         a,
-                        assignment::MOUSE,
+                        types,
                         assignment::mouse_kind(key, Shortcut),
                     );
                 }
@@ -2126,7 +2260,7 @@ impl App {
                     playback_options_for(
                         ui,
                         a,
-                        !matches!(key as u8, 9 | 10),
+                        !assignment::wheel_step(key),
                         self.local_macro.is_some() && assignment::mouse_kind(key, Shortcut),
                     );
                     if a.kind == MacroQueue && old.kind != MacroQueue {
@@ -2161,14 +2295,6 @@ impl App {
                 Perfect180 | Controller | NativeDefault | Disabled | SavedSetting | HyperShift
                 | LocalKeymap => {}
             }
-            if a.kind.is_turbo() {
-                ui.add(
-                    DragValue::new(&mut a.count)
-                        .range(1..=50)
-                        .clamp_existing_to_range(false)
-                        .suffix(format!(" {}", tr("/ sec"))),
-                );
-            }
         });
         if let Some(binding) = fly {
             self.reset_assignment_link();
@@ -2187,9 +2313,11 @@ impl App {
                 crate::bindings::playback::Playback::Queue,
             );
         }
-        if matches!(self.action.kind, Shortcut | TurboKey) {
+        if self.action.kind == TurboKey || self.action.kind == Shortcut && types.contains(&TurboKey)
+        {
             assignment::toggle_turbo(ui, &mut self.action, Shortcut, TurboKey);
         }
+        assignment::repeat_controls(ui, &mut self.action, false, assignment::wheel_step(key));
         if self.action.kind.is_macro()
             && ui
                 .link(RichText::new(tr("Configure Macros")).underline().color(INK))
@@ -2213,6 +2341,7 @@ impl App {
             let target = self.button_target(key);
             let valid = target != assignment::MouseTarget::Stale
                 && !self.shortcuts.unfinished()
+                    && !(assignment::wheel_step(key) && self.action.kind.is_turbo())
                 && self.action.kind != ActionKind::MacroQueue
                 && key != 1
                 && (local || (self.action.encode().is_ok() && (!is_macro || self.snap.names.contains_key(&self.action.value))));
@@ -2424,23 +2553,25 @@ fn macro_menu(
 }
 impl App {
     fn tick(&mut self, ctx: &Context) {
+        self.guard_scene_buttons(ctx);
         self.guard_pad_input(ctx);
+        self.guard_controller_pulse(ctx);
         if self.closing {
             return;
         }
         self.replies();
         self.try_start_in_tray(ctx);
-        self.wifi.poll(ctx);
+        self.poll_wifi(ctx);
         if let Some(error) = self.wifi.light_error() {
             self.info(error);
         }
         self.poll_surround(ctx);
         self.audio_route
             .poll(ctx, self.page == Screen::AudioSettings);
-        #[cfg(target_os = "linux")]
         self.poll_app_audio(ctx);
         self.poll_broadcast(ctx);
         self.poll_tray(ctx);
+        self.poll_meter(ctx);
         if self.closing || self.exit_after_io {
             // Keep draining accepted work above, without starting another
             // refresh, profile activation or shortcut as we leave.
@@ -2456,7 +2587,6 @@ impl App {
         self.guard_mat(ctx);
         self.guard_controller(ctx);
         self.guard_switch_calibration(ctx);
-        self.poll_notices(ctx);
         self.poll_shortcuts(ctx);
         self.run_devices(ctx, !self.confirming_exit());
         self.poll_update(ctx);
@@ -2578,7 +2708,6 @@ impl App {
                 });
             });
             if !recording {
-                self.recorder = None;
                 self.finish_recording();
                 root.ctx().request_repaint()
             }
@@ -2619,12 +2748,13 @@ impl App {
             body.add_space(12.);
             self.gamer_room(&mut body);
         } else {
-            scroll_page(
+            scroll_page_mode(
                 &mut body,
                 (
                     self.page,
                     (self.page == Screen::Product).then(|| self.product.scroll_key()),
                 ),
+                self.page == Screen::Dashboard,
                 |ui| match self.page {
                     Screen::Dashboard => self.overview(ui),
                     Screen::Devices => self.hardware_page(ui),
@@ -2688,6 +2818,7 @@ impl App {
         self.profile_name_dialog(&ctx);
         self.confirm_profile_removal(&ctx);
         self.confirm_profile_reset(&ctx);
+        self.profile_status(&ctx);
         self.studio_dialog(&ctx);
         self.animation_exit_dialog(&ctx);
         self.flush_edits(&ctx);
@@ -2861,6 +2992,9 @@ impl App {
                     use crate::catalog::levels::rates::label;
                     r.edit.as_deref().map_or_else(String::new,|e|trf!("Set {0} from {1} to {2}? Active audio apps may briefly lose sound while this device restarts. The new rate is also saved in this profile.", e.before.name, label(e.before.hz), label(e.next)))
                 }
+                Job::ReturnXbox(request) => Self::xbox_return_confirmation(request),
+                Job::ControllerLed(request) => Self::controller_led_confirmation(request),
+                Job::Indicators(command) => Self::indicator_confirmation(*command),
                 Job::PowerLight(r) => trf!(
                     "Use the saved lighting for “{0}” on {1}? The current power source will apply now. Changes to power and idle state will adjust lighting while UnSynapsed runs. Keyboard and lid settings can persist after exit.",
                     r.profile,
@@ -3096,6 +3230,11 @@ impl App {
                             caption(ui, tr("Stop switching on the original profile to restore the desktop rate before disconnecting or changing slots."));
                             caption(ui, tr("An error, disconnect or slot change can leave the last rate active."));
                         } else {
+                            if let Job::QuickLighting(plan) = job
+                                && let Some(still) = plan.picture()
+                            {
+                                product_page::settings::draw_still(ui, still);
+                            }
                             ui.label(message);
                         }
                         if let Some(enabled) = &mut use_one_line {
@@ -3118,7 +3257,9 @@ impl App {
                             self.current_button_store(plan)
                         } else if matches!(job, Job::ActivateButtons(_)) {
                             activation_current
-                        } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(..) | Job::StopRate(..) | Job::Wheel(..)) {
+                        } else if matches!(job, Job::ReturnXbox(_) | Job::ControllerLed(_)) {
+                            self.controller_confirmation_ready(job)
+                        } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Indicators(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(..) | Job::StopRate(..) | Job::Wheel(..)) {
                             self.pending.is_none()
                         } else {
                             self.ready()

@@ -184,6 +184,126 @@ fn a_duplicate_scene_cannot_hide_an_invalid_studio_timeline() -> Result<()> {
 }
 
 #[test]
+fn a_partial_restore_cannot_redirect_a_relative_keymap_switch() -> Result<()> {
+    use crate::{
+        bindings::keymaps::Action,
+        product::keymaps::{self, Member},
+    };
+    // Alphabetical row order differs from numeric switch order.
+    for pid in [
+        0x0111, 0x0113, 0x0201, 0x0207, 0x0208, 0x022b, 0x0244, 0x02eb,
+    ] {
+        let keys = if keymaps::desktop(pid) {
+            ["KEY_Q", "KEY_W", "KEY_E", "KEY_A"]
+        } else if pid == 0x02eb {
+            [
+                "KEY_UP_DPAD",
+                "KEY_DOWN_DPAD",
+                "KEY_LEFT_DPAD",
+                "KEY_RIGHT_DPAD",
+            ]
+        } else {
+            ["KEY_1", "KEY_2", "KEY_3", "KEY_4"]
+        };
+        let mut library = Library::default();
+        let set = library.products.entry(pid).or_default();
+        for (id, name) in [(1, "Default"), (4, "Middle"), (8, "End")] {
+            set.entries.entry(name.into()).or_default();
+            keymaps::attach(
+                set,
+                name,
+                Some(Member {
+                    id,
+                    bank: "Keys".into(),
+                }),
+            )?;
+        }
+        let actions = [
+            (
+                "Default",
+                [
+                    Action::Next,
+                    Action::CycleDown,
+                    Action::Hold(8),
+                    Action::Select(4),
+                ],
+            ),
+            (
+                "End",
+                [
+                    Action::Previous,
+                    Action::CycleUp,
+                    Action::Hold(1),
+                    Action::Select(4),
+                ],
+            ),
+        ];
+        for (name, commands) in actions {
+            let row = &mut set.entries.get_mut(name).unwrap()[0];
+            for (key, action) in keys.into_iter().zip(commands) {
+                row.insert(
+                    key.into(),
+                    Assignment {
+                        binding: action.binding(),
+                        name: None,
+                    },
+                );
+            }
+        }
+        let check = |lib: &Library| {
+            let set = &lib.products[&pid];
+            for (name, commands) in actions {
+                let row = &set.entries[name][0];
+                assert_eq!(row.len(), 2, "{pid:04x} {name} {row:?}");
+                // The wraparound and fixed hold targets have not changed.
+                for index in [1, 2] {
+                    assert_eq!(row[keys[index]].binding, commands[index].binding());
+                }
+            }
+        };
+        let full = prepare(library.clone(), BTreeMap::new(), BTreeMap::new())?;
+        assert_eq!(full.report.omitted, Omissions::default(), "{pid:04x}");
+        let mut bundle = archive::decode(&full.bytes)?;
+        let missing = bundle
+            .profiles
+            .iter_mut()
+            .find(|(_, item)| item.name() == "Middle")
+            .unwrap();
+        let Item::Controls(c) = &mut missing.1 else {
+            unreachable!()
+        };
+        c.buttons[0].insert(
+            keys[0].into(),
+            Assignment {
+                binding: local_macro(),
+                name: Some("Missing".into()),
+            },
+        );
+        let restored = archive::decode(&archive::encode(&bundle)?)?.stage(&Names::default())?;
+        assert_eq!(restored.report.omitted.assignments, 4, "{pid:04x}");
+        assert!(
+            !restored.library.products[&pid]
+                .entries
+                .contains_key("Middle")
+        );
+        check(&restored.library);
+
+        // A conflict during export must not change the remaining routes
+        // before the archive's manifest and omissions are written.
+        let set = library.products.get_mut(&pid).unwrap();
+        set.entries.insert("Conflict".into(), Layers::default());
+        set.preferences
+            .insert("Conflict".into(), set.preferences["Middle"].clone());
+        let partial = prepare(library, BTreeMap::new(), BTreeMap::new())?;
+        assert_eq!(partial.report.conflicting_keymaps, [4].into());
+        assert_eq!(partial.report.omitted.assignments, 4);
+        let restored = archive::decode(&partial.bytes)?.stage(&Names::default())?;
+        check(&restored.library);
+    }
+    Ok(())
+}
+
+#[test]
 fn local_switches_require_a_surviving_target_in_the_same_keypad_bank() -> Result<()> {
     use crate::{
         bindings::keymaps::Action,
@@ -193,7 +313,12 @@ fn local_switches_require_a_surviving_target_in_the_same_keypad_bank() -> Result
         binding: action.binding(),
         name: None,
     };
-    for pid in [0x022b, 0x0244] {
+    for pid in [0x0111, 0x0113, 0x0201, 0x0207, 0x0208, 0x022b, 0x0244] {
+        let [hold, step, back, invalid] = if keymaps::desktop(pid) {
+            ["KEY_Q", "KEY_W", "KEY_E", "KEY_R"]
+        } else {
+            ["KEY_1", "ScrollUp", "KEY_2", "KEY_3"]
+        };
         let mut source = Library::default();
         let set = source.products.entry(pid).or_default();
         for (id, name) in [(1, "Default"), (4, "Other")] {
@@ -208,9 +333,9 @@ fn local_switches_require_a_surviving_target_in_the_same_keypad_bank() -> Result
             )?;
         }
         let layers = set.entries.get_mut("Default").unwrap();
-        layers[0].insert("KEY_1".into(), switch(Action::Hold(4)));
-        layers[0].insert("ScrollUp".into(), switch(Action::Next));
-        set.entries.get_mut("Other").unwrap()[0].insert("KEY_2".into(), switch(Action::Select(1)));
+        layers[0].insert(hold.into(), switch(Action::Hold(4)));
+        layers[0].insert(step.into(), switch(Action::Next));
+        set.entries.get_mut("Other").unwrap()[0].insert(back.into(), switch(Action::Select(1)));
         source.validate(default_route().model)?;
         let export = prepare(source.clone(), BTreeMap::new(), BTreeMap::new())?;
         let mut bundle = archive::decode(&export.bytes)?;
@@ -255,9 +380,9 @@ fn local_switches_require_a_surviving_target_in_the_same_keypad_bank() -> Result
             .entries
             .get_mut("Default")
             .unwrap();
-        layers[1].insert("KEY_1".into(), switch(Action::Next));
+        layers[1].insert(hold.into(), switch(Action::Next));
         layers[0].insert("ScrollDown".into(), switch(Action::Hold(4)));
-        layers[0].insert("KEY_3".into(), switch(Action::Select(2)));
+        layers[0].insert(invalid.into(), switch(Action::Select(2)));
         let export = prepare(source, BTreeMap::new(), BTreeMap::new())?;
         assert_eq!(export.report.omitted.assignments, 3);
         assert_eq!(

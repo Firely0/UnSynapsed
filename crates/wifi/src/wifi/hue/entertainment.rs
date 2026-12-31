@@ -4,7 +4,7 @@
 mod stream;
 use super::{Bridge, Changed, Metadata, http, tls, valid_id};
 use crate::studio::{
-    Kind, Timeline,
+    Timeline,
     layout::{Cell, Layout},
 };
 use anyhow::{Context, Result, ensure};
@@ -101,17 +101,7 @@ fn area(r: Resource, bridge: [u8; 32]) -> Result<Area> {
 
 impl Area {
     pub fn supports(t: &Timeline) -> bool {
-        // Never interpret a device key/zone selection as a Hue channel.
-        t.layers.iter().all(|l| {
-            !l.enabled()
-                || (l.target.is_none()
-                    && l.mask.is_empty()
-                    && l.pixels.is_none()
-                    && l.kind != Kind::Battery
-                    && !l.uses_keys()
-                    && (l.kind != Kind::Audio || crate::meter::AVAILABLE))
-        }) && t.layers.iter().any(|l| l.enabled())
-            && t.validate().is_ok()
+        crate::wifi::scenes::compatible(t)
     }
     fn same_layout(&self, other: &Self) -> bool {
         self.id == other.id && self.points == other.points && self.bridge == other.bridge
@@ -138,6 +128,7 @@ impl Area {
         Layout {
             frames: true,
             key_span: None,
+            horizontal_key_span: None,
             rows: 1,
             cols: self.points.len() as u8,
             size: [4096, 4096],

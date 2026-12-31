@@ -13,8 +13,16 @@ pub(super) struct Monitor {
     _cancel: oneshot::Sender<()>,
 }
 
+#[derive(Default)]
+pub(super) struct Sample {
+    pub preparing: bool,
+    pub delay: Option<OwnedFd>,
+    // A prepare followed by a wake in this same poll never got a blackout.
+    pub missed: bool,
+}
+
 impl Monitor {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn simulated() -> (Self, mpsc::Sender<Option<OwnedFd>>) {
         let (send, events) = mpsc::channel();
         let (cancel, _) = oneshot::channel();
@@ -65,22 +73,30 @@ impl Monitor {
 
     // Pairing has exclusive access to the receiver. Release a queued
     // delay lock without scheduling a stale blackout for its next occupant.
-    pub(super) fn skip_during_pairing(&mut self) {
-        let _ = self.sample();
+    pub(super) fn skip_during_pairing(&mut self) -> bool {
+        let skipped = self.sample().is_ok_and(|s| s.missed || s.delay.is_some());
         self.preparing = false;
+        skipped
     }
 
-    pub(super) fn sample(&mut self) -> Result<(bool, Option<OwnedFd>)> {
+    pub(super) fn sample(&mut self) -> Result<Sample> {
         // A cancelled shutdown or a fast wake may already have superseded
         // the prepare signal. Never dim in response to a stale event.
-        let mut delay = None;
+        let mut sample = Sample {
+            preparing: self.preparing,
+            ..Default::default()
+        };
         loop {
             match self.events.try_recv() {
                 Ok(next) => {
-                    self.preparing = next.is_some();
-                    delay = next;
+                    sample.missed = next.is_none() && (sample.missed || sample.delay.is_some());
+                    sample.preparing = next.is_some();
+                    sample.delay = next;
                 }
-                Err(mpsc::TryRecvError::Empty) => return Ok((self.preparing, delay)),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.preparing = sample.preparing;
+                    return Ok(sample);
+                }
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("Lost connection to logind"),
             }
         }
@@ -150,16 +166,17 @@ mod tests {
         let (mut monitor, send) = Monitor::simulated();
         let (a, b) = UnixStream::pair()?;
         send.send(Some(std::os::fd::OwnedFd::from(a).into()))?;
-        let (preparing, guard) = monitor.sample()?;
-        assert!(preparing && guard.is_some());
-        drop(guard);
-        let (preparing, guard) = monitor.sample()?;
-        assert!(preparing && guard.is_none());
+        let sample = monitor.sample()?;
+        assert!(sample.preparing && sample.delay.is_some() && !sample.missed);
+        drop(sample);
+        let sample = monitor.sample()?;
+        assert!(sample.preparing && sample.delay.is_none() && !sample.missed);
         send.send(None)?;
         send.send(Some(std::os::fd::OwnedFd::from(b).into()))?;
         send.send(None)?;
-        let (preparing, guard) = monitor.sample()?;
-        assert!(!preparing && guard.is_none());
+        let sample = monitor.sample()?;
+        assert!(!sample.preparing && sample.delay.is_none() && sample.missed);
+        assert!(!monitor.sample()?.missed);
         drop(send);
         assert!(monitor.sample().is_err());
         Ok(())

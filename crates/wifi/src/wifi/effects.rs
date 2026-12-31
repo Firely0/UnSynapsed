@@ -58,7 +58,7 @@ impl Effects {
             report,
         })
     }
-    fn encode(self, pid: u16, effect: Value) -> Result<[u8; 12]> {
+    pub(super) fn encode(self, pid: u16, effect: Value) -> Result<[u8; 12]> {
         ensure!(
             presets::supported_on(pid, self.mask, effect, self.current),
             "This light does not offer the selected effect or speed"
@@ -75,20 +75,31 @@ impl<T: Read + Write> Session<T> {
         let data = self.command(0x0f, 0x82, &[0, 0])?;
         Effects::read(pid, &ids, &data)
     }
-    pub(super) fn set_effect(&mut self, pid: u16, expected: Effects, new: Value) -> Result<()> {
-        if pid == 0x30c {
-            ensure!(
-                self.brightness(true)? <= 15,
-                "Lower the panel to 15% before enabling Chroma"
-            );
-        } else {
-            self.mode()?;
-        }
+    pub(super) fn set_effect(
+        &mut self,
+        pid: u16,
+        expected: Effects,
+        new: Value,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            pid != super::KEY_LIGHT,
+            "Read lighting again before making this change."
+        );
+        let mode = self.checked_mode(pid)?;
+        ensure!(
+            mode.kind != 0,
+            "Switch to Chroma before changing color lighting."
+        );
         let live = self.effects(pid)?;
         ensure!(
-            live == expected,
+            live == expected && self.checked_mode(pid)? == mode,
             "Lighting changed on the lamp. Refresh before editing."
         );
+        authorize()?;
+        self.write_effect(pid, live, new)
+    }
+    pub(super) fn write_effect(&mut self, pid: u16, live: Effects, new: Value) -> Result<()> {
         let request = live.encode(pid, new)?;
         self.command(0x0f, 2, &request)?;
         let actual = self.effects(pid)?;
@@ -116,6 +127,38 @@ mod tests {
         }
         assert_eq!(allowed(0x30e, &[4, 9]), 0);
         assert_eq!(allowed(0x30d, &[4, 9]), (1 << 4) | (1 << 9));
+    }
+
+    #[test]
+    fn wave_flag_and_speed_follow_the_exact_light_and_readback() -> Result<()> {
+        let wave = |direction, rate| Value::Preset(Preset::Wave { direction, rate });
+        for pid in [0x30c, 0x30d, 0x310, 0x316, 0x317] {
+            let spectrum = [0, 5, 3, 0, 0, 0];
+            let no_wave = Effects::read(pid, &[5, 3], &spectrum)?;
+            assert!(no_wave.encode(pid, wave(1, 33)).is_err());
+            let before = Effects::read(pid, &[5, 3, 4], &spectrum)?;
+            assert_eq!(
+                before.encode(pid, wave(1, 33))?,
+                [0, 5, 4, 1, 33, 0, 0, 0, 0, 0, 0, 0]
+            );
+            for direction in [1, 2] {
+                let current = Effects::read(pid, &[5, 4], &[0, 5, 4, direction, 40, 0])?;
+                let raw = current.encode(pid, wave(direction, 55))?;
+                assert_eq!(raw, [0, 5, 4, direction, 55, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(
+                    Effects::read(pid, &[5, 4], &raw)?.current,
+                    Some(wave(direction, 55))
+                );
+                assert_eq!(
+                    current.encode(pid, wave(3 - direction, 55)).is_err(),
+                    matches!(pid, 0x30c | 0x30d)
+                );
+            }
+            for direction in 3..=8 {
+                assert!(before.encode(pid, wave(direction, 33)).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -174,8 +174,51 @@ fn bitmaps_only_admit_complete_supported_positions() {
 }
 
 #[test]
+fn height_pcm_requires_the_complete_tag_bitmap_or_explicit_speaker_assignment() {
+    for (tag, lanes) in [
+        (
+            kAudioChannelLayoutTag_Atmos_7_1_4,
+            [1, 2, 3, 4, 7, 8, 5, 6, 9, 10, 11, 12],
+        ),
+        (
+            kAudioChannelLayoutTag_Logic_Atmos_7_1_4_B,
+            [1, 2, 7, 8, 3, 4, 5, 6, 9, 10, 11, 12],
+        ),
+    ] {
+        let map = strict(12, &[tag, 0, 0]).unwrap();
+        check(map, &lanes);
+        assert_eq!(map.present(), [true; 12]);
+        assert_eq!(map.channels(), 12);
+    }
+    for bitmap in [0x2d63f, 0x0500_563f] {
+        check(
+            strict(12, &[kAudioChannelLayoutTag_UseChannelBitmap, bitmap, 0]).unwrap(),
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        );
+    }
+    let mut labels = [kAudioChannelLabel_Unused; 16];
+    labels[..8].copy_from_slice(&[L, R, C, LFE, LS, RS, BL, BR]);
+    labels[12..].copy_from_slice(&[
+        kAudioChannelLabel_LeftTopRear,
+        kAudioChannelLabel_RightTopRear,
+        kAudioChannelLabel_LeftTopFront,
+        kAudioChannelLabel_RightTopFront,
+    ]);
+    let map = Map::loopback(&layout(&labels), Some(&[1, 2])).unwrap();
+    check(map, &[1, 2, 3, 4, 7, 8, 5, 6, 15, 16, 13, 14]);
+    for invalid in [
+        kAudioChannelLabel_Unused,
+        kAudioChannelLabel_RightTopMiddle,
+        kAudioChannelLabel_LeftTopFront,
+    ] {
+        labels[15] = invalid;
+        assert!(Map::loopback(&layout(&labels), None).is_none());
+    }
+}
+
+#[test]
 fn unsupported_multichannel_layouts_do_not_drop_or_invent_speakers() {
-    for n in [0, 1, 3, 4, 5, 6, 7, 8, 9, 16, u16::MAX] {
+    for n in [0, 1, 3, 4, 5, 6, 7, 8, 9, 12, 16, u16::MAX] {
         assert!(strict(n, &[]).is_none());
         assert!(
             strict(
@@ -355,7 +398,7 @@ fn factory_layout() -> Vec<u32> {
 #[test]
 fn factory_blackhole_follows_stereo_51_and_71_without_changing_maps() {
     let map = Map::loopback(&factory_layout(), Some(&[1, 2])).unwrap();
-    assert_eq!(map.lanes(), [1, 2, 3, 4, 5, 6, 10, 11]);
+    assert_eq!(map.lanes(), [1, 2, 3, 4, 5, 6, 10, 11, 0, 0, 0, 0]);
     assert_eq!(
         (map.stride, map.channels(), map.manual_order),
         (16, 8, false)

@@ -182,7 +182,7 @@ impl App {
             }
             if self.panel(model).is_none() {
                 self.studio.wanted = Some((pid, unit));
-                self.studio.show_panel_error(ui, pid);
+                self.show_panel_error(ui, pid);
                 return;
             }
         } else if target == Output::Mouse && self.mouse_preview() && !self.live_mouse() {

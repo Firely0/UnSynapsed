@@ -1,6 +1,9 @@
 //! Stored settings may replace an external effect only on an explicit
 //! lighting apply. Restoring live colors requires a fully decoded effect.
 use super::*;
+mod dock_game;
+pub use dock_game::DockGame;
+
 pub fn effect_data(store: u8, zone: u8, l: Light) -> Vec<u8> {
     let (effect, option, rate, count) = match l.effect {
         1 => (1, 0, 0, 1),
@@ -91,6 +94,15 @@ impl DockLight {
             inventory.standalone_dock(),
             "Wake the paired Naga V3 Pro and select its dock connection to edit lighting."
         );
+        let registers = Self::stored(link, inventory)?;
+        ensure!(
+            crate::pairing::Inventory::read(link)? == inventory,
+            Self::PAIRING
+        );
+        Ok(registers)
+    }
+
+    fn stored(link: &mut Link, inventory: crate::pairing::Inventory) -> Result<Self> {
         let (level, brightness) = link.brightness_sample(DOCK_ZONE, 1)?;
         let bytes = link.effect_report(DOCK_ZONE, 1)?;
         let light = Link::decode_effect(&bytes, 1, level)?.known()?;
@@ -99,10 +111,6 @@ impl DockLight {
         let mut effect = [0; 10];
         let used = 4 + usize::from(bytes[5]) * 3;
         effect[..used].copy_from_slice(&bytes[2..2 + used]);
-        ensure!(
-            crate::pairing::Inventory::read(link)? == inventory,
-            Self::PAIRING
-        );
         Ok(Self {
             light,
             inventory,

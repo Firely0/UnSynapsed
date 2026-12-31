@@ -3,14 +3,17 @@ use super::*;
 mod ambient;
 pub(super) use ambient::{AmbientEntry, requested_regions};
 mod battery;
+pub(super) mod buttons;
 mod devices;
+mod headset;
 #[cfg(test)]
 pub(super) use ambient::ambient_notice;
+pub(in crate::ui) use headset::TITLE as HEADSET_TITLE;
 #[cfg(test)]
 pub(in crate::ui) fn ambient_panel_for_test(ui: &mut Ui) {
     ambient::panel_for_test(ui);
 }
-pub(super) use ambient::{ambient_rate, screen_region};
+pub(super) use ambient::{RoomDisplay, ambient_rate, region_summary, screen_region};
 mod selection;
 mod startup;
 use crate::catalog::{
@@ -130,19 +133,29 @@ struct Link {
 // invalidate a macro's saved revision. Centers still shape ordinary waves.
 fn same_playback(t: &crate::studio::Timeline, program: &Program) -> bool {
     matches!(program, Program::Layers(p)
-        if p.ambient.is_none() && p.extents.is_empty()
+        if p.ambient.is_none() && p.orientations == t.orientations
+        && (if t.has_canvas_center() { p.extents == t.extents } else { p.extents.is_empty() })
         && (p.length, p.level, &p.layers, &p.positions) == (t.length, t.level, &t.layers, &t.positions))
 }
 
 pub(super) fn saved_playback(t: &crate::studio::Timeline) -> Program {
     let mut playback = t.clone();
-    playback.extents.clear();
+    if !playback.has_canvas_center() {
+        playback.extents.clear();
+    }
     playback.ambient = None;
     Program::Layers(playback)
 }
 
 pub(super) fn offline_layer(layer: &crate::studio::Layer) -> bool {
-    matches!(layer.target, Some(Output::Product(model)) if crate::studio::layout::design::preview_only(model))
+    use crate::studio::layout::design;
+    let Some(Output::Product(model)) = layer.target else {
+        return false;
+    };
+    match &layer.pixels {
+        Some(p) => design::find(model, p.layout).is_some_and(|m| m.preview_only()),
+        None => design::preview_only(model),
+    }
 }
 
 pub(super) fn offline_only(t: &crate::studio::Timeline) -> bool {
@@ -188,10 +201,13 @@ enum Pending {
 pub(super) struct State {
     ambient: ambient::Controls,
     battery: battery::Resume,
+    buttons: buttons::Buttons,
+    headset: headset::Chooser,
     panels: BTreeMap<u16, (Unit, Result<Panel, String>)>,
     probing: Option<(u16, Unit)>,
     token: u64,
     current: BTreeMap<u64, Run>,
+    timings: BTreeMap<Output, scenes::FrameTiming>,
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
@@ -206,6 +222,7 @@ pub(super) struct State {
 }
 impl State {
     pub(super) fn timelines_changed(&mut self) {
+        self.headset = Default::default();
         self.picker = None;
         self.revision = self.revision.wrapping_add(1);
     }
@@ -240,12 +257,14 @@ impl State {
         self.relinquish_routes(|&route| route != (pid, unit));
     }
     fn relinquish_routes(&mut self, allowed: impl Fn(&(u16, Unit)) -> bool) {
+        self.headset.forget(|unit| !allowed(&(unit.pid, unit)));
         let prune = |run: &mut Run| {
             run.routes.retain(|_, route| allowed(route));
             run.targets.retain(|out, _| run.routes.contains_key(out));
             !run.targets.is_empty()
         };
         self.current.retain(|_, run| prune(run));
+        self.timings.retain(|_, s| allowed(&(s.pid, s.arrival)));
         self.paused.retain(|_, run| prune(run));
         match &mut self.pending {
             Some(Pending::Start(_, run)) => {
@@ -272,6 +291,7 @@ impl State {
             .map(|(&id, run)| (id, run))
     }
     pub(super) fn tokens(&mut self, tokens: &BTreeMap<Output, u64>) {
+        self.timings.retain(|t, s| tokens.get(t) == Some(&s.token));
         self.current.retain(|&id, r| {
             r.targets.retain(|t, _| tokens.get(t) == Some(&id));
             !r.targets.is_empty()
@@ -285,6 +305,7 @@ impl State {
     }
     fn started(&mut self, id: u64, run: Run) {
         for &t in run.targets.keys() {
+            self.timings.remove(&t);
             if run.game {
                 if let Some((_, old)) = self.running(t)
                     && !old.game
@@ -309,6 +330,7 @@ impl State {
             run.targets.retain(|t, _| {
                 if only.is_none_or(|one| one == *t) {
                     self.paused.remove(t);
+                    self.timings.remove(t);
                     false
                 } else {
                     true
@@ -320,6 +342,7 @@ impl State {
         }
     }
     pub(super) fn disconnected(&mut self, pid: u16) {
+        self.headset.forget(|unit| unit.pid == pid);
         self.battery.disconnected(pid);
         self.panels.remove(&pid);
         if let Some(p) = PRODUCTS.get(&pid) {
@@ -353,40 +376,113 @@ impl State {
             self.refresh_panel(pid);
         }
     }
-    pub(super) fn show_panel_error(&mut self, ui: &mut Ui, pid: u16) -> bool {
-        let Some((_, Err(reason))) = self.panels.get(&pid) else {
-            return false;
-        };
-        caption(ui, notice(reason));
-        if command(ui, tr("Check lighting again")).clicked() {
-            self.refresh_panel(pid);
-        }
-        true
-    }
     pub(super) fn retry(&mut self) {
         self.panels.retain(|_, (_, p)| p.is_ok());
     }
-    // A manual preview can replace an unreadable startup effect. Clear
-    // only its failed probe. A fresh read still has to verify every zone.
-    pub(super) fn preview_succeeded(&mut self, pid: u16) {
-        if matches!(self.panels.get(&pid), Some((_, Err(_)))) {
+    // A manual preview or a keyboard's onboard shortcut can replace an
+    // unreadable startup effect. Clear only this device's failed probe.
+    // A fresh Studio read still has to verify every zone.
+    pub(super) fn retry_failed_panel(&mut self, pid: u16) {
+        if let Some((unit, Err(_))) = self.panels.get(&pid) {
+            // The startup loop may still be waiting for a free worker.
+            // Clearing a failed probe must not revive that attempt.
+            if let Some(p) = PRODUCTS.get(&pid) {
+                let output = Output::Product(p.model);
+                if self
+                    .startup
+                    .get(&output)
+                    .is_some_and(|route| route.is_none_or(|owner| owner == (pid, *unit)))
+                {
+                    self.startup.remove(&output);
+                }
+            }
             self.panels.remove(&pid);
         }
     }
+    pub(super) fn check_panel_effects(&mut self, pid: u16, rows: &crate::catalog::Readings) {
+        use crate::catalog::{Control, presets, quick_lighting::Zone};
+        if !matches!(self.panels.get(&pid), Some((_, Err(_)))) {
+            return;
+        }
+        let Some(actual) = rows
+            .iter()
+            .filter(|(c, _)| {
+                matches!(
+                    c,
+                    Control::Chroma(_) | Control::Zone { .. } | Control::Effect { .. }
+                )
+            })
+            .map(|(c, r)| r.as_ref().ok().map(|&v| (*c, v)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        // Require a complete set of native effects, including the same
+        // advertised addresses and masks as the quick editor. A Custom
+        // Frame owned by another app cannot pass this check.
+        if let Ok(zones) = Zone::read(pid, &actual)
+            && zones.len() * 2 == actual.len()
+            && zones.iter().all(|zone| matches!(zone.effect, Some((Control::Effect {mask, ..}, v)) if presets::supported(mask, v)))
+        {
+            self.retry_failed_panel(pid);
+        }
+    }
+    // Inside the game editor, offer a retry but never open a second modal.
     pub(super) fn panel_status(&mut self, ui: &mut Ui) {
-        self.panels.retain(|pid, (_, panel)| {
-            if let Err(reason) = panel
-                && let Some(p) = PRODUCTS.get(pid)
-            {
-                return !ui
-                    .horizontal_wrapped(|ui| {
-                        caption(ui, format!("{} · {}", p.name, notice(&*reason)));
-                        command(ui, tr("Check lighting again")).clicked()
-                    })
-                    .inner;
+        self.panel_diagnostics(ui, None, None);
+    }
+    fn panel_diagnostics(
+        &mut self,
+        ui: &mut Ui,
+        only: Option<u16>,
+        mut recovery: Option<PanelRecovery<'_>>,
+    ) -> bool {
+        let mut shown = false;
+        self.panels.retain(|&pid, (unit, panel)| {
+            let Err(reason) = panel else { return true };
+            if only.is_some_and(|id| id != pid) {
+                return true;
             }
-            true
+            let Some(product) = PRODUCTS.get(&pid) else { return true };
+            shown = true;
+            let reset = recovery.as_mut().filter(|r| {
+                reason == scenes::UNOWNED_CUSTOM
+                    && scenes::reset_candidate(pid)
+                    && !unit.bluetooth
+                    && r.hardware.arrival(pid) == Some(*unit)
+                    && r.hardware.allows_lighting(pid)
+            });
+            let message = if reset.is_some() {
+                trf!(
+                    "Custom Frame is active. Close other RGB apps first. If playback was interrupted, choose {0} and start the scene again.",
+                    tr("Reset Lighting")
+                )
+            } else {
+                notice(&*reason)
+            };
+            ui.push_id(("lighting-probe", pid, *unit), |ui| {
+                // Leave room for tall marks at the top of a scroll area.
+                ui.add_space(3.);
+                if only.is_some() {
+                    caption(ui, message);
+                } else {
+                    caption(ui, format!("{} · {message}", product.name));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let retry = command(ui, tr("Check lighting again")).clicked();
+                    if let Some(recovery) = reset
+                        && ui.add_enabled(recovery.ready, Button::new(tr("Reset Lighting"))).clicked()
+                    {
+                        // Open the normal confirmation dialog. It rechecks
+                        // this exact connection and profile after consent.
+                        recovery.devices.device_lighting_request =
+                            Some(units::DeviceLightingRequest::Reset(pid, *unit));
+                    }
+                    !retry
+                }).inner
+            }).inner
         });
+        shown
     }
     pub(super) fn has_game_links(&self) -> bool {
         !self.requested.is_empty() || self.current.values().any(|s| s.game)
@@ -419,7 +515,30 @@ impl State {
         None
     }
 }
+struct PanelRecovery<'a> {
+    hardware: &'a hardware::Browser,
+    devices: &'a mut units::Navigation,
+    ready: bool,
+}
+
 impl App {
+    fn lighting_diagnostics(&mut self, ui: &mut Ui, pid: Option<u16>) -> bool {
+        let recovery = PanelRecovery {
+            ready: self.scene_ready() && self.inventory_available(),
+            hardware: &self.hardware,
+            devices: &mut self.devices,
+        };
+        self.studio.panel_diagnostics(ui, pid, Some(recovery))
+    }
+
+    pub(super) fn show_panel_error(&mut self, ui: &mut Ui, pid: u16) -> bool {
+        self.lighting_diagnostics(ui, Some(pid))
+    }
+
+    pub(super) fn panel_status(&mut self, ui: &mut Ui) {
+        self.lighting_diagnostics(ui, None);
+    }
+
     pub(super) fn poll_panels(&mut self, ctx: &Context) {
         if self.closing
             || self.stopped
@@ -586,7 +705,13 @@ impl App {
         for (name, t) in self.timelines() {
             // Room shortcuts and stand actions store a name even with no
             // device attached. Only offer timelines with a live destination.
-            if !offline_only(t) {
+            // Button grants are never replayed by an automatic profile,
+            // shortcut, game, Pod or stand action.
+            if !t.button_triggered()
+                && t.layers
+                    .iter()
+                    .any(|layer| layer.enabled() && !layer.preview_only())
+            {
                 v.insert(name.clone(), saved_playback(t));
             }
         }
@@ -640,13 +765,22 @@ impl App {
         targets: BTreeMap<Output, Program>,
         game: bool,
     ) {
+        self.start_scene_at(title, targets, game, Instant::now());
+    }
+    pub(in crate::ui) fn start_scene_at(
+        &mut self,
+        title: String,
+        targets: BTreeMap<Output, Program>,
+        game: bool,
+        start: Instant,
+    ) {
         self.play_scene(Run {
             startup: None,
             title,
             targets,
             routes: BTreeMap::new(),
             game,
-            start: Instant::now(),
+            start,
         });
     }
     fn scene_route(&self, target: Output) -> Option<(u16, Unit)> {
@@ -1051,6 +1185,60 @@ impl App {
                 .is_some_and(|(_, run)| run.routes.get(&target) == Some(&(pid, unit)))
         })
     }
+    pub(super) fn lighting_rule_scene(&self, pid: u16) -> Option<u64> {
+        let target = Output::Product(PRODUCTS.get(&pid)?.model);
+        let (token, run) = self.studio.running(target)?;
+        (!run.game && self.scene_on_connection(target, pid)).then_some(token)
+    }
+    fn timing_target(&self, s: &scenes::FrameTiming) -> Option<Output> {
+        let target = Output::Product(PRODUCTS.get(&s.pid)?.model);
+        let (token, run) = self.studio.running(target)?;
+        (!run.game
+            && s.token == token
+            && run.routes.get(&target) == Some(&(s.pid, s.arrival))
+            && self.hardware.lighting_arrival(s.pid) == Some(s.arrival)
+            && self.hardware.allows_lighting(s.pid)
+            && s.sampled >= run.start
+            && s.sampled.elapsed() < Duration::from_secs(5))
+        .then_some(target)
+    }
+    pub(super) fn remember_frame_timing(&mut self, sample: scenes::FrameTiming) {
+        if let Some(target) = self.timing_target(&sample)
+            && self
+                .studio
+                .timings
+                .get(&target)
+                .is_none_or(|s| s.sampled < sample.sampled)
+        {
+            self.studio.timings.insert(target, sample);
+        }
+    }
+    pub(super) fn live_frame_counts(&self, pid: u16) -> Option<scenes::FrameCounts> {
+        let target = Output::Product(PRODUCTS.get(&pid)?.model);
+        let sample = self.studio.timings.get(&target)?;
+        (sample.pid == pid && self.timing_target(sample) == Some(target)).then_some(sample.counts)
+    }
+    pub(super) fn frame_rate_label(&self, ui: &mut Ui, pid: u16, include_name: bool) {
+        let Some(c) = self.live_frame_counts(pid) else {
+            return;
+        };
+        let mut label = trf!(
+            "{0} fps · {1} submitted · {2} skipped",
+            format!("{:.1}", c.fps()),
+            c.submitted,
+            c.skipped
+        );
+        if include_name {
+            label = format!(
+                "{} · {label}",
+                output_name(Output::Product(PRODUCTS[&pid].model))
+            );
+        }
+        ui.label(RichText::new(label).size(13.).color(SOFT))
+            .on_hover_text(tr(
+                "Recent frames sent to this device. Unchanged frames needed no new rows.",
+            ));
+    }
     // A port preference edit may update its own quick preview, but must
     // not implicitly replace a Studio scene or game lighting session.
     pub(super) fn quick_port_playing(&self, target: Output, pid: u16) -> bool {
@@ -1158,6 +1346,11 @@ impl App {
                 }
             });
             requested_regions(ui, run.targets.values(), true);
+            for target in run.targets.keys() {
+                if let Some(&(pid, _)) = run.routes.get(target) {
+                    self.frame_rate_label(ui, pid, run.targets.len() > 1);
+                }
+            }
         }
         stop
     }
@@ -1201,18 +1394,22 @@ impl App {
         let mut launch = None;
         let mut stop = None;
         let ready = self.scene_ready();
+        let buttons = buttons::Plan::resolve(self, program, &targets);
+        let mut approved = false;
         let mut save_first = None;
         // The displayed list can include devices we can only stop. Bind a
         // press to the eligible set as well as the visible connections.
         let scope = self
             .scene_command_scope(displayed.iter().copied())
-            .with((name, &targets));
+            .with((name, &targets, &buttons));
         compact_card(ui, |ui| {
+            approved = buttons.confirm(self, ui, scope, program);
+            let all_ready = ready && targets.iter().all(|&t| buttons.enabled(t, approved));
             ui.horizontal_wrapped(|ui| {
                 heading(ui, tr("Devices"));
                 if targets.len() > 1
                     && ui
-                        .push_id(scope, |ui| primary(ui, tr("Play in sync"), ready))
+                        .push_id(scope, |ui| primary(ui, tr("Play in sync"), all_ready))
                         .inner
                 {
                     launch = Some(targets.clone());
@@ -1221,7 +1418,7 @@ impl App {
                     && !targets.is_empty()
                     && ui
                         .push_id(scope.with("save-and-play"), |ui| {
-                            primary(ui, tr("Save and play on all"), ready)
+                            primary(ui, tr("Save and play on all"), all_ready)
                         })
                         .inner
                 {
@@ -1324,7 +1521,7 @@ impl App {
                     };
                     if compatible && (running.is_none() || split) {
                         let mut play = child(&mut tile_ui, play_bounds, "play");
-                        if !ready {
+                        if !ready || !buttons.enabled(target, approved) {
                             play.disable();
                         }
                         if play
@@ -1360,11 +1557,7 @@ impl App {
         } else if let Some(targets) = launch
             && save_first.is_none_or(|store| store(self))
         {
-            self.start_scene(
-                name.into(),
-                targets.into_iter().map(|t| (t, program.clone())).collect(),
-                false,
-            );
+            buttons.start(self, ui.ctx(), name, program, targets, approved);
         }
     }
 }
@@ -1581,8 +1774,8 @@ mod tests {
         );
         let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             ui.set_width(300.);
-            assert!(!state.show_panel_error(ui, 0x567));
-            assert!(state.show_panel_error(ui, hub));
+            assert!(!state.panel_diagnostics(ui, Some(0x567), None));
+            assert!(state.panel_diagnostics(ui, Some(hub), None));
         });
         for label in ["Headset not connected", "Check lighting again"] {
             assert!(
@@ -1693,9 +1886,9 @@ mod tests {
         assert!(frame.shapes.iter().any(
             |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("Check lighting again"))
         ));
-        app.studio.preview_succeeded(0xa7);
+        app.studio.retry_failed_panel(0xa7);
         assert_eq!(app.studio.panels.len(), 3);
-        app.studio.preview_succeeded(keyboard);
+        app.studio.retry_failed_panel(keyboard);
         assert!(!app.studio.panels.contains_key(&keyboard));
         assert!(resolve(&app, "a.exe") == active);
         let unit = app.hardware.arrivals[&keyboard];
@@ -2050,6 +2243,109 @@ mod tests {
             }
             assert!(state.current.is_empty());
         }
+    }
+
+    #[test]
+    fn only_current_matrix_samples_appear_in_lighting_and_the_frozen_report() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0x028d;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"private-port", 1);
+        let replacement = Unit::new(pid, b"private-port", 2);
+        app.hardware.refresh(
+            Ok(crate::worker::Inventory {
+                usb: vec![pid],
+                arrivals: [(pid, unit)].into(),
+                ..Default::default()
+            }),
+            false,
+        );
+        app.hardware.select(pid);
+        let mut preview = run("private-title", &[target, Output::Dock], false);
+        preview.routes.insert(target, (pid, unit));
+        preview.start -= Duration::from_secs(20);
+        let token = 782693;
+        app.studio.started(token, preview.clone());
+        let counts = scenes::FrameCounts {
+            submitted: 54,
+            skipped: 4,
+            rows: 387,
+            interval: Duration::from_nanos(33_333_333),
+            elapsed: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let sample = scenes::FrameTiming {
+            pid,
+            token,
+            arrival: unit,
+            sampled: Instant::now(),
+            counts,
+        };
+        for invalid in [
+            scenes::FrameTiming {
+                token: token - 1,
+                ..sample
+            },
+            scenes::FrameTiming {
+                arrival: replacement,
+                ..sample
+            },
+            scenes::FrameTiming {
+                sampled: Instant::now() - Duration::from_secs(6),
+                ..sample
+            },
+        ] {
+            app.remember_frame_timing(invalid);
+            assert!(app.live_frame_counts(pid).is_none());
+        }
+        app.remember_frame_timing(sample);
+        assert_eq!(app.live_frame_counts(pid), Some(counts));
+        let text = app.catalog_report_text(pid);
+        assert!(text.contains(&counts.diagnostic()), "{text}");
+        for private in ["private", &token.to_string(), &unit.folder()] {
+            assert!(!text.contains(private));
+        }
+        app.hardware.connected.push(pid);
+        assert!(!app.catalog_report_text(pid).contains("Matrix frames"));
+        app.hardware.connected.pop();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            app.remember_frame_timing(scenes::FrameTiming {
+                sampled: Instant::now(),
+                ..sample
+            });
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 500.))),
+                    ..Default::default()
+                },
+                |ui| app.scene_stop_controls(ui),
+            );
+            assert!(
+                frame.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text().contains("27.0")
+                    && t.galley.text().contains("54")
+                    && s.clip_rect.expand(1.).contains_rect(t.visual_bounding_rect()))),
+                "{language:?}"
+            );
+        }
+        Language::English.activate();
+        app.hardware.arrivals.insert(pid, replacement);
+        assert!(app.live_frame_counts(pid).is_none());
+        assert!(!app.catalog_report_text(pid).contains("Matrix frames"));
+        app.hardware.arrivals.insert(pid, unit);
+        app.studio.tokens(&BTreeMap::from([(Output::Dock, token)]));
+        assert!(app.studio.timings.is_empty());
+        preview.game = true;
+        app.studio.started(token, preview);
+        app.remember_frame_timing(scenes::FrameTiming {
+            sampled: Instant::now(),
+            ..sample
+        });
+        assert!(app.studio.timings.is_empty());
     }
 
     #[test]

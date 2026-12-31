@@ -1,7 +1,8 @@
 //! Reuse the Linked Games library and process monitor for sound and haptics.
-//! Rules only switch a preset. Recording and audio monitoring are never armed
+//! Rules switch a preset or local curve. Recording and audio monitoring are never armed
 //! by a game launch.
 use super::*;
+mod curves;
 use crate::catalog::{
     Product,
     game_audio::{self as audio, Field, Mode},
@@ -37,7 +38,7 @@ pub(super) fn linked(ui: &mut Ui, g: &mut Game) {
         };
         for field in Field::ALL {
             if set.get(field).is_some() {
-                let choices = field.choices(p);
+                let choices = set.choices(field, p);
                 ui.label(format!("{} · {}", p.name, tr(field.column())));
                 ui.horizontal_wrapped(|ui| {
                     if let Some(pick) = choose(
@@ -60,6 +61,17 @@ pub(super) fn linked(ui: &mut Ui, g: &mut Game) {
 impl App {
     pub(in crate::ui) fn game_tone(&self, model: u16) -> Option<&Mode> {
         self.games.mixes.get(&model)?.get(audio::Output)
+    }
+    pub(in crate::ui) fn game_curves(&self, model: u16) -> Option<(&audio::Curves, audio::Style)> {
+        let mix = self.games.mixes.get(&model)?;
+        let Mode::Title(style) = mix.get(audio::Output)? else {
+            return None;
+        };
+        Some((mix.curves()?, *style))
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn simulate_title_audio(&mut self, model: u16, set: audio::Profiles) {
+        self.games.mixes.insert(model, set);
     }
     pub(super) fn update_game_audio(&mut self) {
         let desired = audio::wanted(self.game_links(), &self.games.active);
@@ -104,7 +116,6 @@ impl App {
     }
     pub(in crate::ui) fn game_profile_card(&mut self, ui: &mut Ui, p: &Product, field: Field) {
         crate::ui::style::software_heading(ui, tr(field.title()));
-        let options = field.choices(p);
         let mut edit = None;
         let mut add = false;
         let mut browse = false;
@@ -112,8 +123,10 @@ impl App {
         let mut other = Vec::new();
         for (name, g) in self.game_links().iter().filter(|(_, g)| !g.removed) {
             let display = g.title(name);
-            if let Some(rule) = g.audio.get(&p.model).and_then(|a| a.get(field)) {
-                linked.push((display, name, rule));
+            if let Some(set) = g.audio.get(&p.model)
+                && let Some(rule) = set.get(field)
+            {
+                linked.push((display, name, rule, set));
             } else {
                 other.push((display, name, g.filename(name)));
             }
@@ -124,10 +137,16 @@ impl App {
         let active = running
             .iter()
             .rev()
-            .find(|name| linked.iter().any(|(_, n, _)| n == name));
+            .find(|name| linked.iter().any(|(_, n, ..)| n == name));
         let id = ui.id().with(("add-game", p.model, field));
         let mut picker = ui.data(|d| d.get_temp::<String>(id));
         let wide = ui.available_width() >= 333.;
+        let options = field.choices(p);
+        let mut title_options = options.clone();
+        if field == audio::Output {
+            title_options.extend(audio::Style::ALL.map(Mode::Title));
+        }
+        let mut new_curves = None;
         if !linked.is_empty() {
             if wide {
                 ui.columns(2, |cols| {
@@ -141,7 +160,12 @@ impl App {
                 .id_salt(("rules", field))
                 .max_height(215.)
                 .show(ui, |ui| {
-                    for (title, name, value) in linked {
+                    for &(title, name, value, set) in &linked {
+                        let choices = if set.curves().is_some() {
+                            &title_options
+                        } else {
+                            &options
+                        };
                         ui.push_id(name, |ui| {
                             let color = if active == Some(name) {
                                 GREEN
@@ -160,7 +184,7 @@ impl App {
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
                                             if let Some(choice) =
-                                                choose(ui, "output", value, &options)
+                                                choose(ui, "output", value, choices)
                                             {
                                                 edit = Some((name.clone(), Some(choice)));
                                             }
@@ -186,6 +210,9 @@ impl App {
                         });
                     }
                 });
+            if field == audio::Output {
+                new_curves = curves::show(ui, p, &linked, active);
+            }
         }
         if ui
             .horizontal_wrapped(|ui| {
@@ -249,6 +276,13 @@ impl App {
                 if self.save_game_links(games) {
                     picker = None;
                 }
+            }
+        } else if let Some((name, curves, style)) = new_curves {
+            let mut games = self.game_links().clone();
+            if let Some(set) = games.get_mut(&name).and_then(|g| g.audio.get_mut(&p.model))
+                && set.select_curves(curves, style)
+            {
+                self.save_game_links(games);
             }
         }
         if add || browse {

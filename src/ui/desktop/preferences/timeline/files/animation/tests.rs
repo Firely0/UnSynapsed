@@ -52,7 +52,7 @@ fn wait(transfer: &mut Transfer, ctx: &Context) {
     let start = Instant::now();
     while matches!(
         transfer.phase,
-        Phase::Opening(_) | Phase::Reading(_) | Phase::Writing(_)
+        Phase::Opening(_) | Phase::Reading(_) | Phase::Rendering(_) | Phase::Writing(_)
     ) {
         assert!(start.elapsed() < Duration::from_secs(5));
         transfer.poll(ctx);
@@ -105,6 +105,48 @@ fn import_and_export_workers_share_a_local_file_without_mutating_the_library() {
     let copy = files::import(&path).unwrap();
     assert_eq!(copy.duration(), Duration::from_millis(250));
     assert_eq!(copy.colors(0).unwrap()[2 * 22 + 3], [40, 90, 130]);
+}
+
+#[test]
+fn native_budget_warning_precedes_the_export_and_keeps_every_frame() -> anyhow::Result<()> {
+    use crate::i18n::Language;
+    let dir = tempfile::tempdir()?;
+    let clip = Animation::from_frames(
+        Class::Link,
+        1,
+        5,
+        (0..1025).map(|n| {
+            (
+                Duration::from_millis(if n == 0 { 10 } else { 125 }),
+                vec![[n as u8; 3]; 5],
+            )
+        }),
+    )?;
+    let phase = Rendered {
+        folder: dir.path().to_owned(),
+        clip: clip.clone(),
+    }
+    .checked()?;
+    let Phase::LargeClip(rendered) = phase else {
+        panic!()
+    };
+    assert_eq!(dir.path().read_dir()?.count(), 0);
+    let before = Language::current();
+    for &language in Language::ALL {
+        language.activate();
+        let label = crate::ui::game_lighting::native_limit(&rendered.clip);
+        assert!(label.contains("1024") && label.contains("1025"));
+    }
+    before.activate();
+    let mut transfer = Transfer::picker(None);
+    transfer.animation.enabled = true;
+    transfer.phase = rendered.write()?;
+    wait(&mut transfer, &Context::default());
+    let Phase::Saved(path) = transfer.phase else {
+        panic!()
+    };
+    assert_eq!(files::import(&path)?.encode(), clip.encode());
+    Ok(())
 }
 
 #[test]

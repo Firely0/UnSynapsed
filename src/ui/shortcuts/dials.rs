@@ -470,6 +470,13 @@ impl App {
                         )
                     });
                 ui.colored_label(GREEN, text);
+                if let Some(link) = plan
+                    .links
+                    .iter()
+                    .find(|l| l.enabled && l.chord.binding() == *b)
+                {
+                    self.shortcut_output_preview(ui, link);
+                }
             }
             if let Some(click) = wheel.click
                 && !plan.rows.iter().any(|(row, _)| row.id == click.id)
@@ -593,7 +600,7 @@ mod tests {
             assert_eq!(route.windows_filter(p.pid), action != MicAction::Toggle);
             if action == MicAction::Toggle {
                 assert_eq!(input.id, "DKM_KBMK_04");
-                assert_eq!(route, inputs::Route::Special);
+                assert!(matches!(route, inputs::Route::Special(_)));
             }
         }
         let click = app.wheel_preview(p, wheel, Mode::Switch)?;

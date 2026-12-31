@@ -13,6 +13,8 @@ pub(crate) fn supported(p: &Product) -> bool {
         .iter()
         .any(|g| g.title == "Effects" && g.fields.iter().any(|f| f.label == "Quick Effect"));
     uses_light
+        || main.pid == crate::product::hue::MODEL
+        || main.pid == crate::catalog::emote::PID
         || crate::catalog::dsp::supported(main.pid)
         || main.pid == crate::catalog::seiren::PID
         || match main.family {
@@ -20,8 +22,10 @@ pub(crate) fn supported(p: &Product) -> bool {
             "Mouse" | "Keyboard" | "Laptop" | "Keypad" | "Speaker" | "Earbuds" | "Camera"
             | "Audio earphones" | "Game capture card" | "Mixer" => true,
             _ => {
-                matches!(main.model, 1347 | 3878 | 3949 | crate::catalog::hanbo::PID)
-                    || !crate::catalog::vent::ports(main.model).is_empty()
+                matches!(
+                    main.model,
+                    1346 | 1347 | 1386 | 3878 | 3949 | crate::catalog::hanbo::PID
+                ) || !crate::catalog::vent::ports(main.model).is_empty()
             }
         }
 }
@@ -169,17 +173,23 @@ impl Settings {
             "Camera" => self.camera(d),
             "Gamepad" | "Arcade controller" => self.controller(d),
             "Mixer" => self.mixer(d),
-            "Game capture card" => self.copy_fields(
-                d,
-                "Setting",
-                "Audio Monitoring",
-                &[
-                    ("Master Volume", "/masterVolume/value"),
-                    ("PC", "/pcVolume/value"),
-                    ("HDMI", "/hdmiVolume/value"),
-                    ("Mic", "/micVolume/value"),
-                ],
-            ),
+            "Game capture card" if product.pid == 0xd03 => {
+                use crate::catalog::sound::{Channel, Setting as Audio};
+                for (name, level, channel) in [
+                    ("masterVolume", Audio::Master, Channel::Master),
+                    ("pcVolume", Audio::Pc, Channel::Pc),
+                    ("hdmiVolume", Audio::Hdmi, Channel::Hdmi),
+                    ("micVolume", Audio::Mic, Channel::Mic),
+                ] {
+                    if let Some(value) = d[name].get("value") {
+                        self.property(level.tab(), level.group(), level.label(), value);
+                    }
+                    if let Some(on) = d[name]["isEnabled"].as_bool() {
+                        let mute = Audio::Mute(channel);
+                        self.property(mute.tab(), mute.group(), mute.label(), &Value::Bool(!on));
+                    }
+                }
+            }
             "Chair" => self.seat_haptics(d),
             "Microphone" => {
                 self.copy_fields(
@@ -434,25 +444,27 @@ impl Settings {
             "Switch Dead-Zone",
             &[("Response", "/bottomDeadzone/value")],
         );
-        self.copy_fields(
-            d,
-            "Customize",
-            "Macro & Keystroke Interruption",
-            &[("Enabled", "/interruptKey/isEnabled")],
-        );
-        if let Some(list) = d["interruptKey"]["interrupts"]
-            .as_array()
-            .filter(|v| !v.is_empty())
-        {
-            if list.len() == 1 && list[0] == "KEY_ANY" {
-                self.field(
-                    "Customize",
-                    "Macro & Keystroke Interruption",
-                    "Interruption",
-                    Preference::Choice("Any".into()),
-                );
-            } else if !crate::catalog::onboard::actuation::behavior::interrupts(self.model) {
-                self.skipped += 1;
+        if !crate::game_keys::interrupt::supported(self.model) {
+            self.copy_fields(
+                d,
+                "Customize",
+                "Macro & Keystroke Interruption",
+                &[("Enabled", "/interruptKey/isEnabled")],
+            );
+            if let Some(list) = d["interruptKey"]["interrupts"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+            {
+                if list.len() == 1 && list[0] == "KEY_ANY" {
+                    self.field(
+                        "Customize",
+                        "Macro & Keystroke Interruption",
+                        "Interruption",
+                        Preference::Choice("Any".into()),
+                    );
+                } else if !crate::catalog::onboard::actuation::behavior::interrupts(self.model) {
+                    self.skipped += 1;
+                }
             }
         }
         if let Some(keys) = d["functionKeyPrimary"].as_str() {
@@ -831,6 +843,21 @@ impl Settings {
     fn camera_options(&mut self, d: &Value) {
         let c = &d["camera"];
         self.camera_views(&c["viewPresets"]);
+        // The V2 Pro stores a mode under auto exposure. It says nothing
+        // about whether the physical lens cover is open.
+        if self.model == 0xe0a
+            && let Some(value) = c.pointer("/autoExposure/shutterLimitControl")
+        {
+            match value.as_str() {
+                Some(mode @ ("normal" | "bright")) => self.field(
+                    "Camera",
+                    "Camera",
+                    "Shutter Guard",
+                    Preference::Toggle(mode == "bright"),
+                ),
+                _ => self.skipped += 1,
+            }
+        }
         self.copy_fields(c, "Customize", "Camera", &[("HDR", "/hdrActive")]);
         self.copy_fields(
             c,
@@ -981,6 +1008,18 @@ impl Settings {
                     Preference::Toggle(mode == "auto"),
                 );
             }
+        }
+        if c["cameraMode"].is_null()
+            && self
+                .descriptor("Customize", "Camera", "Auto Focus")
+                .is_some()
+        {
+            self.copy_fields(
+                c,
+                "Customize",
+                "Camera",
+                &[("Auto Focus", "/autoFocus/isEnabled")],
+            );
         }
         self.copy_fields(
             c,

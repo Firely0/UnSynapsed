@@ -38,6 +38,7 @@ unsafe extern "C" {
         len: u32,
         data: Ref,
     ) -> i32;
+    fn AudioObjectHasProperty(id: u32, address: *const Address) -> u8;
     fn AudioObjectIsPropertySettable(id: u32, address: *const Address, yes: *mut u8) -> i32;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -61,21 +62,27 @@ fn address(key: &[u8; 4], flow: Option<Flow>) -> Address {
     }
 }
 fn devices() -> Result<Vec<u32>> {
-    let key = address(b"dev#", None);
+    objects(1, address(b"dev#", None))
+}
+fn objects(id: u32, key: Address) -> Result<Vec<u32>> {
     let mut size = 0;
-    // SAFETY: system object 1 returns an array of AudioObjectIDs. Bound
+    // SAFETY: all selectors here return arrays of AudioObjectIDs. Bound
     // allocation, supply that capacity and discard an inconsistent read.
     unsafe {
         ensure!(
-            AudioObjectGetPropertyDataSize(1, &key, 0, null(), &mut size) == 0
+            AudioObjectGetPropertyDataSize(id, &key, 0, null(), &mut size) == 0
                 && size <= 32768
                 && size.is_multiple_of(4),
             "Invalid Core Audio device list"
         );
+        if size == 0 {
+            return Ok(vec![]);
+        }
         let initial = size;
         let mut ids = vec![0u32; size as usize / 4];
         ensure!(
-            AudioObjectGetPropertyData(1, &key, 0, null(), &mut size, ids.as_mut_ptr().cast()) == 0
+            AudioObjectGetPropertyData(id, &key, 0, null(), &mut size, ids.as_mut_ptr().cast())
+                == 0
                 && size == initial,
             "Core Audio devices changed"
         );
@@ -161,6 +168,7 @@ fn sample(id: u32, pid: u16, flow: Flow) -> Option<Channel> {
         return None;
     }
     Some(Channel {
+        usb: Default::default(),
         id: format!("{id}:{uid}"),
         label: text(id, b"lnam")
             .filter(|s| !s.is_empty())
@@ -316,9 +324,7 @@ fn endpoints_with_receivers(
                     if check_receivers && model.ends_with(":1B1C:0A97") {
                         receivers.insert(uid.clone());
                     }
-                    model
-                        .rsplit_once(":1532:")
-                        .and_then(|(_, n)| u16::from_str_radix(n, 16).ok())
+                    outputs::core_audio_pid(&s, &uid, crate::mac::ports::audio_parent)
                 })
             } else {
                 None
@@ -328,6 +334,72 @@ fn endpoints_with_receivers(
         .collect();
     Ok(((current_endpoint(flow)?, list), receivers))
 }
+pub(super) fn cable_ports() -> Result<Vec<surround::cable::Port>> {
+    use surround::cable::Port;
+    // Core Audio virtual transport plus the duplex ID and model UID
+    // published by the two-channel BlackHole driver. Ignore aggregates.
+    let default = current_endpoint(Flow::Playback)?;
+    let alerts = number(1, &address(b"sOut", None)).context("No default audio device")?;
+    let mut ports = vec![];
+    for device in devices()? {
+        if number(device, &address(b"tran", None)) != Some(u32::from_be_bytes(*b"virt"))
+            || text(device, b"muid").as_deref() != Some("BlackHole2ch_ModelUID")
+        {
+            continue;
+        }
+        for flow in [Flow::Capture, Flow::Playback] {
+            if let Some(id) = endpoint_id(device, flow).filter(|id| id == "BlackHole2ch_UID") {
+                ports.push(Port {
+                    adapter: device.to_string(),
+                    default_output: flow == Flow::Playback && (id == default || device == alerts),
+                    id,
+                    label: text(device, b"lnam").unwrap_or_default(),
+                    flow,
+                });
+            }
+        }
+    }
+    Ok(ports)
+}
+
+/// kAudioHardwarePropertyProcessObjectList is absent on older systems.
+/// Only inspect the given direction of kAudioProcessPropertyDevices.
+/// https://developer.apple.com/documentation/coreaudio/kaudioprocesspropertydevices
+pub(super) fn clients(uid: &str, flow: Flow) -> Result<Vec<String>> {
+    let mut matches = devices()?
+        .into_iter()
+        .filter(|&id| endpoint_id(id, flow).as_deref() == Some(uid));
+    let device = matches
+        .next()
+        .filter(|_| matches.next().is_none())
+        .context("Core Audio devices changed")?;
+    let running = address(
+        if flow == Flow::Playback {
+            b"piro"
+        } else {
+            b"piri"
+        },
+        None,
+    );
+    let clients = objects(1, address(b"prs#", None))?;
+    Ok(clients
+        .into_iter()
+        .filter_map(|app| {
+            let pid = number(app, &address(b"ppid", None))?;
+            if pid == 0 || pid == std::process::id() || number(app, &running)? != 1 {
+                return None;
+            }
+            if !objects(app, address(b"pdv#", Some(flow)))
+                .ok()?
+                .contains(&device)
+            {
+                return None;
+            }
+            text(app, b"pbid")
+        })
+        .collect())
+}
+
 pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
     // A stopped session must still be able to restore its previous output.
     request_endpoint(flow, current, target, || Ok(()))?;
@@ -560,6 +632,16 @@ pub(super) fn sampling(pid: u16, edit: Option<&rates::Edit>) -> Result<rates::Fo
         edit.before == current && current.supported.contains(&edit.next),
         "Microphone changed"
     );
+    // DeviceIsRunningSomewhere covers playback as well. The nominal
+    // device rate is shared. Never take hog mode from an exclusive user.
+    let hog = address(b"oink", None);
+    // SAFETY: id and property address were obtained on this same worker.
+    let hog_supported = unsafe { AudioObjectHasProperty(id, &hog) != 0 };
+    ensure!(
+        number(id, &address(b"gone", None)) == Some(0)
+            && (!hog_supported || number(id, &hog) == Some(u32::MAX)),
+        "Stop applications using this microphone before changing the sampling rate."
+    );
     let rate = f64::from(edit.next);
     // SAFETY: kAudioDevicePropertyNominalSampleRate is a global Float64.
     ensure!(
@@ -579,6 +661,7 @@ pub(super) fn sampling(pid: u16, edit: Option<&rates::Edit>) -> Result<rates::Fo
         std::thread::sleep(std::time::Duration::from_millis(65));
         if let Ok((now, s)) = microphone_rate(pid)
             && id == now
+            && current.id == s.id
             && s.hz == edit.next
         {
             return Ok(s);

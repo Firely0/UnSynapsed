@@ -2,6 +2,7 @@
 //! reviewed plan, never by a title or by whichever keyboard typed last.
 use super::*;
 use crate::catalog::onboard::local::physical::{Inputs, Route, SLEEP, Switch};
+use crate::catalog::units::Unit;
 use blocking::{Held, Keys};
 use std::sync::{
     Arc, Weak,
@@ -74,13 +75,68 @@ fn owners(c: &Config) -> Result<BTreeMap<u8, u16>> {
         result.insert(u, pid);
     }
     for u in Mask::sources(c.block.keys()) {
-        let pid = c.keyboard.context("Choose a local input profile")?;
+        let pid = c
+            .owners
+            .get(&u)
+            .copied()
+            .or(c.keyboard)
+            .context("Choose a local input profile")?;
         ensure!(
             result.insert(u, pid).is_none_or(|existing| existing == pid),
             "Two devices use the same source key"
         );
     }
     Ok(result)
+}
+
+impl Config {
+    pub fn needs_fullscreen(&self) -> bool {
+        self.fullscreen_shortcuts
+            || self.local_gaming == Some(crate::catalog::Value::FullscreenOnly)
+    }
+
+    /// Temporary device tests have no saved connection record. Bind the
+    /// current USB arrival before any focus changes or switch travel test.
+    pub fn for_wayland(
+        mut self,
+        pid: u16,
+        arrival: Unit,
+        radio: Option<&crate::pairing::Inventory>,
+    ) -> Result<Self> {
+        ensure!(
+            self.connections.is_empty()
+                && self.keyboard.is_none_or(|keyboard| keyboard == pid)
+                && (self.includes(pid) || self.keyboard == Some(pid)),
+            "Input device changed"
+        );
+        self.attach_input(pid, arrival, radio.map(|inventory| (pid, inventory)))?;
+        self.wayland_inputs()?;
+        Ok(self)
+    }
+
+    /// Software mappings on Wayland require an identifiable input node.
+    /// A paired child authorizes its reviewed receiver's evdev interfaces.
+    /// Keep the child slot pinned for every session and disclose that scope.
+    /// Hardware-only actions don't need an evdev source at all.
+    pub fn wayland_inputs(&self) -> Result<BTreeMap<u8, Unit>> {
+        owners(self)?
+            .into_iter()
+            .map(|(key, pid)| {
+                let source = self.connections.get(&pid).context("Input device changed")?;
+                let unit = source.arrival;
+                let valid = if unit.bluetooth {
+                    unit.pid == pid
+                        && source.child.is_none()
+                        && crate::catalog::ble::wayland_input(pid)
+                } else {
+                    source.child.is_some()
+                        || unit.pid == pid && !crate::catalog::ble::wayland_input(pid)
+                };
+                ensure!(valid, "Input device changed");
+                Ok((key, source.arrival))
+            })
+            .collect()
+    }
 }
 
 pub(super) struct Mappings {
@@ -112,7 +168,7 @@ fn dispatch(state: &mut State, mask: &mut Mask, event: Switch) -> Route {
 impl Mappings {
     pub(super) fn open(target: &Target, c: &Config) -> Result<Self> {
         ensure!(target.focused(), "Select the game window");
-        let inputs = Inputs::prepare(&owners(c)?, &c.pairs)?;
+        let inputs = Inputs::prepare(&c.wayland_inputs()?, &c.pairs)?;
         let state = State::open(c, target)?;
         Ok(Self {
             target: target.clone(),
@@ -166,6 +222,73 @@ impl Mappings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_reviewed_bluetooth_input_can_supply_a_wireless_profile() -> Result<()> {
+        let pid = 0x0272;
+        let device = Unit::paired(pid, b"keyboard");
+        let mut c = Config {
+            keyboard: Some(pid),
+            pairs: vec![[4, 5]],
+            ..Config::default()
+        };
+        c.attach_input(pid, device, None)?;
+        assert_eq!(c.wayland_inputs()?, [(4, device), (5, device)].into());
+        let other = Unit::paired(pid, b"second");
+        c.attach_input(pid, other, None)?;
+        assert!(c.wayland_inputs()?.values().all(|&u| u == other));
+        c.attach_input(pid, Unit::new(pid, b"usb", 1), None)?;
+        assert!(c.wayland_inputs().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn controller_override_and_typing_mask_stay_on_the_selected_keyboard() -> Result<()> {
+        use crate::game_input::quick::{Keyboard, Quick, can_toggle_input};
+
+        let p = crate::catalog::PRODUCTS
+            .values()
+            .find(|p| can_toggle_input(p) && Quick::Movement.available(p))
+            .expect("controller keyboard");
+        let unit = Unit::new(p.pid, b"controller", 1);
+        let mut profile = crate::product::Profiles::default();
+        Quick::Movement.set(p, &mut profile, true)?;
+        let config = Config::saved(p, Some(&profile))?;
+        let other = Unit::new(0x203, b"other", 1);
+        assert!(config.clone().for_wayland(p.pid, other, None).is_err());
+        let bound = config.for_wayland(p.pid, unit, None)?;
+        assert_eq!(
+            bound.wayland_inputs()?,
+            BTreeMap::from([(26, unit), (4, unit), (22, unit), (7, unit)])
+        );
+        Keyboard {
+            passthrough: false,
+            ..Default::default()
+        }
+        .save(&mut profile);
+        let muted = Config::saved(p, Some(&profile))?.for_wayland(p.pid, unit, None)?;
+        let keys = muted.wayland_inputs()?;
+        assert!(keys.len() > 4);
+        assert!(
+            keys.iter()
+                .all(|(&key, &source)| source == unit && crate::game_keys::pair_key(key))
+        );
+        assert!(muted.typing_mask().wayland_inputs()?.is_empty());
+        Keyboard {
+            passthrough: true,
+            override_mapped: false,
+        }
+        .save(&mut profile);
+        let passthrough = Config::saved(p, Some(&profile))?;
+        assert!(!passthrough.empty() && !passthrough.needs_filter());
+        assert!(
+            passthrough
+                .for_wayland(p.pid, unit, None)?
+                .wayland_inputs()?
+                .is_empty()
+        );
+        Ok(())
+    }
     #[test]
     fn analog_playback_requires_a_live_and_armed_switch_filter() {
         let owner = Arc::<AtomicBool>::default();
@@ -178,6 +301,78 @@ mod tests {
         owner.store(true, Ordering::Release);
         drop(owner);
         assert!(!filter.ready());
+    }
+
+    #[test]
+    fn combined_keyboards_keep_pairs_and_shortcut_modifiers_on_their_original_source() -> Result<()>
+    {
+        let board = Config {
+            keyboard: Some(0x203),
+            pairs: vec![[4, 7]],
+            ..Config::default()
+        };
+        let pad = Config {
+            keyboard: Some(0x22b),
+            block: super::super::Block(8),
+            pairs: vec![[20, 8]],
+            ..Config::default()
+        };
+        let board_usb = Unit::new(0x203, b"keyboard", 1);
+        let pad_usb = Unit::new(0x22b, b"keypad", 1);
+        assert!(board.wayland_inputs().is_err());
+        assert!(board.clone().for_wayland(0x203, pad_usb, None).is_err());
+        assert!(
+            board
+                .clone()
+                .for_wayland(0x203, Unit::paired(0x203, b"keyboard"), None)
+                .is_err()
+        );
+        let restored = board
+            .clone()
+            .for_wayland(0x203, Unit::new(0x203, b"keyboard", 2), None)?;
+        let board = board.for_wayland(0x203, board_usb, None)?;
+        assert_ne!(board, restored);
+        let combined = board.with_keyboard(pad.for_wayland(0x22b, pad_usb, None)?)?;
+        let assigned = owners(&combined)?;
+        let inputs = combined.wayland_inputs()?;
+        for key in [4, 7] {
+            assert_eq!(assigned[&key], 0x203);
+            assert_eq!(inputs[&key], board_usb);
+        }
+        for key in [20, 8, 0x2b, 0xe2, 0xe6] {
+            assert_eq!(assigned[&key], 0x22b);
+            assert_eq!(inputs[&key], pad_usb);
+        }
+        let mask = combined.typing_mask();
+        assert!(mask.pairs.is_empty());
+        assert_eq!(
+            mask.wayland_inputs()?,
+            BTreeMap::from([(0x2b, pad_usb), (0xe2, pad_usb), (0xe6, pad_usb)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_radio_maps_only_a_reviewed_awake_slot_to_the_actual_usb_arrival() -> Result<()> {
+        let unit = Unit::new(crate::model::DOCK, b"dock", 12);
+        let pid = 0xe8;
+        let plan = Config {
+            keyboard: Some(pid),
+            pairs: vec![[4, 7]],
+            ..Config::default()
+        };
+        let via = |awake| {
+            let mut dock = crate::simulation::dock([2, awake, 0, 0xe8, 0, 255, 255]);
+            let inventory = crate::pairing::Inventory::read(&mut dock)?;
+            plan.clone().for_wayland(pid, unit, Some(&inventory))
+        };
+        assert_eq!(
+            via(1)?.wayland_inputs()?,
+            BTreeMap::from([(4, unit), (7, unit)])
+        );
+        assert!(via(0).is_err());
+        assert!(plan.for_wayland(pid, unit, None).is_err());
+        Ok(())
     }
 
     #[test]

@@ -17,6 +17,8 @@ use std::{
 };
 
 const OUTPUT: Output = Output::Product(0x52d);
+mod dimming;
+pub(in crate::catalog) use dimming::Dimmer;
 
 #[derive(Default)]
 pub struct GameLights(Option<Claim>);
@@ -32,18 +34,16 @@ struct Claim {
 }
 
 impl Claim {
-    fn show(
-        port: &mut (impl Read + Write),
+    fn inspect(
+        board: &mut Board<'_, impl Read + Write>,
         unit: Unit,
         owner: u64,
         previous: Option<&Self>,
-        next: Effect,
     ) -> Result<Self> {
         ensure!(
             crate::catalog::scenes::same_arrival(unit.pid, Some(unit)),
             "The headset changed"
         );
-        let mut board = Board(port);
         let serial = board.identify()?;
         if let Some(old) = previous {
             ensure!(
@@ -76,7 +76,7 @@ impl Claim {
             );
             last
         };
-        let mut claim = Self {
+        Ok(Self {
             unit,
             owner,
             serial,
@@ -84,8 +84,24 @@ impl Claim {
             saved,
             last,
             checked: Instant::now(),
-        };
+        })
+    }
+
+    fn show(
+        port: &mut (impl Read + Write),
+        unit: Unit,
+        owner: u64,
+        previous: Option<&Self>,
+        next: Effect,
+    ) -> Result<Self> {
+        let mut board = Board(port);
+        let mut claim = Self::inspect(&mut board, unit, owner, previous)?;
+        let last = claim.last;
         if last != next {
+            ensure!(
+                crate::catalog::scenes::same_arrival(unit.pid, Some(unit)),
+                "The headset changed"
+            );
             let sent = board.write(Query::Color, State::Color(next));
             let actual = board
                 .lighting()
@@ -93,7 +109,7 @@ impl Claim {
             if actual != next {
                 // A rejected update can leave our previous frame active.
                 // Restore only a positively reidentified and unchanged one.
-                if actual == last && last != saved {
+                if actual == last && last != claim.saved {
                     claim.restore(&mut board)?;
                 }
                 sent?;
@@ -109,7 +125,8 @@ impl Claim {
             crate::catalog::scenes::same_arrival(self.unit.pid, Some(self.unit))
                 && board.identify()? == self.serial
                 && board.read(Query::Level)? == State::Level(self.level)
-                && board.lighting()? == self.last,
+                && board.lighting()? == self.last
+                && crate::catalog::scenes::same_arrival(self.unit.pid, Some(self.unit)),
             "Headset or lighting changed. The current effect was left alone."
         );
         let sent = board.write(Query::Color, State::Color(self.saved));
@@ -198,6 +215,16 @@ impl GameLights {
         let Some(claim) = self.0.as_ref().filter(|c| c.unit.pid == pid) else {
             return;
         };
+        claim.overlay(editor, rows);
+    }
+}
+
+impl Claim {
+    fn overlay(&self, editor: &mut Editor, rows: &mut Readings) {
+        let pid = self.unit.pid;
+        if !crate::catalog::scenes::same_arrival(pid, Some(self.unit)) {
+            return;
+        }
         let Editor(None, Some(SpecialSession::Nxp(session)), None, None) = editor else {
             return;
         };
@@ -205,22 +232,20 @@ impl GameLights {
             return;
         };
         if session.pid != pid
-            || h.serial != claim.serial
-            || !h
-                .values
-                .contains(&(Query::Level, State::Level(claim.level)))
+            || h.serial != self.serial
+            || !h.values.contains(&(Query::Level, State::Level(self.level)))
         {
             return;
         }
         // Substitute only the exact frame currently held. Leave all other
         // measurements, errors and the onboard slot untouched.
         if let Some((_, state)) = h.values.iter_mut().find(|(q, _)| *q == Query::Color)
-            && *state == State::Color(claim.last)
+            && *state == State::Color(self.last)
             && let Some((_, Ok(v))) = rows.iter_mut().find(|(c, _)| *c == Control::NxpLight)
-            && *v == Value::NxpLight(claim.last)
+            && *v == Value::NxpLight(self.last)
         {
-            *state = State::Color(claim.saved);
-            *v = Value::NxpLight(claim.saved);
+            *state = State::Color(self.saved);
+            *v = Value::NxpLight(self.saved);
         }
     }
 }

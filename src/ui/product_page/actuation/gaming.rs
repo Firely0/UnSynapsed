@@ -84,33 +84,40 @@ impl Editor {
     ) -> Filter {
         let mut delta = Filter::default();
         card(ui, |ui| {
-            heading(ui, tr("GAMING MODE SHORTCUTS"));
+            heading(
+                ui,
+                &format!("{} · {}", tr("GAMING MODE SHORTCUTS"), tr("On keyboard")),
+            );
             if let Some(e) = snapshot.and_then(|s| s.gaming_error.as_ref()) {
                 caption(ui, trf!("Unable to read Gaming Mode. {0}", notice(e)));
                 return;
             }
-            caption(
-                ui,
-                tr(
-                    "Choose which shortcuts to block when Gaming Mode is on. The Windows preset includes the Windows and Menu keys.",
-                ),
-            );
+            if gaming::available(p.pid) {
+                caption(
+                    ui,
+                    tr(
+                        "Choose which shortcuts to block when Gaming Mode is on. The Windows preset includes the Windows and Menu keys.",
+                    ),
+                );
+            }
             ui.add_enabled_ui(ready, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (name, value, target) in [
-                        ("Alt + Tab", values.gaming.tab, &mut delta.tab),
-                        ("Alt + F4", values.gaming.f4, &mut delta.f4),
-                        ("Alt + Space", values.gaming.space, &mut delta.space),
-                    ] {
-                        if name == "Alt + Space" && !gaming::space(p.pid) {
-                            continue;
+                if gaming::available(p.pid) {
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, value, target) in [
+                            ("Alt + Tab", values.gaming.tab, &mut delta.tab),
+                            ("Alt + F4", values.gaming.f4, &mut delta.f4),
+                            ("Alt + Space", values.gaming.space, &mut delta.space),
+                        ] {
+                            if name == "Alt + Space" && !gaming::space(p.pid) {
+                                continue;
+                            }
+                            let mut on = value.unwrap_or_default();
+                            if check_option(ui, &mut on, trf!("Disable {0}", name)).changed() {
+                                *target = Some(on);
+                            }
                         }
-                        let mut on = value.unwrap_or_default();
-                        if check_option(ui, &mut on, trf!("Disable {0}", name)).changed() {
-                            *target = Some(on);
-                        }
-                    }
-                });
+                    });
+                }
                 if gaming::custom(p.pid) {
                     ui.add_space(8.);
                     if let Some(e) = snapshot.and_then(|s| s.combo_error.as_ref()) {
@@ -119,6 +126,9 @@ impl Editor {
                             trf!("Unable to read custom combinations. {0}", notice(e)),
                         );
                     } else {
+                        if table::active_table_only(p.pid) {
+                            super::live_only_hint(ui);
+                        }
                         delta.combos =
                             self.combinations(ui, p, values.gaming.combos.unwrap_or_default());
                     }

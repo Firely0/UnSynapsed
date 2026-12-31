@@ -36,7 +36,7 @@ pub(super) fn run(
     let mut pending = Some(create);
     let result = eframe::run_native(
         name,
-        options.clone(),
+        super::scene_input(options.clone()),
         Box::new(|cc| pending.take().expect("one app creator")(cc)),
     );
     // Retry only a renderer setup error before the tray, device workers or
@@ -45,7 +45,7 @@ pub(super) fn run(
         && matches!(result, Err(eframe::Error::Wgpu(_)))
     {
         options.renderer = Renderer::Glow;
-        return eframe::run_native(name, options, create);
+        return eframe::run_native(name, super::scene_input(options), create);
     }
     result
 }

@@ -6,7 +6,7 @@ use super::*;
 // Slow as 1, 2, 3 (Razer lighting-engine main.501f0f6f.js).
 pub const REACTIVE_DURATIONS: [u32; 3] = [500, 1500, 2000];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Press {
     pub age_ms: u32,
     pub color: Rgb,
@@ -42,6 +42,25 @@ impl Layer {
 }
 
 impl Layer {
+    /// Only a single selected, visible lock key can follow an indicator.
+    /// Filtering out unmapped pixels first would change the semantics of
+    /// a chord or a larger selection containing one supported key.
+    pub fn lock_key(&self) -> Option<u8> {
+        let super::Output::Product(model) = self.target? else {
+            return None;
+        };
+        let selection = self.pixels.as_ref()?;
+        if selection.cells.len() != 1 {
+            return None;
+        }
+        let id = *selection.cells.first()?;
+        super::layout::find(model, selection.layout)?
+            .visible()
+            .find(|c| c.id == id)?
+            .key
+            .filter(|key| matches!(key, 0x39 | 0x47 | 0x53))
+    }
+
     pub fn can_toggle_keys(&self) -> bool {
         let (Some(super::Output::Product(model)), Some(selection)) = (self.target, &self.pixels)
         else {
@@ -61,7 +80,7 @@ impl Layer {
     }
 
     pub fn uses_keys(&self) -> bool {
-        self.kind == Kind::Reactive || self.motion.toggle_on_keys
+        self.kind == Kind::Reactive || self.motion.toggle_on_keys || self.button_trigger()
     }
 }
 
@@ -71,6 +90,14 @@ impl Timeline {
         self.layers.iter().any(|l| l.enabled() && l.uses_keys())
     }
 
+    /// Only these layers require an input reader on the lighting target.
+    /// Linked layers use their approved source, even for a Reactive fade.
+    pub(crate) fn local_reactive(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| l.enabled() && l.uses_keys() && !l.button_trigger())
+    }
+
     /// A whole-zone, single-color layer can use the device's own key
     /// detection. Never substitute a firmware preset for a layer stack.
     pub(crate) fn native_reactive(&self) -> Option<Light> {
@@ -78,6 +105,7 @@ impl Timeline {
         let l = layers.next()?;
         if l.kind != Kind::Reactive
             || l.motion.toggle_on_keys
+            || l.motion.trigger.is_some()
             || l.pixels.is_some()
             || l.motion.random_color
             || l.quick.is_some()

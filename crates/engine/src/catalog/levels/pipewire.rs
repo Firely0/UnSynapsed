@@ -20,6 +20,75 @@ fn graph() -> Result<Vec<Value>> {
     Ok(serde_json::from_slice(&run("/usr/bin/pw-dump", &["-N"])?)?)
 }
 
+pub(in crate::catalog::levels) fn clients(node: &str, flow: Flow) -> Result<Vec<String>> {
+    attached(&graph()?, node, flow)
+}
+
+// Use one graph snapshot. PipeWire recycles IDs and either side of a
+// link can disappear. Never infer a route from app or node labels.
+// https://gitlab.freedesktop.org/pipewire/pipewire/-/blob/master/src/tools/pw-dump.c
+fn attached(rows: &[Value], node: &str, flow: Flow) -> Result<Vec<String>> {
+    let (class, stream, ours, peer) = match flow {
+        Flow::Capture => (
+            "Audio/Source",
+            "Stream/Input/Audio",
+            "output-node-id",
+            "input-node-id",
+        ),
+        Flow::Playback => (
+            "Audio/Sink",
+            "Stream/Output/Audio",
+            "input-node-id",
+            "output-node-id",
+        ),
+    };
+    let mut own = rows.iter().filter_map(|row| {
+        let p = &row["info"]["props"];
+        if row["type"] != "PipeWire:Interface:Node"
+            || p["media.class"] != class
+            || p["node.name"] != node
+            || !(p["node.virtual"] == true || p["node.virtual"] == "true")
+        {
+            return None;
+        }
+        number(&row["id"])
+    });
+    let id = own
+        .next()
+        .filter(|_| own.next().is_none())
+        .context("Audio devices changed")?;
+    let linked = rows
+        .iter()
+        .filter_map(|row| {
+            let info = &row["info"];
+            if row["type"] != "PipeWire:Interface:Link"
+                || info["state"] != "active"
+                || number(&info[ours])? != id
+            {
+                return None;
+            }
+            number(&info[peer])
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let p = &row["info"]["props"];
+            if row["type"] != "PipeWire:Interface:Node"
+                || p["media.class"] != stream
+                || !linked.contains(&number(&row["id"])?)
+                || number(&p["application.process.id"]) == Some(std::process::id())
+            {
+                return None;
+            }
+            p["application.process.binary"]
+                .as_str()
+                .or_else(|| p["application.id"].as_str())
+                .map(String::from)
+        })
+        .collect())
+}
+
 fn number(v: &Value) -> Option<u32> {
     v.as_str()
         .and_then(|s| s.parse().ok())
@@ -58,6 +127,7 @@ impl Node<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Channel {
+            usb: Default::default(),
             id: format!(
                 "pipewire:{identity}:{}:{}:{}:{}",
                 self.index, self.serial, self.name, props["channelMap"]
@@ -285,6 +355,48 @@ pub(super) fn sampling(pid: u16) -> Result<rates::Format> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn app_audio_shows_only_direct_active_clients_in_the_selected_direction() {
+        let app = |id: u32, class: &str, binary: &str| {
+            json!({
+                "id":id, "type":"PipeWire:Interface:Node", "info":{"props":{
+                    "media.class": class, "application.process.binary": binary, "media.name":"private title"
+                }}
+            })
+        };
+        let cable = |class: &str| {
+            json!({
+                "id":8, "type":"PipeWire:Interface:Node", "info":{"props":{
+                    "media.class":class, "node.virtual":true, "node.name":"unsynapsed.input.3"
+                }}
+            })
+        };
+        let link = |source: u32, sink: u32, state: &str| {
+            json!({
+                "type":"PipeWire:Interface:Link", "info":{
+                    "output-node-id":source, "input-node-id":sink, "state":state
+                }
+            })
+        };
+        let mut rows = vec![
+            cable("Audio/Source"),
+            app(10, "Stream/Input/Audio", "call"),
+            app(11, "Stream/Input/Audio", "muted"),
+            app(12, "Stream/Output/Audio", "game"),
+            app(13, "Stream/Input/Audio", "wrong"),
+            link(8, 10, "active"),
+            link(8, 11, "paused"),
+            link(12, 8, "active"),
+            link(13, 8, "active"),
+        ];
+        let names = |rows: &[Value], flow| attached(rows, "unsynapsed.input.3", flow);
+        assert_eq!(names(&rows, Flow::Capture).unwrap(), ["call"]);
+        assert!(names(&rows, Flow::Playback).is_err());
+        rows[0] = cable("Audio/Sink");
+        assert_eq!(names(&rows, Flow::Playback).unwrap(), ["game"]);
+        rows.push(cable("Audio/Sink"));
+        assert!(names(&rows, Flow::Playback).is_err());
+    }
     #[test]
     fn physical_wireplumber_nodes_keep_balance_and_reject_recycled_ids() {
         let mut rows = vec![

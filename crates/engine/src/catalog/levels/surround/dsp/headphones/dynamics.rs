@@ -2,7 +2,7 @@
 //! coefficients when settings change. Keep the two ears in balance.
 use super::{Pair, Plan, Tone};
 
-pub(super) struct Equalizer {
+pub(in crate::catalog::levels::surround::dsp) struct Equalizer {
     active: [Tone; 12],
     previous: [Tone; 12],
     requested: [Tone; 12],
@@ -37,6 +37,23 @@ impl Equalizer {
         self.requested[11].set(rate, 2400., 0.06 * f32::from(p.voice), 0.8);
         self.pending = true;
     }
+    /// Steady-state power gain of the same biquads used for playback.
+    /// Evaluate in f64 to avoid cancellation near the first bass band.
+    pub(super) fn power(&self, cos: f64, sin: f64) -> f64 {
+        let energy = |[x, y, z]: [f32; 3]| {
+            let (x, y, z) = (f64::from(x), f64::from(y), f64::from(z));
+            // Multiplying by a unit phase centres the polynomial on y.
+            (y + (x + z) * cos).powi(2) + ((x - z) * sin).powi(2)
+        };
+        self.active
+            .iter()
+            .filter(|tone| tone.gain != 0.)
+            .map(|tone| {
+                let [a, b] = tone.band.a;
+                energy(tone.band.b) / energy([1., a, b])
+            })
+            .product()
+    }
     pub fn apply(&mut self, sample: Pair, step: f32) -> Pair {
         if self.pending && self.fade == 0. {
             // Coalesce edits made during a transition. Copy the filter
@@ -66,7 +83,7 @@ impl Equalizer {
     }
 }
 
-pub(super) struct Limiter {
+pub(in crate::catalog::levels::surround::dsp) struct Limiter {
     gain: f32,
     hold: u32,
     hold_frames: u32,

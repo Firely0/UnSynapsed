@@ -158,6 +158,14 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial, header: Option<CardHe
     if matches!(p, Property::LowLight | Property::Isp(_)) {
         let mut on = d.value == 1;
         master_switch(ui, header, &mut on, tr(p.label()));
+        if p == Property::Isp(Feature::ExposureLimit) {
+            caption(
+                ui,
+                tr(
+                    "Shutter Guard limits automatic exposure in bright light. The physical privacy cover works independently.",
+                ),
+            );
+        }
         d.value = i32::from(on);
         return;
     }
@@ -280,7 +288,7 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
             ui.vertical(|ui| {
                 caption(ui, trf!("Pan  {0}", notice(x.label())));
                 caption(ui, trf!("Tilt  {0}", notice(y.label())));
-                if small(ui, tr("Center")).clicked() {
+                if command(ui, tr("Center")).clicked() {
                     v.center();
                 }
             });

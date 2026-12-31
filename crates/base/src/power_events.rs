@@ -19,6 +19,10 @@ pub enum Event {
     Prepare(Transition),
     Cancel(Transition),
     Resume,
+    /// A console lock or disconnect invalidates interactive lighting
+    /// sessions independently of USB sleep and resume policies.
+    #[cfg(windows)]
+    DesktopLost,
 }
 
 /// Capabilities reported by an initialized platform listener, not inferred

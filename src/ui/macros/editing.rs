@@ -50,8 +50,7 @@ pub(super) fn write_organized_backup(
         macros: macros.to_vec(),
         ..Default::default()
     };
-    serde_json::to_writer_pretty(out, &lib)?;
-    Ok(())
+    crate::storage::write_pretty_json(out, &lib)
 }
 
 #[derive(Clone, Copy)]
@@ -215,38 +214,13 @@ impl Editor {
 }
 
 impl App {
-    // Validating a nested timeline can expand thousands of actions. Reuse
-    // the result until a row changes or a saved dependency is replaced.
-    pub(super) fn playback_summary(&mut self) -> String {
-        if let Some((draft, status, _)) = &self.editor.playback_summary
-            && *draft == self.seq
-        {
-            return status.clone();
-        }
-        let library = &self.library.macros;
-        let status = match self.seq.encode_in(library) {
-            Ok(bytes) => trf!("Onboard format · {0} bytes", bytes.len()),
-            Err(_) => match desktop::check_draft(&self.seq, library) {
-                Ok(()) => {
-                    tr("Local playback · Assign the saved macro in Key Binds or App Shortcuts.")
-                        .into()
-                }
-                Err(issue) => trf!("Draft only · {0}", notice(issue.to_string())),
-            },
-        };
-        let can_hold = desktop::held_chord(&self.seq).is_some();
-        self.editor.playback_summary = Some((self.seq.clone(), status.clone(), can_hold));
-        status
-    }
-
     /// Return the previous draft so the caller can group the edit into its
     /// undo history. Saving and assigning still require separate reviews.
     pub(super) fn hold_action(&mut self, ui: &mut Ui) -> Option<Sequence> {
         if self.recorder.is_some() || self.editor.loading || self.load_error.is_some() {
             return None;
         }
-        self.playback_summary();
-        if !matches!(self.editor.playback_summary, Some((_, _, true))) {
+        if !self.playback_routes().can_hold {
             return None;
         }
         if !command(ui, tr("Hold until release"))
@@ -292,7 +266,8 @@ impl App {
                 if let Some(issue) = &self.load_error {
                     caption(ui, notice(issue));
                 } else if count > 0 {
-                    caption(ui, self.playback_summary());
+                    let review = self.playback_routes();
+                    caption(ui, review.summary());
                     let save = self.dirty() || self.editor.saved.is_none();
                     if self.recorder.is_none()
                         && !self.editor.loading
@@ -320,6 +295,7 @@ impl App {
                         self.editor.remember(before);
                         return;
                     }
+                    review.details(ui, self.seq.steps.first());
                 }
                 if count > 0 {
                     if count > 1

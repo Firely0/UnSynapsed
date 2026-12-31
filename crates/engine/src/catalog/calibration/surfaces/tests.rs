@@ -13,6 +13,7 @@ fn choice(model: u16, key: &str, level: u8) -> Setting {
     let sensor = spec(model).unwrap();
     sensor
         .setting(&Mat {
+            landing: None,
             key: key.into(),
             level,
             sample: sensor.laser().then(measured),
@@ -24,11 +25,7 @@ fn each_mat_and_level_is_specific_to_the_sensor() {
     assert_eq!(DB.art.len(), 26);
     let mut n = 0;
     for (&model, s) in &DB.models {
-        assert!(
-            PRODUCTS[&model]
-                .controls
-                .contains(&super::super::super::Control::Surface)
-        );
+        assert!(PRODUCTS[&model].controls.contains(&control(model)));
         for key in &s.mats {
             n += 1;
             assert!(art(key).is_some());
@@ -38,11 +35,12 @@ fn each_mat_and_level_is_specific_to_the_sensor() {
             }
         }
     }
-    assert_eq!(n, 594);
+    assert_eq!(n, 867);
     assert!(
         spec(92)
             .unwrap()
             .setting(&Mat {
+                landing: None,
                 key: "invictaspeed".into(),
                 level: 0,
                 sample: None
@@ -81,6 +79,19 @@ fn manual_lift_is_exclusive_to_the_height_engine_and_preserves_mat_profiles() ->
         }
     }
     bank.manual = Some(2);
+    // The Basilisk shares the height engine, but lacks the original Gigantus.
+    assert!(bank.validate(0xb9).is_err());
+    let mut basilisk = bank.clone();
+    basilisk.mats[0].key = "gigantusv2".into();
+    assert_eq!(
+        basilisk.validate(0xb9)?.profile_value(0xb9),
+        Some(Value::SurfaceTracking(Some(2)))
+    );
+    basilisk.select(Some(0));
+    assert_eq!(
+        basilisk.validate(0xb9)?.profile_value(0xb9),
+        Some(Value::SurfaceTracking(Some(9)))
+    );
     let mut restored: Bank = serde_json::from_slice(&serde_json::to_vec(&bank)?)?;
     assert_eq!(cobra.lift_level(restored.setting(cobra)?), Some(2));
     restored.selected = Some(0);
@@ -187,8 +198,24 @@ struct Sim {
     fail: Option<u8>,
     writes: Log,
 }
-fn sensor(pid: u16, target: [u8; 2], fail: Option<u8>) -> (Link, Log) {
+pub(super) fn sensor(pid: u16, target: [u8; 2], fail: Option<u8>) -> (Link, Log) {
     mock_sensor(pid, target, fail, None, false)
+}
+pub(super) fn intercept(mut link: Link, edit: impl FnMut(&mut [u8; 90]) + 'static) -> Link {
+    struct Intercept<F>(Box<dyn Transport>, F);
+    impl<F: FnMut(&mut [u8; 90])> Transport for Intercept<F> {
+        fn send(&mut self, frame: &[u8; 90]) -> Result<()> {
+            self.0.send(frame)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            let mut frame = self.0.recv()?;
+            (self.1)(&mut frame);
+            frame[88] = frame[2..88].iter().fold(0, |a, b| a ^ b);
+            Ok(frame)
+        }
+    }
+    link.io = Box::new(Intercept(link.io, edit));
+    link
 }
 pub(super) fn measuring_sensor(config: Vec<u8>) -> (Link, Log) {
     mock_sensor(0x78, [0, 4], None, Some(config), false)
@@ -214,6 +241,8 @@ fn mock_sensor(
             (5, config.unwrap_or_else(|| vec![0; 8])),
             (6, vec![134, 0, 21, 36, 72]),
             (11, vec![1, 1]),
+            (12, vec![0; 16]),
+            (13, vec![0; 16]),
             (8, 40000u32.to_be_bytes().repeat(12)),
             (2, vec![0; 6]),
         ]),
@@ -247,6 +276,9 @@ impl Transport for Sim {
                         self.active = v == [1];
                     }
                 } else {
+                    if op == 9 && v == [0, 1] && self.values[&11] == [5, 0] {
+                        self.values.insert(5, vec![47, 3, 0, 0, 0, 0, 0, 0]);
+                    }
                     self.values.insert(op, v);
                 }
                 if self.fail == Some(op) {
@@ -259,6 +291,9 @@ impl Transport for Sim {
                     self.active = next;
                 }
             } else {
+                if self.fail == Some(op) {
+                    anyhow::bail!("Missing calibration report");
+                }
                 let value = &self.values[&(op & 127)];
                 if self.measuring && op == 0x85 {
                     assert_eq!(b[5], 10);
@@ -275,6 +310,152 @@ impl Transport for Sim {
         Ok(self.ack)
     }
 }
+#[test]
+fn tracking_presets_and_manual_samples_round_trip_by_route() -> Result<()> {
+    use crate::catalog::calibration::{change, read};
+    let mut counts = [0; 3];
+    for p in PRODUCTS.values() {
+        let Some(s) = spec(p.model).filter(|s| s.focus()) else {
+            continue;
+        };
+        if !p.controls.contains(&Control::Tracking) {
+            continue;
+        }
+        assert!(!p.controls.contains(&Control::Surface));
+        let (mut link, log) = sensor(p.pid, [0, 4], None);
+        let old = read(&mut link)?;
+        let mut before = old;
+        counts[0] += 1;
+        counts[1] += usize::from(s.separate_landing());
+        counts[2] += usize::from(s.custom);
+        for (level, landing, sample) in [
+            (1, None, None),
+            (8, Some(3), None),
+            (4, None, Some([47, 3])),
+            (7, Some(4), Some([47, 3])),
+        ] {
+            let v = Distances::Surface(focus::Profile::new(level, landing, sample)?);
+            let valid =
+                (sample.is_none() || s.custom) && (landing.is_none() || s.separate_landing());
+            assert_eq!(v.accepts(p.pid), valid);
+            log.borrow_mut().clear();
+            if !valid {
+                assert!(change(&mut link, before, v).is_err());
+                assert!(log.borrow().is_empty());
+                continue;
+            }
+            change(&mut link, before, v)?;
+            assert_eq!(read(&mut link)?, v);
+            for (op, b) in log.borrow().iter().filter(|v| matches!(v.0, 12 | 13)) {
+                assert_eq!(b.len(), 16);
+                let used = if *op == 12 { 8 } else { 5 };
+                assert!(b[used..].iter().all(|&n| n == 0));
+            }
+            before = v;
+        }
+        change(&mut link, before, old)?;
+        assert_eq!(read(&mut link)?, old);
+    }
+    assert_eq!(counts, [15, 14, 13]);
+    Ok(())
+}
+
+#[test]
+fn preset_rollback_leaves_activation_alone_when_the_mode_changed_elsewhere() -> Result<()> {
+    use crate::catalog::calibration::{change, read};
+    let (mut link, writes) = sensor(0x7a, [0, 4], None);
+    let old = read(&mut link)?;
+    let mut enabled = false;
+    let mut link = intercept(link, move |frame| match frame[7] {
+        3 => enabled = true,
+        0x8b if enabled => frame[11] = 2,
+        _ => {}
+    });
+    let new = Distances::Surface(focus::Profile::new(5, None, None)?);
+    assert!(change(&mut link, old, new).is_err());
+    assert_eq!(&*writes.borrow(), &[(3, vec![1])]);
+    Ok(())
+}
+
+#[test]
+fn incomplete_or_partially_written_tracking_pairs_preserve_the_active_surface() -> Result<()> {
+    use crate::catalog::calibration::{change, read};
+    let a = Distances::Surface(focus::Profile::new(5, None, None)?);
+    let b = Distances::Surface(focus::Profile::new(7, Some(3), Some([47, 3]))?);
+    for fail in [3, 11, 5, 12, 13, 140, 141] {
+        let (mut link, writes) = sensor(0x7a, [0, 4], Some(fail));
+        let old = read(&mut link)?;
+        if matches!(fail, 3 | 11 | 5) {
+            assert!(change(&mut link, old, a).is_err());
+            assert_eq!(read(&mut link)?, old);
+            continue;
+        }
+        change(&mut link, old, a)?;
+        writes.borrow_mut().clear();
+        assert!(change(&mut link, a, b).is_err());
+        assert_eq!(read(&mut link)?, a);
+        if fail >= 128 {
+            assert!(writes.borrow().is_empty());
+        } else {
+            let ops = writes.borrow().iter().map(|x| x.0).collect::<Vec<_>>();
+            if fail == 13 {
+                assert_eq!(ops, [11, 12, 13, 13, 12, 11]);
+            } else {
+                assert_eq!(ops, [11, 12, 12, 11]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_replaced_lift_curve_blocks_even_the_first_landing_write() -> Result<()> {
+    use crate::catalog::calibration::{change, read};
+    let (mut link, writes) = sensor(0x7a, [0, 4], None);
+    let old = read(&mut link)?;
+    let mut switched = false;
+    let mut link = intercept(link, move |frame| match frame[7] {
+        11 => switched = true,
+        0x8d if switched => frame[10] = 7,
+        _ => {}
+    });
+    let new = Distances::Surface(focus::Profile::new(7, Some(3), None)?);
+    assert!(change(&mut link, old, new).is_err());
+    assert_eq!(&*writes.borrow(), &[(3, vec![1]), (11, vec![4, 0])]);
+    Ok(())
+}
+
+#[test]
+fn changing_lift_data_cannot_disable_a_different_surface_during_cleanup() -> Result<()> {
+    for pid in [0xb9, 0xa3] {
+        let (link, writes) = sensor(pid, [1, 4], None);
+        let mut enabled = false;
+        let mut link = intercept(link, move |frame| match frame[7] {
+            3 => enabled = true,
+            0x85 if enabled => frame[10] = 7,
+            _ => {}
+        });
+        assert!(change(&mut link, Setting::Automatic, Setting::height(3)).is_err());
+        assert_eq!(&*writes.borrow(), &[(3, vec![1])]);
+        assert_eq!(read(&mut link)?, Setting::height(7));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_changed_mode_stops_a_smart_curve_edit_before_the_first_write() {
+    let (link, writes) = sensor(114, [0, 4], None);
+    let mut inspected = false;
+    let mut link = intercept(link, move |frame| match frame[7] {
+        0x8b if inspected => frame[11] = 2,
+        0x8b => inspected = true,
+        _ => {}
+    });
+    let next = choice(115, &spec(115).unwrap().mats[0], 3);
+    assert!(change(&mut link, Setting::Automatic, next).is_err());
+    assert!(writes.borrow().is_empty());
+}
+
 #[test]
 fn rollback_waits_for_both_delayed_activation_and_deactivation() {
     let (mut l, log) = mock_sensor(92, [0, 4], Some(5), None, true);

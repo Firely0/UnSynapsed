@@ -9,6 +9,7 @@ pub(super) const MAX_SWATCHES: usize = colors::MAX_SWATCHES;
 /// The draft owns edits and undo history. Saved swatches and a live
 /// screen preview each have their own lifetime, outside of the timeline.
 struct Palette<'a> {
+    mice: &'a [u16],
     swatches: &'a mut Vec<Rgb>,
     studio: &'a mut crate::ui::studio::State,
 }
@@ -18,6 +19,7 @@ mod files;
 mod panel;
 mod rack;
 use crate::studio::{Blend, Kind, Layer, Output, Program, Rgb, Timeline};
+use std::borrow::Cow;
 use std::time::Instant;
 type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
 
@@ -112,11 +114,14 @@ fn studio_narrow(ui: &Ui) -> bool {
 // Egui can wrap just the slider track, leaving the value and caption
 // past the end of a toolbar. Reserve the whole row before laying it out.
 fn labeled_slider(ui: &mut Ui, slider: Slider<'_>, label: &str) -> Response {
-    let padding = 60. + ui.spacing().item_spacing.x * 2.;
+    // A wrapped row may have grown wider than the visible properties pane.
+    // Leave room for the editable percentage and the scrollbar as well.
+    let padding = 68. + ui.spacing().item_spacing.x * 2.;
     let label_width = text_width(ui, label, 14.) + 4.;
     let width = ui
         .max_rect()
         .width()
+        .min((ui.clip_rect().right() - ui.max_rect().left() - 4.).max(1.))
         .min(ui.spacing().slider_width + padding + label_width);
     let track = width - padding - label_width;
     let stacked = track < 72.;
@@ -357,7 +362,10 @@ impl Editor {
         )
         .clicked()
         {
-            self.animation = (!playing).then(|| (Instant::now(), self.position));
+            self.animation = (!playing).then(|| {
+                self.canvas.preview_phases.get_or_insert_default();
+                (Instant::now(), self.position)
+            });
         }
     }
     /// Rewind, play position, duration and brightness stay with the timeline
@@ -366,6 +374,7 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             if command(ui, tr("Rewind")).clicked() {
                 self.animation = None;
+                self.canvas.preview_phases = None;
                 self.position = 0;
             }
             ui.label(format!("{:.2} s", self.position as f32 / 1000.));
@@ -374,7 +383,7 @@ impl Editor {
             if ui
                 .add(
                     DragValue::new(&mut length)
-                        .range(100..=300000)
+                        .range(100..=crate::studio::MAX_LENGTH)
                         .speed(10)
                         .suffix(" ms"),
                 )
@@ -614,7 +623,13 @@ impl Editor {
             self.moving = None;
         }
     }
-    fn properties(&mut self, ui: &mut Ui, zones: &Zones, palette: &mut Palette<'_>) {
+    fn properties(
+        &mut self,
+        ui: &mut Ui,
+        zones: &Zones,
+        maps: &canvas::Maps,
+        palette: &mut Palette<'_>,
+    ) {
         let l = &mut self.draft.layers[self.selected];
         overline(ui, &crate::i18n::uppercase(effect_label(l.kind)));
         ui.add_space(7.);
@@ -698,9 +713,7 @@ impl Editor {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if let Some(Output::Product(model)) = l.target
-                && crate::studio::layout::design::preview_only(model)
-            {
+            if crate::ui::studio::offline_layer(l) {
                 // The canvas has its own All button that preserves the
                 // selected regional layout, including for Reactive.
                 return;
@@ -771,9 +784,17 @@ impl Editor {
             );
         });
         effect::playback(ui, l);
+        effect::triggers(
+            ui,
+            &mut self.draft,
+            self.selected,
+            &mut self.canvas.simulated_buttons,
+            maps,
+            palette.mice,
+        );
     }
     fn zone_preview(&self, ui: &mut Ui, target: Output, items: &[(u8, &str)], battery: Option<u8>) {
-        let selected = self.draft.selected(target);
+        let selected = self.canvas.preview(ui, self.draft.selected(target));
         if selected.matrix_layout().is_some() || !items.iter().any(|(id, _)| selected.uses(*id)) {
             return;
         }
@@ -877,6 +898,7 @@ impl Editor {
             original,
             available,
             Palette {
+                mice: &[],
                 swatches: &mut Vec::new(),
                 studio: &mut Default::default(),
             },
@@ -909,9 +931,7 @@ impl Editor {
             .any(|l| l.enabled() && l.kind == Kind::Audio)
         {
             caption(ui, tr("Audio Meter previews use simulated levels."));
-            if !crate::meter::AVAILABLE {
-                caption(ui, tr("Audio Meter requires Windows audio output metering"));
-            }
+            caption(ui, tr("Choose a playback output in Settings > Lighting."));
         }
         let width = ui.available_width();
         let side = if self.hide_properties {
@@ -1007,7 +1027,9 @@ impl Editor {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let scope = ui.id().with(("timeline", &self.loaded, self.origin));
-                                ui.push_id(scope, |ui| self.properties(ui, zones, &mut palette));
+                                ui.push_id(scope, |ui| {
+                                    self.properties(ui, zones, maps, &mut palette)
+                                });
                             });
                         ui.separator();
                         save |= self.save_button(ui, p);
@@ -1030,7 +1052,13 @@ impl Editor {
         if zones.is_empty()
             && offline.is_empty()
             && self.draft.layers.iter().all(|l| l.target.is_none())
-            && let Ok(rgb) = self.draft.sample(self.position, 0, 0, battery, peak)
+            && let Ok(rgb) = self.canvas.preview(ui, Cow::Borrowed(&self.draft)).sample(
+                self.position,
+                0,
+                0,
+                battery,
+                peak,
+            )
         {
             preview_chip(ui, rgb, self.draft.level, tr("Preview"));
         }
@@ -1336,16 +1364,17 @@ mod tests {
         "Screen region",
     ];
 
-    fn panel_labels(target: Option<Kind>) -> std::collections::BTreeSet<String> {
+    fn panel_frame(target: Option<Kind>, width: f32) -> FullOutput {
         let ctx = Context::default();
-        let out = crate::ui::offscreen_frame(
+        crate::ui::style::configure(&ctx);
+        crate::ui::offscreen_frame(
             &ctx,
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 1800.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1800.))),
                 ..Default::default()
             },
             |ui| {
-                ui.set_width(300.);
+                ui.set_width(width);
                 if let Some(kind) = target {
                     let mut e = Editor::default();
                     let length = e.draft.length;
@@ -1355,7 +1384,9 @@ mod tests {
                     e.properties(
                         ui,
                         &Zones::new(),
+                        &canvas::Maps::new(),
                         &mut Palette {
+                            mice: &[],
                             swatches: &mut swatches,
                             studio: &mut studio,
                         },
@@ -1364,7 +1395,34 @@ mod tests {
                     crate::ui::studio::ambient_panel_for_test(ui);
                 }
             },
-        );
+        )
+    }
+
+    #[test]
+    fn translated_gradient_values_fit_the_default_properties_panel() {
+        let old = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let frame = panel_frame(Some(Kind::Gradient), 234.);
+            for name in [tr("Shade"), "50", tr("Opacity")] {
+                let label = frame.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().trim() == name => {
+                        Some((t.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                });
+                let (rect, clip) = label.unwrap_or_else(|| panic!("{language:?} {name:?}"));
+                assert!(
+                    clip.expand(1.).contains_rect(rect),
+                    "{language:?} {name:?} {rect:?} {clip:?}"
+                );
+            }
+        }
+        old.activate();
+    }
+
+    fn panel_labels(target: Option<Kind>) -> std::collections::BTreeSet<String> {
+        let out = panel_frame(target, 300.);
         out.shapes
             .iter()
             .filter_map(|s| match &s.shape {

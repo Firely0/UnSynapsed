@@ -6,11 +6,81 @@ use crate::simulation::PollingProfiles;
 mod catalog_refresh;
 mod dedicated;
 mod lighting_reconnect;
+mod local_overlay;
 mod polling_owner;
 mod profile_timeout;
 use std::{cell::RefCell, rc::Rc};
 
 type Writes = Rc<RefCell<Vec<[u8; 2]>>>;
+
+#[test]
+fn seat_previews_audio_and_impact_approvals_require_the_reviewed_usb_arrival() {
+    use crate::catalog::{
+        freyja::{self, ImpactTarget, PID, Zone},
+        units::Unit,
+    };
+    use crate::meter::{Energy, Signal, Status};
+    let unit = Unit::new(PID, b"seat", 1);
+    let replacement = Unit::new(PID, b"seat", 2);
+    for kind in 0..3 {
+        let mut state = Session {
+            usb: vec![PID],
+            arrivals: [(PID, unit)].into(),
+            ..Default::default()
+        };
+        let mut ui = freyja::Playback::default();
+        let meter = crate::meter::Session::simulated(Status::Live {
+            signal: Signal::analyzed(Energy::simulated(100, 50, false, None)),
+            sounding: true,
+        });
+        let job = Job::Freyja(
+            match kind {
+                0 => ui.request(PID, Some(Zone::UpperBack)),
+                1 => ui.request(PID, None),
+                _ => ui.impact_request(
+                    &meter,
+                    ImpactTarget {
+                        unit,
+                        zone: Zone::UpperBack,
+                        level: 1,
+                        region: 32,
+                    },
+                ),
+            }
+            .unwrap(),
+        );
+        let mut request = Request {
+            id: RequestId(1),
+            arrival: job.arrival_pid().and_then(|p| state.arrival(p)),
+            job,
+        };
+        assert_eq!(request.arrival, Some(unit));
+        assert!(state.current_request(&request));
+        request.arrival = None;
+        assert!(!state.current_request(&request));
+        request.arrival = Some(unit);
+        state.usb.push(PID);
+        assert!(!state.current_request(&request));
+        state.usb.pop();
+        state.arrivals.insert(PID, replacement);
+        assert!(!state.current_request(&request));
+        if kind == 2 {
+            request.arrival = Some(replacement);
+            assert!(!state.current_request(&request));
+            request.arrival = Some(unit);
+        }
+        let rejected = std::cell::Cell::new(false);
+        crate::simulation::with_control_links(vec![], || {
+            let accepted = state.preflight(request, (false, 0), &|_, reply| {
+                assert!(matches!(reply, Reply::Freyja(Err(_))));
+                rejected.set(true);
+            });
+            assert!(accepted.is_none());
+        });
+        assert!(rejected.get());
+        assert!(!ui.active());
+    }
+}
 
 #[test]
 fn hyperboost_confirmation_pins_the_reviewed_blade_and_pad_through_dispatch() {
@@ -999,6 +1069,37 @@ fn local_lighting_uses_only_the_live_bank_and_releases_it_on_switch() -> Result<
 }
 
 #[test]
+fn an_unrelated_keyboard_slot_does_not_end_the_focused_mouse_dpi() {
+    let switch = |pid| {
+        Job::Switch(profiles::Switch {
+            pid,
+            target: Slot::named(2, "Game"),
+            from: Some(Slot::named(1, "Desktop")),
+            mouse: ROUTES.iter().any(|route| route.id == pid),
+            resume_only: false,
+            rule: None,
+            overlay: None,
+        })
+    };
+
+    for pid in [NAGA_V2, 0x00a8, WIRED, DONGLE, DOCK] {
+        let model = sensitivity::Sensor::new(pid).unwrap().model;
+        // A keyboard can share a receiver with the focused mouse.
+        assert!(!switch(0x0290).ends_clutch(model));
+        // Switching this mouse must end the override on every route.
+        assert!(switch(pid).ends_clutch(model));
+        for other in [NAGA_V2, 0x00a8] {
+            assert_eq!(switch(other).ends_clutch(model), model == NAGA_V2);
+        }
+        for other in [WIRED, DONGLE, DOCK, 0x00e9] {
+            assert_eq!(switch(other).ends_clutch(model), model == WIRED);
+        }
+        assert!(Job::Quit.ends_clutch(model));
+        assert!(Job::Unpair(DOCK, 0x0290).ends_clutch(model));
+    }
+}
+
+#[test]
 fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result<()> {
     let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
     let assignment = local_assignment(65);
@@ -1020,7 +1121,8 @@ fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result
     };
     let activate = Job::Activate(Box::new(request()?), false);
     // A later clutch release must not put the old DPI over a new profile.
-    assert!(activate.ends_clutch());
+    assert!(activate.ends_clutch(WIRED));
+    assert!(!activate.ends_clutch(NAGA_V2));
     let Reply::ActivationUpload(ticket) = session.dispatch(activate)? else {
         panic!("Missing macro did not ask for approval");
     };
@@ -1330,7 +1432,7 @@ fn low_battery_session(device: &PollingProfiles) -> Session {
         link: Some(l),
         rate: Some(rate),
         last_power: Some(Instant::now()),
-        power: (Some(10), false),
+        power: (Some(10), crate::catalog::Charge::Known(false)),
         policy: Some(RatePolicy::default_bank(Profile {
             hz: rate.hz,
             low: 25,
@@ -1366,7 +1468,7 @@ fn physical_switch_refreshes_keys_once_and_stops_policy_even_at_the_same_rate() 
     let device = PollingProfiles::new([500, 125]);
     let mut s = low_battery_session(&device);
     device.slot.set(2);
-    s.power = (Some(80), false);
+    s.power = (Some(80), crate::catalog::Charge::Known(false));
     let Some(Reply::SlotChanged(snap)) = s.tick() else {
         panic!("Expected a full refresh after the slot changed");
     };
@@ -1921,6 +2023,7 @@ fn linked_slot_discovery_is_read_only_and_switch_rechecks_the_picked_identity() 
     assert!(writes.borrow().is_empty());
 
     let ticket = profiles::Switch {
+        overlay: None,
         pid: DOCK,
         mouse: true,
         target: slots[1].clone(),
@@ -1961,25 +2064,27 @@ fn linked_slot_reads_pin_the_same_transport_without_claiming_a_profile_change() 
         let unit = crate::catalog::units::Unit::new(master, b"physical", 1);
         let mut session = Session::default();
         session.usb.push(master);
-        session.arrivals.insert(master, unit);
         if pid != master {
             session.radios.insert(pid, master);
         }
-        let mut req = Request {
-            id: RequestId(1),
-            job: Job::ReadSlots(pid),
-            arrival: None,
-        };
-        assert_eq!(req.job.arrival_pid(), Some(pid));
-        assert_eq!(req.job.profile_pid(), None);
-        assert!(!session.current_request(&req));
-        req.arrival = Some(unit);
-        assert!(session.current_request(&req));
-        session.arrivals.insert(
-            master,
-            crate::catalog::units::Unit::new(master, b"physical", 2),
-        );
-        assert!(!session.current_request(&req));
+        for job in [Job::ReadSlots(pid), Job::ReadMacroStorage(pid)] {
+            session.arrivals.insert(master, unit);
+            let mut req = Request {
+                id: RequestId(1),
+                job,
+                arrival: None,
+            };
+            assert_eq!(req.job.arrival_pid(), Some(pid));
+            assert_eq!(req.job.profile_pid(), None);
+            assert!(!session.current_request(&req));
+            req.arrival = Some(unit);
+            assert!(session.current_request(&req));
+            session.arrivals.insert(
+                master,
+                crate::catalog::units::Unit::new(master, b"physical", 2),
+            );
+            assert!(!session.current_request(&req));
+        }
     }
 }
 
@@ -1989,6 +2094,7 @@ fn header_activates_existing_slot_once_and_rejects_changed_occupants() {
     let active = Rc::new(std::cell::Cell::new(1));
     let (mut session, writes) = recording_session(two_slot_mouse(active.clone(), true));
     let mut select = Switch {
+        overlay: None,
         pid: DOCK,
         mouse: true,
         from: Some(Slot::named(1, "Default")),
@@ -2355,7 +2461,7 @@ fn dock_population_change_does_not_release_a_naga_on_its_own_receiver() -> Resul
 #[test]
 fn standalone_dock_retires_only_a_confirmed_missing_dedicated_mouse() -> Result<()> {
     let (mut session, writes) = recording_session(crate::simulation::mock(false));
-    session.power = (Some(90), false);
+    session.power = (Some(90), crate::catalog::Charge::Known(false));
     session.policy = Some(RatePolicy::default_bank(Profile {
         smart: true,
         ..Profile::default()
@@ -2392,7 +2498,7 @@ fn standalone_dock_retires_only_a_confirmed_missing_dedicated_mouse() -> Result<
     session.retire_missing_dock_mouse(&scan);
     assert!(session.link.is_none() && session.policy.is_none());
     assert!(session.observed_slot.is_none() && session.rate.is_none());
-    assert_eq!(session.power, (None, false));
+    assert_eq!(session.power, (None, crate::catalog::Charge::Unavailable));
     assert!(writes.borrow().is_empty());
 
     let mut direct = crate::simulation::mock(false);
@@ -2444,6 +2550,7 @@ fn shared_dock_profile_keeps_other_controls_and_never_arms_a_read_only_rate() ->
         };
         session.policy = Some(RatePolicy::default_bank(rule.clone()));
         let result = session.switch_profile(profiles::Switch {
+            overlay: None,
             pid: DOCK,
             target: key.clone(),
             from: Some(key.clone()),
@@ -2484,6 +2591,7 @@ fn returning_to_a_linked_slot_rearms_its_rule_without_applying_the_saved_profile
     }
     let key = Slot::named(1, "Default");
     let resume = profiles::Switch {
+        overlay: None,
         pid: DOCK,
         target: key.clone(),
         from: Some(key),
@@ -2496,13 +2604,13 @@ fn returning_to_a_linked_slot_rearms_its_rule_without_applying_the_saved_profile
         matches!(result.active,profiles::Active::Mouse(s) if s.profile.smart && s.profile.game_hz==8000)
     );
     assert_eq!(
-        session
-            .policy
-            .as_ref()
-            .unwrap()
-            .profile
-            .desired(None, false, true, "game.exe"),
-        8000
+        session.policy.as_ref().unwrap().profile.desired(
+            None,
+            crate::catalog::Charge::Known(false),
+            true,
+            "game.exe"
+        ),
+        Some(8000)
     );
     active.set(2);
     assert!(session.switch_profile(resume).is_err());

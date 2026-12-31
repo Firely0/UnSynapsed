@@ -45,6 +45,7 @@ void diagnostic(const USC_Char* message) noexcept {
     });
 }
 constexpr const char* instance_path = "/chromasdk";
+constexpr uint32_t reactive_classes = USC_SUPPORT_KEYBOARD | USC_SUPPORT_KEYPAD | USC_SUPPORT_MOUSE;
 
 std::string registration(const USC_AppInfo& app) {
     if (!app.supported || app.supported > USC_SUPPORT_ALL ||
@@ -61,7 +62,10 @@ std::string registration(const USC_AppInfo& app) {
             json += '"';
         }
     }
-    return json + R"(],"unsynapsed_editor":1})";
+    json += R"(],"unsynapsed_editor":1,"unsynapsed_routing":1)";
+    if (app.supported & reactive_classes) json += R"(,"unsynapsed_reactive":1)";
+    if (app.category == USC_GAME) json += R"(,"unsynapsed_haptics":1)";
+    return json + "}";
 }
 
 std::string focus() {
@@ -122,6 +126,10 @@ void Session::open(const USC_AppInfo& app) {
     const auto server = exchange("GET", root, {}, false);
     if (server.text("provider") != "UnSynapsed") throw Error{USC_SERVICE_NOT_ACTIVE};
     const auto instance_info = exchange("POST", root, body, false);
+    reactive = (supported & reactive_classes) && instance_info.has("unsynapsed_reactive") &&
+               instance_info.number("unsynapsed_reactive") == 1;
+    haptic_events = app.category == USC_GAME && instance_info.has("unsynapsed_haptics") &&
+                    instance_info.number("unsynapsed_haptics") == 1;
     const auto port = instance_info.number("sessionid", 65535);
     // The local host uses the port as session ID. Verify both fields
     // and construct our own destination. Never follow a returned URL.
@@ -156,20 +164,39 @@ void Session::heartbeat() {
 #endif
 }
 
-void Session::publish(const Frame& frame, USC_Guid* output) {
+// Older hosts do not report routes. Never guess based on the active
+// clips, device count, or the unrelated numeric DEVICE_INFO_TYPE.
+static uint32_t published_mask(const Reply& reply, uint32_t supported) {
+    if (!reply.has("published_mask")) return 0;
+    const auto mask = reply.unsigned_number("published_mask");
+    if (!mask || (mask & ~supported) || (mask != supported && !std::has_single_bit(mask)))
+        throw Error{USC_INVALID_DATA};
+    return mask;
+}
+
+uint32_t Session::publish(const Frame& frame, USC_Guid* output) {
     const auto reply = send(output ? "POST" : "PUT", frame.endpoint, frame.json);
-    if (!output) return;
+    if (!output) return published_mask(reply, supported);
     *output = effect_id(reply.text("id"));
+    return 0;
 }
 
 void Session::draw(uint32_t device, int effect, const void* data, USC_Guid* output) {
     if (!(supported & device)) throw Error{USC_INVALID_PARAMETER};
+    if (!reactive && ((device == USC_SUPPORT_KEYBOARD && effect == USC_KEYBOARD_REACTIVE) ||
+                      (device == USC_SUPPORT_KEYPAD && effect == USC_KEYPAD_REACTIVE) ||
+                      (device == USC_SUPPORT_MOUSE && effect == USC_MOUSE_REACTIVE)))
+        throw Error{USC_NOT_SUPPORTED};
     publish(encode(device, effect, data), output);
     if (!output) player.take_over(device);
 }
 
-void Session::stored(const char* method, USC_Guid id) {
-    send(method, "/effect", R"({"id":")" + guid_text(id) + R"("})");
+void Session::stored(USC_Guid id, bool remove) {
+    const auto reply = send(remove ? "DELETE" : "PUT", "/effect", R"({"id":")" + guid_text(id) + R"("})");
+    if (!remove) {
+        const auto mask = published_mask(reply, supported);
+        if (mask) player.take_over(mask);
+    }
 }
 
 void Session::connected(USC_DeviceInfo* device) {
@@ -590,8 +617,12 @@ USC_Result USC_CALL QueryDevice(USC_Guid device, USC_DeviceInfo* info) {
 }
 
 void chroma::Session::event(const USC_Char* name) {
-    // An empty WYVRN event clears haptics only. Leave RGB and the host alone.
-    if (name && !*name) return;
+    // An empty WYVRN event clears haptics only. Older listeners never
+    // accepted empty RGB labels, so only forward it after negotiation.
+    if (name && !*name) {
+        if (haptic_events) send("POST", "/event", R"({"name":""})");
+        return;
+    }
     send("POST", "/event", R"({"name":)" + quoted(name, 257, 128, false) + "}");
 }
 
@@ -604,8 +635,16 @@ USC_Result USC_CALL SetEventName(const USC_Char* name) {
 
 USC_Result USC_CALL CreateEffect(USC_Guid device, int effect, const void* data, USC_Guid* id) {
     return invoke([=](Session& s) {
-        s.publish(encode(device, effect, data), id);
-        if (!id && std::memcmp(&device, &desktop, sizeof device) == 0) s.player.take_over(USC_SUPPORT_ALL);
+        if (!s.reactive && effect == USC_GENERIC_REACTIVE) throw Error{USC_NOT_SUPPORTED};
+        const auto mask = s.publish(encode(device, effect, data), id);
+        if (id) return;
+        if (std::memcmp(&device, &desktop, sizeof device) == 0) {
+            if (mask && mask != s.supported) throw Error{USC_INVALID_DATA};
+            s.player.take_over(s.supported);
+        } else if (mask) {
+            if (!std::has_single_bit(mask)) throw Error{USC_INVALID_DATA};
+            s.player.take_over(mask);
+        }
     });
 }
 
@@ -634,11 +673,11 @@ USC_Result USC_CALL CreateChromaLinkEffect(int effect, const void* data, USC_Gui
 }
 
 USC_Result USC_CALL SetEffect(USC_Guid id) {
-    return invoke([=](Session& s) { s.stored("PUT", id); });
+    return invoke([=](Session& s) { s.stored(id, false); });
 }
 
 USC_Result USC_CALL DeleteEffect(USC_Guid id) {
-    return invoke([=](Session& s) { s.stored("DELETE", id); });
+    return invoke([=](Session& s) { s.stored(id, true); });
 }
 
 #ifndef _WIN32

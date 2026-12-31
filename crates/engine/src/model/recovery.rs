@@ -301,6 +301,32 @@ impl Recovery {
         } else if doc.get("products").is_some() {
             skipped.push("Invalid catalog data".into());
         }
+        if let Some(value) = doc.get("pending_switches") {
+            if let Some(rows) = value.as_array().filter(|a| a.len() <= switches::LIMIT) {
+                let mut seen = BTreeSet::new();
+                for row in rows {
+                    if let Ok(mut hint) = serde_json::from_value::<switches::Hint>(row.clone())
+                        && switches::validate(std::slice::from_ref(&hint)).is_ok()
+                        && hint.vacant(&recovered)
+                        && seen.insert((hint.source.clone(), hint.button.clone()))
+                    {
+                        if hint
+                            .suggestion
+                            .as_ref()
+                            .is_some_and(|t| !t.exists(&recovered))
+                        {
+                            hint.suggestion = None;
+                        }
+                        recovered.pending_switches.push(hint);
+                    }
+                }
+                if recovered.pending_switches.len() != rows.len() {
+                    skipped.push("Skipped invalid or duplicate imported profile switches".into());
+                }
+            } else {
+                skipped.push("Invalid imported profile references".into());
+            }
+        }
 
         ensure!(
             !recovered.macros.is_empty()
@@ -346,7 +372,7 @@ impl Recovery {
     }
 
     fn commit(self) -> Result<(Library, PathBuf)> {
-        let _lock = crate::storage::lock(&self.path)?;
+        let _lock = crate::storage::lock_workspace_file(&self.path)?;
         ensure!(
             fs::symlink_metadata(&self.path)?.is_file() && fs::read(&self.path)? == self.original,
             "The library changed since review. Reopen the app before restoring."
@@ -401,6 +427,7 @@ mod tests {
             .or_default()
             .insert("color".into(), Preference::Color([9, 8, 7]));
         let library = Library {
+            pending_switches: Default::default(),
             folders: Default::default(),
             onboard: BTreeMap::from([(1, p.name.clone())]),
             stored_slots: Default::default(),
@@ -444,6 +471,45 @@ mod tests {
         assert_eq!(fs::read(backup)?, raw);
         assert_eq!(expected, recovered);
         assert_eq!(Library::decode(model, Some(&fs::read(path)?))?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_retains_only_valid_unassigned_profile_hints_and_drops_stale_targets() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("switches.json");
+        let (lib, raw) = damaged();
+        let mut doc: Value = serde_json::from_slice(&raw)?;
+        let mut hint = switches::Hint {
+            source: switches::Local {
+                model: WIRED,
+                name: lib.profiles[0].name.clone(),
+            },
+            source_id: Some("source".into()),
+            button: switches::Button::Mouse(3),
+            target: switches::Reference {
+                model: WIRED,
+                id: "missing".into(),
+                lighting: None,
+            },
+            suggestion: Some(switches::Local {
+                model: WIRED,
+                name: "Broken".into(),
+            }),
+        };
+        let mut occupied = hint.clone();
+        occupied.button = switches::Button::Mouse(2);
+        doc["pending_switches"] = json!([hint, hint, occupied, {}]);
+        fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let preview = Recovery::inspect(path, default_route().model)?;
+        hint.suggestion = None;
+        assert_eq!(preview.recovered.pending_switches, [hint]);
+        assert!(
+            preview
+                .report()
+                .contains("Skipped invalid or duplicate imported profile switches")
+        );
         Ok(())
     }
 

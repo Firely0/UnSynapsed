@@ -253,7 +253,7 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
 
 /// Read PnP metadata on demand. Do not open a handle or request a mode
 /// change. The replacement test always performs its own fresh discovery.
-pub fn windows_support(pid: u16) -> String {
+pub fn windows_support(pid: u16) -> WindowsSupport {
     describe_support(pid, route)
 }
 
@@ -274,63 +274,94 @@ fn wheel_status(result: Result<Route>) -> Result<Option<&'static str>> {
     }
 }
 
-fn describe_support(pid: u16, lookup: impl Fn(u16, u32) -> Result<Route>) -> String {
+type Check = Result<&'static str, String>;
+
+/// Results from a single read-only probe. These hold neither a handle
+/// nor a device path and never authorize replacing a control.
+#[derive(Debug)]
+pub enum WindowsSupport {
+    Independent,
+    Group(&'static str, Check),
+    Separate { keypad: Check, wheel: Check },
+}
+
+impl WindowsSupport {
+    fn result(check: &Check) -> &str {
+        match check {
+            Ok(text) => text,
+            Err(error) => error,
+        }
+    }
+
+    pub fn for_input(&self, route: crate::catalog::onboard::inputs::Route) -> Option<&str> {
+        match self {
+            Self::Independent => None,
+            Self::Group(_, check) => Some(Self::result(check)),
+            Self::Separate { keypad, wheel } => {
+                Some(Self::result(if route.pulse() { wheel } else { keypad }))
+            }
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let (mut status, can_test) = match self {
+            Self::Independent => {
+                return "This device has no local assignments that require a Windows input filter."
+                    .into();
+            }
+            Self::Group(label, check) => {
+                (format!("{label}\n{}", Self::result(check)), check.is_ok())
+            }
+            Self::Separate { keypad, wheel } => {
+                let mut status = format!(
+                    "Keypad and thumbstick\n{}\n\nWheel\n{}",
+                    Self::result(keypad),
+                    Self::result(wheel)
+                );
+                if keypad.is_ok() && wheel.is_ok() {
+                    status.push_str("\n\nTest each group separately. They cannot be combined.");
+                }
+                (status, keypad.is_ok() || wheel.is_ok())
+            }
+        };
+        if can_test {
+            status.push_str("\n\nThis check reads device information only. Use Test replacement to verify your selected controls.");
+        }
+        status
+    }
+}
+
+fn describe_support(pid: u16, lookup: impl Fn(u16, u32) -> Result<Route>) -> WindowsSupport {
     let keys = Source::new(pid, 0).allowed();
     let wheel = Source::new(pid, 2).allowed();
     let mask = keys | wheel;
     if mask == 0 {
-        return "This device has no local assignments that require a Windows input filter.".into();
+        return WindowsSupport::Independent;
     }
-    let report = |label: &str, result: Result<Route>| {
-        let status = match result {
-            Ok(Route::Accessory(_)) => "UnSynapsed Controls detected.".to_owned(),
-            Ok(Route::Existing { .. }) => {
-                "Razer filter detected. Synapse can stay closed.".to_owned()
-            }
-            Err(e) => format!("{e:#}"),
-        };
-        format!("{label}\n{status}")
+    let check = |mask| match lookup(pid, mask) {
+        Ok(Route::Accessory(_)) => Ok("UnSynapsed Controls detected."),
+        Ok(Route::Existing { .. }) => Ok("Razer filter detected. Synapse can stay closed."),
+        Err(e) => Err(format!("{e:#}")),
     };
-    let found = lookup(pid, mask);
-    let mut can_test = found.is_ok();
-    let status = if keys == 0 {
-        report(
-            if wheel & KEYPAD_WHEEL != 0 {
-                "Keyboard wheel"
-            } else {
-                "Side buttons"
-            },
-            found,
-        )
-    } else if found.is_ok() {
-        report("Keypad, wheel and thumbstick", found)
-    } else {
-        let pad = lookup(pid, keys);
-        let dial = lookup(pid, wheel);
-        can_test = pad.is_ok() || dial.is_ok();
-        if let (Err(a), Err(b)) = (&pad, &dial)
-            && format!("{a:#}") == format!("{b:#}")
-        {
-            report("Keypad, wheel and thumbstick", pad)
+    let found = check(mask);
+    if keys == 0 {
+        let label = if wheel & KEYPAD_WHEEL != 0 {
+            "Keyboard wheel"
         } else {
-            let together = if pad.is_ok() && dial.is_ok() {
-                "\n\nTest each group separately. They cannot be combined."
-            } else {
-                ""
-            };
-            format!(
-                "{}\n\n{}{together}",
-                report("Keypad and thumbstick", pad),
-                report("Wheel", dial)
-            )
-        }
-    };
-    if can_test {
-        format!(
-            "{status}\n\nThis check reads device information only. Use Test replacement to verify your selected controls."
-        )
+            "Side buttons"
+        };
+        return WindowsSupport::Group(label, found);
+    }
+    const ALL: &str = "Keypad, wheel and thumbstick";
+    if found.is_ok() {
+        return WindowsSupport::Group(ALL, found);
+    }
+    let keypad = check(keys);
+    let wheel = check(wheel);
+    if keypad.is_err() && keypad == wheel {
+        WindowsSupport::Group(ALL, keypad)
     } else {
-        status
+        WindowsSupport::Separate { keypad, wheel }
     }
 }
 
@@ -363,8 +394,12 @@ mod tests {
                 "private path".into(),
             )]))
         });
-        assert!(independent.contains("UnSynapsed Controls detected"));
-        assert!(!independent.contains("private path"));
+        assert!(
+            independent
+                .summary()
+                .contains("UnSynapsed Controls detected")
+        );
+        assert!(!independent.summary().contains("private path"));
         let existing = describe_support(0x0053, |_, mask| {
             assert_eq!(mask, 0xfff);
             Ok(Route::Existing {
@@ -372,18 +407,18 @@ mod tests {
                 keypad: None,
             })
         });
-        assert!(existing.contains("Razer filter detected"));
-        assert!(!existing.contains("private path"));
+        assert!(existing.summary().contains("Razer filter detected"));
+        assert!(!existing.summary().contains("private path"));
         let missing = describe_support(0x0244, |_, _| anyhow::bail!(MISSING));
-        assert!(missing.contains("No compatible filter"));
-        assert!(!missing.contains("Test replacement"));
-        assert!(missing.contains("not available for download"));
-        assert!(existing.contains("Test replacement"));
+        assert!(missing.summary().contains("No compatible filter"));
+        assert!(!missing.summary().contains("Test replacement"));
+        assert!(missing.summary().contains("not available for download"));
+        assert!(existing.summary().contains("Test replacement"));
         let missing = describe_support(0x0226, |_, _| anyhow::bail!(NO_CONTROL));
-        assert!(!missing.contains("Test replacement"));
-        assert!(missing.contains("Reconnect"));
+        assert!(!missing.summary().contains("Test replacement"));
+        assert!(missing.summary().contains("Reconnect"));
         let unrelated = describe_support(0x02eb, |_, _| panic!("unexpected PnP scan"));
-        assert!(unrelated.contains("no local assignments"));
+        assert!(unrelated.summary().contains("no local assignments"));
     }
 
     #[test]
@@ -409,10 +444,22 @@ mod tests {
                 anyhow::bail!(MISSING)
             }
         });
-        assert!(message.contains("Keypad and thumbstick\nRazer filter detected"));
-        assert!(message.contains("Wheel\nNo compatible filter"));
-        assert!(message.contains("Test replacement"));
-        assert!(!message.contains("private path"));
+        use crate::catalog::onboard::inputs::Route as Input;
+        assert_eq!(message.for_input(Input::Volume(true)), Some(MISSING));
+        assert!(
+            message
+                .for_input(Input::Stick(false))
+                .unwrap()
+                .starts_with("Razer filter")
+        );
+        assert!(
+            message
+                .summary()
+                .contains("Keypad and thumbstick\nRazer filter detected")
+        );
+        assert!(message.summary().contains("Wheel\nNo compatible filter"));
+        assert!(message.summary().contains("Test replacement"));
+        assert!(!message.summary().contains("private path"));
     }
 
     #[test]

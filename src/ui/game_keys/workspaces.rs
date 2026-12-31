@@ -29,6 +29,31 @@ impl DesktopAccess {
 }
 
 impl State {
+    pub(in crate::ui) fn desktop_hidden(&self) -> bool {
+        self.access == DesktopAccess::Hidden
+    }
+
+    pub(in crate::ui) fn can_retain_desktop(&self) -> bool {
+        self.release_error.is_none()
+    }
+
+    // Dismissing the actual warning allows a new, explicit selection. It
+    // does not unpause the affected links or count as a successful release.
+    pub(in crate::ui) fn acknowledge_release(&mut self, message: &str) {
+        if self.release_error.as_deref() == Some(message) {
+            self.release_acknowledged = true;
+        }
+    }
+
+    fn check_handoff(&self) -> anyhow::Result<()> {
+        if !self.release_acknowledged
+            && let Some(error) = &self.release_error
+        {
+            anyhow::bail!("{error}");
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(in crate::ui) fn stage_reviewed_link(&mut self, session: Session) {
         // Exercise workspace changes without inspecting the real foreground.
@@ -80,7 +105,10 @@ impl App {
 
     pub(in crate::ui) fn set_desktop_access(&mut self, next: DesktopAccess) -> anyhow::Result<()> {
         if self.game_keys.access == next {
-            return Ok(());
+            return self.game_keys.check_handoff();
+        }
+        if self.game_keys.shortcut.is_some() {
+            self.stop_local_keys();
         }
         let mut result = if next == DesktopAccess::Selected {
             Ok(())
@@ -122,8 +150,11 @@ impl App {
         });
         if let Err(error) = &result {
             state.release_error = Some(format!("Local key playback stopped. {error:#}"));
+            state.release_acknowledged = false;
         }
-        result
+        // Shortcut and hybrid sessions also report through key_release_failed.
+        // They have already consumed their handles when we reach this point.
+        state.check_handoff()
     }
 }
 

@@ -64,6 +64,71 @@ impl Polling {
 }
 
 impl Link {
+    fn shared_2k(&mut self, peer: u16, live: u16) -> Result<bool> {
+        use crate::catalog::polling::{mouse_firmware, shared_2k_firmware};
+        if !matches!(live, 125 | 500 | 1000 | 2000)
+            || !shared_2k_firmware(DONGLE, mouse_firmware(self))
+        {
+            return Ok(false);
+        }
+        ensure!(
+            self.polling_peer()? == Some(peer),
+            "Polling connection changed"
+        );
+        Ok(true)
+    }
+
+    pub(super) fn shared_2k_peer(&mut self, live: u16) -> Result<Option<u16>> {
+        let Some(peer) = self.polling_peer()? else {
+            return Ok(None);
+        };
+        Ok(self.shared_2k(peer, live)?.then_some(peer))
+    }
+
+    pub fn polling_limit(&mut self) -> Result<u16> {
+        let Some(peer) = self.polling_peer()? else {
+            return Ok(u16::MAX);
+        };
+        if let Ok(rate) = self.polling()
+            && self.shared_2k(peer, rate.hz)?
+        {
+            return Ok(2000);
+        }
+        Ok(1000)
+    }
+
+    pub(crate) fn check_polling_link(&mut self, hz: u16) -> Result<()> {
+        self.polling_guard(hz).map(drop)
+    }
+
+    // Only the high-speed live selector proves that this dock accepts writes.
+    // A saved bank or the standard read-only fallback cannot authorize one.
+    fn polling_guard(&mut self, hz: u16) -> Result<Option<(u16, u8)>> {
+        let Some(peer) = self.polling_peer()? else {
+            return Ok(None);
+        };
+        let live = self.polling().context("Cannot verify polling")?;
+        if hz <= 1000 {
+            return Ok(None);
+        }
+        ensure!(
+            hz == 2000 && self.shared_2k(peer, live.hz)?,
+            "This rate is unavailable on the shared dock. Refresh the mouse and check its firmware."
+        );
+        Ok(Some((peer, self.slot()?)))
+    }
+
+    fn verify_shared_rate(&mut self, expected: Option<(u16, u8)>) -> Result<()> {
+        if let Some((peer, slot)) = expected {
+            ensure!(self.slot()? == slot, PollingProfileChanged);
+            ensure!(
+                self.polling_peer()? == Some(peer),
+                "Polling connection changed"
+            );
+        }
+        Ok(())
+    }
+
     /// The V2 dock can echo 8 kHz after reconnect while delivering 1 kHz.
     /// Repeating the same SET did not help on 00F1. One verified transition
     /// through 1 kHz restored high-speed delivery. Never do this on a GET,
@@ -215,11 +280,10 @@ impl Link {
             current == old,
             "Saved polling rate changed. Read the mouse again"
         );
-        let (command, base) = if route.receiver_polling() {
-            self.check_polling_link(hz)?;
-            (cmd::DOCK_POLL_RATE, 8000)
+        let (command, base, shared) = if route.receiver_polling() {
+            (cmd::DOCK_POLL_RATE, 8000, self.polling_guard(hz)?)
         } else {
-            (cmd::POLL_RATE, 1000)
+            (cmd::POLL_RATE, 1000, None)
         };
         ensure!(
             route.connection == self.polling_route().connection,
@@ -240,6 +304,7 @@ impl Link {
             },
             "Saved polling rate",
         )?;
+        self.verify_shared_rate(shared)?;
         guard(self)
     }
 
@@ -307,13 +372,13 @@ impl Link {
             return Ok(before);
         }
         // Do not select a new write destination if the user cycles profiles.
-        let (command, base) = if before.selector == 0 {
-            self.check_polling_link(hz)?;
-            (cmd::DOCK_POLL_RATE, 8000)
+        let (command, base, shared) = if before.selector == 0 {
+            (cmd::DOCK_POLL_RATE, 8000, self.polling_guard(hz)?)
         } else {
-            (cmd::POLL_RATE, 1000)
+            (cmd::POLL_RATE, 1000, None)
         };
         guard(self)?;
+        self.verify_shared_rate(shared)?;
         let ack = command.write(self, 2, &[before.selector, (base / hz) as u8]);
         if let Err(error) = ack {
             // A timeout can follow an applied change. Report only a
@@ -347,6 +412,7 @@ impl Link {
                 stored: None,
             }))
         })?;
+        self.verify_shared_rate(shared)?;
         guard(self)?;
         Ok(expected)
     }
@@ -365,6 +431,7 @@ mod tests {
             inner: Box<dyn Transport>,
             slots: Rc<Cell<[u8; 7]>>,
             stale: Rc<Cell<bool>>,
+            eligible: Rc<Cell<bool>>,
         }
         impl Transport for Shared {
             fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
@@ -374,7 +441,7 @@ mod tests {
                     assert_eq!(packet[1], MOUSE);
                     assert_eq!(packet[5..8], [2, 0, 0x40]);
                     assert!(matches!(packet[8], 0 | 1));
-                    assert_eq!(packet[9], 16);
+                    assert_eq!(packet[9], if self.eligible.get() { 4 } else { 16 });
                 }
                 self.inner.send(packet)
             }
@@ -384,6 +451,10 @@ mod tests {
                     [0, 0xbf] => {
                         reply[5] = 7;
                         reply[8..15].copy_from_slice(&self.slots.get());
+                    }
+                    [0, 0x87] if self.eligible.get() => {
+                        reply[5] = 4;
+                        reply[8..12].copy_from_slice(&[1, 2, 0, 0]);
                     }
                     [0, 0xc0] if self.stale.get() => reply[8] ^= 1,
                     _ => return Ok(reply),
@@ -395,12 +466,14 @@ mod tests {
 
         let slots = Rc::new(Cell::new([2, 1, 0, 232, 0, 2, 92]));
         let stale = Rc::new(Cell::new(false));
+        let eligible = Rc::new(Cell::new(false));
         let mut dock = Link {
             pid: DOCK,
             io: Box::new(Shared {
                 inner: crate::simulation::mock_with_inventory().io,
                 slots: slots.clone(),
                 stale: stale.clone(),
+                eligible: eligible.clone(),
             }),
         };
         let before = dock.polling()?;
@@ -431,6 +504,12 @@ mod tests {
         assert!(dock.rate_at(1).is_err());
         assert!(dock.set_rate(live, 1000).is_err());
         stale.set(false);
+        eligible.set(true);
+        assert_eq!(dock.polling_limit()?, 2000);
+        dock.save_rate(1, 500, 2000, |_| Ok(()))?;
+        assert_eq!(dock.polling()?.hz, 500);
+        assert_eq!(dock.rate_at(1)?, 2000);
+        assert_eq!(dock.rate_at(2)?, 1000);
         slots.set([2, 1, 0, 232, 0, 255, 255]);
         assert!(dock.check_polling_link(8000).is_ok());
         slots.set([2, 1, 0, 232, 1, 0, 0xa8]);

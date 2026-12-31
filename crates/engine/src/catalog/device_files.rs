@@ -145,6 +145,30 @@ struct Connection {
     #[serde(default)]
     through: Vec<Id>,
     transaction_id: Option<Transaction>,
+    #[serde(default)]
+    gatt: BTreeMap<Gatt, Status>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum Gatt {
+    Battery,
+    Sleep,
+    LowBatteryWarning,
+    DpiStages,
+    Presets,
+}
+
+impl Gatt {
+    fn feature(self) -> &'static str {
+        match self {
+            Self::Battery => "features.battery",
+            Self::Sleep => "features.sleep",
+            Self::LowBatteryWarning => "features.low_battery_warning",
+            Self::DpiStages => "features.dpi_stages",
+            Self::Presets => "lighting.presets",
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -448,8 +472,8 @@ impl Device {
         all
     }
 
-    /// Connections with controls. The others are only identified.
-    fn live(&self) -> BTreeSet<Via> {
+    /// GATT controls have their own evidence and never inherit a USB setting.
+    fn hid_connections(&self) -> BTreeSet<Via> {
         self.connections
             .all()
             .filter(|(via, c)| c.interface.is_some() || via.paired())
@@ -460,13 +484,26 @@ impl Device {
     /// Whether the existing code implements the feature. A broken control
     /// still has a table entry. A guess can never supply one.
     fn offers(&self, name: &str, via: Via) -> bool {
-        let statuses = self.statuses();
-        let status = statuses.get(name).and_then(|s| s.on(via));
-        self.live().contains(&via)
-            && matches!(
-                status,
-                Some(Status::Known | Status::Confirmed | Status::Broken)
-            )
+        matches!(
+            self.status(name, via),
+            Some(Status::Known | Status::Confirmed | Status::Broken)
+        )
+    }
+
+    fn status(&self, name: &str, via: Via) -> Option<Status> {
+        if via == Via::Bluetooth {
+            return self
+                .connections
+                .bluetooth
+                .as_ref()?
+                .gatt
+                .iter()
+                .find_map(|(cap, &s)| (cap.feature() == name).then_some(s));
+        }
+        if !self.hid_connections().contains(&via) {
+            return None;
+        }
+        self.statuses().get(name)?.on(via).copied()
     }
 
     fn smart_dimming_on(&self, via: Via, through: Option<Id>) -> bool {
@@ -500,7 +537,7 @@ impl Device {
 
     /// Values given per connection must fit the connections with the feature.
     fn check_values(&self) -> Result<()> {
-        let live = self.live();
+        let live = self.hid_connections();
         let (f, l) = (&self.features, &self.lighting);
         let on = |name: &str| {
             live.iter()
@@ -651,6 +688,14 @@ impl Device {
         let mut paired = BTreeSet::new();
         for (via, c) in self.connections.all() {
             ensure!(
+                if via == Via::Bluetooth {
+                    c.interface.is_none()
+                } else {
+                    c.gatt.is_empty()
+                },
+                "Only Bluetooth uses GATT and it has no USB interface"
+            );
+            ensure!(
                 c.interface.is_some() || via.paired() || c.transaction_id.is_none(),
                 "{via:?} has a transaction ID but no interface"
             );
@@ -699,10 +744,16 @@ impl Device {
                 "List each action on its own and only once"
             );
         }
-        let (live, statuses) = (self.live(), self.statuses());
+        let (live, statuses) = (self.hid_connections(), self.statuses());
         for r in &self.tests {
             ensure!(
-                live.contains(&r.connection),
+                live.contains(&r.connection)
+                    || r.connection == Via::Bluetooth
+                        && self
+                            .connections
+                            .bluetooth
+                            .as_ref()
+                            .is_some_and(|c| !c.gatt.is_empty()),
                 "A test names a connection without controls"
             );
             let (_, c) = self
@@ -729,10 +780,8 @@ impl Device {
             );
             for name in &r.covers {
                 ensure!(
-                    statuses
-                        .get(name.as_str())
-                        .and_then(|s| s.on(r.connection))
-                        .is_some_and(|s| *s != Status::None),
+                    self.status(name, r.connection)
+                        .is_some_and(|s| s != Status::None),
                     "A test covers {name}, which this connection does not have"
                 );
                 if name == "lighting.smart_dimming" && r.connection.paired() {
@@ -743,18 +792,27 @@ impl Device {
                 }
             }
         }
+        let validate = |name: &str, status: Status, via: Via, c: &Connection| -> Result<()> {
+            let shown = self.evidence(name, via, c);
+            ensure!(
+                match status {
+                    Status::Confirmed | Status::Broken => shown == Some(status),
+                    Status::Known | Status::Guess | Status::None => shown.is_none(),
+                },
+                "{name} is {status:?} on {via:?}, but its tests show {shown:?}"
+            );
+
+            Ok(())
+        };
+        if let Some(c) = &self.connections.bluetooth {
+            for (cap, &status) in &c.gatt {
+                validate(cap.feature(), status, Via::Bluetooth, c)?;
+            }
+        }
         for (name, status) in statuses {
             status.check(name, &live, true)?;
             for (via, c) in self.connections.all().filter(|(v, _)| live.contains(v)) {
-                let status = *status.on(via).context("Missing status")?;
-                let shown = self.evidence(name, via, c);
-                ensure!(
-                    match status {
-                        Status::Confirmed | Status::Broken => shown == Some(status),
-                        Status::Known | Status::Guess | Status::None => shown.is_none(),
-                    },
-                    "{name} is {status:?} on {via:?}, but its tests show {shown:?}"
-                );
+                validate(name, *status.on(via).context("Missing status")?, via, c)?;
             }
         }
         self.check_values()
@@ -783,7 +841,25 @@ impl Device {
         let (id, model) = (c.id.0, self.model.0);
         let start = format!("{id:04X}\t{model:04X}\t{variant}\t{}", self.kind);
         let interface = match &c.interface {
-            None => return Ok(format!("{start}\t-\t0\t-\t-\t-\t-\t-\t{}", self.name)),
+            None => {
+                let features = [
+                    (Gatt::Battery, "ble-battery"),
+                    (Gatt::Sleep, "ble-sleep"),
+                    (Gatt::LowBatteryWarning, "ble-threshold"),
+                    (Gatt::DpiStages, "ble-stages"),
+                    (Gatt::Presets, "ble-presets"),
+                ];
+                let option = features
+                    .into_iter()
+                    .filter_map(|(field, op)| self.offers(field.feature(), via).then_some(op))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let option = if option.is_empty() { "-" } else { &option };
+                return Ok(format!(
+                    "{start}\t-\t0\t-\t-\t-\t-\t{option}\t{}",
+                    self.name
+                ));
+            }
             Some(Interface::Same(n)) => n.to_string(),
             Some(Interface::Split(s)) => format!("{}/{}", s.other, s.windows),
         };
@@ -1278,6 +1354,38 @@ fn device_files_match_the_code_on_every_connection() {
 }
 
 #[test]
+fn gatt_never_inherits_usb_features_or_evidence() -> Result<()> {
+    let sample = fixture(0xaa);
+    let battery = r#", gatt = { battery = "known", sleep = "known", low_battery_warning = "known", dpi_stages = "known" }"#;
+    assert!(sample.contains(battery));
+    let d = Device::parse(sample)?;
+    for name in [
+        "features.battery",
+        "features.sleep",
+        "features.low_battery_warning",
+        "features.dpi_stages",
+    ] {
+        assert!(d.offers(name, Via::Bluetooth));
+    }
+    assert!(!d.offers("features.polling", Via::Bluetooth));
+    let id_only = Device::parse(&sample.replace(battery, ""))?;
+    assert!(!id_only.offers("features.battery", Via::Bluetooth));
+    assert!(!id_only.offers("features.sleep", Via::Bluetooth));
+    assert!(!id_only.offers("features.low_battery_warning", Via::Bluetooth));
+    assert!(!id_only.offers("features.dpi_stages", Via::Bluetooth));
+    assert!(id_only.offers("features.battery", Via::Receiver));
+    for invalid in [
+        sample.replace(battery, r#", gatt = { battery = "confirmed" }"#),
+        sample.replace(battery, r#", gatt = { polling = "known" }"#),
+        sample.replace(battery, ", interface = 1"),
+        sample.replace("cable = {", r#"cable = { gatt = { battery = "known" },"#),
+    ] {
+        assert!(Device::parse(&invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_connection_can_lack_a_feature_or_have_its_own_settings() {
     let mouse = fixture(0xaa);
     let edit = |from: &str, to: &str| {
@@ -1319,7 +1427,13 @@ fn device_files_with_mistakes_are_refused() {
     let dpi = r#"["features.dpi"]"#;
     for (good, from, to, message) in [
         (mouse, "max = 30000", "maximum = 30000", "unknown field"),
-        (mouse, "dpi_stages", "dpi_steps", "unknown field"),
+        (mouse, "dpi_stages = {", "dpi_steps = {", "unknown field"),
+        (
+            mouse,
+            r#"dpi_stages = "known""#,
+            r#"dpi_steps = "known""#,
+            "unknown variant",
+        ),
         (mouse, r#""profile""#, r#""turbo""#, "unknown variant"),
         (mouse, r#""rz25""#, r#""rz52""#, "unknown variant"),
         (
@@ -1389,7 +1503,7 @@ fn device_files_with_mistakes_are_refused() {
             mouse,
             r#"connection = "receiver""#,
             r#"connection = "bluetooth""#,
-            "without controls",
+            "features.dpi, which this connection does not have",
         ),
         (mouse, dpi, r#"["features.game_mode"]"#, "does not have"),
         (mouse, dpi, "[]", "what it covers"),

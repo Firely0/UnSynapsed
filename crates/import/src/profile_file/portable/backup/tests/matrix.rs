@@ -64,6 +64,12 @@ fn catalog_layers_settings_and_registered_fields_keep_their_stable_keys() -> Res
                     .entry("Default".into())
                     .or_default()
                     .insert(polling::preference(p.pid), Preference::Number(hz.into()));
+                if p.family == "Mouse" {
+                    set.preferences.get_mut("Default").unwrap().insert(
+                        polling::imported_switch(),
+                        Preference::Toggle(p.pid.is_multiple_of(2)),
+                    );
+                }
                 rates += 1;
             }
         }
@@ -110,6 +116,69 @@ fn catalog_layers_settings_and_registered_fields_keep_their_stable_keys() -> Res
         routes > 600 && lib.products.len() > 500 && fields > 5000 && buttons > 25000 && rates > 150
     );
     round_trip(&lib)?;
+    Ok(())
+}
+
+#[test]
+fn hue_level_and_disabled_state_round_trip_without_an_area_or_output() -> Result<()> {
+    use crate::product::hue::{Brightness, MODEL, levels};
+    let mut lib = Library::default();
+    let level = Brightness {
+        enabled: false,
+        value: 68,
+    };
+    level.save(
+        lib.products
+            .entry(MODEL)
+            .or_default()
+            .preferences
+            .entry("Default".into())
+            .or_default(),
+    );
+    let restored = round_trip(&lib)?;
+    let set = &restored.products[&MODEL];
+    assert_eq!(levels(Some(set)).collect::<Vec<_>>(), [("Default", level)]);
+    assert!(set.settings.is_empty() && set.onboard.is_empty());
+    Ok(())
+}
+
+#[test]
+fn emote_reference_pairs_survive_without_creating_an_audio_adapter_profile() -> Result<()> {
+    use crate::catalog::{
+        emote::{
+            PID,
+            reference::{AUDIO, Level, levels},
+        },
+        levels::Flow,
+    };
+    let mut lib = Library::default();
+    let prefs = lib
+        .products
+        .entry(PID)
+        .or_default()
+        .preferences
+        .entry("Default".into())
+        .or_default();
+    let mic = Level {
+        enabled: false,
+        percent: 81,
+    };
+    let speakers = Level {
+        enabled: true,
+        percent: 31,
+    };
+    mic.save(prefs, Flow::Capture);
+    speakers.save(prefs, Flow::Playback);
+    let restored = round_trip(&lib)?;
+    let set = &restored.products[&PID];
+    assert_eq!(
+        levels(Some(set)).collect::<Vec<_>>(),
+        [
+            ("Default", Flow::Capture, mic),
+            ("Default", Flow::Playback, speakers),
+        ]
+    );
+    assert!(set.settings.is_empty() && !restored.products.contains_key(&AUDIO));
     Ok(())
 }
 
@@ -237,14 +306,18 @@ fn supplemental_lighting_and_sensor_rules_follow_their_connection() -> Result<()
     let dim = |label| preference_key("Lighting", "Smart Dimming", label);
     for p in PRODUCTS.values().filter(|p| !p.dedicated()) {
         let mut prefs = Preferences::default();
-        if adaptive::candidate(p.pid)
-            && !crate::catalog::system::dual_power(p.pid)
-            && (adaptive::idle_range(p.pid).is_some()
-                || crate::panels::for_tab(p.model, "Lighting")
-                    .iter()
-                    .any(|g| g.title == "Switch Off Lighting"))
-        {
+        if adaptive::power_rule(p.pid) {
             prefs.insert(off("Sleep or Shutdown"), Preference::Toggle(true));
+        }
+        if p.pid == 0x0f59
+            || adaptive::playback_only(p.pid)
+            || adaptive::companion_switch(p.model).is_some()
+        {
+            prefs.insert(adaptive::display_key(p.pid), Preference::Toggle(true));
+        }
+        if p.pid == 0x0f19 {
+            prefs.insert(off("Idle"), Preference::Toggle(true));
+            prefs.insert(off("Idle Timeout"), Preference::Number(2));
         }
         if adaptive::idle_fallback(p.pid) {
             prefs.insert(off("Idle"), Preference::Toggle(true));
@@ -358,9 +431,12 @@ fn every_equalizer_keeps_modified_active_and_inactive_curves() -> Result<()> {
             let Some(mut eq) = Editor::open(tab, panel, |_| None) else {
                 continue;
             };
-            assert!(eq.set_curve(eq.bands.iter().map(|b| b.max).collect()));
-            eq.choose((eq.index() + 1) % eq.group().curves.len());
-            assert!(eq.set_curve(eq.bands.iter().map(|b| b.min).collect()));
+            for mode in 0..eq.spec.modes.len() {
+                eq.set_mode(mode);
+                assert!(eq.set_curve(eq.bands.iter().map(|b| b.max).collect()));
+                eq.choose((eq.index() + 1) % eq.group().curves.len());
+                assert!(eq.set_curve(eq.bands.iter().map(|b| b.min).collect()));
+            }
             lib.products
                 .entry(product.model)
                 .or_default()
@@ -427,6 +503,67 @@ fn port_overrides_and_ambient_crop_are_kept_together_or_omitted_together() -> Re
             .values()
             .all(|p| p.preferences.is_empty())
     );
+    Ok(())
+}
+
+#[test]
+fn microphone_mixer_and_usb_fields_round_trip_independently() -> Result<()> {
+    let mut lib = Library::default();
+    let mut physical = 0;
+    for pid in [0x529, 0x52d, 0x58c] {
+        let p = &PRODUCTS[&pid];
+        let set = lib.products.entry(p.model).or_default();
+        let local = set.preferences.entry("Default".into()).or_default();
+        local.insert(
+            preference_key("Mic", "Microphone", "Microphone Volume"),
+            Preference::Number(23),
+        );
+        if pid != 0x529 {
+            local.insert(
+                preference_key("Mic", "Microphone", "Enabled"),
+                Preference::Toggle(false),
+            );
+        }
+        assert!(p.profile_values(local).next().is_none());
+        for (control, value) in [
+            (Control::MicrophoneVolume, Value::MicrophoneVolume(78)),
+            (Control::MicrophoneMute, Value::Toggle(false)),
+        ] {
+            if p.controls.contains(&control) {
+                set.settings
+                    .entry("Default".into())
+                    .or_default()
+                    .entry(pid)
+                    .or_default()
+                    .insert(saved::setting_key(control), value);
+                physical += 1;
+            }
+        }
+    }
+    if cfg!(any(
+        windows,
+        all(target_os = "linux", target_pointer_width = "64")
+    )) {
+        assert_eq!(physical, 6);
+    }
+    let incoming = round_trip(&lib)?;
+    let outgoing = round_trip(&incoming)?;
+    // Simulate a target with no USB feature-unit support. Preserve all
+    // system preferences and count each unrepresentable USB value.
+    let export = prepare(outgoing, BTreeMap::new(), BTreeMap::new())?;
+    let trial =
+        archive::decode(&export.bytes)?.stage_on(&Names::default(), |_, _, _| false, &|| false)?;
+    assert_eq!(trial.report.omitted.settings, physical);
+    for (model, original) in &lib.products {
+        let restored = &trial.library.products[model];
+        assert_eq!(restored.preferences, original.preferences);
+        assert!(
+            restored
+                .settings
+                .values()
+                .all(|s| s.values().all(BTreeMap::is_empty))
+        );
+    }
     Ok(())
 }
 

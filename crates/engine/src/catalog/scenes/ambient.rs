@@ -3,6 +3,7 @@
 //! held in memory only while an explicit preview is open.
 mod monitors;
 mod plan;
+pub mod room;
 mod view;
 #[cfg(any(test, feature = "test-support"))]
 use crate::studio::ambient::TILES;
@@ -25,6 +26,8 @@ pub use view::ScreenPreview;
 mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+pub(crate) use mac::active_session;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
@@ -899,6 +902,7 @@ mod tests {
                     pid: panel.pid,
                     slot: None,
                     turns: &turns,
+                    origin: Default::default(),
                 };
                 bank.0.insert(target, player);
                 for level in [0, 100] {

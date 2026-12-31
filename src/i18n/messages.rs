@@ -94,6 +94,7 @@ impl Pattern {
         matches!(
             self.key,
             "Turbo {0}"
+                | "Last verified HyperBoost step · {0}: {1}"
                 | "Perfect 180 · {0} · {1}"
                 | "{0} calibration verified."
                 | "Audio EQ · {0}"
@@ -371,6 +372,7 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
         | "{0} already has a game action. Choose one assignment or disable its local trigger."
         | "{0} has no native keyboard input here"
         | "{0} is already assigned to a different key"
+        | "{0} is reserved during local playback. Choose another key for a desktop shortcut."
         | "{0} is already used by a keyboard rule"
         | "{0} is already used by another game key"
         | "{0} is assigned to {1}. Reassign that key first."
@@ -441,6 +443,23 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
         let context = render(tr(pattern.key), &[name]);
         let cause = translate(cause, depth + 1);
         return format!("{context}: {cause}");
+    }
+    // Report::record pairs each hardware name with its diagnostic. A dial
+    // turn can skip several sleeping outputs while changing another.
+    if pattern.key == "Brightness changed on {0} outputs. {1}" && values[1].contains(" · ") {
+        let errors = values[1]
+            .split(" · ")
+            .enumerate()
+            .map(|(i, value)| {
+                if i % 2 == 1 {
+                    translate(value, depth + 1)
+                } else {
+                    value.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        return render(tr(pattern.key), &[values[0], &errors]);
     }
     // The restore worker reports a list of known control labels
     // and zone IDs, which must stay unchanged on disk.
@@ -599,6 +618,17 @@ fn translate(text: &str, depth: u8) -> String {
     if text.is_empty() || depth >= 5 {
         return text.to_owned();
     }
+    if let Some((row, cause)) = text.split_once(" · ")
+        && row
+            .strip_prefix("Row ")
+            .is_some_and(|n| n.parse::<usize>().is_ok())
+    {
+        return format!(
+            "{} · {}",
+            translate(row, depth + 1),
+            translate(cause, depth + 1)
+        );
+    }
     // A device-specific warning may start with a placeholder for the
     // product. Keep the lighting import prefix out of the device name.
     if let Some(reason) = text.strip_prefix("Skipped lighting · ") {
@@ -648,6 +678,29 @@ fn translate(text: &str, depth: u8) -> String {
                 None => format!("{label} · {after}"),
             };
         }
+    }
+    // Only the fixed suffix after the last marker belongs to the app.
+    // Setup may prefix it with both the device and the profile name.
+    if !text.contains('\n')
+        && let Some((name, detail)) = text.rsplit_once(" · Stand action · ")
+        && let Some((
+            edge @ ("Lifting a headset" | "Placing a headset back" | "Automations"),
+            action,
+        )) = detail.split_once(" · ")
+        && let Some((kind, state)) = action.split_once(" · ")
+        && (crate::product::stand::Kind::ALL
+            .into_iter()
+            .any(|k| k.label() == kind)
+            || kind == "Unknown")
+    {
+        let state = match state.strip_prefix("Preview only · ") {
+            Some(hint) => format!("{} · {}", tr("Preview only"), tr(hint)),
+            None => tr(state).to_owned(),
+        };
+        let marker = tr("Stand action");
+        let edge = tr(edge);
+        let kind = if kind == "Chroma" { kind } else { tr(kind) };
+        return format!("{name} · {marker} · {edge} · {kind} · {state}");
     }
     // Automatic and PWM fan reports put the mode before a numeric reading.
     if let Some((mode, reading)) = text.split_once(" · ")
@@ -747,6 +800,175 @@ mod tests {
     use crate::i18n::trf;
 
     #[test]
+    fn pending_sleep_translates_rejected_edits_reconnect_and_mixed_brightness() {
+        let reason = crate::worker::LIGHTING_PAUSED;
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            let translated = tr(reason);
+            if lang != Language::English {
+                assert_ne!(translated, reason, "{lang:?}");
+            }
+            assert_eq!(notice(reason), translated);
+            assert_eq!(
+                notice(format!("Couldn’t update lighting rules. {reason}")),
+                trf!("Couldn’t update lighting rules. {0}", translated)
+            );
+            assert_eq!(
+                notice(format!("Save · Check device settings. {reason}")),
+                trf!("{0} · Check device settings. {1}", "Save", translated)
+            );
+            let report = format!(
+                "Brightness changed on 1 outputs. Naga V3 Pro · {reason} · Dock · {reason}"
+            );
+            let errors = format!("Naga V3 Pro · {translated} · Dock · {translated}");
+            assert_eq!(
+                notice(report),
+                trf!("Brightness changed on {0} outputs. {1}", 1, errors)
+            );
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn imported_switch_warnings_translate_the_status_but_preserve_the_name_and_pid() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            for pattern in [
+                "{0} · Review the imported profile switch in Customize.",
+                "{0} · Missing or ambiguous profile switch target. Choose a local profile in Customize.",
+            ] {
+                let source = "00E7 · Macro · Settings";
+                assert_eq!(
+                    notice(pattern.replace("{0}", source)),
+                    tr(pattern).replace("{0}", source),
+                    "{lang:?}"
+                );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn polling_import_retains_the_profile_name_and_the_activation_boundary() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            for pattern in [
+                "{0} · In-game switching was on in Synapse. Import did not start Smart Polling.",
+                "{0} · Unrecognized in-game polling state. Check Smart Polling before use.",
+            ] {
+                let name = "Naga · Settings";
+                assert_eq!(
+                    notice(pattern.replace("{0}", name)),
+                    tr(pattern).replace("{0}", name),
+                    "{lang:?}"
+                );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn partial_fan_import_reports_preserve_descriptive_names_and_field_paths() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            assert_eq!(
+                notice("Settings · Fan 3 · Quiet · Name only. No usable fan plan."),
+                trf!(
+                    "{0} · Fan {1} · {2} · Name only. No usable fan plan.",
+                    "Settings",
+                    3,
+                    "Quiet"
+                ),
+                "{lang:?}"
+            );
+            assert_eq!(
+                notice("Pad · Night · Missing fixed fan speed · fixed.mid"),
+                trf!(
+                    "{0} · Missing fixed fan speed · fixed.{1}",
+                    "Pad · Night",
+                    "mid"
+                ),
+                "{lang:?}"
+            );
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn installed_profile_selection_warning_keeps_the_model_prefix() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            for model in ["00E7", "Naga V2 Pro · 00A7"] {
+                assert_eq!(
+                    notice(format!(
+                        "{model} · Active profile unclear. Check the selection after import."
+                    )),
+                    trf!(
+                        "{0} · Active profile unclear. Check the selection after import.",
+                        model
+                    ),
+                    "{lang:?}"
+                );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn turbo_import_warnings_keep_the_button_id_and_profile_name() {
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            assert_eq!(
+                notice(
+                    "Settings · Button ScrollButton · Keyboard Turbo rate missing. Using 7 per second."
+                ),
+                trf!(
+                    "{0} · Button {1} · Keyboard Turbo rate missing. Using 7 per second.",
+                    "Settings",
+                    "ScrollButton"
+                ),
+                "{lang:?}"
+            );
+            for reason in [
+                "Turbo rate out of range",
+                "Missing turbo rate",
+                "Invalid turbo rate",
+            ] {
+                assert_eq!(
+                    notice(format!(
+                        r#"Settings · skipped button "ScrollButton" · {reason}"#
+                    )),
+                    trf!(
+                        "{0} · skipped button {1} · {2}",
+                        "Settings",
+                        r#""ScrollButton""#,
+                        tr(reason)
+                    ),
+                    "{lang:?}"
+                );
+                assert_eq!(
+                    notice(format!(
+                        r#"Skipped "Settings" · Button ScrollButton: {reason}"#
+                    )),
+                    trf!(
+                        "Skipped {0} · {1}",
+                        r#""Settings""#,
+                        trf!("Button {0}: {1}", "ScrollButton", tr(reason))
+                    ),
+                    "{lang:?}"
+                );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
     fn blade_messages_translate_the_reason_without_losing_the_action() {
         let support = "HyperBoost requires a matching Blade model and USB controller.";
         for &lang in Language::ALL {
@@ -758,6 +980,9 @@ mod tests {
                 "Chroma logo effect",
                 "Read the charge settings again before editing. The one-time charge status is unavailable.",
                 "This laptop has a single native display mode",
+                "This display does not support local dimming",
+                "Read the laptop to check for Mini LED local dimming.",
+                "Battery Saver is unavailable. Check the laptop model and installed firmware.",
                 support,
             ] {
                 assert_eq!(notice(text), tr(text));
@@ -769,6 +994,20 @@ mod tests {
                 notice(format!("Check the current performance settings. {support}")),
                 trf!("Check the current performance settings. {0}", tr(support)),
                 "{lang:?}"
+            );
+            let occupied = "The cooling pad is already managed by another controller.";
+            assert_eq!(
+                notice(format!(
+                    "Check the current performance settings. Last verified HyperBoost step · Cooling pad power and speed: {occupied}"
+                )),
+                trf!(
+                    "Check the current performance settings. {0}",
+                    trf!(
+                        "Last verified HyperBoost step · {0}: {1}",
+                        tr("Cooling pad power and speed"),
+                        tr(occupied)
+                    )
+                )
             );
         }
     }
@@ -804,6 +1043,28 @@ mod tests {
             let path = "C:/Games/雪_ON.chroma";
             assert!(trf!("Saved to {0}", path).contains(path));
             assert!(trf!("Source channels · {0}", 8).contains('8'));
+            for reason in [
+                "Haptic device disconnected.",
+                "Could not verify an unlocked desktop session.",
+            ] {
+                assert_eq!(
+                    notice(format!("Game haptics stopped. {reason}")),
+                    trf!("Game haptics stopped. {0}", tr(reason)),
+                    "{lang:?}"
+                );
+            }
+            for reason in [
+                "Playback is too loud. Lower the volume.",
+                "Haptic intensity changed. Read the levels again.",
+                "Could not verify an unlocked desktop session.",
+                "Haptic request expired.",
+            ] {
+                assert_eq!(
+                    notice(format!("Audio pulses stopped. {reason}")),
+                    trf!("Audio pulses stopped. {0}", tr(reason)),
+                    "{lang:?}"
+                );
+            }
         }
         Language::English.activate();
     }
@@ -952,6 +1213,21 @@ mod tests {
     #[test]
     fn translate_each_import_line_once_without_changing_user_text() {
         Language::Japanese.activate();
+        assert_eq!(
+            notice(
+                "Skipped macro Save · “Save” row 2 references a missing or ambiguous macro “Delete”"
+            ),
+            trf!(
+                "Skipped macro {0} · {1}",
+                "Save",
+                trf!(
+                    "“{0}” row {1} references a missing or ambiguous macro “{2}”",
+                    "Save",
+                    2,
+                    "Delete"
+                )
+            )
+        );
         let report = notice(
             "1 profile recognized across 1 device · 0 new profiles\nMacro · Save → {1}\nNew macro",
         );
@@ -1025,6 +1301,35 @@ mod tests {
         assert!(single.ends_with(&trf!("1 import warning\n{0}", tr("Invalid catalog data"))));
         assert!(!single.contains("could be imported"));
         Language::English.activate();
+    }
+
+    #[test]
+    fn stand_action_reviews_translate_only_the_sensor_and_result() {
+        let before = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let report = notice(
+                "Base Station V3 Chroma · Save · Delete · Stand action · Lifting a headset · Chroma · Preview only · Wave\nSave · Stand action · Placing a headset back · Playback device · Conflicting actions",
+            );
+            assert!(report.starts_with("Base Station V3 Chroma · Save · Delete · "));
+            assert!(report.contains(tr("Lifting a headset")));
+            assert!(report.contains(tr("Preview only")) && report.contains(tr("Wave")));
+            assert!(report.contains("\nSave · ") && report.contains(tr("Playback device")));
+            assert!(
+                report.ends_with(tr("Conflicting actions")),
+                "{language:?} {report}"
+            );
+            let warning = notice(
+                "1 import warning\nSave · Stand action · Automations · Unknown · Incomplete action",
+            );
+            assert!(
+                warning.ends_with(tr("Incomplete action")) && warning.contains(tr("Stand action"))
+            );
+            if language == Language::German {
+                assert!(report.contains("Widersprüchliche Aktionen"));
+            }
+        }
+        before.activate();
     }
 
     #[test]
@@ -1155,6 +1460,22 @@ mod tests {
     }
 
     #[test]
+    fn local_macro_diagnostics_keep_called_names_and_translate_editor_rows() {
+        for &lang in Language::ALL {
+            lang.activate();
+            let reason = "Choose a desktop macro shortcut to type Unicode text.";
+            assert_eq!(
+                notice(format!("Macro Save · Row 2 · {reason}")),
+                trf!(
+                    "Macro {0} · {1}",
+                    "Save",
+                    format!("{} · {}", trf!("Row {0}", 2), tr(reason))
+                )
+            );
+        }
+    }
+
+    #[test]
     fn nested_diagnostics_keep_names_and_identifiers_intact() {
         Language::Japanese.activate();
         let message = notice("Skipped Save · Row 7: Empty macro");
@@ -1250,6 +1571,19 @@ mod tests {
                 )
             );
         }
+        assert_eq!(
+            notice(
+                "Slot 2 saved rate 8000 Hz. With two devices paired, 2,000 Hz requires a live rate reading and mouse firmware 3.0.1.0 or later."
+            ),
+            format!(
+                "{} {}",
+                trf!("Slot {0} saved rate {1} Hz.", 2, 8000),
+                trf!(
+                    "With two devices paired, 2,000 Hz requires a live rate reading and mouse firmware {0} or later.",
+                    "3.0.1.0"
+                )
+            )
+        );
         assert_eq!(
             notice("Polling change unconfirmed. The rate in profile 2 now reads 8000 Hz"),
             trf!(
@@ -1826,6 +2160,32 @@ mod tests {
                     format!("{context}: {translated}"),
                     "{language:?}"
                 );
+            }
+        }
+        previous.activate();
+    }
+
+    #[test]
+    fn paired_headset_check_and_mode_verification_keep_their_causes_translated() {
+        let previous = Language::current();
+        let lost = "Headset lighting could not be verified. Check the headset before trying again.";
+        for &language in Language::ALL {
+            language.activate();
+            for message in [
+                "Check headset lighting again.",
+                "Select Spectrum Cycling on the headset and close other lighting apps first.",
+                "Bluetooth device or value changed",
+                "All lighting zones are off",
+            ] {
+                assert_eq!(notice(message), tr(message));
+                assert_eq!(
+                    notice(format!("{lost}: {message}")),
+                    format!("{}: {}", tr(lost), tr(message))
+                );
+                if language != Language::English {
+                    assert_ne!(tr(lost), lost);
+                    assert_ne!(tr(message), message);
+                }
             }
         }
         previous.activate();

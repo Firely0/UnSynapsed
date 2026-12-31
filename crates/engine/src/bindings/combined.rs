@@ -38,7 +38,8 @@ impl Combined {
                 DoubleClick => true,
                 Mouse => matches!(self.mouse.value, 1..=5 | 9 | 10 | 104 | 105),
                 TurboMouse => {
-                    matches!(self.mouse.value, 9 | 10 | 104 | 105) && self.mouse.count == 7
+                    matches!(self.mouse.value, 9 | 10 | 104 | 105)
+                        && self.mouse.count == Binding::REPEAT_RATE
                 }
                 _ => false,
             }
@@ -151,6 +152,8 @@ mod tests {
             count: 7,
         };
         assert!(c.sequence().unwrap().steps.ends_with(&[
+            Up(4),
+            Delay(30),
             HorizontalWheel(false),
             Part(MacroPart::Hold),
             Delay(143),

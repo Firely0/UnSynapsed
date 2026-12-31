@@ -124,6 +124,99 @@ impl Dialog {
     }
 }
 
+/// Only from a directory read. Neither the local name index nor the
+/// number of macro records can identify a free profile slot.
+pub(super) fn capacity(
+    pid: u16,
+    limit: u8,
+    slots: &std::collections::BTreeMap<u8, String>,
+) -> String {
+    let used = slots.keys().filter(|id| (1..=limit).contains(*id)).count();
+    if crate::catalog::onboard::spec(pid).is_some_and(|s| s.controller()) {
+        trf!("Controller presets · {0}", used)
+    } else {
+        trf!(
+            "Free profile slots · {0} of {1}",
+            usize::from(limit) - used,
+            limit
+        )
+    }
+}
+
+fn assignments(p: &Profile) -> impl Iterator<Item = String> + '_ {
+    p.maps.iter().filter_map(|(&key, b)| {
+        if b.kind == ActionKind::SavedSetting {
+            return None;
+        }
+        let layer = if key & 256 != 0 {
+            "HyperShift"
+        } else {
+            tr("Standard")
+        };
+        let button = trf!("Button {0}", key & 255);
+        let action = if b.kind.is_macro() {
+            let name = p
+                .macro_names
+                .get(&key)
+                .map_or(tr("Macro • name unavailable"), String::as_str);
+            match b.kind {
+                ActionKind::MacroHeld => trf!("{0} · held", name),
+                ActionKind::MacroToggle => trf!("{0} · toggle", name),
+                _ => format!("{name} × {}", b.count),
+            }
+        } else {
+            b.encode().map_or_else(
+                |_| tr(b.kind.label()).to_owned(),
+                |v| action_text(&v, |_| String::new()),
+            )
+        };
+        Some(format!("{layer} · {button} → {action}"))
+    })
+}
+
+pub(super) fn standalone_heading(ui: &mut Ui) {
+    ui.strong(tr("Available without UnSynapsed after saving"));
+    caption(
+        ui,
+        tr("A stored shortcut sends its keys. App actions still need UnSynapsed running."),
+    );
+}
+
+fn standalone(ui: &mut Ui, review: &OnboardReview) {
+    let p = review.request.prepared();
+    standalone_heading(ui);
+    caption(
+        ui,
+        format!(
+            "{} · {} {} Hz · {} · {}",
+            tr("DPI stages"),
+            tr("Polling rate"),
+            review.desktop_rate(),
+            tr("Scroll Wheel"),
+            tr("Smart Dimming")
+        ),
+    );
+    let lights = route(WIRED)
+        .model
+        .zones
+        .iter()
+        .filter(|(id, _)| p.lights.get(id).is_some_and(|l| !l.live()))
+        .map(|(_, name)| tr(name))
+        .collect::<Vec<_>>();
+    if !lights.is_empty() {
+        caption(ui, format!("{} · {}", tr("Lighting"), lights.join(", ")));
+    }
+    let rows = assignments(&p).collect::<Vec<_>>();
+    let count = rows.len();
+    if count > 0 {
+        ui.collapsing(format!("{} ({count})", tr("Button assignments")), |ui| {
+            for row in rows {
+                ui.add(Label::new(row).wrap());
+            }
+        });
+    }
+}
+
 fn preview(ui: &mut Ui, review: &OnboardReview, library: &Library) -> bool {
     let request = &review.request;
     let slot = request.slot;
@@ -137,6 +230,7 @@ fn preview(ui: &mut Ui, review: &OnboardReview, library: &Library) -> bool {
             .zip(review.key.as_ref())
             .is_some_and(|(want, actual)| want.matches(actual));
     ui.label(trf!("“{0}” → Slot {1}", name, slot));
+    caption(ui, capacity(WIRED, 5, &review.slots));
     if let Some([x, y]) = request.profile.stages.get(request.profile.active) {
         caption(ui, trf!("Active sensitivity · {0} × {1} DPI", x, y));
     }
@@ -185,6 +279,8 @@ fn preview(ui: &mut Ui, review: &OnboardReview, library: &Library) -> bool {
         caption(ui, tr("Save a second slot before using Profile Cycle."));
     }
     ui.separator();
+    standalone(ui, review);
+    ui.separator();
     if review.missing.is_empty() {
         ui.label(tr("No new macro uploads needed."));
     } else {
@@ -221,6 +317,19 @@ impl App {
 
     pub(super) fn clear_onboard(&mut self) {
         self.onboard = None;
+    }
+
+    pub(super) fn discard_mouse_review(&mut self) {
+        if self
+            .onboard
+            .as_ref()
+            .is_some_and(|d| matches!(d.step, Step::Reading | Step::Review(_)))
+        {
+            self.clear_onboard();
+            if self.msg == "Review the destination before saving to the mouse." {
+                self.msg = "The device or profile changed. Review it again.".into();
+            }
+        }
     }
 
     pub(super) fn open_onboard(&mut self) {
@@ -319,6 +428,7 @@ impl App {
     }
 
     pub(super) fn onboard_dialog(&mut self, ctx: &Context) {
+        self.recheck_profile_review();
         if self.desk.message.is_some() || self.confirmation.is_some() {
             return;
         }
@@ -502,5 +612,32 @@ mod tests {
         library.onboard.insert(2, "Work".into());
         assert_eq!(suggested_slot(&library, "Work"), 2);
         assert_eq!(suggested_slot(&library, "Play"), 3);
+    }
+
+    #[test]
+    fn standalone_review_uses_the_prepared_layers_and_excludes_unchanged_buttons() {
+        let mut profile = Profile::default();
+        profile
+            .maps
+            .insert(3, Binding::new(ActionKind::SavedSetting));
+        profile
+            .maps
+            .insert(260, Binding::new(ActionKind::MacroHeld));
+        profile.macro_names.insert(260, "Save".into());
+        let r = OnboardRequest {
+            slot: 1,
+            expected: None,
+            profile,
+            macros: vec![],
+            cycle: true,
+        };
+        let rows = assignments(&r.prepared()).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .any(|s| s.starts_with("HyperShift") && s.ends_with("Save · held"))
+        );
+        assert!(rows.iter().any(|s| s.contains("Button 14")));
+        assert!(rows.iter().any(|s| s.contains("Button 128")));
     }
 }

@@ -115,6 +115,7 @@ impl Group {
                     .context("This device no longer has a local profile.")?;
                 if op == Action::New {
                     set.entries.insert(name.into(), Default::default());
+                    crate::game_input::quick::Keyboard::initialize(m, set, name);
                 } else {
                     ensure!(
                         set.entries.contains_key(old),
@@ -296,29 +297,11 @@ impl App {
                 _ => {}
             }
         }
-        self.commit_library(next)?;
         if op == Action::Rename {
-            let model = group.model();
-            match group {
-                Group::Dedicated(target) => {
-                    self.follow_mouse_settings(target, old, Some(name));
-                    let draft = if target == Target::Dock {
-                        &mut self.desk.dock
-                    } else {
-                        &mut self.p
-                    };
-                    if draft.name == old {
-                        name.clone_into(&mut draft.name);
-                    }
-                    if let Some(n) = self.save_as.get_mut(&target).filter(|n| n.as_str() == old) {
-                        name.clone_into(n);
-                    }
-                }
-                Group::Catalog(model) => self.product.renamed_profile(model, old, name),
-            }
-            self.switching.rename_local(model, old, name);
-            self.follow_key_link(model, old, Some(name));
-        } else if let Some(p) = menu_product {
+            return self.save_profile_links(next, group, old, Some(name), false);
+        }
+        self.commit_library(next)?;
+        if let Some(p) = menu_product {
             self.preview_catalog_profile(p, name);
         } else if let Group::Dedicated(target) = group
             && let Some(i) = self
@@ -331,6 +314,26 @@ impl App {
         }
         self.msg = format!("Saved “{name}” on this computer.");
         Ok(())
+    }
+    pub(in crate::ui) fn profile_renamed(&mut self, group: Group, old: &str, name: &str) {
+        match group {
+            Group::Dedicated(target) => {
+                let draft = if target == Target::Dock {
+                    &mut self.desk.dock
+                } else {
+                    &mut self.p
+                };
+                if draft.name == old {
+                    name.clone_into(&mut draft.name);
+                }
+                if let Some(n) = self.save_as.get_mut(&target).filter(|n| n.as_str() == old) {
+                    name.clone_into(n);
+                }
+            }
+            Group::Catalog(model) => self.product.renamed_profile(model, old, name),
+        }
+        self.switching.rename_local(group, old, name);
+        self.msg = format!("Saved “{name}” on this computer.");
     }
 }
 

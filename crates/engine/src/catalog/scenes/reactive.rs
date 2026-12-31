@@ -7,12 +7,16 @@ use crate::studio::{Press, REACTIVE_DURATIONS, Rgb, Timeline, layout};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::Keyboard;
+pub(crate) use linux::Keyboard;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::refresh_lock_indicators;
 
 impl Panel {
     pub(super) fn stream_layout(&self, t: &Timeline) -> Result<Option<u8>> {
         let saved = t.matrix_layout();
-        let reactive = t.reactive();
+        let reactive = t.local_reactive();
         if !reactive && saved.is_none() {
             return Ok(None);
         }
@@ -65,18 +69,61 @@ impl Panel {
 // A timeline has at most 32 layers. A single key may trigger several
 // layers, and several keys can toggle one layer without storing any text.
 const LAYERS: usize = 32;
+// USB HID Num Lock, Caps Lock and Scroll Lock in the order of the LED
+// usage page. Some platforms only report a subset, or no indicators.
+const LOCKS: [u8; 3] = [0x53, 0x39, 0x47];
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Indicators {
+    known: u8,
+    on: u8,
+}
+
 struct KeyMap {
     usages: Vec<u8>,
     layers: [u32; 256],
+    locks: [u32; 3],
+}
+impl KeyMap {
+    fn requested(&self) -> u8 {
+        self.locks
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, layers)| mask | (u8::from(*layers != 0) << i))
+    }
 }
 struct Toggles([Option<Instant>; LAYERS]);
 impl Toggles {
-    fn update(&mut self, map: &KeyMap, held: &[bool; 256], down: &[bool; 256], now: Instant) {
+    fn update(
+        &mut self,
+        map: &KeyMap,
+        held: &[bool; 256],
+        down: &[bool; 256],
+        lights: Indicators,
+        now: Instant,
+    ) {
         let mut changed = 0;
         for &usage in &map.usages {
             let i = usize::from(usage);
             if down[i] && !held[i] {
                 changed |= map.layers[i];
+            }
+        }
+        // USB work can delay sampling past a complete press and release.
+        // Reconcile singleton locks with the current level, including on
+        // the first frame. Never retrigger an already running animation.
+        for (i, &layers) in map.locks.iter().enumerate() {
+            if lights.known & (1 << i) == 0 {
+                continue;
+            }
+            changed &= !layers;
+            let on = lights.on & (1 << i) != 0;
+            let mut assigned = layers;
+            while assigned != 0 {
+                let slot = &mut self.0[assigned.trailing_zeros() as usize];
+                if slot.is_some() != on {
+                    *slot = on.then_some(now);
+                }
+                assigned &= assigned - 1;
             }
         }
         // A chord in one sample triggers a shared layer just once.
@@ -101,16 +148,17 @@ fn keys(
 ) -> Result<KeyMap> {
     ensure!(
         t.layers.len() <= LAYERS,
-        "Choose a duration of 0.1 to 300 seconds and 1 to 32 layers."
+        "Choose a duration of 0.1 to 3600 seconds and 1 to 32 layers."
     );
     let mut layers = [0; 256];
+    let mut locks = [0; 3];
     let ids: Vec<_> = panel.zones.keys().copied().collect();
     let mut selected = std::collections::BTreeSet::new();
     for (index, layer) in t
         .layers
         .iter()
         .enumerate()
-        .filter(|(_, l)| l.enabled() && l.uses_keys())
+        .filter(|(_, l)| l.enabled() && l.uses_keys() && !l.button_trigger())
     {
         let mut found = false;
         for cell in &map.cells {
@@ -134,6 +182,12 @@ fn keys(
                 found,
                 "Select mapped keys on a keyboard or keypad to toggle this layer."
             );
+            if let Some(usage) = layer.lock_key()
+                && let Some(lock) = LOCKS.iter().position(|&key| key == usage)
+                && layers[usize::from(usage)] & (1 << index) != 0
+            {
+                locks[lock] |= 1 << index;
+            }
         } else {
             ensure!(
                 found,
@@ -144,6 +198,7 @@ fn keys(
     Ok(KeyMap {
         usages: selected.into_iter().collect(),
         layers,
+        locks,
     })
 }
 
@@ -169,6 +224,8 @@ impl Keyboard {
 
 pub(super) struct Input {
     keyboard: Keyboard,
+    #[cfg(windows)]
+    lights: Option<windows::Lights>,
     keys: KeyMap,
     toggles: Toggles,
     fades: Fades,
@@ -201,6 +258,24 @@ impl Bank {
 }
 
 impl Input {
+    #[cfg(all(test, windows))]
+    pub(super) fn closed_desktop() -> Self {
+        // Model the error latched by sample_keys between the last live
+        // frame and WM_ENDSESSION. No desktop input is opened.
+        Self {
+            keyboard: Keyboard,
+            lights: None,
+            keys: KeyMap {
+                usages: vec![],
+                layers: [0; 256],
+                locks: [0, 1, 0],
+            },
+            toggles: Toggles([None; LAYERS]),
+            fades: Fades::new([false; 256]),
+            failed: Some(anyhow::anyhow!("The active desktop changed.")),
+        }
+    }
+
     pub(super) fn open(panel: &Panel, t: &Timeline, map: &layout::Layout) -> Result<Self> {
         #[cfg(windows)]
         let supported = |key| crate::controls::virtual_key(key).is_some();
@@ -212,13 +287,17 @@ impl Input {
         // when playback starts must be released before the first flash.
         let mut held = [false; 256];
         keyboard.down(&keys.usages, &mut held)?;
-        Ok(Self {
+        let mut input = Self {
             keyboard,
+            #[cfg(windows)]
+            lights: windows::Lights::open(panel.pid, keys.requested()),
             keys,
             toggles: Toggles([None; LAYERS]),
             fades: Fades::new(held),
             failed: None,
-        })
+        };
+        input.update(held);
+        Ok(input)
     }
 
     pub(super) fn sample(&mut self) -> Result<()> {
@@ -230,11 +309,49 @@ impl Input {
         }
         let mut down = [false; 256];
         self.keyboard.down(&self.keys.usages, &mut down)?;
+        self.update(down);
+        Ok(())
+    }
+
+    fn indicators(&mut self) -> Indicators {
+        if self.keys.requested() == 0 {
+            return Indicators::default();
+        }
+        #[cfg(windows)]
+        {
+            self.lights
+                .as_mut()
+                .map_or_else(Indicators::default, windows::Lights::sample)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.keyboard.indicators(self.keys.requested())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
+            let caps = 1 << 1;
+            if self.keys.requested() & caps == 0 {
+                return Indicators::default();
+            }
+            let flags = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+            Indicators {
+                known: caps,
+                on: if flags.contains(CGEventFlags::MaskAlphaShift) {
+                    caps
+                } else {
+                    0
+                },
+            }
+        }
+    }
+
+    fn update(&mut self, down: [bool; 256]) {
+        let lights = self.indicators();
         let now = Instant::now();
         self.toggles
-            .update(&self.keys, &self.fades.held, &down, now);
+            .update(&self.keys, &self.fades.held, &down, lights, now);
         self.fades.update(&self.keys.usages, down, now);
-        Ok(())
     }
 
     pub(super) fn elapsed(&self, length: u32) -> [Option<u32>; LAYERS] {
@@ -286,11 +403,209 @@ mod tests {
     use super::*;
     use crate::studio::Layer;
 
+    fn panel(pid: u16, id: u8) -> Panel {
+        Panel {
+            pid,
+            receiver: None,
+            slot: None,
+            wiring: None,
+            map: Some(matrix::Map {
+                id,
+                frames: Ok(matrix::Coverage::Full),
+                ports: None,
+            }),
+            zones: [(5, Region::new(0x1f, 5, 1 << 8))].into(),
+        }
+    }
+
+    fn wave(model: u16, layout: u8, id: u16) -> Layer {
+        let mut layer = Layer::new(Kind::Wave, 4000);
+        layer.target = Some(Output::Product(model));
+        layer.pixels = Some(layout::Selection {
+            layout,
+            cells: [id].into(),
+        });
+        layer.motion.toggle_on_keys = true;
+        layer
+    }
+
+    #[test]
+    fn huntsman_caps_wave_tracks_the_indicator_even_across_a_busy_usb_frame() -> Result<()> {
+        let panel = panel(0x26c, 1);
+        let map = layout::find(panel.pid, 1).unwrap();
+        let caps = map.visible().find(|c| c.key == Some(0x39)).unwrap();
+        let other = map.visible().find(|c| c.key == Some(4)).unwrap();
+        let timeline = Timeline {
+            length: 4000,
+            layers: vec![wave(panel.pid, 1, caps.id)],
+            ..Default::default()
+        };
+        timeline.validate()?;
+        let input = keys(&panel, &timeline, map, onboard::output::supports)?;
+        assert_eq!(input.requested(), 2);
+        let start = Instant::now();
+        let mut toggles = Toggles([None; LAYERS]);
+        let mut held = [false; 256];
+        let mut check = |ms, pressed, indicator: Option<bool>, expected| -> Result<()> {
+            let now = start + Duration::from_millis(ms);
+            let mut down = [false; 256];
+            down[0x39] = pressed;
+            let lights = indicator.map_or_else(Indicators::default, |on| Indicators {
+                known: 2,
+                on: u8::from(on) << 1,
+            });
+            toggles.update(&input, &held, &down, lights, now);
+            held = down;
+            let times = toggles.elapsed(now, timeline.length);
+            assert_eq!(times[0], expected, "at {ms} ms");
+            let color = |cell| {
+                timeline.pixel_with_keys(
+                    ms as u32,
+                    5,
+                    map,
+                    cell,
+                    0.,
+                    crate::studio::KeyFrame {
+                        press: None,
+                        elapsed: Some(&times),
+                    },
+                )
+            };
+            assert_eq!(color(caps)? != [0; 3], expected.is_some());
+            assert_eq!(color(other)?, [0; 3]);
+            Ok(())
+        };
+        // A pre-existing lock is visible without pressing anything.
+        check(0, false, Some(true), Some(0))?;
+        check(32, false, Some(true), Some(32))?;
+        check(64, true, Some(false), None)?;
+        check(80, true, Some(false), None)?;
+        check(96, false, Some(false), None)?;
+        // The tap started and ended during a USB transfer. Changes from
+        // another keyboard also arrive without any sampled down edge.
+        check(256, false, Some(true), Some(0))?;
+        check(272, false, Some(true), Some(16))?;
+        check(288, false, Some(false), None)?;
+        // A physical press and the indicator can arrive in either order.
+        check(304, true, Some(false), None)?;
+        check(336, false, Some(true), Some(0))?;
+        check(368, true, Some(true), Some(32))?;
+        check(400, false, Some(false), None)?;
+        // With no readable indicator we keep ordinary press toggles.
+        // The next authoritative sample repairs any mismatch.
+        check(416, true, None, Some(0))?;
+        check(432, true, None, Some(16))?;
+        check(448, false, Some(false), None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn single_lock_keys_track_independently_and_share_presses_with_chords() {
+        let map = KeyMap {
+            usages: LOCKS.into(),
+            layers: std::array::from_fn(|n| match n {
+                0x53 => 1 | 8,
+                0x39 => 2 | 8 | (1 << 31),
+                0x47 => 4 | 8,
+                _ => 0,
+            }),
+            locks: [1, 2 | (1 << 31), 4],
+        };
+        assert_eq!(map.requested(), 7);
+        let start = Instant::now();
+        for before in 0..8 {
+            for after in 0..8 {
+                let mut toggles = Toggles([None; LAYERS]);
+                let held = [false; 256];
+                let mut down = held;
+                toggles.update(
+                    &map,
+                    &held,
+                    &held,
+                    Indicators {
+                        known: 7,
+                        on: before,
+                    },
+                    start,
+                );
+                down[0x39] = true;
+                down[0x53] = true;
+                let now = start + SAMPLE;
+                toggles.update(
+                    &map,
+                    &held,
+                    &down,
+                    Indicators {
+                        known: 7,
+                        on: after,
+                    },
+                    now,
+                );
+                let times = toggles.elapsed(now, 4000);
+                for (i, time) in times.iter().take(3).enumerate() {
+                    assert_eq!(
+                        *time,
+                        (after & (1 << i) != 0).then_some(if before & (1 << i) == 0 {
+                            0
+                        } else {
+                            16
+                        })
+                    );
+                }
+                assert_eq!(times[1], times[31]);
+                assert_eq!(times[3], Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn only_single_visible_lock_selections_request_indicators_on_all_frame_layouts() -> Result<()> {
+        let mut covered = std::collections::BTreeSet::new();
+        for (&pid, p) in PRODUCTS.iter() {
+            if !matches!(p.family, "Keyboard" | "Keypad") || !candidate(pid) {
+                continue;
+            }
+            for (id, map) in layout::variants(p.model).filter(|(_, m)| m.frames) {
+                for (i, usage) in LOCKS.into_iter().enumerate() {
+                    let Some(key) = map.visible().find(|c| c.key == Some(usage)) else {
+                        continue;
+                    };
+                    let layer = wave(p.model, id, key.id);
+                    assert_eq!(layer.lock_key(), Some(usage));
+                    let mut shared = layer.clone();
+                    let other = map.visible().find(|c| c.id != key.id).unwrap();
+                    shared.pixels.as_mut().unwrap().cells.insert(other.id);
+                    assert_eq!(shared.lock_key(), None);
+                    let timeline = Timeline {
+                        length: 4000,
+                        layers: vec![layer, shared],
+                        ..Default::default()
+                    };
+                    // Even when the other selected key is unsupported it
+                    // remains a multi-key toggle.
+                    let input = keys(&panel(pid, id), &timeline, map, |k| k == usage)?;
+                    assert_eq!(input.requested(), 1 << i, "{pid:04X}.{id}");
+                    assert_eq!(input.locks[i], 1);
+                    assert_eq!(input.layers[usize::from(usage)], 3);
+                    covered.insert((p.model, usage));
+                }
+            }
+        }
+        assert!(covered.contains(&(0x26c, 0x39)));
+        assert!(
+            LOCKS
+                .iter()
+                .all(|key| covered.iter().any(|(_, k)| k == key))
+        );
+        Ok(())
+    }
+
     #[test]
     fn selected_keys_toggle_once_per_press_across_frames_and_restart_dark() {
         let mut map = KeyMap {
             usages: vec![4, 57],
             layers: [0; 256],
+            locks: [0; 3],
         };
         map.layers[57] = 1 | (1 << 31);
         map.layers[4] = 1;
@@ -304,7 +619,7 @@ mod tests {
                 down[usize::from(k)] = true;
             }
             let now = start + Duration::from_millis(ms);
-            toggles.update(&map, &held, &down, now);
+            toggles.update(&map, &held, &down, Indicators::default(), now);
             held = down;
             let times = toggles.elapsed(now, 4000);
             (times[0], times[31])
@@ -390,18 +705,7 @@ mod tests {
                     layers: vec![layer],
                     ..Default::default()
                 };
-                let mut panel = Panel {
-                    pid,
-                    receiver: None,
-                    slot: None,
-                    wiring: None,
-                    map: Some(matrix::Map {
-                        id,
-                        frames: Ok(matrix::Coverage::Full),
-                        ports: None,
-                    }),
-                    zones: [(5, Region::new(0x1f, 5, 1 << 8))].into(),
-                };
+                let mut panel = panel(pid, id);
                 assert_eq!(panel.stream_layout(&t)?, Some(id), "{pid:04X}.{id}");
                 let mut toggle = t.clone();
                 toggle.layers[0].change(Kind::Wave);

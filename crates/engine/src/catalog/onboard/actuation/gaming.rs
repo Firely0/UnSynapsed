@@ -9,7 +9,10 @@ pub fn available(pid: u16) -> bool {
     switch_feature(pid, "gameModeSelection")
 }
 pub fn custom(pid: u16) -> bool {
-    available(pid) && switch_feature(pid, "customGameMode")
+    active_table_only(pid) || (available(pid) && switch_feature(pid, "customGameMode"))
+}
+fn combinations_at(pid: u16, slot: u8) -> bool {
+    custom(pid) && (!active_table_only(pid) || slot == 1)
 }
 pub fn space(pid: u16) -> bool {
     available(pid) && switch_feature(pid, "gameModeSelectionExt")
@@ -49,7 +52,7 @@ impl Filter {
             return Ok(());
         }
         ensure!(
-            available(pid),
+            (self.tab.is_none() && self.f4.is_none()) || available(pid),
             "This keyboard has no Gaming Mode filter table"
         );
         ensure!(
@@ -179,16 +182,22 @@ fn decode(row: &[u8], flags: u8) -> Result<Combos> {
     Ok(result)
 }
 pub(super) fn read(l: &mut Link, slot: u8, op: u8) -> Result<Vec<u8>> {
+    let combos = combinations_at(l.pid, slot);
     let len = match op {
-        SELECTION if available(l.pid) => 3,
-        CUSTOM if custom(l.pid) => 10,
+        SELECTION if available(l.pid) || combos => 3,
+        CUSTOM if combos => 10,
+        CUSTOM | SELECTION if active_table_only(l.pid) && slot != 1 => bail!(ACTIVE_TABLE),
         _ => bail!("No such Gaming Mode control"),
     };
     let row = l.request(tx(l, slot)?, 0, op | 128, len, &[slot])?;
     ensure!(
         row.first() == Some(&slot)
             && (row.len() == len as usize
-                || (op == SELECTION && row.len() == 2 && !space(l.pid) && !custom(l.pid))),
+                || (op == SELECTION
+                    && row.len() == 2
+                    && available(l.pid)
+                    && !space(l.pid)
+                    && (!combos || active_table_only(l.pid)))),
         "Gaming Mode reply has a different slot or length"
     );
     Ok(row)
@@ -207,8 +216,9 @@ fn read_combos(
     ids: &BTreeMap<u8, &str>,
     selection: &[u8],
 ) -> Result<(Combos, Vec<u8>)> {
+    let flags = *selection.get(2).context("No custom Gaming Mode flags")?;
     let raw = read(l, slot, CUSTOM)?;
-    let combos = decode(&raw, selection[2])?;
+    let combos = decode(&raw, flags)?;
     Filter {
         combos: Some(combos),
         ..Default::default()
@@ -260,10 +270,14 @@ impl Plan {
 }
 impl Snapshot {
     pub(super) fn load_gaming(&mut self, l: &mut Link, ids: &BTreeMap<u8, &str>) {
-        if !available(l.pid) {
+        let slot = self.slot.id;
+        let combos = combinations_at(l.pid, slot);
+        if custom(l.pid) && !combos {
+            self.combo_error = Some(ACTIVE_TABLE.into());
+        }
+        if !available(l.pid) && !combos {
             return;
         }
-        let slot = self.slot.id;
         let row = match read(l, slot, SELECTION) {
             Ok(v) => v,
             Err(e) => {
@@ -272,12 +286,14 @@ impl Snapshot {
             }
         };
         let filter = &mut self.values.gaming;
-        filter.tab = Some(row[1] & 4 != 0);
-        filter.f4 = Some(row[1] & 8 != 0);
+        if available(l.pid) {
+            filter.tab = Some(row[1] & 4 != 0);
+            filter.f4 = Some(row[1] & 8 != 0);
+        }
         if space(l.pid) {
             filter.space = Some(row[2] & 1 != 0);
         }
-        if custom(l.pid) {
+        if combos {
             match read_combos(l, slot, ids, &row) {
                 Ok((c, raw)) => {
                     filter.combos = Some(c);

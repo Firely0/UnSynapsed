@@ -2,7 +2,9 @@
 //! approval. File permissions do not prove that a particular switch exists.
 use super::{Connection, GLOBAL, OwnedValue, REMOTE, ROOT, SERVICE, Unit, clipboard};
 use crate::catalog::units::sysfs;
+use crate::{catalog::onboard::local::physical::Review, games::wayland::FocusInfo};
 use std::{
+    collections::BTreeMap,
     ffi::CString,
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -47,6 +49,79 @@ pub struct DesktopCheck {
     pub uinput: NodeAccess,
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct CheckedDevice {
+    pub inputs: Vec<InputEvent>,
+    pub issues: Vec<(u8, String)>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct MappingCheck {
+    pub program: bool,
+    pub focus: bool,
+    pub window: bool,
+    pub fullscreen: bool,
+    pub unlocked: bool,
+    pub devices: BTreeMap<Unit, CheckedDevice>,
+    pub uinput: NodeAccess,
+}
+
+impl MappingCheck {
+    /// On demand, on a worker. Never open an input node, register a
+    /// shortcut, request desktop control or authorize the supplied plan.
+    pub fn read(program: &Path, sources: &BTreeMap<u8, Unit>, pairs: &[[u8; 2]]) -> Self {
+        if crate::TEST_SUPPORT || !crate::foreground::LINUX_SESSION.wayland {
+            return Self::default();
+        }
+        let mut check = Self {
+            program: program.is_absolute() && program.is_file(),
+            ..Self::default()
+        };
+        let mut requested = BTreeMap::<Unit, Vec<u8>>::new();
+        for (&usage, &unit) in sources {
+            requested.entry(unit).or_default().push(usage);
+        }
+        for (unit, keys) in requested {
+            let mut review = Review::new(unit, keys);
+            let inputs = events_for(unit, |path, dir, keys, rel| {
+                review.include(path, dir, keys, rel)
+            });
+            let issues = review.issues(pairs);
+            check.devices.insert(unit, CheckedDevice { inputs, issues });
+        }
+        if !sources.is_empty() {
+            check.uinput = uinput();
+        }
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            let (focus, session) = rt.block_on(async {
+                tokio::join!(
+                    observe(),
+                    timeout(
+                        Duration::from_secs(3),
+                        crate::screencast::login_monitor(false, false)
+                    )
+                )
+            });
+            check.focus = focus.program;
+            check.window = focus.window;
+            check.fullscreen = focus.fullscreen;
+            check.unlocked = matches!(session, Ok(Ok(Some(_))));
+        }
+        check
+    }
+}
+
+fn uinput() -> NodeAccess {
+    permissions(
+        "/dev/uinput",
+        libc::W_OK,
+        Path::new("/sys/class/misc/uinput/dev"),
+    )
+}
+
 impl DesktopCheck {
     /// Called from the Settings worker, never on startup or a UI frame.
     pub fn read(unit: Option<Unit>) -> Self {
@@ -54,12 +129,10 @@ impl DesktopCheck {
             return Self::default();
         }
         let mut check = Self {
-            inputs: unit.map(events).unwrap_or_default(),
-            uinput: permissions(
-                "/dev/uinput",
-                libc::W_OK,
-                Path::new("/sys/class/misc/uinput/dev"),
-            ),
+            inputs: unit
+                .map(|u| events_for(u, |_, _, _, _| true))
+                .unwrap_or_default(),
+            uinput: uinput(),
             ..Self::default()
         };
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -69,7 +142,7 @@ impl DesktopCheck {
             rt.block_on(async {
                 let (focus, _) =
                     tokio::join!(observe(), timeout(Duration::from_secs(3), check.portals()));
-                check.focus = focus;
+                check.focus = focus.program;
             });
         }
         check
@@ -104,39 +177,51 @@ async fn version(bus: &Connection, interface: &str) -> Option<u32> {
     u32::try_from(&value).ok().filter(|n| *n > 0)
 }
 
-async fn observe() -> bool {
+async fn observe() -> FocusInfo {
     use crate::games::wayland;
     if !wayland::available() {
-        return false;
+        return FocusInfo::default();
     }
     // Give the shell time to report after an idle observer is restarted.
     timeout(Duration::from_secs(4), async {
-        while !wayland::sees_application() {
+        loop {
+            if let Some(info) = wayland::focus_info().filter(|v| v.program) {
+                return info;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .is_ok()
+    .unwrap_or_default()
 }
 
-fn events(unit: Unit) -> Vec<InputEvent> {
-    let Ok(nodes) = sysfs::events(unit) else {
+fn events_for(
+    unit: Unit,
+    mut include: impl FnMut(&Path, &Path, &str, &str) -> bool,
+) -> Vec<InputEvent> {
+    let Ok(source) = sysfs::Input::mapping(unit) else {
+        return vec![];
+    };
+    let Ok(nodes) = source.events() else {
         return vec![];
     };
     let mut result: Vec<_> = nodes
         .into_iter()
         .filter_map(|(name, path)| {
             let number = name.strip_prefix("event")?.parse().ok()?;
-            let parent = sysfs::hid(unit, &path)?.parent()?;
+            let parent = source.hid(&path)?.parent()?;
             let interface = fs::read_to_string(parent.join("bInterfaceNumber"))
                 .ok()
                 .and_then(|n| u8::from_str_radix(n.trim(), 16).ok());
             let caps = path.parent()?.join("capabilities");
-            let kind = classify(
-                &fs::read_to_string(caps.join("key")).unwrap_or_default(),
-                &fs::read_to_string(caps.join("rel")).unwrap_or_default(),
-            );
-            let read = permissions(&format!("/dev/input/{name}"), libc::R_OK, &path.join("dev"));
+            let keys = fs::read_to_string(caps.join("key")).unwrap_or_default();
+            let rel = fs::read_to_string(caps.join("rel")).unwrap_or_default();
+            let input = format!("/dev/input/{name}");
+            if !include(Path::new(&input), &caps, &keys, &rel) {
+                return None;
+            }
+            let kind = classify(&keys, &rel);
+            let read = permissions(&input, libc::R_OK, &path.join("dev"));
             Some(InputEvent {
                 number,
                 interface,
@@ -205,6 +290,11 @@ mod tests {
     #[test]
     fn offline_tests_do_not_probe_a_live_session() {
         assert_eq!(DesktopCheck::read(None), DesktopCheck::default());
+        let keys = [(4, Unit::new(0x203, b"test", 1))].into();
+        assert_eq!(
+            MappingCheck::read(Path::new("/"), &keys, &[]),
+            MappingCheck::default()
+        );
     }
     #[test]
     fn do_not_report_a_reused_or_symlinked_device_as_accessible() {

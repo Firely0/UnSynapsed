@@ -1,5 +1,7 @@
-//! Windows render sessions, enumerated only after an explicit request.
+//! Windows audio sessions, enumerated only after an explicit request.
+//! Capture sessions are read-only and limited to a verified virtual cable.
 use super::{Key, outputs};
+pub use outputs::reservation::OutputReserved;
 mod policy;
 const CHANGED: &str = "This app or its output changed. Refresh the app list.";
 
@@ -12,7 +14,8 @@ use windows::{
     Win32::{
         Media::Audio::{
             AudioSessionStateActive, IAudioSessionControl2, IAudioSessionEnumerator,
-            IAudioSessionManager2, IMMDeviceEnumerator, IMMEndpoint, ISimpleAudioVolume, eRender,
+            IAudioSessionManager2, IMMDeviceEnumerator, IMMEndpoint, ISimpleAudioVolume, eCapture,
+            eRender,
         },
         System::Com::{CLSCTX_ALL, CoTaskMemFree},
     },
@@ -26,6 +29,13 @@ pub enum Destination {
     Output(Key),
 }
 impl Destination {
+    /// A displayed choice can predate the current microphone session.
+    /// The worker takes the reservation again immediately before writing.
+    pub fn blocked(self) -> Option<&'static str> {
+        self.key()
+            .is_some_and(outputs::reservation::app_mic)
+            .then_some(outputs::reservation::BUSY)
+    }
     fn id(self, devices: &outputs::Endpoints) -> Result<Option<&str>> {
         match self {
             Self::Default => Ok(None),
@@ -124,20 +134,48 @@ fn name(path: &std::path::Path) -> Option<&str> {
             })
     })
 }
-fn sessions(devices: &IMMDeviceEnumerator, id: &str) -> Result<IAudioSessionEnumerator> {
+fn sessions(
+    devices: &IMMDeviceEnumerator,
+    id: &str,
+    flow: Flow,
+) -> Result<IAudioSessionEnumerator> {
     let wide = id.encode_utf16().chain([0]).collect::<Vec<_>>();
     // SAFETY: id is one active MMDevice ID, and the requested interfaces
     // stay confined to a single MTA worker. No audio stream is opened.
     unsafe {
         let device = devices.GetDevice(PCWSTR(wide.as_ptr()))?;
         ensure!(
-            device.cast::<IMMEndpoint>()?.GetDataFlow()? == eRender,
+            device.cast::<IMMEndpoint>()?.GetDataFlow()?
+                == match flow {
+                    Flow::Playback => eRender,
+                    Flow::Capture => eCapture,
+                },
             CHANGED
         );
         let audio: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
         Ok(audio.GetSessionEnumerator()?)
     }
 }
+pub(in crate::catalog::levels::surround) fn clients(id: &str, flow: Flow) -> Result<Vec<String>> {
+    let _runtime = crate::catalog::winrt::Runtime::enter()?;
+    let (_apartment, owned) = crate::meter::windows::enumerator()?;
+    let raw = owned.raw();
+    // SAFETY: the enumerator and its owning apartment outlive all sessions.
+    let devices = unsafe { IMMDeviceEnumerator::from_raw_borrowed(&raw) }.context(CHANGED)?;
+    let items = sessions(devices, id, flow)?;
+    // SAFETY: all control interfaces are confined to this MTA.
+    let n = unsafe { items.GetCount() }?;
+    ensure!((0..=1024).contains(&n), CHANGED);
+    Ok((0..n)
+        .filter_map(|index| {
+            // SAFETY: index is in the range returned by this enumerator.
+            let control = unsafe { items.GetSession(index) }.ok()?.cast().ok()?;
+            let pid = owner(&control).ok()?;
+            name(&unsynapsed_base::programs::process_path(pid)?).map(String::from)
+        })
+        .collect())
+}
+
 impl Session {
     fn open(items: &IAudioSessionEnumerator, index: i32, output: Key) -> Result<Self> {
         // SAFETY: this index came from GetCount(). A disappearing session
@@ -284,7 +322,7 @@ fn query(request: Option<(&Row, Change)>) -> Result<Mixer> {
         if request.is_some_and(|(row, _)| row.output != endpoint) {
             continue;
         }
-        let Ok(items) = sessions(devices, id) else {
+        let Ok(items) = sessions(devices, id, Flow::Playback) else {
             continue;
         };
         // SAFETY: items is a live session enumerator on this same thread.

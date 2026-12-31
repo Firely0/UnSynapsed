@@ -16,7 +16,11 @@ use std::{collections::BTreeMap, time::Duration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Destination {
     Primary(Option<u16>),
+    #[cfg(any(windows, target_os = "linux"))]
+    Camera(Unit),
     Device(Unit, u16),
+    Setting(Unit, u16, product_page::settings::Hit),
+    History(Option<Unit>, bool),
 }
 
 #[derive(Clone)]
@@ -26,7 +30,7 @@ pub(super) struct Card {
     pub(super) number: usize,
     pub status: String,
     pub connection: String,
-    pub charge: Option<(u8, bool)>,
+    pub charge: Option<crate::catalog::Battery>,
 }
 impl Card {
     pub fn title(&self) -> String {
@@ -70,6 +74,13 @@ pub(super) enum DeviceLightingRequest {
 #[derive(Default)]
 pub(super) struct Navigation {
     pub current: Option<(Unit, usize)>,
+    // A successful explicit scan can refresh an existing offline editor
+    // once. Ordinary inventories carry no permission to scan Bluetooth.
+    pub(super) paired_scan: Option<RequestId>,
+    pub(super) paired_checks: Vec<Unit>,
+    pub(super) bluetooth_unavailable: bool,
+    // USB and background inventories can update the general device message.
+    pub(super) paired_error: Option<String>,
     pub(super) desktop_unavailable: bool,
     pub primary: Vec<u16>,
     pub primary_lighting: BTreeMap<u16, Unit>,
@@ -168,7 +179,10 @@ impl App {
         self.hardware.lighting_disabled = disabled;
         self.worker.manage_lighting(enabled);
         if !enabled {
+            self.stop_bridge();
+            self.stop_meter();
             self.writes.cancel_lighting();
+            self.shortcuts.clear_room_shortcuts();
             self.studio = Default::default();
             self.emote_stream = Default::default();
             self.snap.rules.clear();
@@ -263,6 +277,23 @@ impl App {
         self.replies();
         self.run_devices(ctx, allow_startup);
     }
+
+    fn recheck_paired(&mut self, unit: Unit) {
+        if self.devices.current.map(|(u, _)| u) != Some(unit)
+            || !unit.bluetooth
+            || self.hardware.connected.contains(&unit.pid)
+            || self.scan.is_some()
+            || self.stopped
+            || self.closing
+        {
+            return;
+        }
+        match self.worker.submit(Job::RecheckBluetooth(unit)) {
+            Ok(id) => self.scan = Some(id),
+            Err(_) => self.worker_stopped(),
+        }
+    }
+
     fn swap_window(&mut self, other: &mut App) {
         std::mem::swap(&mut self.audio_route, &mut other.audio_route);
         std::mem::swap(&mut self.game_lights, &mut other.game_lights);
@@ -271,6 +302,7 @@ impl App {
         std::mem::swap(&mut self.temperatures, &mut other.temperatures);
         std::mem::swap(&mut self.updates, &mut other.updates);
         std::mem::swap(&mut self.desk.tabs, &mut other.desk.tabs);
+        self.desk.exchange_history(&mut other.desk);
     }
 }
 
@@ -310,6 +342,7 @@ impl App {
 
 pub(crate) struct Window {
     exit: Exit,
+    notices: notifications::Queue,
     lighting_transition: Option<lighting::LightingTransition>,
     lighting_confirmation: Option<(u16, Unit, super::control_target::Target)>,
     lighting_exit: Option<lighting::LightingTransition>,
@@ -340,6 +373,7 @@ impl Window {
         let _ = main.worker.chroma.set(chroma.feed());
         Self {
             exit: Exit::Open,
+            notices: Default::default(),
             lighting_transition: None,
             lighting_confirmation: None,
             lighting_exit: None,
@@ -425,6 +459,8 @@ impl Window {
             for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
                 if preference == Management {
                     app.set_lighting_management(false);
+                } else {
+                    app.stop_bridge();
                 }
                 app.devices.game_lighting = false;
             }
@@ -495,10 +531,26 @@ impl Window {
         let setup = self.foreground(|app| app.welcome.is_some());
         let mut other_features = Vec::new();
         let root_available = self.main.inventory_available();
+        let bluetooth_unavailable = self.main.devices.bluetooth_unavailable;
+        let paired_checks = std::mem::take(&mut self.main.devices.paired_checks);
         let units = &self.main.hardware.units;
         let active = self.active;
         let mut retired_taps = Vec::new();
         self.peers.retain(|unit, app| {
+            // Keep the original worker, but publish no cards or editable
+            // profile rows from a previous Bluetooth observation.
+            if unit.bluetooth && bluetooth_unavailable {
+                app.devices.detached = true;
+                if Some(*unit) != active {
+                    Scope::Device(*unit).run(|| app.replies());
+                }
+                if app.hardware.connected.contains(&unit.pid) {
+                    app.hardware
+                        .refresh(Err("Bluetooth service unavailable".into()), false);
+                    app.recheck_catalog_inventory();
+                }
+                return true;
+            }
             let keep = Some(*unit) == active || units.contains(unit);
             if !keep {
                 Scope::Device(*unit).run(|| {
@@ -536,6 +588,10 @@ impl Window {
         }
         let mut cards = Vec::new();
         for &unit in units {
+            let recheck = root_available
+                && self.main.hardware.inventory_current
+                && paired_checks.contains(&unit)
+                && self.peers.contains_key(&unit);
             let next = 1 + self.numbers.keys().filter(|k| k.pid == unit.pid).count();
             let launch =
                 self.allow_startup_lighting && !self.numbers.contains_key(&unit.persistent());
@@ -557,6 +613,20 @@ impl Window {
             app.devices.device_lighting_unsaved = self.main.devices.device_lighting_unsaved;
             if Some(unit) != active {
                 Scope::Device(unit).run(|| app.background(ctx, allow_startup));
+            }
+            if recheck {
+                Scope::Device(unit).run(|| app.recheck_paired(unit));
+            } else if unit.bluetooth
+                && root_available
+                && app.devices.detached
+                && app.hardware.inventory_failed()
+                && app.hardware.arrival(unit.pid) == Some(unit)
+                && !app.stopped
+                && !app.closing
+            {
+                // The dashboard recovered. Check this worker's existing
+                // subscription without granting another paired scan.
+                Scope::Device(unit).run(|| app.discover());
             }
             app.devices.detached = !root_available;
             if app.inventory_available() {
@@ -627,24 +697,100 @@ impl Window {
             return;
         }
         let (next, pid) = match dest {
-            Destination::Device(unit, pid) => {
-                if self.main.devices.card(unit, pid).is_none() {
+            // A camera picker names a physical source even when it is
+            // the only camera of this model. Never substitute by PID.
+            #[cfg(any(windows, target_os = "linux"))]
+            Destination::Camera(unit) => {
+                let pid = unit.pid;
+                let current = |app: &App| {
+                    app.inventory_available()
+                        && app.hardware.connected.contains(&pid)
+                        && !app.hardware.radios.contains_key(&pid)
+                        && app.hardware.arrival(pid) == Some(unit)
+                };
+                if unit.bluetooth
+                    || unit == unit.persistent()
+                    || !crate::catalog::camera::known(pid)
+                    || !self.main.inventory_available()
+                {
+                    return;
+                }
+                if self.main.devices.card(unit, pid).is_some()
+                    && self.main.hardware.units.contains(&unit)
+                    && self.peers.get(&unit).is_some_and(|a| current(a))
+                {
+                    (Some(unit), Some(pid))
+                } else if current(&self.main)
+                    && !self.main.hardware.units.iter().any(|u| u.pid == pid)
+                {
+                    (None, Some(pid))
+                } else {
+                    return;
+                }
+            }
+            Destination::History(next, forward) => {
+                self.navigate_history(next, forward);
+                return;
+            }
+            Destination::Device(unit, pid) | Destination::Setting(unit, pid, _) => {
+                // Arrival can change between painting the card and processing
+                // its click. Never redirect into a replacement or stale editor.
+                if self.main.devices.card(unit, pid).is_none()
+                    || !self.main.hardware.units.contains(&unit)
+                    || !self.peers.contains_key(&unit)
+                {
                     return;
                 }
                 (Some(unit), Some(pid))
             }
             Destination::Primary(pid) => (None, pid),
         };
+        let origin = (next != self.active).then(|| self.foreground(App::keep_position));
         if !self.focus_workspace(next) {
             return;
         }
         self.foreground(|app| {
-            if let Some(pid) = pid {
-                app.open_product(pid)
-            } else {
-                app.go(Screen::Dashboard)
-            }
+            app.enter_workspace(origin, |app| {
+                if let Destination::Setting(_, pid, hit) = dest {
+                    app.open_catalog_target(pid, Some(hit))
+                } else if let Some(pid) = pid {
+                    app.open_product(pid)
+                } else {
+                    app.go(Screen::Dashboard)
+                }
+            })
         });
+    }
+    fn navigate_history(&mut self, next: Option<Unit>, forward: bool) {
+        let current = self
+            .active
+            .and_then(|unit| self.peers.get(&unit))
+            .unwrap_or(&self.main);
+        let Some(target) = current
+            .desk
+            .destination(forward)
+            .filter(|l| l.workspace == next)
+        else {
+            return;
+        };
+        let editor = match next {
+            None => Some(&self.main),
+            Some(unit) => self
+                .peers
+                .get(&unit)
+                .filter(|_| self.main.hardware.units.contains(&unit)),
+        };
+        if !editor.is_some_and(|app| target.available(app)) {
+            self.foreground(|app| {
+                app.desk.discard_destination(forward);
+                app.info("Device changed");
+            });
+            return;
+        }
+        let origin = self.foreground(App::keep_position);
+        if self.focus_workspace(next) {
+            self.foreground(|app| app.jump_here(forward, Some(origin)));
+        }
     }
     fn sync_desktop_access(&mut self) -> bool {
         self.sync_desktop_access_with(App::set_desktop_access)
@@ -662,7 +808,8 @@ impl Window {
                 && !self.main.hardware.inventory_failed()
                 && !u.bluetooth
                 && self.peers.get(u).is_some_and(|app| {
-                    app.hardware.connected.contains(&u.pid)
+                    app.game_keys.can_retain_desktop()
+                        && app.hardware.connected.contains(&u.pid)
                         && app.hardware.arrivals.get(&u.pid) == Some(u)
                 })
                 && self.main.can_delegate_keys() =>
@@ -676,6 +823,7 @@ impl Window {
         // including when a replacement USB arrival uses the same port.
         for (&unit, app) in &mut self.peers {
             if Some(unit) != retained
+                && !app.game_keys.desktop_hidden()
                 && let Err(e) = Scope::Device(unit).run(|| set(app, DesktopAccess::Hidden))
             {
                 error.get_or_insert(e);
@@ -701,9 +849,7 @@ impl Window {
             // Drop queued actions from before the failed release. Do not
             // select another owner or let the tray start work this tick.
             self.main.shortcuts.suspend();
-            self.main
-                .shortcuts
-                .playback_failed(format!("Local key playback stopped. {e:#}"));
+            self.main.shortcuts.playback_failed(format!("{e:#}"));
             self.main.halt_on_failure();
             return false;
         }
@@ -721,11 +867,13 @@ impl Window {
             return false;
         }
         let released = self.foreground(|app| {
+            app.clear_button_playback();
+            app.stop_meter();
             let result = app.set_desktop_access(DesktopAccess::Hidden);
             app.shortcuts.suspend();
             let failed = app.halt_on_failure();
             if let Err(e) = result {
-                app.info(format!("Local key playback stopped. {e:#}"));
+                app.info(format!("{e:#}"));
             } else if !failed {
                 return true;
             }
@@ -745,6 +893,25 @@ impl Window {
         self.foreground(|app| app.game_keys.select_workspace());
         true
     }
+    fn poll_mic_stop(&mut self, ctx: &Context) {
+        use crate::tray::{CaptureRequest, Tray};
+        let close = ctx.input(|i| i.viewport().close_requested());
+        let (request, to_tray) = self.foreground(|app| {
+            let tray = app.tray.as_ref();
+            let request = tray.and_then(Tray::capture_request);
+            let to_tray = close && request.is_none() && tray.is_some_and(Tray::can_hide);
+            (request, to_tray)
+        });
+        if close || request.is_some() {
+            for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+                if !close && request == Some(CaptureRequest::StopAppMic) {
+                    app.close_app_mic(false);
+                } else {
+                    app.close_audio_inputs(to_tray);
+                }
+            }
+        }
+    }
     fn tray_choice(&mut self, item: crate::tray::Item) {
         // Open bypasses the profile switch checks, so guard even when the
         // menu points at the current editor. Show the existing dialog.
@@ -757,7 +924,19 @@ impl Window {
             self.foreground(|a| a.info("This device disconnected. Reopen the tray menu."));
             return;
         }
+        let mut origin = None;
         if item.unit != self.active {
+            // Reject a stale menu before abandoning any draft, changing
+            // desktop input ownership or selecting a different editor.
+            let current = if let Some(unit) = item.unit {
+                Scope::Device(unit).run(|| self.peers[&unit].current_tray_item(&item))
+            } else {
+                self.primary.run(|| self.main.current_tray_item(&item))
+            };
+            if !current {
+                self.foreground(|a| a.info("The device or profile changed. Reopen the tray menu."));
+                return;
+            }
             let dest = if let Some(unit) = item.unit {
                 Destination::Device(unit, item.pid)
             } else {
@@ -769,11 +948,12 @@ impl Window {
             }) {
                 return;
             }
+            origin = Some(self.foreground(App::keep_position));
             if !self.focus_workspace(item.unit) {
                 return;
             }
         }
-        self.foreground(|app| app.choose_tray_item(item));
+        self.foreground(|app| app.enter_workspace(origin, |app| app.choose_tray_item(item)));
     }
     fn tray_choices(&mut self) {
         if let Some(item) =
@@ -808,7 +988,7 @@ impl Window {
     fn mouse_route(app: &App, pid: u16) -> u16 {
         app.hardware.dock_route(pid).map_or(pid, |r| r.id)
     }
-    fn cached_charge(app: &App, pid: u16) -> Option<(u8, bool)> {
+    fn cached_charge(app: &App, pid: u16) -> Option<crate::catalog::Battery> {
         if app.stopped || app.hardware.inventory_failed() {
             return None;
         }
@@ -848,8 +1028,29 @@ impl Window {
             self.foreground(|app| app.audio_route.saved(saved));
         }
     }
+    fn poll_notices(&mut self, ctx: &Context) {
+        let tray = self.foreground(|app| app.tray.is_some());
+        let editors =
+            std::iter::once(self.main.as_mut()).chain(self.peers.values_mut().map(Box::as_mut));
+        if let Some(delivery) = self
+            .notices
+            .poll(ctx, tray, editors, std::time::Instant::now())
+        {
+            self.foreground(|app| {
+                if let Some(tray) = &app.tray {
+                    delivery.send(tray);
+                }
+            });
+        }
+    }
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
+        // Explicit Stop and Quit must work even if workspace actions are
+        // blocked by a modal, pending writes, or a stalled device handoff.
+        self.poll_mic_stop(ctx);
         if self.poll_lighting_transition(ctx) {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
             return false;
         }
         if self.foreground(|app| app.closing) {
@@ -891,6 +1092,7 @@ impl Window {
                 return false;
             }
             self.synchronize(ctx, allow_startup);
+            self.poll_notices(ctx);
             self.configure_chroma();
             let enabled = self.main.game_lighting_enabled();
             // Publish saved permissions and custom event names before the
@@ -1058,6 +1260,201 @@ impl eframe::App for Window {
 mod tests {
     use super::*;
     mod desktop_inputs;
+
+    fn offline_editor(
+        window: &mut Window,
+        ctx: &Context,
+        unit: Unit,
+    ) -> crate::worker::script::Script {
+        let mut app = Box::new(App::with_art(ctx, window.main.artwork.clone()));
+        let (worker, peer) = Worker::scripted();
+        app.worker = worker;
+        app.devices.current = Some((unit, window.peers.len() + 1));
+        app.hardware.inventory_current = true;
+        window.peers.insert(unit, app);
+        peer
+    }
+
+    #[test]
+    fn bluetooth_outage_keeps_editors_but_only_publishes_verified_connections() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, primary) = Worker::scripted();
+        window.main.worker = worker;
+        let first = Unit::paired(0x025b, b"first");
+        let second = Unit::paired(first.pid, b"second");
+        let receiver = Unit::new(DONGLE, b"receiver", 1);
+        let peer = offline_editor(&mut window, &ctx, first);
+        let twin = offline_editor(&mut window, &ctx, second);
+        let _other = offline_editor(&mut window, &ctx, receiver);
+        let cable = |arrival| Unit::new(0x025a, b"cable", arrival);
+        let connected = Inventory {
+            usb: vec![first.pid],
+            arrivals: [(first.pid, first)].into(),
+            ..Default::default()
+        };
+        peer.deliver(None, Reply::Products(Ok(connected.clone()), false));
+        let observe = |window: &mut Window, units, bluetooth_unavailable, arrival| {
+            let usb = cable(arrival);
+            let scan = Inventory {
+                bluetooth_unavailable,
+                usb: vec![usb.pid],
+                arrivals: [(usb.pid, usb)].into(),
+                units,
+                ..Default::default()
+            };
+            primary.deliver(None, Reply::Products(Ok(scan), false));
+            window.main.replies();
+            window.synchronize(&ctx, false);
+        };
+        observe(&mut window, vec![first, second, receiver], false, 1);
+        assert_eq!(
+            window.peers[&first].hardware.profile_connection(0x025a),
+            Some(first.pid)
+        );
+        for arrival in [2, 3] {
+            observe(&mut window, vec![], true, arrival);
+            assert!(window.main.inventory_available());
+            assert_eq!(window.main.hardware.arrival(0x025a), Some(cable(arrival)));
+            assert!(!window.peers.contains_key(&receiver));
+            assert!(window.peers.contains_key(&second));
+            assert!(window.main.devices.cards.is_empty());
+            let held = &window.peers[&first];
+            assert!(!held.inventory_available());
+            assert!(held.hardware.connected.is_empty());
+            assert!(held.local_endpoints().next().is_none());
+            assert!(peer.next_request().is_none());
+        }
+        observe(&mut window, vec![first, second], false, 3);
+        assert!(
+            twin.next_request().is_none(),
+            "No new scan for an offline worker"
+        );
+        let Some((id, Job::Discover, _)) = peer.next_request() else {
+            panic!("Expected a check on the original worker");
+        };
+        assert!(!window.peers[&first].inventory_available());
+        peer.deliver(Some(id), Reply::Products(Ok(connected), true));
+        window.synchronize(&ctx, false);
+        assert!(window.peers[&first].inventory_available());
+        assert_eq!(
+            window.peers[&first].hardware.profile_connection(0x025a),
+            Some(first.pid)
+        );
+        assert!(peer.next_request().is_none());
+        observe(&mut window, vec![first], false, 3);
+        assert!(!window.peers.contains_key(&second));
+    }
+
+    #[test]
+    fn explicit_paired_scan_rechecks_an_existing_offline_editor() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, primary) = Worker::scripted();
+        window.main.worker = worker;
+        let unit = Unit::paired(0x00e9, b"first");
+        let peer = offline_editor(&mut window, &ctx, unit);
+        let scan = Inventory {
+            units: vec![unit],
+            ..Default::default()
+        };
+        let rescan = |window: &mut Window| {
+            window.main.send(Job::ScanBluetooth);
+            let Some((id, Job::ScanBluetooth, _)) = primary.next_request() else {
+                panic!("Expected a paired scan");
+            };
+            primary.deliver(Some(id), Reply::Products(Ok(scan.clone()), true));
+            window.main.replies();
+            window.synchronize(&ctx, false);
+        };
+        rescan(&mut window);
+        let Some((id, Job::RecheckBluetooth(target), None)) = peer.next_request() else {
+            panic!("Expected a recheck on the offline editor's worker");
+        };
+        assert_eq!(target, unit);
+        rescan(&mut window);
+        assert!(peer.next_request().is_none(), "Already checking");
+        peer.deliver(Some(id), Reply::Error("offline".into()));
+        window.synchronize(&ctx, false);
+        assert!(window.peers[&unit].scan.is_none());
+        assert_ne!(
+            window.peers[&unit].hardware.message,
+            "Checking paired Bluetooth devices…"
+        );
+        assert!(peer.next_request().is_none(), "No automatic retry");
+        rescan(&mut window);
+        let Some((id, Job::RecheckBluetooth(_), _)) = peer.next_request() else {
+            panic!("Expected an explicit retry");
+        };
+        let connected = Inventory {
+            usb: vec![unit.pid],
+            arrivals: [(unit.pid, unit)].into(),
+            ..Default::default()
+        };
+        peer.deliver(Some(id), Reply::Products(Ok(connected), true));
+        window.synchronize(&ctx, false);
+        assert!(window.peers[&unit].hardware.connected.contains(&unit.pid));
+        rescan(&mut window);
+        assert!(peer.next_request().is_none(), "Keep the live subscription");
+    }
+
+    #[test]
+    fn paired_retry_needs_its_own_success_and_exact_offline_unit() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, primary) = Worker::scripted();
+        window.main.worker = worker;
+        let unit = Unit::paired(0x00e9, b"first");
+        let other = Unit::paired(unit.pid, b"second");
+        let usb = Unit::new(DONGLE, b"usb", 1);
+        let peer = offline_editor(&mut window, &ctx, unit);
+        let twin = offline_editor(&mut window, &ctx, other);
+        let receiver = offline_editor(&mut window, &ctx, usb);
+        let scan = Inventory {
+            units: vec![unit, other, usb],
+            ..Default::default()
+        };
+        window.main.discover();
+        let Some((id, Job::Discover, _)) = primary.next_request() else {
+            panic!("Expected a USB refresh");
+        };
+        primary.deliver(Some(id), Reply::Products(Ok(scan.clone()), true));
+        window.main.replies();
+        window.synchronize(&ctx, false);
+        assert!(peer.next_request().is_none());
+        window.main.send(Job::ScanBluetooth);
+        let (failed, _, _) = primary.next_request().unwrap();
+        primary.deliver(None, Reply::Products(Ok(scan.clone()), false));
+        primary.deliver(
+            Some(failed),
+            Reply::Products(Err("unavailable".into()), true),
+        );
+        window.main.replies();
+        window.synchronize(&ctx, false);
+        assert!(peer.next_request().is_none());
+        window.main.send(Job::ScanBluetooth);
+        let Some((id, Job::ScanBluetooth, _)) = primary.next_request() else {
+            panic!("Expected a paired scan");
+        };
+        let verified = Inventory {
+            units: vec![unit, usb],
+            ..Default::default()
+        };
+        primary.deliver(Some(id), Reply::Products(Ok(verified), true));
+        // A later inventory cannot expand the completed scan's scope.
+        primary.deliver(None, Reply::Products(Ok(scan), false));
+        window.main.replies();
+        window.synchronize(&ctx, false);
+        assert!(matches!(
+            peer.next_request(),
+            Some((_, Job::RecheckBluetooth(target), None)) if target == unit
+        ));
+        assert!(twin.next_request().is_none());
+        assert!(receiver.next_request().is_none());
+    }
 
     #[test]
     fn detached_keyboard_warning_survives_an_existing_dialog_and_is_delivered_once() {
@@ -1400,6 +1797,64 @@ mod tests {
     }
 
     #[test]
+    fn primary_tray_rows_expire_before_switching_workspaces_or_opening_an_editor() {
+        use crate::tray::Action;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let (worker, script) = Worker::scripted();
+        window.main.worker = worker;
+        let pid = 0xc4;
+        let first = Unit::new(pid, b"left", 1);
+        let peer = Unit::new(0xe8, b"other", 1);
+        let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+        app.devices.current = Some((peer, 1));
+        window.peers.insert(peer, app);
+        window.main.hardware.units = vec![peer];
+        window.main.hardware.discovered(Ok(vec![pid]));
+        window.main.hardware.arrivals.insert(pid, first);
+        window
+            .main
+            .library
+            .products
+            .entry(PRODUCTS[&pid].model)
+            .or_default();
+        let rows = window.main.tray_items();
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row.action, Action::Local(_)))
+        );
+        assert!(rows.iter().any(|row| row.action == Action::Open));
+        for language in Language::ALL {
+            language.activate();
+            assert!(rows.iter().all(|row| window.main.current_tray_item(row)));
+        }
+        Language::English.activate();
+        window.focus_workspace(Some(peer));
+        for next in [Unit::new(pid, b"left", 2), Unit::new(pid, b"right", 3)] {
+            window.main.hardware.arrivals.insert(pid, next);
+            for row in &rows {
+                assert!(row.unit.is_none() && row.arrival == Some(first));
+                window.tray_choice(row.clone());
+                assert_eq!(window.active, Some(peer));
+                assert_eq!(
+                    window
+                        .peers
+                        .get_mut(&peer)
+                        .unwrap()
+                        .desk
+                        .message
+                        .take()
+                        .as_deref(),
+                    Some("The device or profile changed. Reopen the tray menu.")
+                );
+                assert!(script.next_request().is_none());
+            }
+        }
+        window.main.hardware.arrivals.clear();
+        assert!(window.main.tray_items().is_empty());
+    }
+
+    #[test]
     fn tray_selection_is_scoped_to_the_exact_unit_and_arrival() {
         use crate::tray::Action;
         let ctx = Context::default();
@@ -1411,6 +1866,7 @@ mod tests {
             let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
             app.devices.current = Some((unit, i + 1));
             app.hardware.discovered(Ok(vec![pid]));
+            app.hardware.arrivals.insert(pid, unit);
             app.library
                 .products
                 .entry(PRODUCTS[&pid].model)
@@ -1572,6 +2028,145 @@ mod tests {
         assert_eq!(features[0].pid, 0xaa);
         assert_eq!(features[0].number, None);
         assert!(app.pending.is_none() && window.main.pending.is_none());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn camera_picker_follows_numbered_cards_but_rejects_stale_or_replaced_arrivals() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let first = Unit::new(0xe0b, b"left", 1);
+        let second = Unit::new(0xe0b, b"right", 2);
+        let solo = Unit::new(0xe05, b"solo", 3);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, i + 1));
+            app.hardware.discovered(Ok(vec![unit.pid]));
+            app.hardware.arrivals.insert(unit.pid, unit);
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.discovered(Ok(vec![solo.pid]));
+        window.main.hardware.arrivals.insert(solo.pid, solo);
+        window.main.hardware.units = vec![first, second];
+        window.synchronize(&ctx, true);
+        for unit in [first, second] {
+            window.navigate(Destination::Camera(unit));
+            assert_eq!(window.active, Some(unit));
+            window.foreground(|app| {
+                assert!(app.product.opened(unit.pid));
+                assert_eq!(app.hardware.arrival(unit.pid), Some(unit));
+                assert!(app.pending.is_none());
+            });
+        }
+        window.main.hardware.units.retain(|u| *u != first);
+        window.navigate(Destination::Camera(first));
+        assert_eq!(window.active, Some(second));
+        let replacement = Unit::new(solo.pid, b"solo", 8);
+        window.main.hardware.arrivals.insert(solo.pid, replacement);
+        window.navigate(Destination::Camera(solo));
+        assert_eq!(window.active, Some(second));
+        window.navigate(Destination::Camera(replacement));
+        assert_eq!(window.active, None);
+        assert!(window.main.product.opened(solo.pid));
+    }
+
+    #[test]
+    fn window_history_returns_to_the_same_workspace_and_never_redirects_a_replug() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let pid = 0x00c4;
+        let first = Unit::new(pid, b"left", 1);
+        let second = Unit::new(pid, b"right", 1);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, i + 1));
+            app.hardware.discovered(Ok(vec![pid]));
+            app.hardware.arrivals.insert(pid, unit);
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.units = vec![first, second];
+        window.synchronize(&ctx, true);
+        window.main.go(Screen::Macro);
+        window.main.editor.view = 1;
+        window.navigate(Destination::Device(first, pid));
+        let position = window.foreground(|app| {
+            app.open_performance(&PRODUCTS[&pid]);
+            app.product.position().unwrap()
+        });
+        window.navigate(Destination::Device(second, pid));
+        let jump = |w: &mut Window, forward| {
+            let target = w.foreground(|app| {
+                app.jump(forward);
+                app.devices.next.take()
+            });
+            if let Some(target) = target {
+                w.navigate(target);
+            }
+        };
+        window.foreground(|a| a.seq.steps.push(Step::Delay(7)));
+        jump(&mut window, false);
+        assert_eq!(window.active, Some(second));
+        window.foreground(|a| {
+            assert!(a.desk.message.take().unwrap().contains("Save or discard"));
+            a.seq.steps.clear();
+        });
+        jump(&mut window, false);
+        assert_eq!(window.active, Some(first));
+        assert_eq!(window.foreground(|a| a.product.position()), Some(position));
+        jump(&mut window, false);
+        assert_eq!(window.active, None);
+        assert_eq!(window.main.page, Screen::Macro);
+        assert_eq!(window.main.editor.view, 1);
+        jump(&mut window, true);
+        assert_eq!(window.active, Some(first));
+        assert_eq!(window.foreground(|a| a.product.position()), Some(position));
+        jump(&mut window, true);
+        assert_eq!(window.active, Some(second));
+        let target = window.foreground(|a| {
+            a.jump(false);
+            a.devices.next.take().unwrap()
+        });
+        window.main.hardware.units[0] = Unit::new(pid, b"left", 2);
+        window.navigate(target);
+        assert_eq!(window.active, Some(second));
+        assert_eq!(
+            window.foreground(|a| a.desk.message.take()).as_deref(),
+            Some("Device changed")
+        );
+        jump(&mut window, false);
+        assert_eq!(window.active, None);
+        assert_eq!(window.main.page, Screen::Macro);
+    }
+
+    #[test]
+    fn a_catalog_setting_opens_only_on_the_chosen_numbered_device_and_arrival() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let pid = 0x0046;
+        let first = Unit::new(pid, b"left", 1);
+        let second = Unit::new(pid, b"right", 1);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, i + 1));
+            app.hardware.discovered(Ok(vec![pid]));
+            app.hardware.arrivals.insert(pid, unit);
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.units = vec![first, second];
+        window.synchronize(&ctx, true);
+        let hit =
+            product_page::settings::Hit::find(&PRODUCTS[&pid], "Sensitivity Matcher").unwrap();
+        window.navigate(Destination::Setting(second, pid, hit));
+        assert_eq!(window.active, Some(second));
+        window.foreground(|app| {
+            let expected = app.product.position().unwrap();
+            app.open_performance(&PRODUCTS[&pid]);
+            assert_eq!(app.product.position(), Some(expected));
+        });
+        window.main.hardware.units[0] = Unit::new(pid, b"left", 2);
+        window.navigate(Destination::Setting(first, pid, hit));
+        assert_eq!(window.active, Some(second));
+        assert!(!window.peers[&first].product.opened(pid));
     }
 
     #[test]

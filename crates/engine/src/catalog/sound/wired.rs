@@ -77,7 +77,7 @@ struct Lengths {
 
 impl Lengths {
     fn parse(bytes: &[u8]) -> Result<Self> {
-        Self::parse_for(bytes, &[4, 5, 64, 65, 96, 97])
+        Self::parse_for(bytes, &[4, 5, 64, 65, 96, 97, 112, 113])
     }
     fn parse_for(mut bytes: &[u8], byte_aligned: &[usize]) -> Result<Self> {
         let mut sizes = Self {
@@ -229,6 +229,10 @@ impl Endpoint {
                 matches!((output, input), (9, 9) | (13, 13) | (15, 15) | (37, 33))
             }
             (false, 96, 0x533) => (output, input) == (37, 37),
+            // AudioKrystalT2 uses a zero-filled 37-byte command. Require
+            // both report IDs and enough space for the entire five-byte
+            // payload. Only descriptor-declared padding can vary.
+            (false, 112, 0x533 | 0x549) => (5..=37).contains(&output) && (5..=37).contains(&input),
             _ => false,
         };
         ensure!(known, "Unexpected USB headset report sizes");
@@ -246,6 +250,13 @@ impl Reports for Endpoint {
     fn output(&mut self, data: &[u8]) -> Result<()> {
         ensure!(data.len() == 37, "Invalid USB headset command");
         let (n, _) = self.lengths(data[0])?;
+        if data[0] == 112 {
+            ensure!(
+                matches!(data[..5], [112, 129, 0, 0, 0] | [112, 1, 1, 0..=1, 0..=100])
+                    && data[5..].iter().all(|&b| b == 0),
+                "Invalid sidetone control or value"
+            );
+        }
         ensure!(
             !self.version_only
                 || (data[..5] == [4, 32, 2, 0, 48] && data[5..].iter().all(|&v| v == 0)),
@@ -332,6 +343,41 @@ mod tests {
             sizes: Lengths::parse(&desc).unwrap(),
             io: Box::new(script),
         }
+    }
+
+    #[test]
+    fn sidetone_reports_require_exact_descriptors_and_the_paired_kraken() -> Result<()> {
+        for padded in [false, true] {
+            for (output, input) in [(5, 5), (9, 11), (37, 37)] {
+                let mut script = Script::default();
+                script.expect(&[112, 129], if padded { 62 } else { output });
+                script.respond(&[113, 129, 0, 1, 15], if padded { 62 } else { input });
+                let mut device = fixture(0x533, padded, false, script);
+                assert!(device.lengths(112).is_err());
+                device.sizes.output[112] = output;
+                device.sizes.input[113] = input;
+                assert_eq!(
+                    super::super::monitor::read(0x533, &mut device)?
+                        .field(super::super::Setting::SideLevel)?,
+                    Value::MonitorLevel(15)
+                );
+                let mut malformed = [0; 37];
+                malformed[..5].copy_from_slice(&[112, 1, 1, 1, 101]);
+                assert!(device.output(&malformed).is_err());
+                device.sizes.output[112] = 4;
+                assert!(device.lengths(112).is_err());
+                device.sizes.output[112] = 37;
+                device.sizes.input[113] = 38;
+                assert!(device.lengths(112).is_err());
+            }
+        }
+        for (pid, version_only) in [(0x56d, false), (0x554, false), (0x549, true)] {
+            let mut device = fixture(pid, false, version_only, Script::default());
+            device.sizes.output[112] = 37;
+            device.sizes.input[113] = 37;
+            assert!(device.lengths(112).is_err());
+        }
+        Ok(())
     }
 
     #[test]

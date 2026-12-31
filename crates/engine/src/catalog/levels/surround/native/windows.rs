@@ -131,7 +131,7 @@ pub(super) struct Listener {
 pub(super) fn listen(id: &str, bus: &Shared) -> Result<(Listener, Tap)> {
     let meters = bus.meters.as_ref().context(CHANGED)?;
     let format = Endpoint::open(id)?.format;
-    meters.set_channels(format.layout.channels);
+    meters.set_map(format.layout.indices.map(|s| s.is_some()));
     let tap = Tap::new(format.rate);
     let listener = Listener {
         id: id.to_owned(),

@@ -9,6 +9,7 @@ struct Playback {
     filter: Option<(String, State)>,
     events: Vec<(u8, bool)>,
     fail: bool,
+    fail_finish: bool,
 }
 
 thread_local! {
@@ -35,6 +36,10 @@ pub fn with_held_key(run: impl FnOnce() -> Result<()>) -> Result<Vec<(u8, bool)>
 
 pub fn fail_next_poll() {
     PLAYBACK.with_borrow_mut(|slot| slot.as_mut().unwrap().fail = true);
+}
+
+pub fn fail_next_finish() {
+    PLAYBACK.with_borrow_mut(|slot| slot.as_mut().unwrap().fail_finish = true);
 }
 
 pub(super) fn poll(session: &mut Session) -> Option<Result<()>> {
@@ -71,6 +76,11 @@ pub(super) fn finish(profile: &str) -> Result<()> {
         filter.finish_output(None, |key| {
             playback.events.push((key, false));
             Ok(())
-        })
+        })?;
+        anyhow::ensure!(
+            !std::mem::take(&mut playback.fail_finish),
+            "Simulated key release failure"
+        );
+        Ok(())
     })
 }

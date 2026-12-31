@@ -123,7 +123,7 @@ pub fn automatic_select(
             }
             Ok(endpoints)
         },
-        |from, to| backend::switch_endpoint(flow, from, to),
+        |from, to| super::switch(flow, from, to),
     )
 }
 
@@ -131,7 +131,7 @@ pub fn route(flow: Flow, action: Command) -> Result<Reply> {
     choose(
         action,
         || backend::endpoints(flow),
-        |from, to| backend::switch_endpoint(flow, from, to),
+        |from, to| super::switch(flow, from, to),
     )
 }
 fn choose(
@@ -249,6 +249,57 @@ impl MicRequest {
 mod tests {
     use super::super::key;
     use super::*;
+
+    #[test]
+    fn core_audio_keeps_generic_choices_but_rejects_a_peers_product_route() -> Result<()> {
+        use super::super::core_audio_pid;
+        use crate::catalog::units::{Scope, Unit};
+
+        let pid = 0x5ad;
+        let model = "USB:1532:05ad";
+        let unit = Unit::new(pid, b"first", 1);
+        let peer = Unit::new(pid, b"second", 1);
+        let unscoped = |model| core_audio_pid(model, "peer", |_| unreachable!());
+        for scope in [Scope::Unfiltered, Scope::primary()] {
+            scope.run(|| assert_eq!(unscoped(model), Some(pid)));
+        }
+        Scope::Device(Unit::paired(pid, b"first")).run(|| assert_eq!(unscoped(model), None));
+        Scope::Device(unit).run(|| {
+            assert_eq!(unscoped("USB:1532:0560"), Some(0x560));
+            assert_eq!(unscoped("USB:1234:05ad"), None);
+            assert_eq!(unscoped("USB:1532:05ad:extra"), None);
+            let endpoints = |active: &str| {
+                let product = core_audio_pid(model, "peer", |_| Some(peer));
+                (
+                    active.into(),
+                    vec![
+                        ("built-in".into(), "Internal".into(), None),
+                        ("peer".into(), "External".into(), product),
+                    ],
+                )
+            };
+            let target = key("peer");
+            let product = Command::Product {
+                pid,
+                active: key("built-in"),
+                target,
+            };
+            assert!(choose(product, || Ok(endpoints("built-in")), |_, _| unreachable!()).is_err());
+            let mut scans = [endpoints("built-in"), endpoints("peer")].into_iter();
+            let reply = choose(
+                Command::Select(target),
+                || Ok(scans.next().unwrap()),
+                |from, to| {
+                    assert_eq!((from, to), ("built-in", "peer"));
+                    Ok(())
+                },
+            )?;
+            assert_eq!(reply.list.active, target);
+            assert_eq!(reply.list.label(target), "External");
+            Ok(())
+        })
+    }
+
     #[test]
     fn default_mic_click_is_scoped_to_the_current_speaker_and_default() -> Result<()> {
         let select = Command::Product {

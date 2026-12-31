@@ -355,6 +355,24 @@ impl Control {
         }
     }
 
+    /// Which regular control reads actually select a stored profile?
+    /// Merely being exportable is insufficient. In particular, the DPI
+    /// and per-zone editors query selector zero. A dual polling response
+    /// carries the separate stored observation in `saved_polling`.
+    pub fn reads_stored_profile(self, pid: u16) -> bool {
+        match self {
+            Self::FastPolling { .. } | Self::ProfilePolling(_) => !self.reads_live_polling(pid),
+            Self::Stages { .. }
+            | Self::Brightness { extended: true, .. }
+            | Self::Scroll(_)
+            | Self::FreeSpin
+            | Self::Acceleration
+            | Self::SmartReel
+            | Self::Gamepad(_) => onboard::spec(pid).is_some_and(|spec| self.stored(spec)),
+            _ => false,
+        }
+    }
+
     fn brightness_zone(self) -> Option<u8> {
         match self {
             Self::Brightness {
@@ -544,6 +562,17 @@ impl Control {
         before: Value,
         target: Value,
     ) -> Result<()> {
+        self.write_at_reviewed(l, slot, before, target, None)
+    }
+
+    pub(super) fn write_at_reviewed(
+        self,
+        l: &mut Link,
+        slot: u8,
+        before: Value,
+        target: Value,
+        bank: Option<super::backlight::Bank>,
+    ) -> Result<()> {
         ensure!(
             slot != 0 || matches!(self, Self::Zone { .. } | Self::Effect { .. }),
             "Missing profile selector"
@@ -579,6 +608,9 @@ impl Control {
                         tx == 0x3f && trinity_brightness(l, slot)? == before,
                         "Trinity lighting changed. Read the profile again"
                     );
+                }
+                if let Some(bank) = bank {
+                    bank.check(l)?;
                 }
                 l.request(tx, 15, 4, 3, &[slot, zone, raw])?;
             }

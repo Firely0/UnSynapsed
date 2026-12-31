@@ -2,14 +2,19 @@ use super::file_browser::{Browser, Kind};
 use super::*;
 mod audio;
 mod covers;
+mod devices;
+pub(super) use devices::{Browse, Source, profile_linked};
 mod gallery;
+mod imported;
+pub(super) use imported::ImportedLink;
+mod inputs;
 mod lighting;
 mod scan;
 mod slots;
 use crate::{
     catalog::PRODUCTS,
     games::{Game, Monitor},
-    worker::profiles::Switched,
+    worker::profiles::{Overlay, Switched},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -33,18 +38,21 @@ fn wayland_hint(ui: &mut Ui) {
 struct Draft {
     name: String,
     original: Option<String>,
+    imported: Option<ImportedLink>,
     rule: Game,
     error: String,
     files: Browser,
     cover: covers::Draft,
     forget: bool,
     search: scan::Search,
+    package_pick: Option<(std::path::PathBuf, crate::games::installed::PackageApp)>,
     slots: slots::Directory,
 }
 struct Held {
     pid: u16,
     original: Slot,
     selected: Slot,
+    overlay: Option<Box<Overlay>>,
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -61,10 +69,14 @@ pub(super) struct State {
     covers: covers::Cache,
     view: gallery::View,
     order: gallery::Order,
+    profile: Option<devices::Filter>,
     // Exactly one opportunity per activation, even if a user subsequently changes
     // profile. A failed switch is never retried in a background loop.
     requested: BTreeMap<u16, (String, u16, Slot)>,
     held: BTreeMap<u16, Held>,
+    // The return still needs its approval checks while the switch queue
+    // drains. A later manual choice or disconnect revokes it.
+    returning: BTreeMap<u16, Box<Overlay>>,
     overridden: BTreeMap<u16, BTreeSet<String>>,
 }
 impl State {
@@ -161,10 +173,29 @@ impl State {
     pub(super) fn disconnected(&mut self, pid: u16) {
         // A replacement on the same route might reuse every slot number.
         self.held.retain(|_, h| h.pid != pid);
+        self.returning.retain(|_, overlay| {
+            if overlay.plan().pid == pid {
+                overlay.revoke();
+                return false;
+            }
+            true
+        });
         self.draft.slots.disconnected(pid);
+    }
+    pub(super) fn pending_overlay(&self, model: u16) -> Option<&Overlay> {
+        self.returning.get(&model).map(Box::as_ref)
+    }
+    pub(super) fn pending_overlays(&self) -> impl Iterator<Item = &Overlay> {
+        self.returning.values().map(Box::as_ref)
+    }
+    pub(super) fn end_return(&mut self, model: u16) {
+        if let Some(overlay) = self.returning.remove(&model) {
+            overlay.revoke();
+        }
     }
     pub(super) fn manual(&mut self, model: u16) {
         self.held.remove(&model);
+        self.end_return(model);
         if !self.active.is_empty() {
             self.overridden
                 .insert(model, self.active.iter().cloned().collect());
@@ -172,22 +203,32 @@ impl State {
     }
     pub(super) fn confirmed(&mut self, s: &Selection, r: &Switched) {
         if matches!(s.origin, Origin::Game(_)) {
-            let initial = self
+            self.end_return(s.model);
+            let earlier = self
                 .held
                 .remove(&s.model)
-                .filter(|h| h.pid == s.pid && h.selected == r.previous)
-                .map_or_else(|| r.previous.clone(), |h| h.original);
-            if initial != r.selected {
+                .filter(|h| h.pid == s.pid && h.selected == r.previous);
+            let (initial, overlay) = match earlier {
+                Some(held) => (held.original, held.overlay),
+                None => (r.previous.clone(), r.overlay.clone()),
+            };
+            if initial != r.selected || overlay.is_some() {
                 self.held.insert(
                     s.model,
                     Held {
                         pid: s.pid,
                         original: initial,
                         selected: r.selected.clone(),
+                        overlay,
                     },
                 );
             }
         }
+    }
+    fn overridden_slot(&self, model: u16, game: &str) -> bool {
+        self.overridden
+            .get(&model)
+            .is_some_and(|v| v.contains(game))
     }
     fn transitions(
         &mut self,
@@ -208,11 +249,7 @@ impl State {
             .collect::<BTreeSet<_>>()
         {
             if let Some((game, target)) = wanted.get(&model) {
-                if self
-                    .overridden
-                    .get(&model)
-                    .is_some_and(|g| g.contains(game))
-                {
+                if self.overridden_slot(model, game) {
                     // Older games may still be running behind a newer one.
                     // Do not let them undo a physical or manual switch.
                     if let Some(h) = self.held.remove(&model)
@@ -222,9 +259,13 @@ impl State {
                                 && s.device_slot().matches(&h.original)
                         })
                     {
+                        if let Some(overlay) = h.overlay {
+                            self.returning.insert(model, overlay);
+                        }
                         actions.push(Selection {
                             origin: Origin::Restore,
                             from: Some(h.selected),
+                            slot: h.original,
                             ..previous.clone()
                         });
                     }
@@ -258,6 +299,9 @@ impl State {
                         })
                         .map(|s| s.name.clone())
                         .unwrap_or_default();
+                    if let Some(overlay) = h.overlay {
+                        self.returning.insert(model, overlay);
+                    }
                     actions.push(Selection {
                         model,
                         pid: p.pid,
@@ -275,7 +319,13 @@ impl State {
 pub(super) fn device_name(model: u16) -> String {
     PRODUCTS.get(&model).map_or_else(
         || trf!("Device {0}", format_args!("{model:04X}")),
-        |p| p.name.to_string(),
+        |p| {
+            if p.variant == "BLE" {
+                format!("{} · {}", p.name, tr("Bluetooth Low Energy"))
+            } else {
+                p.name.to_string()
+            }
+        },
     )
 }
 impl App {
@@ -298,26 +348,45 @@ impl App {
         } else {
             return false;
         };
-        self.games.active.iter().any(|key| {
-            self.game_links().get(key).is_some_and(|g| {
-                !g.removed
-                    && (g.devices.contains_key(&model)
-                        || g.local_inputs().any(|keys| keys.model == model)
-                            && self.linked_claims(key, g, pid))
-            })
-        })
+        let slots = std::cell::OnceCell::new();
+        for key in &self.games.active {
+            let Some(game) = self.game_links().get(key).filter(|g| !g.removed) else {
+                continue;
+            };
+            if game.uses_local_device(model) && self.linked_claims(key, game, pid) {
+                return true;
+            }
+            if game.devices.contains_key(&model) && !self.games.overridden_slot(model, key) {
+                let (choices, readers) =
+                    slots.get_or_init(|| (self.game_choices(), self.slot_readers()));
+                if self
+                    .game_slot(game, model, choices, readers)
+                    .is_some_and(|s| s.pid == pid)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
     pub(super) fn stored_choices(&self) -> Vec<Selection> {
-        let mut v: Vec<_> = (0..self.library.profiles.len())
-            .filter_map(|i| self.mouse_selection(i))
+        // Commands bind to an explicit slot. The profile editor instead
+        // follows a name, preferring its active copy when one is available.
+        let mut v: Vec<_> = self
+            .library
+            .onboard
+            .keys()
+            .filter_map(|&id| self.mouse_slot_selection(id))
             .collect();
         for pid in self.hardware.connected_models() {
             let Some(p) = PRODUCTS.get(&pid).filter(|p| !p.dedicated()) else {
                 continue;
             };
             if let Some(profiles) = self.library.products.get(&p.model) {
-                for name in profiles.entries.keys() {
-                    if let Some(choice) = self.catalog_selection(p, name) {
+                for (&id, name) in &profiles.onboard {
+                    if profiles.entries.contains_key(name)
+                        && let Some(choice) = self.catalog_slot_selection(p, id)
+                    {
                         v.push(choice);
                     }
                 }
@@ -490,6 +559,12 @@ impl App {
             .collect();
         let mut games = self.game_links().clone();
         let lighting = lighting::choices(self, &self.games.draft.rule);
+        let rule = &self.games.draft.rule;
+        let input_error = if rule.local_inputs().nth(1).is_some() {
+            self.linked_plan(rule).err()
+        } else {
+            None
+        };
         let mut save = false;
         let mut remove = false;
         let mut forget = false;
@@ -519,6 +594,8 @@ impl App {
                         if small(ui, if d.search.open() { tr("Hide games") } else { tr("Scan for games") })
                             .on_hover_text(if cfg!(target_os = "linux") {
                                 tr("Read local Steam, Lutris and Faugus Launcher installations")
+                            } else if cfg!(windows) {
+                                tr("Read local Steam, Epic Games and Windows app installations")
                             } else {
                                 tr("Read local Steam and Epic Games installations")
                             })
@@ -573,40 +650,22 @@ impl App {
                         caption(ui, tr("Removed games keep their links paused until you restore them."));
                     }
                     ui.separator();
+                    if let Some(suggestion)=&d.imported {
+                        suggestion.options(ui,&mut d.rule,&keyboard_profiles,&mouse_profiles,&lighting);
+                        ui.separator();
+                    }
                     overline(ui, tr("LOCAL PROFILES"));
                     caption(ui, tr("Switch supported inputs when this program has focus. No onboard slot required."));
-                    let old_keyboard = d.rule.keyboard.clone();
-                    let old_mouse = d.rule.mouse.clone();
-                    for (label, profiles, key) in [
-                        (tr("Keyboard or keypad"), &keyboard_profiles, &mut d.rule.keyboard),
-                        (tr("Mouse"), &mouse_profiles, &mut d.rule.mouse),
-                    ] {
-                        if profiles.is_empty() && key.is_none() {
-                            continue;
-                        }
-                        ui.label(label);
-                        let title = |k: &crate::games::LocalKeys| format!("{} · {}", device_name(k.model), k.profile);
-                        ComboBox::from_id_salt(("game-local", label))
-                            .width(320.0f32.min(ui.available_width()))
-                            .truncate()
-                            .selected_text(key.as_ref().map_or_else(|| tr("None").into(), title))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(key, None, tr("None"));
-                                for k in profiles {
-                                    ui.selectable_value(key, Some(k.clone()), title(k));
-                                }
-                            });
-                    }
-                    lighting::follow_selection(&lighting, &mut d.rule, old_keyboard.as_ref(), false);
-                    lighting::follow_selection(&lighting, &mut d.rule, old_mouse.as_ref(), true);
-                    if old_mouse != d.rule.mouse {
-                        d.rule.local_dpi = false;
-                    }
+                    let changed = inputs::show(ui, &mut d.rule, &keyboard_profiles, &mouse_profiles, &lighting);
+                    let was_dpi = d.rule.local_dpi;
                     if let Some((_, [x,y])) = sensitivities.iter().find(|(k,_)| Some(*k) == d.rule.mouse.as_ref()) {
                         let value = if x == y { x.to_string() } else { format!("{x} × {y}") };
                         ui.checkbox(&mut d.rule.local_dpi, trf!("Use {0} DPI while focused", value));
                     } else if d.rule.local_dpi {
                         ui.checkbox(&mut d.rule.local_dpi, tr("Use profile DPI while focused (unavailable)"));
+                    }
+                    if !changed && was_dpi == d.rule.local_dpi && let Some(error) = &input_error {
+                        ui.colored_label(Color32::LIGHT_RED, notice(error.to_string()));
                     }
                     if d.rule.local_inputs().next().is_some() {
                         caption(ui, tr("Choose the full program path. After saving, review and enable the mappings in Linked Games. You can remember them between restarts."));
@@ -667,10 +726,9 @@ impl App {
                 let mut item = d.rule.clone();
                 item.title = item.title.trim().to_owned();
                 item.removed = false;
-                let same = d
-                    .original
-                    .as_ref()
-                    .filter(|original| d.name == item.executable(original));
+                let same = d.original.as_ref().filter(|original| {
+                    d.name == item.executable(original) && d.picked_package().is_none()
+                });
                 let name = if let Some(name) = same {
                     name.clone()
                 } else {
@@ -685,6 +743,17 @@ impl App {
                         }
                     }
                 };
+                if !d.bind_package(&mut item) {
+                    d.error =
+                        "This installation changed. Scan again or choose a program file.".into();
+                    return;
+                }
+                if let Some(pending) = &d.imported
+                    && let Err(e) = pending.reviewed(&item)
+                {
+                    d.error = e.to_string();
+                    return;
+                }
                 if item.local_inputs().next().is_some() && item.program.is_none() {
                     d.error =
                         "Choose the program file before linking a local input profile.".into();
@@ -692,7 +761,7 @@ impl App {
                 }
                 if let Some(key) = item
                     .local_inputs()
-                    .find(|key| item.devices.contains_key(&key.model))
+                    .find(|key| item.devices.contains_key(&key.device_model()))
                 {
                     d.error = format!(
                         "Choose either a local profile or an onboard slot for {}.",
@@ -713,7 +782,8 @@ impl App {
                 }
                 games.insert(name, item);
             }
-            if self.save_game_links(games) {
+            let consumed = d.imported.as_ref().filter(|_| save).cloned();
+            if self.commit_game_links(games, consumed.as_ref()) {
                 self.desk.games_open = false;
                 self.games.draft = Draft::default();
             }
@@ -722,53 +792,6 @@ impl App {
             self.games.draft = Draft::default();
         } else if let Some(reader) = read_slots {
             self.request_slots(reader);
-        }
-    }
-    pub(super) fn linked_devices(&mut self, ui: &mut Ui) {
-        let mut pick = None;
-        self.linked_key_panel(ui);
-        card(ui, |ui| {
-            heading(ui, tr("Linked profiles"));
-            if self.games.monitor.failed {
-                ui.label(tr("Program detection unavailable. Links are paused."));
-            }
-            for (name, rule) in self.game_links().iter().filter(|(_, rule)| !rule.removed) {
-                ui.horizontal_wrapped(|ui| {
-                    if command(ui, rule.title(name))
-                        .on_hover_text(rule.executable(name))
-                        .clicked()
-                    {
-                        pick = Some(Some(name.clone()));
-                    }
-                    if self.games.in_focus(name, rule) {
-                        ui.colored_label(GREEN, tr("In focus"));
-                    } else if self.games.monitor.running.contains(name) {
-                        ui.colored_label(GREEN, tr("Running"));
-                    }
-                    for n in rule.scenes.values().collect::<BTreeSet<_>>() {
-                        ui.label(trf!("Lighting · {0}", n));
-                    }
-                    for (target, name) in &rule.profile_lighting {
-                        ui.label(trf!(
-                            "{0} lighting · {1}",
-                            studio::output_name(*target),
-                            name
-                        ));
-                    }
-                    for k in rule.local_inputs() {
-                        ui.label(format!("{} · {}", device_name(k.model), k.profile));
-                    }
-                    for (&model, key) in &rule.devices {
-                        ui.label(trf!("{0} · Slot {1}", device_name(model), key.id));
-                    }
-                });
-            }
-            if command(ui, tr("Add game or program")).clicked() {
-                pick = Some(None);
-            }
-        });
-        if let Some(name) = pick {
-            self.edit_game(name);
         }
     }
 }
@@ -832,6 +855,7 @@ mod tests {
         state.confirmed(
             action,
             &Switched {
+                overlay: None,
                 previous: pick(from).slot,
                 selected: action.slot.clone(),
                 active: crate::worker::profiles::Active::Mouse(Box::default()),
@@ -1001,6 +1025,7 @@ mod tests {
                 state.confirmed(
                     action,
                     &Switched {
+                        overlay: None,
                         previous,
                         selected: action.device_slot(),
                         active: crate::worker::profiles::Active::Mouse(Box::default()),

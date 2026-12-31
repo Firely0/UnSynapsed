@@ -6,7 +6,7 @@ use super::{
 };
 use crate::catalog::units::{self, Scope};
 use anyhow::{Result, ensure};
-use hidapi::{BusType, HidApi, HidDevice};
+use hidapi::{BusType, HidDevice};
 
 struct Source {
     collection: Collection,
@@ -20,7 +20,7 @@ impl Source {
             "Missing verified USB descriptor"
         );
         let device = Scope::Device(collection.unit).run(|| -> Result<HidDevice> {
-            let api = HidApi::new()?;
+            let api = units::usb_hid_api()?;
             let mut matches = api.device_list().filter(|d| {
                 d.vendor_id() == 0x1532
                     && d.product_id() == collection.unit.pid
@@ -35,7 +35,7 @@ impl Source {
                 matches.next().is_none(),
                 "Ambiguous Advanced Shortcut Control collection"
             );
-            let device = units::open_hid(info, &api)?;
+            let device = units::open_usb_hid(info, &api)?;
             let actual = device.get_device_info()?;
             ensure!(
                 actual.path() == info.path() && units::hid(&actual),

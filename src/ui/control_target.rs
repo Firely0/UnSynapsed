@@ -21,7 +21,7 @@ impl Target {
                 && unit.pid == self.radio.unwrap_or(self.pid)
                 && self
                     .radio
-                    .is_none_or(|master| crate::pairing::supports(master, self.pid))
+                    .is_none_or(|master| crate::pairing::carries(master, self.pid))
         })
     }
 

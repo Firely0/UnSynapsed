@@ -3,7 +3,7 @@
 //! per-device policy as a static frame. No input hook or device animation.
 //! https://github.com/tgraupmann/UnityRESTChromaSDK#chroma_breathing
 //! https://assets.razerzone.com/dev_portal/C%2B%2B/en/_rz_chroma_s_d_k_types_8h_source.html
-use super::{Frame, Image, Kind, Plane, Rgb, Value, bgr};
+use super::{Frame, Image, Kind, Rgb, Value, bgr};
 use crate::{chroma::Address, studio::rainbow};
 use std::{
     collections::BTreeMap,
@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 
-const MOUSE_LEDS: usize = 17;
+pub(super) const MOUSE_LEDS: usize = 17;
 
 #[derive(Clone, Copy)]
 enum Pattern {
@@ -234,16 +234,9 @@ impl Canvas {
             Base::Motion(kind, play) => Arc::new(play.frame(*kind, now)),
         };
         if let Some(patches) = &self.patches {
-            let mut plane = match &frame.image {
-                Image::Colors(plane) => plane.clone(),
-                Image::Solid(color) => Plane {
-                    rows: 9,
-                    cols: 7,
-                    data: vec![*color; 63].into_boxed_slice(),
-                    keys: None,
-                },
-                Image::Hdk(_) => unreachable!("HDK frames do not target mice"),
-            };
+            let mut plane = frame
+                .mouse_plane()
+                .expect("a patch always addresses a mouse");
             for (i, play) in patches.iter().enumerate() {
                 if let Some(play) = play {
                     let slot = plane.mouse_led(i + 1);

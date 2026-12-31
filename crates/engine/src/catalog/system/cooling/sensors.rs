@@ -11,7 +11,9 @@ use std::{
 };
 
 mod history;
-pub use history::TemperatureHistory;
+pub use history::{Figures, Provider, Summary, TemperatureHistory};
+#[cfg(any(windows, target_os = "linux"))]
+use history::{Probe, Sample};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
@@ -35,80 +37,105 @@ pub(super) fn discrete_id() -> Option<u32> {
 
 const TIMEOUT: Duration = Duration::from_millis(1200);
 
-enum Purpose {
-    Curve(Sensor),
-    Display(Wake),
+pub(super) fn video_bios() -> Option<(u32, String)> {
+    if crate::TEST_SUPPORT {
+        return None;
+    }
+    #[cfg(windows)]
+    return windows::video_bios();
+    #[cfg(target_os = "linux")]
+    return linux::video_bios(
+        std::path::Path::new("/sys/bus/pci/devices"),
+        std::path::Path::new("/proc/driver/nvidia/gpus"),
+    );
+    #[cfg(not(any(windows, target_os = "linux")))]
+    None
 }
-impl Purpose {
-    fn observe(&self) -> Temperatures {
-        if crate::TEST_SUPPORT {
-            return Temperatures::default();
-        }
-        let sensor = match self {
-            Self::Curve(s) => *s,
-            Self::Display(_) => Sensor::Both,
-        };
-        #[cfg(windows)]
-        return windows::sample(sensor);
-        #[cfg(target_os = "linux")]
-        return linux::sample(sensor, std::path::Path::new("/sys/class/hwmon"));
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        return macos::sample(sensor, matches!(self, Self::Display(_)));
-        #[cfg(not(any(
-            windows,
-            target_os = "linux",
-            all(target_os = "macos", target_arch = "aarch64")
-        )))]
-        {
-            let _ = sensor;
-            Temperatures::default()
-        }
+
+fn for_curve(sensor: Sensor) -> Temperatures {
+    if crate::TEST_SUPPORT {
+        return Temperatures::default();
+    }
+    #[cfg(windows)]
+    return windows::sample(sensor);
+    #[cfg(target_os = "linux")]
+    return linux::sample(sensor, std::path::Path::new("/sys/class/hwmon"));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return macos::sample(sensor, false);
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    {
+        let _ = sensor;
+        Temperatures::default()
     }
 }
 
-type Measurement = (Instant, Temperatures);
-
-pub(in crate::catalog) struct Reader {
-    tx: mpsc::SyncSender<mpsc::Sender<Measurement>>,
-    last: Option<(Temperatures, Instant)>,
+// One outstanding request per owner. Keep display samples and fan-control
+// temperatures on distinct channels, even when both use the same provider.
+struct Worker<T> {
+    tx: mpsc::SyncSender<mpsc::Sender<(Instant, T)>>,
 }
-impl Reader {
-    pub fn new(sensor: Sensor) -> Result<Self> {
-        Self::start(Purpose::Curve(sensor))
-    }
-    fn start(purpose: Purpose) -> Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<mpsc::Sender<Measurement>>(1);
+impl<T: Send + 'static> Worker<T> {
+    fn start(wake: Option<Wake>, sample: impl Fn() -> T + Send + 'static) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<mpsc::Sender<(Instant, T)>>(1);
         thread::Builder::new()
-            .name("fan-sensors".into())
+            .name(
+                if wake.is_some() {
+                    "cooling-display"
+                } else {
+                    "fan-sensors"
+                }
+                .into(),
+            )
             .spawn(move || {
                 // Release idle display readers (including any OS handles) even
                 // when the window is hidden and there are no more UI frames.
-                let next = || match &purpose {
-                    Purpose::Curve(_) => rx.recv().ok(),
-                    Purpose::Display(_) => rx.recv_timeout(Duration::from_secs(10)).ok(),
+                let next = || {
+                    if wake.is_some() {
+                        rx.recv_timeout(Duration::from_secs(10)).ok()
+                    } else {
+                        rx.recv().ok()
+                    }
                 };
                 while let Some(send) = next() {
-                    let value = purpose.observe();
+                    let value = sample();
                     if send.send((Instant::now(), value)).is_err() {
                         break;
                     }
-                    if let Purpose::Display(wake) = &purpose {
+                    if let Some(wake) = &wake {
                         wake.now();
                     }
                 }
             })?;
-        Ok(Self { tx, last: None })
+        Ok(Self { tx })
     }
-    fn request(&self) -> Result<mpsc::Receiver<Measurement>> {
+    fn request(&self) -> Result<mpsc::Receiver<(Instant, T)>> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .try_send(tx)
             .map_err(|_| anyhow::anyhow!("Temperature reader unavailable"))?;
         Ok(rx)
     }
+}
+
+pub(in crate::catalog) struct Reader {
+    worker: Worker<Temperatures>,
+    last: Option<(Temperatures, Instant)>,
+}
+impl Reader {
+    pub fn new(sensor: Sensor) -> Result<Self> {
+        Ok(Self {
+            worker: Worker::start(None, move || for_curve(sensor))?,
+            last: None,
+        })
+    }
     pub fn read(&mut self) -> Result<Temperatures> {
         let start = Instant::now();
         let (_, v) = self
+            .worker
             .request()?
             .recv_timeout(TIMEOUT)
             .context("Temperature request timed out")?;
@@ -158,7 +185,10 @@ mod tests {
             cpu: Some(654),
             gpu: None,
         };
-        let mut reader = Reader { tx, last: None };
+        let mut reader = Reader {
+            worker: Worker { tx },
+            last: None,
+        };
         let first = Instant::now();
         let later = first + Duration::from_secs(91);
         assert_eq!(reader.accept(first, first, value).unwrap(), value);

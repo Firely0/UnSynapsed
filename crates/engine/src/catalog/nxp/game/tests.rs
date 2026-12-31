@@ -147,6 +147,71 @@ impl Write for Wire {
 }
 
 #[test]
+fn temporary_darkness_sends_one_verified_black_pair_and_the_exact_prior_effect() -> Result<()> {
+    for pid in [0x052c, 0x052d] {
+        let unit = Unit::new(pid, b"headset", 1);
+        for effect in [
+            BASE,
+            Effect::Static([2, 3, 4]),
+            Effect::Spectrum,
+            Effect::Meter(1),
+        ] {
+            let mut wire = Wire {
+                color: effect.payload(),
+                ..Default::default()
+            };
+            let mut dimmer = Dimmer::inspect(&mut wire, unit)?;
+            assert!(wire.writes.is_empty());
+            wire.lose_ack = true;
+            dimmer.change(&mut wire, true)?;
+            assert_eq!(wire.color, Effect::Frame([0; 3], [0; 3]).payload());
+            dimmer.change(&mut wire, false)?;
+            assert_eq!(wire.writes.len(), 2);
+            assert_eq!(
+                wire.writes[0][7..19],
+                [140, 0, 0, 8, 2, 0, 0, 0, 0, 0, 0, 0]
+            );
+            assert_eq!(wire.color, effect.payload());
+        }
+        for effect in [Effect::Off, Effect::Meter(3), FIRST] {
+            let mut wire = Wire {
+                color: effect.payload(),
+                ..Default::default()
+            };
+            assert!(Dimmer::inspect(&mut wire, unit).is_err());
+            assert!(wire.writes.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn temporary_headset_darkness_never_writes_after_identity_level_or_effect_changes() -> Result<()> {
+    for pid in [0x052c, 0x052d] {
+        let unit = Unit::new(pid, b"headset", 1);
+        for dark in [false, true] {
+            for change in 0..4 {
+                let mut wire = Wire::default();
+                let mut dimmer = Dimmer::inspect(&mut wire, unit)?;
+                if dark {
+                    dimmer.change(&mut wire, true)?;
+                }
+                let writes = wire.writes.len();
+                match change {
+                    0 => wire.serial[0] ^= 1,
+                    1 => wire.level ^= 1,
+                    2 => wire.color = FIRST.payload(),
+                    _ => wire.online = 0,
+                }
+                assert!(dimmer.change(&mut wire, !dark).is_err());
+                assert_eq!(wire.writes.len(), writes);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn worker_mapping_rejects_a_stale_receiver_before_any_serial_io() -> Result<()> {
     use crate::catalog::scenes;
     let pid = 0x52c;
@@ -376,7 +441,10 @@ fn overlay_only_substitutes_the_owned_color_without_changing_slots_or_status() -
         let mut rows = vec![
             (Control::NxpLight, Ok(Value::NxpLight(FIRST))),
             (Control::Sound(Light), Ok(Value::Brightness(w.level))),
-            (Control::Battery(0), Ok(Value::Battery(54, true))),
+            (
+                Control::Battery(0),
+                Ok(Value::Battery(54, crate::catalog::Charge::Known(true))),
+            ),
         ];
         match scenario {
             2 => headset.serial = b"other".to_vec(),

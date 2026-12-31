@@ -5,6 +5,26 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 type Rgb = [u8; 3];
+
+const NAMES: &[(u16, &str)] = &[
+    (0, "None"),
+    (1, "Static"),
+    (2, "Breathing"),
+    (3, "Spectrum Cycling"),
+    (4, "Wave"),
+    (5, "Reactive"),
+    (6, "Ripple"),
+    (7, "Starlight"),
+    (9, "Fire"),
+    (12, "Wheel"),
+];
+
+/// Named hardware effects exposed by the selected connection.
+pub fn names(mask: u16) -> impl Iterator<Item = &'static str> {
+    NAMES
+        .iter()
+        .filter_map(move |&(id, name)| (mask & (1 << id) != 0).then_some(name))
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Palette {
     Random,
@@ -136,6 +156,19 @@ pub fn supported(mask: u16, value: Value) -> bool {
 /// timing byte is supported. Never infer that from the mask alone. An
 /// actual reading of the same timing format is sufficient to edit it.
 pub fn supported_on(pid: u16, mask: u16, value: Value, current: Option<Value>) -> bool {
+    if let Value::Preset(Preset::Wave { direction, .. }) = value
+        && super::room_lights::supported(pid)
+        && quick_field(pid).is_some_and(|f| direct_wave_directions(&f.directions).is_empty())
+    {
+        // The 030C and 030D product middleware maps both rotation choices
+        // to flag 1 at the default speed (33). There is no distinct pair of
+        // rotation flags. Keep the actual flag when adjusting an existing Wave.
+        let expected = match current {
+            Some(Value::Preset(Preset::Wave { direction, .. })) => direction,
+            _ => 1,
+        };
+        return direction == expected && supported(mask, value);
+    }
     let timing = |v: Value| match v {
         Value::Preset(Preset::Pulse { .. }) => Some(2),
         Value::Preset(Preset::Spectrum(_)) => Some(3),
@@ -145,6 +178,16 @@ pub fn supported_on(pid: u16, mask: u16, value: Value, current: Option<Value>) -
         && (timing(value).is_none()
             || current.and_then(timing) == timing(value)
             || quick_field(pid).is_some_and(|f| f.effect_speed))
+}
+
+/// The two-way 0F/02 command cannot express every Studio direction.
+/// An empty result keeps the reported flag and offers speed only.
+pub fn direct_wave_directions(directions: &[u8]) -> &[u8] {
+    match directions {
+        [3, 4] | [11, 12] => directions,
+        [] | [1, 2, ..] | [.., 1, 2] => &[1, 2],
+        _ => &[],
+    }
 }
 
 pub fn quick_field(pid: u16) -> Option<&'static crate::panels::Field> {

@@ -107,8 +107,8 @@ pub fn valid_silence_timeout(pid: u16, seconds: u16) -> bool {
 }
 
 pub fn short_timeouts(pid: u16) -> bool {
-    // Pro Click V2 Vertical and Pro Click V2, wired and receiver.
-    matches!(pid, 0xc7 | 0xc8 | 0xd0 | 0xd1)
+    // Pro Click V2 Vertical and Pro Click V2 on cable, receiver and Bluetooth.
+    matches!(pid, 0xc7..=0xc9 | 0xd0..=0xd2)
 }
 
 /// The product middleware's isBattery.yes.alwaysReadPowerSavingFromDevice
@@ -222,6 +222,23 @@ pub fn sleep_seconds(pid: u16, n: u16) -> Option<u16> {
 /// and 214/763.9b8932186d89b6a981bb.js.
 pub(super) fn threshold_transactions(link: &Link, tx: u8) -> Result<(u8, u8)> {
     if let Some((receiver, _)) = link.io.paired_receiver() {
+        if let Some([mouse, _]) = crate::pairing::fixed_children(receiver) {
+            ensure!(link.pid == mouse && tx == 0, "Unsupported connection");
+            return Ok((tx, tx));
+        }
+        if crate::pairing::original::host(receiver)
+            && crate::pairing::supports(receiver, link.pid)
+            && PRODUCTS
+                .get(&link.pid)
+                .is_some_and(|p| p.controls.contains(&Control::Threshold(tx)))
+        {
+            let tx = if crate::pairing::keyboard(link.pid) {
+                0x9f
+            } else {
+                MOUSE
+            };
+            return Ok((tx, tx));
+        }
         ensure!(
             crate::pairing::supports(receiver, link.pid)
                 && PRODUCTS

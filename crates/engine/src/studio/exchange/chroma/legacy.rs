@@ -15,7 +15,6 @@ const BAD_FILE: &str = "Invalid Synapse archive";
 const BAD_PROFILE: &str = "Invalid Synapse 3 lighting profile.";
 const BAD_REGION: &str = "Invalid lighting region";
 const TOO_LARGE: &str = "The lighting archive is too large. Export fewer scenes at once.";
-const LONG_CLIP: &str = "Studio loops after 300 seconds. Longer effects restart early.";
 const MAX_XML: u64 = 4 * 1024 * 1024;
 const MAX_PROFILES: usize = 256;
 const MAX_REGIONS: usize = 1024;
@@ -208,6 +207,16 @@ fn check_markup(xml: &str) -> Result<()> {
     Ok(())
 }
 
+/// Review one Synapse 3 LightingEffects XML document from a local export.
+/// Nothing is selected automatically. Batch callers must also cap the
+/// aggregate XML input at 16 MiB and the resulting list at 256 entries.
+pub fn legacy_profile(bytes: &[u8]) -> Result<Vec<Entry>> {
+    ensure!(bytes.len() as u64 <= MAX_XML, TOO_LARGE);
+    let entries = profile(bytes)?;
+    ensure!(entries.len() <= MAX_PROFILES, TOO_LARGE);
+    Ok(entries)
+}
+
 fn profile(bytes: &[u8]) -> Result<Vec<Entry>> {
     let xml = std::str::from_utf8(bytes).ok().context(BAD_PROFILE)?;
     check_markup(xml)?;
@@ -257,6 +266,15 @@ fn profile(bytes: &[u8]) -> Result<Vec<Entry>> {
     Ok(entries(&title, draft, positions, review))
 }
 
+fn center(region: Xml<'_>) -> Option<[i32; 2]> {
+    let item = one(region, "Center").ok()?;
+    let axis = |name| {
+        let value = field::<f64>(item, name).ok()??;
+        (value.abs() <= 2500.).then(|| (value * 40.).round() as i32)
+    };
+    Some([axis("px")?, axis("py")?])
+}
+
 fn layer<'a>(
     source: Xml<'a>,
     inventory: &devices::Inventory,
@@ -291,9 +309,12 @@ fn layer<'a>(
         return Ok(());
     }
     let kind = effect(name)?;
-    // Module 2904 defines Tidal for Studio JSON only. Its Synapse 3
-    // converter has no mapping for the colors, timing or center.
-    ensure!(kind != Kind::Tidal, "Unsupported Studio effect “{name}”.");
+    // Neither Studio module 2904 nor the separate Synapse 3 account
+    // migration converter defines XML Tidal colors, timing or center.
+    ensure!(
+        kind != Kind::Tidal,
+        "Studio cannot import Tidal from Synapse 3 XML. Add the layer manually."
+    );
     let mut base = Layer::new(kind, draft.length);
     if let Some(title) = text(source, "Name")?.map(clean).filter(|s| !s.is_empty()) {
         base.name = title;
@@ -311,12 +332,16 @@ fn layer<'a>(
     let regions = list(one(source, "Regions")?, "EffectRegion", MAX_REGIONS)?;
     ensure!(!regions.is_empty(), "No assigned lights in this layer.");
     let mut layer_notes = Notes::new();
+    let mut anchor = None;
     if kind == Kind::Wheel {
         // Studio takes both controls from the first region for the whole
         // wheel. Its global canvas center is not a per-device percentage.
         base.reverse = optional(regions[0], "Direction")?.is_some();
         if optional(regions[0], "Center")?.is_some() {
-            layer_notes.insert("Set the effect center on the device canvas.".into());
+            anchor = center(regions[0]);
+            if anchor.is_none() {
+                layer_notes.insert(geometry::CENTER_NOTE.into());
+            }
         }
     }
     let first = draft.layers.len();
@@ -351,7 +376,7 @@ fn layer<'a>(
         for item in items {
             let mut mapped = layer.clone();
             let mut item_notes = notes.clone();
-            match inventory.assign(&mut mapped, item, &mut item_notes) {
+            match inventory.assign(&mut mapped, item, anchor, &mut item_notes) {
                 Ok(()) => {
                     let target = mapped.target.expect("only mapped regions");
                     review.outputs.entry(target).or_default().extend(item_notes);
@@ -410,18 +435,8 @@ fn finish(
 ) -> Entry {
     let mut entry = Entry::new(title);
     entry.notes = notes;
-    // A finite series must fit on the local timeline, or the loop point
-    // will cut it short even though the per-layer repeat count is correct.
-    let duration = draft
-        .layers
-        .iter()
-        .map(|l| (l.period() + l.motion.pause) * u32::from(l.motion.cycles.max(1)))
-        .max()
-        .unwrap_or_default();
-    if duration > 300_000 {
-        entry.notes.insert(LONG_CLIP.into());
-    }
-    entry.finish(scene(draft, positions, duration));
+    let result = scene(draft, positions, &mut entry.notes);
+    entry.finish(result);
     // Require a deliberate choice even for a fully mapped legacy scene.
     entry.selected = false;
     entry

@@ -25,6 +25,14 @@ pub struct OnboardReview {
     pid: u16,
 }
 
+impl OnboardReview {
+    /// The slot stores only the desktop rate for this connection. Keep
+    /// live receiver overrides and the in-game policy out of the preview.
+    pub fn desktop_rate(&self) -> u16 {
+        self.request.profile.rates(self.pid)[0]
+    }
+}
+
 impl OnboardRequest {
     pub fn prepared(&self) -> Profile {
         let mut p = self.profile.clone();

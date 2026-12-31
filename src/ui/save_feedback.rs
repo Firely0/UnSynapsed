@@ -14,6 +14,11 @@ pub(super) struct State {
     // Once lost, the evidence for this request cannot become valid again.
     expired: bool,
     last: Option<Receipt>,
+    // The open button drawer or its follow-up review can outlive a request.
+    button: Option<(buttons::Target, Scope)>,
+    // Keep the same editor from a profile read through explicit confirmation.
+    profile_review: Option<Scope>,
+    macro_review: Option<Scope>,
     // Different edits on the same control can have identical values and timestamps.
     revision: u64,
 }
@@ -34,6 +39,7 @@ enum Editor {
 
 struct Scope {
     editor: Editor,
+    source: games::Source,
     plate: Option<u8>,
 }
 
@@ -41,6 +47,7 @@ impl Scope {
     fn catalog(app: &App, pid: u16) -> Self {
         Self {
             editor: Editor::Catalog(app.control_target(pid)),
+            source: games::Source::capture(app, PRODUCTS[&pid].model, pid),
             plate: app.hardware.plates.get(&pid).copied(),
         }
     }
@@ -58,6 +65,7 @@ impl Scope {
                 slot: app.current_mouse_slot(),
                 local: target == Target::Mouse && app.live_mouse(),
             },
+            source: games::Source::capture(app, WIRED, app.pid),
             plate: app.hardware.plates.get(&app.pid).copied(),
         }
     }
@@ -71,7 +79,13 @@ impl Scope {
 
     fn connected_to_same_unit(&self, app: &App) -> bool {
         let pid = self.pid();
+        // A receiver can remain attached while the reviewed child changes.
+        let model = match self.editor {
+            Editor::Catalog(_) => PRODUCTS[&pid].model,
+            Editor::Dedicated { .. } => WIRED,
+        };
         !app.hardware.inventory_failed()
+            && games::Source::capture(app, model, pid) == self.source
             && app.hardware.plates.get(&pid).copied() == self.plate
             && match &self.editor {
                 Editor::Catalog(t) => {
@@ -128,6 +142,10 @@ impl Scope {
 // assignments, macro bytes, user text or complete profiles are kept here.
 enum Operation {
     Inspect,
+    ReadButton,
+    ProfileTransfer,
+    ProfileSelection,
+    MouseMacro,
     #[cfg(windows)]
     LightingController,
     Switch,
@@ -238,7 +256,14 @@ impl State {
     pub(super) fn begin(&mut self, pending: Option<Request>) {
         if let Some(request) = &pending {
             let supersedes = match request.operation {
-                Operation::Restore => false,
+                Operation::Restore
+                | Operation::ReadButton
+                | Operation::ProfileSelection
+                | Operation::MouseMacro => false,
+                Operation::ProfileTransfer => {
+                    self.profile_review = None;
+                    false
+                }
                 #[cfg(windows)]
                 Operation::LightingController => false,
                 Operation::Inspect => self.last.as_ref().is_some_and(|last| {
@@ -418,6 +443,7 @@ impl App {
         job: &Job,
         edit: Option<&automatic::remember::ReplyCheck>,
     ) -> Option<Request> {
+        use crate::catalog::onboard::Request as Memory;
         use Operation::*;
         let dedicated = |target| {
             let name = self.editing_profile(target);
@@ -464,6 +490,35 @@ impl App {
                 });
             }
             Job::Switch(ticket) => (ticket.pid, Switch),
+            Job::ReviewOnboard(_) | Job::StoreOnboard(_) => {
+                return Some(Request {
+                    scope: Scope::dedicated(self, Target::Mouse),
+                    operation: ProfileTransfer,
+                    saved: false,
+                });
+            }
+            // The macro library owns a separate preview for its named copies.
+            Job::Memory(Memory::Review(source, ..)) if self.catalog_memory_open(source.pid) => {
+                (source.pid, ProfileTransfer)
+            }
+            Job::Memory(Memory::Store(plan)) => (plan.source.pid, ProfileTransfer),
+            Job::Memory(Memory::Inspect(pid)) | Job::SelectMap(pid, ..) => (*pid, ProfileSelection),
+            Job::Memory(Memory::Activate(inv, _) | Memory::Keymaps(inv, _)) => {
+                (inv.pid, ProfileSelection)
+            }
+            // A manual live selection can become this computer's restart
+            // choice. Background actions have no selected local profile.
+            Job::LiveButtons(request) if request.plan.selection().is_some() => {
+                (request.plan.pid, ProfileSelection)
+            }
+            Job::ActivateButtons(request) => (request.plan().pid, ProfileSelection),
+            Job::Import(_) | Job::PrepareDelete(_) | Job::Upload(..) | Job::Delete(_) => {
+                return Some(Request {
+                    scope: Scope::dedicated(self, Target::Mouse),
+                    operation: MouseMacro,
+                    saved: false,
+                });
+            }
             Job::Edit(_, _, _, p, f) if f.restoring => {
                 return Some(Request {
                     scope: Scope::dedicated(self, p.target),
@@ -490,6 +545,9 @@ impl App {
                     None => Controls(plan.observed_edits().to_vec()),
                 },
             ),
+            // A single-button read is pinned to a profile, layer and slot.
+            // Unlike Inspect, it cannot discover a different active bank.
+            Job::Button(t, None, _) => (t.pid, ReadButton),
             Job::Button(t, Some(edit), _) => (
                 t.pid,
                 Button(
@@ -540,7 +598,84 @@ impl App {
         })
     }
 
+    pub(super) fn remember_button_review(&mut self, target: buttons::Target) {
+        self.saves.button = Some((target, Scope::catalog(self, target.pid)));
+    }
+
+    // A reviewed macro write can outlive its read, including on a receiver
+    // whose USB arrival stays unchanged while its paired mouse changes.
+    pub(super) fn confirm_macro_change(&mut self, job: Job) {
+        self.saves.macro_review = Some(match &job {
+            Job::ActivateButtons(request) => Scope::catalog(self, request.plan().pid),
+            _ => Scope::dedicated(self, Target::Mouse),
+        });
+        self.confirmation = Some(job);
+    }
+
+    fn recheck_macro_confirmation(&mut self) {
+        let Some(scope) = &self.saves.macro_review else {
+            return;
+        };
+        if !matches!(
+            self.confirmation,
+            Some(
+                Job::ActivateButtons(_)
+                    | Job::Activate(_, true)
+                    | Job::Assign(_, true)
+                    | Job::Upload(..)
+                    | Job::Delete(_)
+            )
+        ) {
+            self.saves.macro_review = None;
+        } else if self.stopped || !scope.current(self) {
+            self.saves.macro_review = None;
+            self.confirmation = None;
+            let message = "The device or profile changed. Review it again.";
+            if matches!(
+                self.msg.as_str(),
+                "Waiting for device…" | "Review the onboard macro before deleting it."
+            ) {
+                self.msg = message.into();
+            }
+            self.info(message);
+        }
+    }
+
+    pub(super) fn recheck_profile_review(&mut self) {
+        let Some(scope) = &self.saves.profile_review else {
+            return;
+        };
+        let open = match scope.editor {
+            Editor::Dedicated { .. } => self.onboard.is_some(),
+            Editor::Catalog(_) => self.catalog_memory_open(scope.pid()),
+        };
+        if !open {
+            self.saves.profile_review = None;
+        } else if self.stopped || !scope.current(self) {
+            match scope.editor {
+                Editor::Dedicated { .. } => self.discard_mouse_review(),
+                Editor::Catalog(_) => self.discard_catalog_review(scope.pid(), false),
+            }
+            self.saves.profile_review = None;
+        }
+    }
+
     pub(super) fn recheck_saves(&mut self) -> bool {
+        self.recheck_profile_review();
+        self.recheck_macro_confirmation();
+        if let Some((target, scope)) = &self.saves.button
+            && !scope.current(self)
+        {
+            self.product.forget_button(*target);
+            if matches!(&self.confirmation, Some(Job::Button(t, Some(_), _)) if t == target)
+                || matches!(&self.confirmation, Some(Job::StoreButton(e)) if e.target() == *target)
+            {
+                self.confirmation = None;
+                self.resume.revision = None;
+                self.info("The device or profile changed. Read controls again.");
+            }
+            self.saves.button = None;
+        }
         if self
             .saves
             .last
@@ -582,6 +717,7 @@ impl App {
         completed: bool,
         event: &crate::worker::Delivery,
     ) -> Disposition {
+        use crate::catalog::onboard::Response::Preview;
         use Disposition::{Discard, Ordinary};
         use Reply::*;
         let panel = matches!(
@@ -594,6 +730,19 @@ impl App {
                 | UnconfirmedRate(..)
         );
         if !completed {
+            if matches!(
+                event.reply,
+                OnboardReview(..)
+                    | OnboardStored(..)
+                    | Memory(..)
+                    | Imported(..)
+                    | DeleteReady(..)
+                    | AssignmentUpload(..)
+                    | LiveButtonUpload(..)
+                    | ActivationUpload(..)
+            ) {
+                return Discard;
+            }
             return if event.completed.is_none()
                 || !(panel
                     || matches!(
@@ -621,6 +770,9 @@ impl App {
             && matches!(
                 self.msg.as_str(),
                 "Waiting for device…"
+                    | "Checking the onboard macro and assignments before deletion…"
+                    | "Reading onboard profiles and checking macros…"
+                    | "Saving and verifying the onboard profile. Keep the mouse connected."
                     | "Checking onboard macros and button assignments. Scanning all profiles can take a minute."
                     | "Reading both layers. Close other Razer software if button reads stall."
             )
@@ -647,6 +799,23 @@ impl App {
             return Discard;
         }
         if self.saves.expired || !scope.current(self) {
+            if matches!(operation, Operation::MouseMacro) {
+                self.editor.loading = false;
+                return Discard;
+            }
+            let profile = matches!(
+                operation,
+                Operation::ProfileTransfer | Operation::ProfileSelection
+            );
+            if profile {
+                match scope.editor {
+                    Editor::Dedicated { .. } => self.discard_mouse_review(),
+                    Editor::Catalog(_) => {
+                        self.discard_profile_cycle(event.completed);
+                        self.discard_catalog_review(pid, true);
+                    }
+                }
+            }
             // A late failure can clear a new mouse's polling state or replace
             // its message just as a late success can replace its settings.
             if matches!(scope.editor, Editor::Dedicated { .. }) {
@@ -654,7 +823,7 @@ impl App {
             }
             // Keep the error path for a failed upload or stored assignment.
             // Never clear a panel which already belongs to the new unit.
-            if panel
+            if (panel || profile || matches!(event.reply, Button(..)))
                 && self.hardware.selected == Some(pid)
                 && self.hardware.message == "Waiting for the device…"
             {
@@ -662,6 +831,7 @@ impl App {
                     "The device or profile changed. Read controls again.".into();
             }
             return if panel
+                || profile
                 || matches!(
                     &event.reply,
                     Button(..)
@@ -683,6 +853,20 @@ impl App {
             self.msg = "The device or profile changed. Read controls again.".into();
             return Discard;
         }
+        if matches!(operation, Operation::ProfileTransfer) {
+            if matches!(event.reply, OnboardReview(..) | Memory(_, Ok(Preview(..)))) {
+                self.saves.profile_review = Some(scope);
+            }
+            // The transfer dialog records its own verified slot link.
+            return Ordinary;
+        }
+        if matches!(
+            operation,
+            Operation::ReadButton | Operation::ProfileSelection | Operation::MouseMacro
+        ) {
+            // These editors own their read or selection results.
+            return Ordinary;
+        }
         let Some(mut outcome) = operation.result(pid, event) else {
             return Ordinary;
         };
@@ -696,6 +880,14 @@ impl App {
             )
         {
             outcome = Outcome::Unavailable;
+        }
+        if let Operation::Controls(edits) = &operation
+            && let [edit] = edits.as_slice()
+            && matches!(edit.control, Control::BluetoothEq(_))
+            && matches!(outcome, Outcome::Confirmed(_))
+            && let Controls(_, Ok(rows)) = &event.reply
+        {
+            self.remember_bluetooth_eq(*edit, rows);
         }
         let on_disk = saved
             || match &operation {

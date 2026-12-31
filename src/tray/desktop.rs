@@ -53,7 +53,12 @@ struct Actions {
     available: bool,
     hidden: bool,
     exit: bool,
-    chosen: Option<Item>,
+    chosen: super::Selection,
+}
+impl Actions {
+    fn can_hide(&self) -> bool {
+        self.available && !self.exit
+    }
 }
 pub(super) struct Signals {
     ctx: Context,
@@ -91,7 +96,7 @@ impl Signals {
     }
     pub fn choose(&self, item: Item) {
         let open = item.action == super::Action::Open;
-        self.state().chosen = Some(item);
+        self.state().chosen.choose(item);
         if open {
             self.show();
         } else {
@@ -119,9 +124,12 @@ impl Tray {
             language: std::cell::Cell::new(Language::current()),
         })
     }
+    pub(crate) fn can_hide(&self) -> bool {
+        self.actions.state().can_hide()
+    }
     pub(crate) fn hide(&self) -> bool {
         let mut state = self.actions.state();
-        if !state.available || state.exit {
+        if !state.can_hide() {
             return false;
         }
         let ctx = &self.actions.ctx;
@@ -163,7 +171,16 @@ impl Tray {
         self.actions.exit();
     }
     pub(crate) fn take_item(&self) -> Option<Item> {
-        self.actions.state().chosen.take()
+        self.actions.state().chosen.item.take()
+    }
+    pub(crate) fn capture_request(&self) -> Option<super::CaptureRequest> {
+        let mut state = self.actions.state();
+        let exit = state.exit;
+        state.chosen.capture_request(exit)
+    }
+    #[cfg(test)]
+    pub(crate) fn mock_choose(&self, item: Item) {
+        self.actions.choose(item);
     }
     pub(crate) fn show(&self) {
         self.actions.show();

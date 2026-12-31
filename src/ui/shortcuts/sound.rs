@@ -98,6 +98,9 @@ impl Picker {
                         tr("Connect a second output before using this shortcut."),
                     );
                 }
+                if let Some(next) = action.and_then(|a| list.target_label(a)) {
+                    caption(ui, trf!("Next playback device · {0}", next));
+                }
             }
             Some(Err(e)) => caption(ui, notice(e)),
             None => caption(ui, tr("Reading playback devices…")),
@@ -155,6 +158,9 @@ impl App {
         let (action, eq) = match initial {
             Some(Destination::Speakers(a)) => (Some(*a), None),
             Some(Destination::AudioEq(a)) => (None, Some(*a)),
+            // Control Pod 0566 uses Cycle down for a single unassigned
+            // Source click. It is a suggestion in this picker only.
+            None if self.suggest_pod_cycle(current) => (Some(Action::CycleDown), None),
             _ => (None, None),
         };
         let state = &mut self.shortcuts;

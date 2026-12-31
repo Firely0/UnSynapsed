@@ -4,7 +4,7 @@
 
 Use **Settings > Audio** to listen to games, movies and other apps through headphones. This works independently of the device catalog. You can use ordinary stereo headphones without a Razer device or a Synapse installation.
 
-**Set up one 7.1 playback source and leave it running.** Stereo, 5.1 and 7.1 can play back to back without a mode change. Your player has to send the individual channels. UnSynapsed turns the incoming channels into a stereo headphone mix. System-wide playback covers apps using that source. An app pinned to another output can bypass it.
+**Set up one 7.1 playback source and leave it running.** Stereo, 5.1 and 7.1 can play back to back without a mode change. A source with twelve individually assigned PCM channels can also carry [7.1.4 height audio](#height-audio). Your player has to send the individual channels. UnSynapsed turns the incoming channels into a stereo headphone mix. System-wide playback covers apps using that source. An app pinned to another output can bypass it.
 
 ## First listen
 
@@ -15,6 +15,17 @@ Use **Settings > Audio** to listen to games, movies and other apps through headp
 5. Choose **Stop** when finished. Playback can continue while UnSynapsed is in the tray. Quit the app to end the session. When UnSynapsed changes a default temporarily, it tries to restore the previous output on Stop and leaves later manual changes alone. If a device disconnects or the app exits unexpectedly, check the output in system sound settings.
 
 UnSynapsed remembers your sound adjustments and the devices from the last successful session locally. The first **Refresh devices** after restarting can select those devices again by their identifiers. Device names, player names and permission to change the system default are never saved here. Starting the app or opening a profile never starts audio capture. UnSynapsed processes audio in memory. It does not save the audio, send it over the network or install an audio driver.
+
+## Check surround setup
+
+Turn on **Check surround setup** above the channel meters for a checklist that follows your selections.
+
+1. Confirm the headphone name. Run **Test 7.1** or **Test 7.1.4**. Mark the listening check only if you heard every position. If a position is missing, stop playback and repeat it under **Speaker positions**. Device refresh, errors and changes to the mix clear the listening check.
+2. Choose **Start**, then select the displayed source as the player's output. **Check app routing** asks the OS once for active apps attached to that source. Names disappear after eight seconds. Indirect or protected streams may be absent. Linux needs the local [pactl sink-input listing](https://github.com/pulseaudio/pulseaudio/blob/master/src/utils/pactl.c) for this check. A macOS session limited to one app shows only that selection.
+3. Use **App audio > Refresh apps** while the player is active. On Windows, **Use playback source** fills the app's output selector. Review the choice and choose **Save app output** to make the change in Windows, or **Cancel** to discard it. On PipeWire, select a playing stream to move it for this session. Reopen the player if needed.
+4. Check **Input channels** for the opened speaker map. **Recent input** lists the lanes with signal in the last three seconds. A quiet passage can leave some blank. Try a track with known surround audio. If the source itself is stereo, choose a mapped multichannel source. If all meters stay quiet, check mute, your app's output, shared mode and PCM decoding.
+
+The guide does not start playback, change a device or save any app names. A successful channel test checks the headphone path. The meters and app check help you verify what the player sends.
 
 ## Windows
 
@@ -34,7 +45,7 @@ The temporary default switch leaves the communications role alone. Keep UnSynaps
 
 On macOS 14.2 and later, choose a separate playback device with a supported speaker layout. Allow [system audio recording](https://support.apple.com/guide/mac-help/mchld6aa7d23/mac) if macOS asks. If the input meters stay silent, check that permission before switching devices. The original output can still be heard while you monitor it. For eligible headsets with a microphone, UnSynapsed checks the stream direction and taps only the playback stream. Keep the source and headphones connected. Use a separate physical headphone output. An aggregate or multi-output device could route audio straight back to the source.
 
-For multichannel sources, choose **Open Audio MIDI Setup** and [assign speakers](https://support.apple.com/guide/audio-midi-setup/set-external-speakers-stereo-surround-sound-ams1005/mac). Set the stereo left and right channels to the same front pair as the surround layout. The renderer follows named front, center, subwoofer, side and back channels, including layouts with fewer than eight speakers. It leaves unknown, duplicate, wide, center-back and height assignments unavailable.
+For multichannel sources, choose **Open Audio MIDI Setup** and [assign speakers](https://support.apple.com/guide/audio-midi-setup/set-external-speakers-stereo-surround-sound-ams1005/mac). Set the stereo left and right channels to the same front pair as the surround layout. The renderer follows named front, center, subwoofer, side and back channels, including layouts with fewer than eight speakers. Unknown, duplicate, wide, center-back and incomplete height assignments are unavailable.
 
 For a silent source, UnSynapsed supports the original [BlackHole 16ch](https://github.com/ExistentialAudio/BlackHole) virtual loopback if you installed it separately. Select it to see the channel numbers for your current speaker layout. If you change the assignments, refresh the devices before starting again.
 
@@ -58,7 +69,9 @@ On PipeWire with `pipewire-pulse`, a temporary output requires the package that 
 
 For a separate source on PipeWire, check **Use an existing playback output**. If the temporary output is unavailable or you use native PulseAudio, UnSynapsed offers existing outputs directly. Monitoring an existing output works without `pw-cat` or `pactl`. Select a suitable source and a separate physical headphone output. The original source can still be audible. Network sinks, ambiguous routes and unverified speaker maps are unavailable.
 
-Both options can use the source as the temporary system default. Leave that box clear to select it only in a player or your desktop mixer. If the player or audio server spreads stereo into the other channels, the meters show that expanded signal. Disable upmixing in the player or desktop mixer if you want to preserve the original channel layout.
+Both options can use the source as the temporary system default. Leave that box clear to select it only in a player or your desktop mixer.
+
+If a stereo track sounds louder, turn the volume down and check **Input channels**. A player or sound server can copy stereo into the rear or height channels before UnSynapsed receives it. Those copies can add up in the headphone mix. The meters show the signal the app receives. UnSynapsed keeps all incoming channels because a surround track can intentionally carry the same sound in several speakers. Disable upmixing in the player or desktop mixer to keep the original layout.
 
 On PipeWire with `/usr/bin/pactl` installed, you can move a stream into a running session. Start playback, choose **App audio > Refresh apps** and check the player. Clear the checkbox to return the stream. Stop the session before closing the player so its original output is still available for restoration. Volume and mute changes may persist in the desktop mixer. On a native PulseAudio server, use the desktop mixer to move individual streams.
 
@@ -96,6 +109,18 @@ A browser can deliver multiple channels, but the service, browser, codec and ope
 - **FL and FR** are front left and right. **C** is the center, often used for dialogue. **LFE** carries low-frequency effects. **BL/BR** and **SL/SR** are the back and side pairs.
 - The meters show activity before processing. A stereo video can light only FL and FR on an eight-channel output. A 5.1 track can use either the side or the back pair. Quiet passages need not use every speaker.
 - **Widen stereo sources** optionally adds space to stereo. It backs off when discrete surround is present and waits briefly before resuming. It cannot recover a discarded surround track. Widening never lights extra input meters.
+
+## Height audio
+
+Choose an existing source that can deliver 7.1.4 PCM. The eight conventional channels need separate side and back pairs. **TFL** and **TFR** carry top front left and right. **TBL** and **TBR** carry top back left and right. An unlabelled twelve-channel device is insufficient.
+
+- Windows checks the [PCM speaker mask](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatextensible) for these twelve positions (`0x2D63F`).
+- Linux checks the [channel map](https://www.freedesktop.org/software/pulseaudio/doxygen/channelmap_8h.html) of an existing source and its monitor. The temporary **UnSynapsed 7.1** output remains eight channels.
+- macOS accepts explicit speaker assignments and matching [Core Audio layout tags](https://developer.apple.com/documentation/coreaudiotypes/kaudiochannellayouttag_atmos_7_1_4). For BlackHole 16ch, assign all twelve speakers by name and leave four lanes unused. The stock and manual eight-channel maps retain their existing behavior.
+
+Choose **Test 7.1.4** to hear twelve positions, then use **Speaker positions > Overhead** to set angles and individual levels. **Start** monitors your selected source. Check the live channel names and meters while a player sends decoded multichannel PCM. Test tones check the renderer only. They cannot confirm that your player sends height signals.
+
+Stereo, 5.1 and 7.1 retain their available channels. If the height meters move on these tracks, check whether your player or operating system is expanding the signal. UnSynapsed does not decode object audio or create height channels from the horizontal mix.
 
 ## Tune the mix
 

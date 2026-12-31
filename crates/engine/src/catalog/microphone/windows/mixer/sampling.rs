@@ -68,6 +68,33 @@ fn current(policy: &Com<Policy>, id: &[u16]) -> Result<Wave> {
         wave.rate(wave.hz())
     }
 }
+fn idle(device: &Com<Device>) -> Result<bool> {
+    use ::windows::{
+        Win32::{
+            Media::Audio::{AudioSessionStateActive, IAudioSessionManager2, IMMDevice},
+            System::Com::CLSCTX_ALL,
+        },
+        core::Interface,
+    };
+    let raw = device.raw();
+    // SAFETY: the physical capture IMMDevice and its apartment outlive all
+    // borrowed interfaces. Only read session state. Never open a stream to
+    // probe availability, or enumerate the owners of other applications.
+    unsafe {
+        let endpoint = IMMDevice::from_raw_borrowed(&raw).context("Microphone changed")?;
+        let sessions: IAudioSessionManager2 = endpoint.Activate(CLSCTX_ALL, None)?;
+        let list = sessions.GetSessionEnumerator()?;
+        let count = list.GetCount()?;
+        ensure!((0..=1024).contains(&count), "Microphone changed");
+        for index in 0..count {
+            if list.GetSession(index)?.GetState()? == AudioSessionStateActive {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn endpoint(pid: u16, edit: Option<&RateEdit>) -> Result<Format> {
     let mut count = 0;
     adapters(pid, Flow::Capture, |_, _, _| {
@@ -122,6 +149,10 @@ fn endpoint(pid: u16, edit: Option<&RateEdit>) -> Result<Format> {
         };
         if let Some(edit) = edit {
             single(pid)?;
+            ensure!(
+                idle(device)?,
+                "Stop applications using this microphone before changing the sampling rate."
+            );
             ensure!(
                 edit.before == info
                     && info.supported.contains(&edit.next)

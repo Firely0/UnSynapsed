@@ -1,12 +1,13 @@
 //! Read and review are separate from committing to the local library.
 use super::*;
 use crate::catalog::PRODUCTS;
-use crate::profile_file::File;
+use crate::profile_file::{File, backup::catalog_pid, editor_pid};
 use crate::ui::{
     file_browser::{Browser, Kind},
-    games::device_name,
+    profiles::editor_name,
 };
 use std::collections::BTreeMap;
+mod contents;
 
 // Portable profiles reference local macros by name. An explicit onboard ID
 // is a different choice, even when a local macro happens to have its label.
@@ -57,25 +58,37 @@ fn confirmed(file: &File, checks: &Confirmations) -> bool {
 pub(super) struct Picker {
     expected: Option<u16>,
     file: Option<File>,
+    // Setup chooses its destination before opening the package. Do not
+    // substitute a newly selected library between the two review screens.
+    setup: Option<(Library, &'static Model)>,
     exporting: bool,
     confirmations: Confirmations,
     path: String,
     browser: Browser,
+    contents: contents::Review,
 }
 
 fn open(path: PathBuf, expected: Option<u16>) -> Dialog {
     start(Phase::Reading, move || {
-        anyhow::ensure!(file_browser::local(&path), "Choose a file on a local drive");
-        let file = File::open(&path, expected)?;
-        Ok(Transfer::File(Box::new(Picker {
-            expected,
-            file: Some(file),
-            ..Picker::default()
-        })))
+        Picker::open(&path, expected, None).map(Transfer::File)
     })
 }
 
 impl Picker {
+    pub(super) fn open(
+        path: &std::path::Path,
+        expected: Option<u16>,
+        setup: Option<(Library, &'static Model)>,
+    ) -> Result<Box<Self>> {
+        anyhow::ensure!(file_browser::local(path), "Choose a file on a local drive");
+        Ok(Box::new(Self {
+            expected,
+            file: Some(File::open(path, expected)?),
+            setup,
+            ..Self::default()
+        }))
+    }
+
     fn import(expected: Option<u16>) -> Dialog {
         Dialog::Profiles(Box::new(Self {
             expected,
@@ -115,7 +128,6 @@ impl Picker {
     fn options(ui: &mut Ui, file: &mut File, checks: &mut Confirmations) {
         let vendor = file.vendor();
         let o = &mut file.options;
-        let count = o.rows.iter().filter(|c| c.enabled).count();
         ui.horizontal_wrapped(|ui| {
             if small(ui, tr("Select all")).clicked() {
                 for p in &mut o.rows {
@@ -127,9 +139,14 @@ impl Picker {
                     p.select(false);
                 }
             }
+            let count = o.rows.iter().filter(|c| c.enabled).count();
             caption(ui, trf!("{0} of {1} profiles", count, o.rows.len()));
+            if !vendor && count > crate::profile_file::MAX_PROFILES {
+                ui.colored_label(ui.visuals().warn_fg_color, tr("Choose one to 512 profiles"));
+            }
         });
         ui.separator();
+        let mut include = None;
         for (index, p) in o.rows.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
                 if ui
@@ -137,6 +154,26 @@ impl Picker {
                     .changed()
                 {
                     p.select(p.enabled);
+                }
+                if p.enabled && (p.member.is_some() || !p.switches.is_empty()) {
+                    ui.indent("keymap-switches", |ui| {
+                        if let Some(member) = &p.member {
+                            ui.horizontal_wrapped(|ui| {
+                                caption(ui, trf!("Keymap {0} · {1}", member.id, member.bank));
+                                if small(ui, tr("Include entire bank")).clicked() {
+                                    include = Some(member.bank.clone());
+                                }
+                            });
+                        }
+                        for switch in &mut p.switches {
+                            let input = PRODUCTS.get(&o.model)
+                                .and_then(|product| product.layout().buttons.iter().find(|b| b.id == switch.input))
+                                .map_or(switch.input.as_str(), |key| key.label.as_str());
+                            ui.checkbox(&mut switch.enabled, format!(
+                                "{} · {}", input_caption(input), notice(switch.action.label())
+                            ));
+                        }
+                    });
                 }
                 if p.enabled && !p.assignments.is_empty() {
                     ui.indent("macro-assignments", |ui| {
@@ -153,6 +190,9 @@ impl Picker {
                 }
             });
         }
+        if let Some(bank) = include {
+            o.include_bank(&bank);
+        }
         if o.rows.iter().any(|p| !p.assignments.is_empty()) {
             caption(
                 ui,
@@ -161,35 +201,36 @@ impl Picker {
                 ),
             );
         }
-        if vendor && o.rows.iter().any(|p| !p.assignments.is_empty()) {
+        if o.rows.iter().any(|p| p.enabled && !p.turn_paths.is_empty()) {
             ui.separator();
-            ui.checkbox(&mut o.timing,tr("Include Synapse playback delays")).on_hover_text(tr("Include short pauses added during playback, even when absent from the visible rows."));
-            if o.wheel {
-                ui.checkbox(&mut o.legacy, tr("Use older wheel codes (6 up, 7 down)"))
-                    .on_hover_text(tr(
-                        "Use when vertical scroll steps appear as horizontal tilt.",
-                    ));
-            }
-            if o.movement {
-                ui.label(tr("Original screen size and scale"));
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(DragValue::new(&mut o.screen[0]).range(1..=131072));
-                    ui.label("×");
-                    ui.add(DragValue::new(&mut o.screen[1]).range(1..=131072));
-                    ui.add(
-                        DragValue::new(&mut o.scale)
-                            .speed(0.01)
-                            .range(0.25..=8.)
-                            .suffix("×"),
-                    );
-                });
-                if o.assume_screen {
-                    caption(
-                        ui,
-                        tr("Mouse movements with no recording mode use screen coordinates."),
-                    );
+            ui.checkbox(
+                &mut o.include_turn_paths,
+                tr("Include Perfect 180 game paths"),
+            );
+            caption(
+                ui,
+                tr("Paths can reveal personal folder names. Device approval always stays local."),
+            );
+            if o.include_turn_paths {
+                for path in o
+                    .rows
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .flat_map(|p| &p.turn_paths)
+                {
+                    ui.add(Label::new(path.display().to_string()).wrap());
                 }
             }
+        } else {
+            o.include_turn_paths = false;
+        }
+        if vendor
+            && o.rows
+                .iter()
+                .any(|p| p.enabled && p.assignments.iter().any(|a| a.enabled))
+        {
+            ui.separator();
+            macro_files::options(ui, o);
         }
         for message in &o.warnings {
             ui.colored_label(Color32::LIGHT_RED, notice(message));
@@ -202,13 +243,8 @@ impl Picker {
             tr("Import profiles")
         };
         heading(ui, title);
-        if let Some(model) = self
-            .file
-            .as_ref()
-            .map(|f| f.options.model)
-            .or(self.expected)
-        {
-            ui.add(Label::new(device_name(model)).wrap());
+        if let Some(model) = self.file.as_ref().map(File::editor).or(self.expected) {
+            ui.add(Label::new(editor_name(model)).wrap());
         }
         let mut ok = false;
         let limit = (ui.ctx().content_rect().height() - 194.).clamp(122., 540.);
@@ -221,6 +257,7 @@ impl Picker {
                         ui,
                         tr("Save as an .unsynapsed file. The file excludes slot ownership, linked games and desktop permissions."),
                     );
+                    caption(ui, tr("Synapse 4 packages are import-only."));
                     self.browser.path_row(ui, &mut self.path, Kind::Folder, tr("Destination folder"));
                 } else if self.file.is_none() {
                     caption(ui, tr("Choose a .synapse4 or .unsynapsed file, or drop one onto the main window."));
@@ -228,9 +265,18 @@ impl Picker {
                 }
                 if let Some(file) = self.file.as_mut() {
                     Self::options(ui, file, &mut self.confirmations);
+                    if let Err(error) = file.check_keymaps() {
+                        ui.colored_label(ui.visuals().warn_fg_color, notice(error.to_string()));
+                        return;
+                    }
+                    if !self.contents.show(ui, file) {
+                        return;
+                    }
                     let o = &file.options;
-                    ok = o.rows.iter().any(|p| p.enabled)
-                        && (!o.movement || o.screen.iter().all(|n| *n > 0))
+                    let selected = o.rows.iter().filter(|p| p.enabled).count();
+                    ok = selected > 0
+                        && (!self.exporting || selected <= crate::profile_file::MAX_PROFILES)
+                        && o.valid_geometry()
                         && (!self.exporting || !self.path.trim().is_empty())
                         && confirmed(file, &self.confirmations);
                 }
@@ -295,7 +341,7 @@ impl Picker {
                         file.export(&dir).map(Transfer::Written)
                     })
                 } else {
-                    let before = lib.clone();
+                    let (before, model) = self.setup.take().unwrap_or_else(|| (lib.clone(), model));
                     start(Phase::Reading, move || {
                         Change::read(before, model, Data::Profiles(Box::new(file)), None)
                             .map(Box::new)
@@ -313,20 +359,20 @@ const STALE_PROFILE: &str = "This profile is missing or its name is ambiguous. R
 // Resolve only an existing local entry. In particular, a device page can show
 // “Default” before this model has ever saved a profile.
 fn saved_profile(lib: &Library, pid: u16, name: &str) -> Option<u16> {
-    let model = PRODUCTS.get(&pid)?.model;
+    let editor = editor_pid(pid)?;
     if name.trim().is_empty() {
         return None;
     }
-    let target = match model {
+    let target = match editor {
         WIRED => Target::Mouse,
         DOCK => Target::Dock,
         _ => {
             return lib
                 .products
-                .get(&model)?
+                .get(&PRODUCTS.get(&editor)?.model)?
                 .entries
                 .contains_key(name)
-                .then_some(model);
+                .then_some(editor);
         }
     };
     if Profile::reserved_name(name) {
@@ -337,7 +383,7 @@ fn saved_profile(lib: &Library, pid: u16, name: &str) -> Option<u16> {
         .iter()
         .filter(|p| p.target == target && p.name == name);
     matches.next()?;
-    matches.next().is_none().then_some(model)
+    matches.next().is_none().then_some(editor)
 }
 
 fn saved_models(lib: &Library) -> Vec<(String, u16)> {
@@ -345,13 +391,19 @@ fn saved_models(lib: &Library) -> Vec<(String, u16)> {
         .products
         .iter()
         .filter(|(_, p)| !p.entries.is_empty())
-        .map(|(m, _)| *m)
+        .filter_map(|(&model, _)| {
+            let pid = catalog_pid(model);
+            PRODUCTS
+                .get(&pid)
+                .filter(|p| !p.dedicated() && p.model == model)
+                .map(|_| pid)
+        })
         .chain(lib.profiles.iter().filter_map(|p| match p.target {
             Target::Mouse => Some(WIRED),
             Target::Dock => Some(DOCK),
             Target::V2 => None,
         }))
-        .map(|m| (device_name(m), m))
+        .map(|m| (editor_name(m), m))
         .collect::<Vec<_>>();
     devices.sort();
     devices.dedup();
@@ -371,9 +423,9 @@ impl App {
     pub(in crate::ui) fn import_profile_file(&mut self, pid: u16) {
         if self.load_error.is_none()
             && !self.import_modal()
-            && let Some(p) = PRODUCTS.get(&pid)
+            && let Some(editor) = editor_pid(pid)
         {
-            self.imports.dialog = Some(Picker::import(Some(p.model)));
+            self.imports.dialog = Some(Picker::import(Some(editor)));
             self.desk.more = false;
         }
     }
@@ -409,10 +461,10 @@ impl App {
     pub(in crate::ui) fn profile_file_buttons(&mut self, ui: &mut Ui, pid: Option<u16>) -> bool {
         let model = match pid {
             Some(pid) => {
-                let Some(p) = PRODUCTS.get(&pid) else {
+                let Some(editor) = editor_pid(pid) else {
                     return false;
                 };
-                Some(p.model)
+                Some(editor)
             }
             None => None,
         };
@@ -509,6 +561,136 @@ mod tests {
             },
         ];
         app
+    }
+
+    #[test]
+    fn profile_review_hides_geometry_and_wheel_when_their_assignment_is_omitted() -> Result<()> {
+        use serde_json::json;
+        use synapse::profiles::fixtures::envelope;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pointer.synapse4");
+        let bytes = serde_json::to_vec(&json!({"productId":719,
+            "profiles":[envelope("Office",json!({"guid":"p","mappings":[
+                {"inputID":"KEY_D","outputType":"macroGroup","macroGroup":{"guid":"a"}},
+                {"inputID":"KEY_F","outputType":"macroGroup","macroGroup":{"guid":"b"}}
+            ]}))?],
+            "macros":[
+                envelope("Pointer",json!({"guid":"a","macroEvents":[
+                    {"Type":3,"MouseEvent":{"Buffer":[{"x":10,"y":10,"time":2}]}},
+                    {"Type":2,"MouseEvent":{"MouseButton":6}}
+                ]}))?,
+                envelope("Pause",json!({"guid":"b","macroEvents":[{"Type":0,"Number":0.02}]}))?
+            ]
+        }))?;
+        std::fs::write(&path, &bytes)?;
+        let mut file = File::open(&path, None)?;
+        file.options.target_screen = None;
+        file.options.screen = [0, 0];
+        let ctx = Context::default();
+        for selected in [true, false, true] {
+            file.options.rows[0].assignments[0].enabled = selected;
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 900.))),
+                    ..Default::default()
+                },
+                |ui| Picker::options(ui, &mut file, &mut Confirmations::new()),
+            );
+            let visible = |key| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr(key)))
+            };
+            assert!(visible("Include Synapse playback delays"));
+            assert_eq!(visible("Use older wheel codes (6 up, 7 down)"), selected);
+            assert_eq!(visible("Source screen origin"), selected);
+            assert_eq!(
+                visible("Check the source screen size and scaling"),
+                selected
+            );
+            assert_eq!(file.options.valid_geometry(), !selected);
+        }
+        assert_eq!(std::fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_picker_offers_the_complete_bank_without_selecting_an_unrelated_map() -> Result<()> {
+        use crate::{
+            bindings::keymaps::Action as Switch,
+            product::{
+                Assignment,
+                keymaps::{self, Member},
+            },
+        };
+        let pid = 0x022b;
+        let mut lib = Library::default();
+        let set = lib.products.entry(pid).or_default();
+        for (name, bank, id) in [
+            ("Default", "Work", 1),
+            ("Alt", "Work", 3),
+            ("Unrelated", "Game", 3),
+        ] {
+            set.entries.entry(name.into()).or_default();
+            keymaps::attach(
+                set,
+                name,
+                Some(Member {
+                    bank: bank.into(),
+                    id,
+                }),
+            )?;
+        }
+        set.entries.get_mut("Default").unwrap()[0].insert(
+            "KEY_1".into(),
+            Assignment {
+                binding: Switch::Hold(3).binding(),
+                name: None,
+            },
+        );
+        let mut file = File::library(&lib, pid)?;
+        for row in &mut file.options.rows {
+            row.select(row.name == "Default");
+        }
+        assert!(file.check_keymaps().is_err());
+        let ctx = Context::default();
+        let mut frame = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(380., 760.))),
+                    ..Default::default()
+                },
+                |ui| Picker::options(ui, &mut file, &mut Confirmations::new()),
+            )
+        };
+        let point = frame(vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == tr("Include entire bank") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        frame(vec![Event::PointerMoved(point)]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos: point,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        file.check_keymaps()?;
+        for row in &file.options.rows {
+            assert_eq!(row.enabled, row.name != "Unrelated");
+        }
+        Ok(())
     }
 
     #[test]
@@ -660,6 +842,38 @@ mod tests {
     }
 
     #[test]
+    fn exporting_a_bluetooth_profile_never_falls_back_to_the_dedicated_mouse() -> Result<()> {
+        use crate::ui::switching::NAGA_BLE;
+        let mut app = App::workspace(&Context::default());
+        app.library.profiles.push(Profile {
+            name: "Work".into(),
+            ..Default::default()
+        });
+        assert!(!app.can_export_profile(NAGA_BLE, "Work"));
+        app.library
+            .products
+            .entry(WIRED)
+            .or_default()
+            .entries
+            .insert("Work".into(), Default::default());
+        let editors = saved_models(&app.library);
+        assert!(editors.contains(&(editor_name(WIRED), WIRED)));
+        assert!(editors.contains(&(editor_name(NAGA_BLE), NAGA_BLE)));
+        assert_ne!(editor_name(WIRED), editor_name(NAGA_BLE));
+        assert!(app.can_export_profile(NAGA_BLE, "Work"));
+        app.export_profile_file(NAGA_BLE, "Work");
+        let selected = picker(app.imports.dialog.take().unwrap())?;
+        assert_eq!(selected.file.as_ref().unwrap().editor(), NAGA_BLE);
+        app.library.products.remove(&WIRED);
+        assert!(matches!(
+            selected.next(Action::CheckFile, &app.library, route(WIRED).model),
+            Dialog::Message(_)
+        ));
+        assert!(app.can_export_profile(DONGLE, "Work"));
+        Ok(())
+    }
+
+    #[test]
     fn profile_file_actions_stay_within_the_model_and_recheck_names() -> Result<()> {
         let mut app = App::workspace(&Context::default());
         let alias = 0x00a8;
@@ -673,7 +887,9 @@ mod tests {
             app.import_profile_file(device.pid);
             assert!(matches!(
                 app.imports.dialog.take(),
-                Some(Dialog::Profiles(p)) if p.expected == Some(device.model)
+                Some(Dialog::Profiles(p)) if p.expected == Some(if device.pid == crate::ui::switching::NAGA_BLE {
+                    device.pid
+                } else { device.model })
             ));
         }
         assert!(!app.can_export_profile(0xffff, "Default"));

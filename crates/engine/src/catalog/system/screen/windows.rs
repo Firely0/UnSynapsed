@@ -9,7 +9,8 @@ struct Output {
     name: [u16; 32],
     luid: LUID,
     source: u32,
-    hdr: bool,
+    signal: Option<Signal>,
+    boe: bool,
     key: String,
 }
 
@@ -58,6 +59,74 @@ fn choose_path(
     Ok(route)
 }
 
+// Windows SDK 10.0.26100 wingdi.h. INFO_2 adds the actual active
+// color mode after the original header, flags, encoding and bit depth.
+// The older query cannot distinguish Advanced Color SDR from HDR.
+#[repr(C)]
+#[derive(Default)]
+struct ColorInfo {
+    base: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    active: i32,
+}
+const GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE = 15;
+fn signal(flags: u32, active: Option<i32>) -> Option<Signal> {
+    match (flags & 2 != 0, active) {
+        (false, None | Some(0)) => Some(Signal::Standard),
+        (true, Some(1)) => Some(Signal::Wide),
+        (true, Some(2)) => Some(Signal::Hdr),
+        (true, None) => Some(Signal::Advanced),
+        _ => None,
+    }
+}
+fn color_mode(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<Signal> {
+    let mut info = ColorInfo::default();
+    info.base.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: GET_ADVANCED_COLOR_INFO_2,
+        size: size_of::<ColorInfo>() as u32,
+        adapterId: target.adapterId,
+        id: target.id,
+    };
+    // SAFETY: Both data buffers are repr(C) with the indicated header at
+    // offset zero. Read the flags only after a successful query.
+    unsafe {
+        if DisplayConfigGetDeviceInfo(&mut info.base.header) == 0 {
+            return signal(info.base.Anonymous.value, Some(info.active));
+        }
+        let mut old = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                adapterId: target.adapterId,
+                id: target.id,
+            },
+            ..Default::default()
+        };
+        if DisplayConfigGetDeviceInfo(&mut old.header) == 0 {
+            return signal(old.Anonymous.value, None);
+        }
+    }
+    None
+}
+
+fn boe(target: &DISPLAYCONFIG_TARGET_DEVICE_NAME) -> bool {
+    // SAFETY: flags is a Win32 union with a u32 view over its bitfields.
+    // edidIdsValid is bit 2. Corroborate it with the selected display path.
+    let flags = unsafe { target.flags.Anonymous.value };
+    // The UINT16 holds EDID bytes 8–9 in their original big-endian order.
+    if flags & 4 == 0 || u16::from_be(target.edidManufactureId) != BOE {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&target.monitorDevicePath);
+    let mut parts = path.trim_end_matches('\0').split('#');
+    let (Some(prefix), Some(model), Some(instance)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(r"\\?\DISPLAY")
+        && !instance.is_empty()
+        && model.eq_ignore_ascii_case(&format!("BOE{:04X}", target.edidProductCodeId))
+}
+
 fn output(pid: u16) -> Result<Output> {
     let paths = crate::catalog::display::active_paths()?;
     let route = choose_path(&paths, pid, |p| monitor_pid(&target_name(p).ok()?))?;
@@ -77,23 +146,11 @@ fn output(pid: u16) -> Result<Output> {
         },
         ..Default::default()
     };
-    let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-            size: size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
-            adapterId: t.adapterId,
-            id: t.id,
-        },
-        ..Default::default()
-    };
-    // SAFETY: Each matching repr(C) structure starts with this header.
-    let hdr = unsafe {
-        ensure!(
-            DisplayConfigGetDeviceInfo(&mut src.header) == 0,
-            "Could not verify the selected display"
-        );
-        DisplayConfigGetDeviceInfo(&mut color.header) != 0 || color.Anonymous.value & 2 != 0
-    };
+    // SAFETY: The repr(C) source device name starts with the header.
+    ensure!(
+        unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } == 0,
+        "Could not verify the selected display"
+    );
     let name = src.viewGdiDeviceName;
     let path = &target.monitorDevicePath;
     ensure!(
@@ -115,10 +172,20 @@ fn output(pid: u16) -> Result<Output> {
     Ok(Output {
         name,
         source: s.id,
-        luid: s.adapterId,
-        hdr,
+        // WCS takes the target adapter ID and the source ID.
+        luid: t.adapterId,
+        signal: color_mode(t),
+        boe: panel_notice(pid) && boe(&target),
         key,
     })
+}
+
+pub(super) fn observed_rate(pid: u16) -> Option<u32> {
+    let rate = output(pid)
+        .ok()?
+        .mode(ENUM_CURRENT_SETTINGS)?
+        .dmDisplayFrequency;
+    (2..=1000).contains(&rate).then_some(rate * 1000)
 }
 
 impl Output {
@@ -152,18 +219,16 @@ impl Output {
                 rates.push(m.dmDisplayFrequency.saturating_mul(1000));
             }
         }
-        let colors = if self.hdr {
-            Err("Use standard color mode for ICC profile switching.".into())
-        } else {
-            profiles::read(self).map_err(|e| e.to_string())
-        };
-        let key = format!("{}-{}-{}", self.key, current.dmBitsPerPel, self.hdr);
+        let colors = profiles::read(self).map_err(|e| e.to_string());
+        let key = format!("{}-{}-{:?}", self.key, current.dmBitsPerPel, self.signal);
         Ok((
             Panel {
                 key,
                 size,
                 rates,
                 rate,
+                signal: self.signal,
+                boe: self.boe,
                 colors,
             }
             .normalize()?,
@@ -205,12 +270,52 @@ impl Host for Desktop {
     fn set_profile(&self, current: &Panel, name: &str) -> Result<()> {
         let out = output(self.0)?;
         ensure!(
-            &out.snapshot()?.0 == current && !out.hdr,
+            &out.snapshot()?.0 == current && out.signal == Some(Signal::Standard),
             "The screen changed"
         );
-        profiles::apply(&out, name)
+        profiles::apply(&out, current, name)
     }
 }
+#[test]
+fn boe_requires_a_matching_path_and_a_valid_edid() {
+    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        edidManufactureId: 0xe509,
+        edidProductCodeId: 0x0abc,
+        ..Default::default()
+    };
+    for (path, expected) in [
+        (r"\\?\DISPLAY#BOE0ABC#unit", true),
+        (r"\\?\display#boe0abc#unit", true),
+        (r"\\?\DISPLAY#BOE0ABC1#unit", false),
+        (r"\\?\DISPLAY#BOE0ABC#", false),
+        (r"\\?\DISPLAY#AUO0ABC#unit", false),
+        (r"\\?\DISPLAY#BOE0ABD#unit", false),
+        (r"\\?\USB#BOE0ABC#unit", false),
+    ] {
+        target.monitorDevicePath.fill(0);
+        for (dst, ch) in target.monitorDevicePath.iter_mut().zip(path.encode_utf16()) {
+            *dst = ch;
+        }
+        target.flags.Anonymous.value = 4;
+        assert_eq!(boe(&target), expected);
+        target.flags.Anonymous.value = 3;
+        assert!(!boe(&target));
+    }
+}
+
+#[test]
+fn advanced_color_uses_active_mode_and_never_guesses_hdr() {
+    assert_eq!(size_of::<ColorInfo>(), 36);
+    assert_eq!(signal(0, None), Some(Signal::Standard));
+    assert_eq!(signal(2, None), Some(Signal::Advanced));
+    // HDR requested, but wide-color SDR actually active.
+    assert_eq!(signal(2 | 32, Some(1)), Some(Signal::Wide));
+    assert_eq!(signal(2, Some(2)), Some(Signal::Hdr));
+    assert_eq!(signal(2, Some(0)), None);
+    assert_eq!(signal(0, Some(2)), None);
+    assert_eq!(signal(2, Some(3)), None);
+}
+
 #[test]
 fn built_in_settings_skip_external_and_mirrored_targets() {
     fn path(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Result<&DISPLAYCONFIG_PATH_INFO> {

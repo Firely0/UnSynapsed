@@ -15,6 +15,18 @@ mod radio;
 #[cfg(test)]
 pub(super) mod workflows;
 
+pub(super) fn follow_settings(book: &mut restore::Book, model: u16, old: &str, new: Option<&str>) {
+    book.retain(|_, device| {
+        if PRODUCTS.get(&device.pid).is_some_and(|p| p.model == model)
+            && let Some(settings) = device.profiles.remove(old)
+            && let Some(name) = new
+        {
+            device.profiles.insert(name.into(), settings);
+        }
+        !device.profiles.is_empty() || device.shared.is_some()
+    });
+}
+
 // A rule may be paused while another physical slot or local profile is
 // selected. Stopping it must revoke the original approval, not the selection.
 struct RateOwner {
@@ -447,6 +459,61 @@ impl App {
             .shared
             .as_ref()
     }
+    fn profile_restore_allowed(&self, pid: u16) -> bool {
+        !(self.game_owns_profile(pid)
+            || self.product.opened(pid) && self.product.edit_locally
+            || restore::multi_slot(pid) && self.live_catalog_profile(pid)
+            || self.active_catalog_slot(pid).is_some() && self.catalog_inactive(pid, false))
+    }
+
+    /// Assemble a read-only preview. Do not consume a pending restore,
+    /// refresh an approval or schedule a new connection check.
+    pub(super) fn restore_review(&self, pid: u16) -> (Option<Request>, Option<Request>) {
+        let Some(master) = self.hardware.arrival(pid) else {
+            return (None, None);
+        };
+        let unit = master.endpoint(pid);
+        if self.stopped
+            || self.load_error.is_some()
+            || !self.hardware.connected.contains(&pid)
+            || !self.reconnect.verified(pid, master)
+            || self
+                .reconnect
+                .watches
+                .get(&pid)
+                .is_none_or(|w| w.unit != unit)
+        {
+            return (None, None);
+        }
+        let profile = self
+            .saved_settings(unit)
+            .filter(|s| {
+                self.profile_restore_allowed(pid)
+                    && s.slot.as_ref().is_none_or(|k| {
+                        self.active_catalog_slot(pid) == Some(k.id)
+                            && self.switching.identities.get(&pid) == Some(k)
+                    })
+            })
+            .and_then(|s| {
+                Request::from_profile(
+                    unit,
+                    s,
+                    self.library.products.get(&PRODUCTS[&pid].model),
+                    &self.library.macros,
+                    self.hardware.plates.get(&pid).copied(),
+                )
+            });
+        let shared = self
+            .shared_settings(unit)
+            .and_then(|s| Request::from_device(unit, s));
+        let review = |mut r: Request| {
+            if !self.hardware.allows_lighting(pid) {
+                r.skip_lighting();
+            }
+            r
+        };
+        (profile.map(review), shared.map(review))
+    }
     pub(super) fn pin_session_rate(&mut self, job: &Job, remembered: bool) {
         let Job::Polling(rule, slot) = job else {
             return;
@@ -591,6 +658,9 @@ impl App {
                 });
             }
             Job::LightingRule(r) => {
+                if r.scene.is_some() || !adaptive::candidate(r.pid) {
+                    return None;
+                }
                 let unit = self.reconnect.watches.get(&r.pid)?.unit;
                 #[cfg(target_os = "linux")]
                 if r.pid == crate::catalog::display::FAST
@@ -818,6 +888,12 @@ impl App {
         }
     }
     pub(super) fn follow_restore_settings(&mut self, model: u16, old: &str, new: Option<&str>) {
+        self.follow_restore_sessions(model, old, new);
+        if !self.restore_settings().is_empty() {
+            self.save_restore_settings(|book| follow_settings(book, model, old, new));
+        }
+    }
+    pub(super) fn follow_restore_sessions(&mut self, model: u16, old: &str, new: Option<&str>) {
         for ((pid, _), owner) in &mut self.reconnect.sessions {
             if PRODUCTS[pid].model == model && owner.profile == old {
                 owner.profile = new.unwrap_or_default().to_owned();
@@ -845,20 +921,6 @@ impl App {
                 owner.profile = new.unwrap_or_default().to_owned();
             }
         }
-        if self.restore_settings().is_empty() {
-            return;
-        }
-        self.save_restore_settings(|book| {
-            book.retain(|_, d| {
-                if PRODUCTS.get(&d.pid).is_some_and(|p| p.model == model)
-                    && let Some(s) = d.profiles.remove(old)
-                    && let Some(name) = new
-                {
-                    d.profiles.insert(name.into(), s);
-                }
-                !d.profiles.is_empty() || d.shared.is_some()
-            })
-        });
     }
     pub(super) fn polling_profile_pending(&self, pid: u16) -> bool {
         self.reconnect
@@ -1017,13 +1079,7 @@ impl App {
                     }
                     request
                 })
-                .filter(|_| {
-                    !(self.game_owns_profile(pid)
-                        || self.product.opened(pid) && self.product.edit_locally
-                        || restore::multi_slot(pid) && self.live_catalog_profile(pid)
-                        || self.active_catalog_slot(pid).is_some()
-                            && self.catalog_inactive(pid, false))
-                });
+                .filter(|_| self.profile_restore_allowed(pid));
             let shared = self
                 .shared_settings(unit)
                 .and_then(|s| Request::from_device(unit, s));
@@ -1543,6 +1599,47 @@ mod tests {
     }
 
     #[test]
+    fn a_playback_rule_never_approves_a_later_connection() {
+        let mut app = App::workspace(&Context::default());
+        let dir = tempfile::tempdir().unwrap();
+        app.test_desktop(&dir);
+        for pid in PRODUCTS
+            .keys()
+            .copied()
+            .filter(|&pid| adaptive::playback_only(pid) || adaptive::headset_effect(pid))
+        {
+            let unit = Unit::new(pid, b"USB", 1);
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            app.reconnect.observe(&[(pid, unit)].into());
+            let settings = adaptive::Settings {
+                profile: "Default".into(),
+                slot: None,
+                options: adaptive::Options {
+                    display: true,
+                    ..Default::default()
+                },
+            };
+            for scene in [None, Some(1)] {
+                app.hardware.lighting_rules.clear();
+                let start = Job::LightingRule(adaptive::Request {
+                    pid,
+                    scene,
+                    target: Some(settings.clone()),
+                });
+                assert!(app.rule_edit(&start).is_none());
+                app.hardware.lighting_rules.insert(pid, settings.clone());
+                let stop = Job::LightingRule(adaptive::Request {
+                    pid,
+                    scene,
+                    target: None,
+                });
+                assert!(app.rule_edit(&stop).is_none());
+            }
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn raptor_lighting_start_and_stop_belong_only_to_the_selected_stand() {
         use crate::catalog::display::{FAST, Target};
@@ -1570,6 +1667,7 @@ mod tests {
         };
         let start = Job::LightingRule(adaptive::Request {
             pid: FAST,
+            scene: None,
             target: Some(active.clone()),
         });
         assert!(app.rule_edit(&start).is_none());
@@ -1591,6 +1689,7 @@ mod tests {
         app.hardware.lighting_rules.insert(FAST, active);
         let stop = Job::LightingRule(adaptive::Request {
             pid: FAST,
+            scene: None,
             target: None,
         });
         app.reconnect.rule = app.rule_edit(&stop);
@@ -1626,6 +1725,7 @@ mod tests {
         app.hardware.lighting_rules.insert(unit.pid, active);
         let stop = Job::LightingRule(adaptive::Request {
             pid: unit.pid,
+            scene: None,
             target: None,
         });
         // A session-only rule must not create an approval on Stop.

@@ -3,10 +3,16 @@
 //! file paths. Each session has its own idle, loop, one-shot and key layers.
 //! https://doc.wyvrn.com/docs/wyvrn-sdk/cpp/#hotkeys
 mod cooldown;
+mod dispatch;
+mod fade;
+mod health;
 mod keys;
 mod palette;
+pub mod playback;
+mod resume;
 #[cfg(test)]
 mod tests;
+mod wheels;
 
 use super::{Address, Client, Feed, Frame, Kind, Paint, animation::Animation};
 use keys::Hotkeys;
@@ -17,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod commands;
 pub mod files;
 const MAX_LOOPS: usize = 32;
 const PRESET_SHOT: Duration = Duration::from_millis(820);
@@ -32,7 +39,10 @@ struct Binding {
 }
 
 #[derive(Clone, Default)]
-pub struct Library(BTreeMap<String, BTreeMap<Kind, Binding>>);
+pub struct Library {
+    clips: BTreeMap<String, BTreeMap<Kind, Binding>>,
+    mappings: Arc<[commands::Mapping]>,
+}
 impl Library {
     pub fn add(&mut self, name: &str, clip: Arc<Animation>) -> bool {
         let content = files::digest(&clip.encode());
@@ -44,32 +54,32 @@ impl Library {
         }
         let mut used = clip.decoded_bytes();
         let mut count = 0;
-        for file in self.0.values().flat_map(|kinds| kinds.values()) {
+        for file in self.clips.values().flat_map(|kinds| kinds.values()) {
             used = used.saturating_add(file.clip.decoded_bytes());
             count += 1;
         }
         if used > MAX_DECODED || count >= MAX_CLIPS {
             return false;
         }
-        self.0
+        self.clips
             .entry(name.to_owned())
             .or_default()
             .insert(clip.kind(), Binding { clip, content });
         true
     }
     pub fn clips(&self) -> impl Iterator<Item = (&str, &Arc<Animation>)> {
-        self.0
+        self.clips
             .iter()
             .flat_map(|(name, map)| map.values().map(|binding| (name.as_str(), &binding.clip)))
     }
     pub fn clip(&self, name: &str, kind: Kind) -> Option<&Arc<Animation>> {
-        Some(&self.0.get(name)?.get(&kind)?.clip)
+        Some(&self.clips.get(name)?.get(&kind)?.clip)
     }
     fn content(&self, name: &str, kind: Kind) -> Option<&str> {
-        Some(&self.0.get(name)?.get(&kind)?.content)
+        Some(&self.clips.get(name)?.get(&kind)?.content)
     }
     fn kinds(&self, name: &str) -> u8 {
-        self.0
+        self.clips
             .get(name)
             .map_or(0, |clips| clips.keys().fold(0, |mask, k| mask | k.bit()))
     }
@@ -91,6 +101,7 @@ impl Feed {
             start: Instant::now(),
             warning: None,
         });
+        state.settle_wheels(Instant::now(), 0);
         Some(Preview(self.clone(), owner))
     }
     pub fn library(&self) -> Arc<Library> {
@@ -104,8 +115,11 @@ impl Feed {
         let previous = std::mem::replace(&mut state.library, library.clone());
         let now = Instant::now();
         for client in state.clients.values_mut() {
-            client.events.reconcile(&previous, &library, now);
+            client
+                .events
+                .reconcile(&previous, &library, &client.title, now);
         }
+        state.settle_wheels(now, 0);
         // Release the old decoded planes outside the shared feed lock.
         drop(state);
     }
@@ -215,12 +229,17 @@ impl<'a> Request<'a> {
     }
 }
 
+#[derive(Clone)]
 struct Track {
+    origin: String,
     name: String,
     start: Instant,
     kinds: u8,
     preset: Option<Pattern>,
-    looped: bool,
+    wheel: Option<wheels::Wheel>,
+    playback: playback::Playback,
+    previous: BTreeMap<Kind, Arc<Frame>>,
+    paused: BTreeMap<Kind, resume::Pause>,
     overrides: BTreeSet<Address>,
 }
 impl Track {
@@ -231,43 +250,68 @@ impl Track {
         });
     }
 
-    // An idle or one-shot replaces only the canvases it actually paints.
-    // Each of these layers holds at most one track per class.
+    // An idle assignment replaces only the canvases it actually paints.
     fn replace(self, layer: &mut Vec<Self>) {
         Self::remove_classes(layer, self.kinds);
         layer.push(self);
     }
 
+    fn duration(&self, library: &Library, kind: Kind) -> Duration {
+        library
+            .clip(&self.name, kind)
+            .map_or(PRESET_SHOT, |clip| clip.duration())
+    }
+
     fn active(&self, library: &Library, kind: Kind, now: Instant) -> bool {
         self.kinds & kind.bit() != 0
-            && (self.looped
-                || now.saturating_duration_since(self.start)
-                    < library
-                        .clip(&self.name, kind)
-                        .map_or(PRESET_SHOT, |clip| clip.duration()))
+            && self.ready(kind) <= now
+            && (self.playback.mode != playback::Mode::Once
+                || now.saturating_duration_since(self.start_for(kind))
+                    < self.duration(library, kind))
     }
 
     fn picture(&self, library: &Library, kind: Kind, now: Instant) -> Option<Arc<Frame>> {
-        let t = now.saturating_duration_since(self.start);
-        if let Some(clip) = library.clip(&self.name, kind) {
-            return clip.frame_at(t, self.looped);
-        }
-        Some(Arc::new(self.preset?.render(kind, t, self.looped)))
+        let t = now.saturating_duration_since(self.start_for(kind));
+        let looped = self.playback.mode != playback::Mode::Once;
+        let frame = if let Some(clip) = library.clip(&self.name, kind) {
+            clip.frame_at(t, looped)?
+        } else {
+            Arc::new(self.preset?.render(kind, t, looped))
+        };
+        Some(self.fade(library, kind, t, frame))
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Events {
+    pub(super) last: Option<Arc<commands::Report>>,
     idle: Vec<Track>,
     loops: Vec<Track>,
     shots: Vec<Track>,
     hotkeys: Hotkeys,
+    health: Option<health::Meter>,
 }
 
 impl Client {
     pub(super) fn publish(&mut self, effect: &super::address::Effect) -> bool {
-        if !effect.publish(&mut self.frames) {
-            return false;
-        }
+        use super::address::Effect;
+        let scoped;
+        let effect = if let Effect::Reactive(address, response) = *effect {
+            let Some(target) = self.start_response(address, response) else {
+                return false;
+            };
+            // The approval narrows even a class operation to one model.
+            scoped = Effect::Reactive(target, response);
+            &scoped
+        } else {
+            if !effect.publish(&mut self.frames) {
+                return false;
+            }
+            for address in effect.addresses() {
+                self.reactive.replaced(address);
+            }
+            effect
+        };
+        self.last_frame = Some(Instant::now());
         // A direct paint takes back its own canvases only. A partial
         // update remains underneath any event that is still playing.
         if !effect.partial() {
@@ -281,13 +325,29 @@ impl Events {
     // Changing a binding must neither start the replacement mid-event nor
     // disturb an unrelated layer, even on another canvas of the same event.
     // This includes switching between a preset and a user-supplied clip.
-    fn reconcile(&mut self, previous: &Library, next: &Library, now: Instant) {
+    fn reconcile(&mut self, previous: &Library, next: &Library, title: &str, now: Instant) {
+        let remapped = |name: &str| previous.mapping(title, name) != next.mapping(title, name);
         let changed = |name: &str, kind| previous.content(name, kind) != next.content(name, kind);
         self.hotkeys.advance(now, false);
         self.hotkeys
-            .retain(|source| !changed(source, Kind::Keyboard));
-        for layer in [&mut self.idle, &mut self.loops, &mut self.shots] {
+            .retain(|origin, source| !remapped(origin) && !changed(source, Kind::Keyboard));
+        if self
+            .health
+            .as_ref()
+            .is_some_and(|bar| remapped(&bar.origin) || changed(&bar.source, Kind::Keyboard))
+        {
+            self.health = None;
+        }
+        for kind in Kind::ALL {
+            self.remove_shots(previous, kind, now, |track| {
+                remapped(&track.origin) || changed(&track.name, kind)
+            });
+        }
+        for layer in [&mut self.idle, &mut self.loops] {
             layer.retain_mut(|track| {
+                if remapped(&track.origin) {
+                    return false;
+                }
                 for kind in Kind::ALL {
                     if track.kinds & kind.bit() != 0 && changed(&track.name, kind) {
                         track.kinds &= !kind.bit();
@@ -310,6 +370,11 @@ impl Events {
                 continue;
             }
             model_keyboard |= address.0 == Kind::Keyboard;
+            if address.0 == Kind::Keyboard
+                && let Some(bar) = &mut self.health
+            {
+                bar.overrides.insert(address);
+            }
             // Only existing tracks yield to a targeted frame. A later
             // one-shot can cover this model, then reveal the override.
             for track in self
@@ -327,6 +392,7 @@ impl Events {
             // Direct publications, including the native animation player,
             // advance one keyboard frame per successful paint.
             self.hotkeys.advance(Instant::now(), true);
+            self.health = None;
         } else if model_keyboard {
             // A model GUID can address multiple PIDs. One publication is
             // one frame, and other keyboards still follow the class clock.
@@ -340,131 +406,11 @@ impl Events {
         }
     }
 
-    pub(super) fn fire(
-        &mut self,
-        library: &Library,
-        registered: u8,
-        text: &str,
-        now: Instant,
-    ) -> i32 {
-        let Some(req) = Request::parse(text) else {
-            return 87;
-        };
-        let keyboard = Kind::Keyboard.bit();
-        if req.keys.is_some() && registered & keyboard == 0 {
-            return 87;
-        }
-        // Settle the previous visible track before replacing it or
-        // assigning a new cooldown. Sampling never mutates the clock.
-        self.hotkeys.advance(now, false);
-        let result = self.apply(library, registered, req, now);
-        self.follow_keyboard(library, now);
-        result
-    }
-
     fn follow_keyboard(&mut self, library: &Library, now: Instant) {
-        self.hotkeys.follow(
-            library,
-            self.shots.iter(),
-            self.loops.iter().rev().chain(&self.idle),
-            now,
-        );
-    }
-
-    fn apply(&mut self, library: &Library, registered: u8, req: Request<'_>, now: Instant) -> i32 {
-        let keyboard = Kind::Keyboard.bit();
-        for event in std::iter::once(req.name).chain(req.fallback) {
-            if event == "@ClearHotkeys" && req.keys.is_none() {
-                self.hotkeys = Hotkeys::default();
-                return 0;
-            }
-            if event.ends_with("_Haptic") {
-                return 1168;
-            }
-            let name = event.strip_suffix("_Chroma").unwrap_or(event);
-            let stop = match name {
-                "@InRain_OFF" => Some("@Rain_ON".into()),
-                "@Engine_Stop" => Some("@Engine_Start".into()),
-                _ => name.strip_suffix("_OFF").map(|id| format!("{id}_ON")),
-            };
-            if let Some(stop) = stop {
-                if req.keys.is_some() {
-                    return 87;
-                }
-                if self
-                    .loops
-                    .iter()
-                    .any(|t| t.name == stop && t.kinds & registered != 0)
-                    || Pattern::named(&stop).is_some()
-                    || library.kinds(&stop) & registered != 0
-                {
-                    // WYVRN pairs @InRain_OFF with @Rain_ON. The ordinary
-                    // user-defined @InRain_ON pair shares the same stop.
-                    self.loops.retain(|t| {
-                        t.name != stop && !(name == "@InRain_OFF" && t.name == "@InRain_ON")
-                    });
-                    return 0;
-                }
-                continue;
-            }
-            let preset = Pattern::named(name);
-            let kinds = if preset.is_some() {
-                registered
-            } else {
-                library.kinds(name) & registered
-            };
-            if kinds == 0 {
-                continue;
-            }
-            if let Some(names) = req.keys {
-                if kinds & keyboard == 0 {
-                    continue;
-                }
-                let custom = library.clip(name, Kind::Keyboard);
-                self.hotkeys.set(name, names, req.cooldown, |row, col| {
-                    if let Some(clip) = custom
-                        && let Some(colors) = clip.colors(0)
-                    {
-                        let (rows, cols) = clip.dimensions();
-                        let border = usize::from(rows == 8);
-                        return colors[(row + border) * cols + col + border];
-                    }
-                    preset.map_or([0; 3], |p| p.pixel(col as f32 / 21., row as f32 / 5., 0.))
-                });
-                return 0;
-            }
-            // Explicit ON/OFF pairs also work for user clips named @Idle_*.
-            let idle = name.starts_with("@Idle_") && !name.ends_with("_ON");
-            let looped =
-                idle || name.ends_with("_ON") || matches!(name, "@Engine_Start" | "@LockpickStart");
-            let track = Track {
-                name: name.into(),
-                start: now,
-                kinds,
-                preset,
-                looped,
-                overrides: BTreeSet::new(),
-            };
-            if idle {
-                track.replace(&mut self.idle);
-            } else if looped {
-                self.loops.retain(|t| t.name != name);
-                if self.loops.len() >= MAX_LOOPS {
-                    return 8;
-                }
-                self.loops.push(track);
-            } else {
-                if matches!(
-                    name,
-                    "@LockpickPicked" | "@LockpickFailure" | "@LockPickSuccess"
-                ) {
-                    self.loops.retain(|t| t.name != "@LockpickStart");
-                }
-                track.replace(&mut self.shots);
-            }
-            return 0;
+        if self.hotkeys.needs_clock() {
+            let clock = cooldown::Clock::new(library, self, now);
+            self.hotkeys.follow(clock);
         }
-        1168
     }
 
     // Priority checks use the same track lifetimes as rendering without
@@ -474,11 +420,17 @@ impl Events {
     }
 
     fn track(&self, library: &Library, kind: Kind, now: Instant) -> Option<&Track> {
-        self.shots
-            .iter()
-            .chain(self.loops.iter().rev())
-            .chain(&self.idle)
-            .find(|t| t.active(library, kind, now))
+        let (shot, base) =
+            playback::layers(library, kind, now, &self.shots, &self.loops, &self.idle);
+        shot.or(base)
+    }
+
+    fn picture(&self, library: &Library, kind: Kind, now: Instant) -> Option<(&Track, Arc<Frame>)> {
+        let track = self.track(library, kind, now)?;
+        let frame = self
+            .wheel_pair(track, library, kind, now)
+            .or_else(|| track.picture(library, kind, now))?;
+        Some((track, frame))
     }
 
     pub(super) fn overlay(
@@ -494,9 +446,7 @@ impl Events {
                 if allowed & kind.bit() == 0 {
                     continue;
                 }
-                if let Some(track) = self.track(library, kind, now)
-                    && let Some(frame) = track.picture(library, kind, now)
-                {
+                if let Some((track, frame)) = self.picture(library, kind, now) {
                     frames.retain(|address, paint| {
                         address.0 != kind
                             || (paint.owner == owner && track.overrides.contains(address))
@@ -505,23 +455,8 @@ impl Events {
                 }
             }
         }
-        if allowed & Kind::Keyboard.bit() != 0
-            && let Some(keys) = self.hotkeys.sample(now)
-        {
-            let address = Address(Kind::Keyboard, None);
-            frames.entry(address).or_insert_with(|| {
-                let frame =
-                    Frame::from_plane(Kind::Keyboard, 6, 22, vec![[0; 3]; 132].into_boxed_slice())
-                        .unwrap();
-                Paint::new(owner, Arc::new(frame))
-            });
-            for (a, paint) in frames.iter_mut() {
-                if a.0 == Kind::Keyboard
-                    && let Some(f) = paint.frame.with_keys(&keys)
-                {
-                    paint.overlay(owner, f);
-                }
-            }
+        if allowed & Kind::Keyboard.bit() != 0 {
+            self.overlay_keys(library, now, owner, frames);
         }
     }
 }

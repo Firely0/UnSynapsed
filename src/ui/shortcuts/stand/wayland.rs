@@ -18,8 +18,11 @@ impl App {
                 Action::Macro(_, h) => self.reviewed_macros().access.get(h).copied(),
                 Action::Shortcut(key, hash) => {
                     let d = self.stand_shortcut(*key, hash)?;
-                    matches!(d, Destination::Text(_) | Destination::Macro { .. })
-                        .then(|| self.portal_route(d))?
+                    matches!(
+                        d,
+                        Destination::Local(_) | Destination::Text(_) | Destination::Macro { .. }
+                    )
+                    .then(|| self.portal_route(d))?
                 }
                 _ => None,
             })
@@ -33,6 +36,7 @@ impl App {
     ) -> Result<playback::Target> {
         let kind = match request {
             EventInput::Pause => Grant::Media,
+            EventInput::Local => Grant::Commands,
             EventInput::Text => Grant::Text,
             EventInput::Macro(h) => *self
                 .reviewed_macros()

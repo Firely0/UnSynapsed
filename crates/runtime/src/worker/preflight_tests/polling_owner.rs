@@ -111,14 +111,14 @@ impl Active {
             },
         ))?;
         assert!(session.policy.is_some());
-        session.power = (Some(10), false);
+        session.power = (Some(10), crate::catalog::Charge::Known(false));
         session.last_power = Some(Instant::now());
         assert!(
             matches!(session.tick(),Some(Reply::Tick(_,_,Some(PollingReading::Live(rate)),_)) if rate.hz==125)
         );
         assert_eq!(writes.borrow().as_slice(), [[0, 0x40]]);
         writes.borrow_mut().clear();
-        session.power = (Some(80), false);
+        session.power = (Some(80), crate::catalog::Charge::Known(false));
         Ok(Self {
             session,
             fault,
@@ -128,6 +128,7 @@ impl Active {
     }
     fn reselect(&mut self) -> Result<profiles::Switched> {
         self.session.switch_profile(profiles::Switch {
+            overlay: None,
             pid: DOCK,
             target: self.key.clone(),
             from: Some(self.key.clone()),

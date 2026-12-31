@@ -85,10 +85,28 @@ impl Aggregate {
     }
 }
 pub fn frame(model: u16, port: Port, rows: &[(u8, Mapping)], values: &[u16; 256]) -> Frame {
+    with_buttons(model, port, rows, values, &[])
+}
+
+pub fn with_buttons(
+    model: u16,
+    port: Port,
+    rows: &[(u8, Mapping)],
+    values: &[u16; 256],
+    buttons: &[Destination],
+) -> Frame {
     let mut a = Aggregate::default();
     for &(scan, rule) in rows {
         let mm = physical(model, values[usize::from(scan)]);
         a.add(rule.target, rule.value(model, mm));
+    }
+    for &d in buttons {
+        if d.port() == port
+            && !d.analog()
+            && !matches!(d, Destination::Button(i) if !(1..=24).contains(&i))
+        {
+            a.add(d, 255);
+        }
     }
     a.finish(port)
 }
@@ -100,8 +118,19 @@ pub struct Output {
     device: device::Device,
 }
 impl Output {
-    pub fn open(model: u16, rows: impl Iterator<Item = (u8, Mapping)>) -> Result<Vec<Self>> {
+    pub fn open(
+        model: u16,
+        rows: impl Iterator<Item = (u8, Mapping)>,
+        buttons: impl Iterator<Item = Destination>,
+    ) -> Result<Vec<Self>> {
         let mut groups = BTreeMap::<Port, Vec<_>>::new();
+        let mut extra = BTreeMap::<Port, Vec<_>>::new();
+        for d in buttons {
+            ensure!(!d.analog(), "Choose a digital button for this stage.");
+            Mapping::new(model, d).validate(model)?;
+            groups.entry(d.port()).or_default();
+            extra.entry(d.port()).or_default().push(d);
+        }
         for (scan, mapping) in rows {
             mapping.validate(model)?;
             groups
@@ -112,7 +141,8 @@ impl Output {
         groups
             .into_iter()
             .map(|(port, rows)| {
-                let targets = rows.iter().map(|(_, m)| m.target).collect::<Vec<_>>();
+                let mut targets = extra.remove(&port).unwrap_or_default();
+                targets.extend(rows.iter().map(|(_, m)| m.target));
                 let mut device = device::Device::open(port, &targets)?;
                 let last = Frame::default();
                 device.send(last)?;
@@ -129,8 +159,13 @@ impl Output {
     pub fn active(&self) -> bool {
         self.last != Frame::default()
     }
-    pub fn update(&mut self, values: &[u16; 256], focused: impl FnOnce() -> bool) -> Result<()> {
-        let next = frame(self.model, self.port, &self.rows, values);
+    pub fn update(
+        &mut self,
+        values: &[u16; 256],
+        buttons: &[Destination],
+        focused: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let next = with_buttons(self.model, self.port, &self.rows, values, buttons);
         if next == self.last {
             return Ok(());
         }
@@ -161,6 +196,7 @@ impl Drop for Output {
 pub struct Digital {
     devices: BTreeMap<Port, device::Device>,
     held: BTreeSet<Destination>,
+    travel: BTreeMap<Destination, u8>,
 }
 impl Digital {
     pub fn open(targets: impl Iterator<Item = Destination>) -> Result<Self> {
@@ -182,20 +218,49 @@ impl Digital {
     }
     pub fn send(&mut self, key: Destination, down: bool) -> Result<()> {
         let port = key.port();
-        let out = self
-            .devices
-            .get_mut(&port)
-            .context("No controller selected")?;
         if down {
             self.held.insert(key);
         } else {
             self.held.remove(&key);
         }
+        self.emit(port)
+    }
+    // A single virtual controller can have both digital directions and a
+    // pressure-sensitive axis. Always send the complete state of that port.
+    fn frame(&self, port: Port) -> Frame {
         let mut aggregate = Aggregate::default();
         for &d in self.held.iter().filter(|d| d.port() == port) {
             aggregate.add(d, 255);
         }
-        out.send(aggregate.finish(port))
+        for (&d, &v) in &self.travel {
+            if d.port() == port && !self.held.contains(&d) {
+                aggregate.add(d, v);
+            }
+        }
+        aggregate.finish(port)
+    }
+    fn emit(&mut self, port: Port) -> Result<()> {
+        let frame = self.frame(port);
+        self.devices
+            .get_mut(&port)
+            .context("No controller selected")?
+            .send(frame)
+    }
+    pub(crate) fn travel(&mut self, values: &BTreeMap<Destination, u8>) -> Result<()> {
+        if self.travel == *values {
+            return Ok(());
+        }
+        let ports = self
+            .travel
+            .keys()
+            .chain(values.keys())
+            .map(|k| k.port())
+            .collect::<BTreeSet<_>>();
+        self.travel.clone_from(values);
+        for port in ports {
+            self.emit(port)?;
+        }
+        Ok(())
     }
 }
 impl Drop for Digital {
@@ -209,6 +274,31 @@ impl Drop for Digital {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pressure_and_digital_bindings_share_one_controller_frame() {
+        let mut output = Digital::default();
+        let axis = Destination::Controller(Control::Lu);
+        let button = Destination::Controller(Control::A);
+        output.travel.insert(axis, 128);
+        output.held.insert(button);
+        let combined = output.frame(Port::Controller);
+        assert_eq!(combined.buttons, 4096);
+        assert!(combined.axes[1] > 0 && combined.axes[1] < i16::MAX);
+        assert_eq!(output.frame(Port::Joystick), Frame::default());
+        output.held.insert(axis);
+        assert_eq!(output.frame(Port::Controller).axes[1], i16::MAX);
+        output.held.remove(&axis);
+        assert_eq!(output.frame(Port::Controller), combined);
+        output.travel.clear();
+        assert_eq!(
+            output.frame(Port::Controller),
+            Frame {
+                buttons: 4096,
+                ..Default::default()
+            }
+        );
+    }
+
     #[test]
     fn opposing_directions_restore_and_digital_buttons_are_complete() {
         let mut a = Aggregate::default();

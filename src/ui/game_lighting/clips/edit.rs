@@ -48,7 +48,7 @@ impl Editor {
         let i = *frame;
         match action {
             Action::Paint(pixels) => a.paint(i, pixels)?,
-            Action::Time(hold) => a.set_duration(i, hold)?,
+            Action::Time(hold) => a.set_source_duration(i, hold)?,
             Action::Insert(duplicate) => {
                 a.insert_after(i, duplicate)?;
                 *frame += 1;
@@ -133,12 +133,12 @@ impl Editor {
                     clip.colors(*frame).unwrap().len()
                 ]));
             }
-            let mut ms = clip.frame_duration(*frame).unwrap().as_secs_f64() * 1000.;
+            let mut ms = clip.source_duration(*frame).unwrap().as_secs_f64() * 1000.;
             ui.label(tr("Duration"));
             if ui
                 .add(
                     DragValue::new(&mut ms)
-                        .range(33.0..=3_600_000.0)
+                        .range(0.0..=3_600_000.0)
                         .speed(1.)
                         .max_decimals(3)
                         .suffix(" ms"),
@@ -149,6 +149,12 @@ impl Editor {
                 action = Some(Action::Time(Duration::from_secs_f64(ms / 1000.)));
             }
         });
+        if clip.source_duration(*frame) < clip.frame_duration(*frame) {
+            caption(
+                ui,
+                tr("The file keeps this duration. Playback holds each frame for at least 33 ms."),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             for (label, enabled, op) in [
                 ("Add frame", true, Action::Insert(false)),

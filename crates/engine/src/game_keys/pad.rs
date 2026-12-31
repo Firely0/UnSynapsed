@@ -13,6 +13,7 @@ pub use output::Frame;
 pub use output::Output;
 pub use output::frame;
 pub use output::physical;
+pub use output::with_buttons;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(test, target_os = "macos"))]
@@ -44,6 +45,9 @@ impl Port {
         b.layer_editable(p, false)
             && (digital(p, b) || supported(p.pid) && depth::sensor(p, b).is_some())
             && defaults::menu(p.model, &b.id).is_some_and(|m| m.has(self.group()))
+    }
+    pub fn editable(self, p: &Product, b: &Input) -> bool {
+        self.available(p, b) && (digital(p, b) || depth::live(p) && depth::original(p, b).is_ok())
     }
     pub fn backend(self) -> &'static str {
         #[cfg(windows)]

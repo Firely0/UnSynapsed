@@ -92,11 +92,18 @@ fn mask(wanted: u16, desc: &[u8]) -> u16 {
 
 #[cfg(not(target_os = "macos"))]
 fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Device, Vec<u8>)>> {
-    use hidapi::{BusType, HidApi};
-    let api = HidApi::new()?;
+    use crate::catalog::units;
+    use hidapi::BusType;
+    // The control pod is Bluetooth only. A new pairing can appear without
+    // any USB change, so keep its lookup independent of the USB snapshot.
+    let api = if pid == pod::PID {
+        std::sync::Arc::new(hidapi::HidApi::new()?)
+    } else {
+        units::usb_hid_api()?
+    };
     let mut opened = Vec::new();
     let mut visited = std::collections::BTreeSet::new();
-    for d in api.device_list().filter(|d| crate::catalog::units::hid(d)) {
+    for d in api.device_list().filter(|d| units::hid(d)) {
         let valid = if pid == pod::PID {
             matches!(d.bus_type(), BusType::Bluetooth) && matches!(d.vendor_id(), 0x1532 | 0x068e)
         } else {
@@ -114,7 +121,12 @@ fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Device, Vec<u8>
         ) {
             continue;
         }
-        let Ok(dev) = crate::catalog::units::open_hid(d, &api) else {
+        let device = if pid == pod::PID {
+            units::open_hid(d, &api)
+        } else {
+            units::open_usb_hid(d, &api)
+        };
+        let Ok(dev) = device else {
             continue;
         };
         let mut desc = [0; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
@@ -156,6 +168,15 @@ impl MouseInput {
         ensure!(list.len() == 1, "No compatible mouse key report");
         Ok(Self(list.pop().unwrap().0))
     }
+    // On a bundled mouse receiver, the secondary keyboard's Razer keys
+    // use report 8. Its presses and releases cannot change report 4.
+    pub(super) fn snapshot(report: &[u8]) -> Result<Option<&[u8]>> {
+        if report.first() != Some(&4) {
+            return Ok(None);
+        }
+        ensure!(report.len() == 16, "Unexpected special-key report");
+        Ok(Some(&report[1..]))
+    }
     fn read(&self, wait: bool, consume: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
         let mut buf = [0; 256];
         #[cfg(target_os = "macos")]
@@ -169,9 +190,8 @@ impl MouseInput {
             }
             return Ok(false);
         }
-        if buf[0] == 4 {
-            ensure!(n == 16, "Unexpected special-key report");
-            consume(&buf[1..16])?;
+        if let Some(keys) = Self::snapshot(&buf[..n])? {
+            consume(keys)?;
         }
         Ok(true)
     }
@@ -258,6 +278,20 @@ impl Listener {
         }
     }
 
+    pub(super) fn require_simultaneous_keys(&self) -> Result<()> {
+        // Ordinary DKM arrays have at least 15 entries. The two legacy
+        // mouse protocols also allow a single entry, which cannot report
+        // a modifier and its target in the same snapshot.
+        ensure!(
+            self.sources
+                .iter()
+                .filter_map(|s| s.mouse_keys.as_ref())
+                .all(reports::MouseKeys::simultaneous),
+            "This connection cannot report two special keys held together. Use a shortcut to hold Hypershift."
+        );
+        Ok(())
+    }
+
     pub(super) fn require_vendor(&self, trigger: Trigger) -> Result<()> {
         let available = self.available();
         match trigger {
@@ -289,7 +323,7 @@ impl Listener {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn take_wheel(&mut self, pid: u16) -> Result<(Device, bool)> {
+    pub(super) fn take_wheel(&mut self, pid: u16, passthrough: bool) -> Result<(Device, bool)> {
         let i = self
             .sources
             .iter()
@@ -297,8 +331,18 @@ impl Listener {
             .context(
                 "This keyboard does not expose a dedicated wheel. Its controls are unchanged.",
             )?;
+        let pan = self.sources[i]
+            .pan
+            .context("Unknown keyboard wheel layout")?;
+        // Never take the native wheel away when the app cannot relay
+        // its unassigned direction or a horizontal detent.
+        if passthrough || pan {
+            ensure!(
+                objc2_core_graphics::CGPreflightPostEventAccess(),
+                "To send local shortcuts, request Accessibility in Settings → Devices."
+            );
+        }
         let source = self.sources.remove(i);
-        let pan = source.pan.context("Unknown keyboard wheel layout")?;
         Ok((source.device.seize_wheel(pid)?, pan))
     }
 
@@ -477,7 +521,6 @@ pub(super) enum Sample<'a> {
     Button(u8, bool),
     // Boot and extended reports can press the modifier and its target
     // together. Keep these edges in the same frame until dispatch.
-    #[cfg(any(test, not(windows)))]
     KeypadFrame {
         changed: u32,
         held: u32,
@@ -487,7 +530,6 @@ pub(super) enum Sample<'a> {
     Dirs([Option<&'static str>; 2]),
 }
 impl Sample<'_> {
-    #[cfg(any(test, not(windows)))]
     pub(super) fn for_input(self, kind: Signal, trigger: Trigger) -> Option<(Signal, Self)> {
         let Self::KeypadFrame {
             changed,
@@ -609,6 +651,8 @@ fn magnetic_switch_status_ignores_unrelated_keys_and_shared_reports() {
 
 mod stand;
 pub use stand::{StandEvent, StandInput};
+mod taps;
+pub use taps::{TapGesture, TapInput};
 
 /// Notification collection on speakers with a dedicated PC output switch.
 /// Do not interpret Consumer Control, volume, mute, or keyboard reports.
@@ -655,6 +699,9 @@ impl SpeakerInput {
         Ok(result)
     }
 }
+
+mod blade;
+pub(in crate::catalog) use blade::BladeInput;
 
 pub struct TravelInput(Device);
 fn travel_mask(desc: &[u8]) -> u16 {

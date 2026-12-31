@@ -48,6 +48,7 @@ fn capabilities(fd: RawFd, ty: u16) -> Result<Vec<u16>> {
 }
 
 struct Caps {
+    interface: Option<u16>,
     key: Vec<u16>,
     rel: Vec<u16>,
     abs: Vec<u16>,
@@ -56,6 +57,7 @@ struct Caps {
 impl Caps {
     fn read(fd: RawFd) -> Result<Self> {
         Ok(Self {
+            interface: None,
             key: capabilities(fd, KEY)?,
             rel: capabilities(fd, REL)?,
             abs: capabilities(fd, ABS)?,
@@ -125,7 +127,11 @@ impl Caps {
     }
 }
 
-fn open_input(pid: u16, name: &std::ffi::OsStr, expected: &Path) -> Result<(File, Caps)> {
+fn open_input(
+    expected_id: (u16, u16, u16),
+    name: &std::ffi::OsStr,
+    expected: &Path,
+) -> Result<(File, Caps)> {
     let path = Path::new("/dev/input").join(name);
     let file = File::options()
         .read(true)
@@ -151,7 +157,7 @@ fn open_input(pid: u16, name: &std::ffi::OsStr, expected: &Path) -> Result<(File
         id
     };
     ensure!(
-        id.bustype == 3 && id.vendor == 0x1532 && id.product == pid,
+        (id.bustype, id.vendor, id.product) == expected_id,
         "Unexpected input device"
     );
     let caps = Caps::read(fd)?;
@@ -183,7 +189,7 @@ fn inputs(pid: u16, parent: &Path, pad: Option<usize>) -> Result<Vec<(File, Caps
             if !numbered(&entry.file_name().to_string_lossy(), "event") {
                 continue;
             }
-            let (file, caps) = open_input(pid, &entry.file_name(), &entry.path())?;
+            let (file, caps) = open_input((3, 0x1532, pid), &entry.file_name(), &entry.path())?;
             found.push((file, caps));
         }
     }
@@ -414,6 +420,7 @@ mod tests {
     // to the very same evdev keys as the keyboard's arrow keys.
     fn consumer() -> Caps {
         Caps {
+            interface: None,
             key: vec![103, 105, 106, 108, 113, 114, 115],
             rel: vec![6, 12],
             abs: vec![ABS_VOLUME],
@@ -471,6 +478,7 @@ mod tests {
     #[test]
     fn keypad_wheel_is_isolated_from_typing_and_mouse_side_pads() -> Result<()> {
         let mut wheel = Caps {
+            interface: None,
             key: (0x110..=0x114).collect(),
             rel: vec![0, 1, WHEEL, WHEEL_HI],
             abs: vec![],
@@ -492,6 +500,7 @@ mod tests {
     #[test]
     fn reject_combined_typing_and_sibling_mouse_collections() {
         let mut c = Caps {
+            interface: None,
             key: vec![113, 114, 115],
             rel: vec![],
             abs: vec![],

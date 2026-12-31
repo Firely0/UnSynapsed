@@ -2,6 +2,7 @@
 //! Interrupt report 5 carries changes. No feature writes, mic switching,
 //! preamp changes, or 48 V requests are issued by this reader.
 use super::PID;
+use crate::catalog::units::{self, Scope, Unit};
 use anyhow::{Context, Result, ensure};
 use std::{
     sync::{
@@ -56,17 +57,49 @@ pub struct Reader {
     stop: Arc<AtomicBool>,
 }
 impl Reader {
-    pub fn start() -> Result<Self> {
+    #[cfg(feature = "test-support")]
+    pub fn simulated() -> (Self, mpsc::Sender<Update>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                rx,
+                stop: Default::default(),
+            },
+            tx,
+        )
+    }
+
+    pub fn start(unit: Unit) -> Result<Self> {
+        Self::open(unit, true)
+    }
+    /// One GET_INPUT_REPORT. Stop before subscribing to any faders or
+    /// buttons. Only the live surface can forward later changes.
+    pub fn status(unit: Unit) -> Result<Self> {
+        Self::open(unit, false)
+    }
+    fn open(unit: Unit, monitor: bool) -> Result<Self> {
+        ensure!(
+            !crate::TEST_SUPPORT
+                && !unit.bluetooth
+                && unit.pid == PID
+                && units::accepts(PID, || Some(unit)),
+            "Select the connected Audio Mixer."
+        );
         let (tx, rx) = mpsc::sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let canceled = stop.clone();
         thread::Builder::new()
             .name("audio-mixer-faders".into())
-            .spawn(crate::catalog::units::scoped(move || {
-                if let Err(e) = listen(&canceled, |s| tx.try_send(Ok(s)).is_ok()) {
-                    let _ = tx.try_send(Err(format!("{e:#}")));
-                }
-            }))?;
+            .spawn(move || {
+                Scope::Device(unit).run(|| {
+                    if canceled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Err(e) = listen(&canceled, |s| tx.try_send(Ok(s)).is_ok() && monitor) {
+                        let _ = tx.try_send(Err(format!("{e:#}")));
+                    }
+                })
+            })?;
         Ok(Self { rx, stop })
     }
     pub fn next(&self) -> Result<Option<Snapshot>> {
@@ -120,6 +153,27 @@ fn listen(stop: &AtomicBool, mut send: impl FnMut(Snapshot) -> bool) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixer_power_is_independent_of_jack_mute_and_levels() {
+        let packet = [9, 0, 0, 100, 100, 100, 100, 0];
+        let base = Snapshot::parse(&packet, INITIAL).unwrap();
+        for flags in 0..=255 {
+            let mut report = packet;
+            report[7] = flags;
+            assert_eq!(
+                Snapshot::parse(&report, INITIAL).unwrap(),
+                Snapshot {
+                    phantom: flags & 1 != 0,
+                    mic_jack: flags & 2 != 0,
+                    line_in: flags & 8 != 0,
+                    ..base
+                }
+            );
+        }
+        let unit = Unit::new(PID, b"mixer", 1);
+        assert!(Reader::start(unit).is_err());
+        assert!(Reader::status(unit).is_err());
+    }
     #[test]
     fn mixer_snapshot_separates_presses_mute_lights_and_jack_flags() {
         let mut report = [9, 0x61, 0x8c, 0, 100, 33, 11, 9];

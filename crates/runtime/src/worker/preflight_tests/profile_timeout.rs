@@ -52,6 +52,7 @@ fn profile_timeout_retries_only_reads_and_reconnect_publishes_the_actual_slot() 
             }),
         });
         let switch = Switch {
+            overlay: None,
             pid: DOCK,
             mouse: true,
             from: Some(Slot::named(1, "Default")),

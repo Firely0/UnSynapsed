@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod dimming;
+pub(in crate::catalog) use dimming::Dimmer;
 mod task;
 #[cfg(test)]
 mod tests;
@@ -38,6 +40,19 @@ const TARGET: &str = "Unexpected headset lighting target";
 
 pub fn game_candidate(pid: u16) -> bool {
     matches!(pid, 0x0504 | 0x0510 | 0x0527 | 0x0560)
+}
+
+fn detach(unit: Unit, editor: &mut Editor) -> Option<&mut Session> {
+    if let Some(SpecialSession::Kraken(s)) = &mut editor.1
+        && s.pid == unit.pid
+        && s.unit == Some(unit)
+    {
+        // A held handle can queue replies to another handle's requests.
+        s.io = None;
+        Some(s)
+    } else {
+        None
+    }
 }
 
 // These headsets have just one shared LED color. A game may address
@@ -143,12 +158,7 @@ impl GameLights {
         player.owner = paint.owner;
         player.collect(None)?;
         if player.pending.is_none() && now >= player.next {
-            if let Some(SpecialSession::Kraken(s)) = &mut editor.1
-                && s.pid == pid
-                && s.unit == Some(unit)
-            {
-                s.io = None;
-            }
+            detach(unit, editor);
             player.pending = Some(Task::start(
                 unit,
                 now + FRAME_LIMIT,
@@ -172,18 +182,10 @@ impl GameLights {
         let Some(player) = self.0.get(&pid) else {
             return;
         };
-        let Some(SpecialSession::Kraken(session)) = &mut editor.1 else {
-            return;
-        };
-        if session.pid != pid
-            || session.unit != Some(player.unit)
-            || !scenes::same_arrival(pid, session.unit)
+        if scenes::same_arrival(pid, Some(player.unit))
+            && let Some(session) = detach(player.unit, editor)
+            && let Some(receipt) = player.receipt
         {
-            return;
-        }
-        // Never let a held editor receive another handle's queued input.
-        session.io = None;
-        if let Some(receipt) = player.receipt {
             receipt.overlay(session, rows);
         }
     }

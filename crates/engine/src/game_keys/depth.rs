@@ -8,6 +8,76 @@ use crate::{
 };
 use anyhow::Context;
 
+pub mod stages;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rule {
+    Mapping(Action),
+    Switch(actuation::Key),
+}
+impl Rule {
+    pub fn stages(&self) -> Option<&stages::Pair> {
+        if let Self::Mapping(m) = self {
+            m.stages()
+        } else {
+            None
+        }
+    }
+    pub fn targets(&self) -> impl Iterator<Item = pad::Destination> + '_ {
+        self.mapping()
+            .map(|m| m.target)
+            .into_iter()
+            .chain(self.stages().into_iter().flat_map(stages::Pair::targets))
+    }
+    pub fn keyboard_rows(&self) -> impl Iterator<Item = Row> + '_ {
+        self.keys()
+            .into_iter()
+            .flat_map(|s| s.rows)
+            .filter(|row| row.key != 0)
+            .chain(
+                self.stages()
+                    .into_iter()
+                    .flat_map(|p| p.stages)
+                    .filter_map(|s| s.output.row()),
+            )
+    }
+    pub fn mapping(&self) -> Option<pad::Mapping> {
+        match self {
+            Self::Mapping(m) => m.mapping(),
+            Self::Switch(_) => None,
+        }
+    }
+    pub fn keys(&self) -> Option<&Stroke> {
+        match self {
+            Self::Mapping(m) => m.keys(),
+            Self::Switch(_) => None,
+        }
+    }
+    pub fn output(&self, original: u8, row: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Switch(_) => Ok(vec![original]),
+            Self::Mapping(m) => Ok(m
+                .keyboard_row(row)
+                .context("Missing key output")?
+                .keys()
+                .collect()),
+        }
+    }
+}
+/// Tartarus Pro position reports cover its 20 main keys in physical order.
+pub fn keypad_positions(report: &[u8]) -> Result<Option<[u16; 20]>> {
+    if report.first() != Some(&6) {
+        return Ok(None);
+    }
+    ensure!(
+        matches!(report.len(), 21 | 22 | 23 | 24 | 32 | 64),
+        "Invalid keypad position report"
+    );
+    Ok(Some(std::array::from_fn(|i| {
+        u16::from(report[i + 1]) * 257
+    })))
+}
+
 pub const TITLE: &str = "Dynamic Keystroke";
 /// A keypad switch position in the live stream is independent of the
 /// addresses used for writing onboard keyboard assignments.
@@ -26,6 +96,14 @@ pub fn available(p: &Product, b: &Input) -> bool {
         && sensor(p, b).is_some()
         && defaults::menu(p.model, &b.id).is_some_and(|menu| menu.has("DYNAMIC_KEY_STROKE"))
 }
+/// The saved switch table can be reachable over a receiver even though
+/// the separate stream of live key distances is only available over USB.
+pub fn live(p: &Product) -> bool {
+    p.pid == p.model && !p.bluetooth && pad::supported(p.pid)
+}
+pub fn editable(p: &Product, b: &Input) -> bool {
+    live(p) && available(p, b) && original(p, b).is_ok()
+}
 pub fn original(p: &Product, b: &Input) -> Result<u8> {
     ensure!(
         available(p, b)
@@ -38,7 +116,7 @@ pub fn original(p: &Product, b: &Input) -> Result<u8> {
     ensure!(
         binding.kind == ActionKind::Shortcut
             && binding.mods == 0
-            && matches!(usage,4..=40|42..=56|58..=69|73..=82|84..=99|104..=115),
+            && super::assignments::ordinary_key(usage),
         "Use an ordinary keyboard key for live depth actions"
     );
     Ok(usage)
@@ -55,8 +133,29 @@ pub struct Mappings(pub BTreeMap<String, Action>);
 pub enum Action {
     Keys(Stroke),
     Pad(pad::Mapping),
+    Stages(stages::Pair),
 }
 impl Action {
+    pub fn stages(&self) -> Option<&stages::Pair> {
+        if let Self::Stages(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    pub fn keyboard_row(&self, row: usize) -> Option<Row> {
+        match self {
+            Self::Stages(s) => s.stages.get(row)?.output.row(),
+            Self::Keys(s) => s.rows.get(row).copied(),
+            _ => None,
+        }
+    }
+    pub fn targets(&self) -> impl Iterator<Item = pad::Destination> + '_ {
+        self.mapping()
+            .map(|m| m.target)
+            .into_iter()
+            .chain(self.stages().into_iter().flat_map(stages::Pair::targets))
+    }
     pub fn keys(&self) -> Option<&Stroke> {
         if let Self::Keys(s) = self {
             Some(s)
@@ -75,24 +174,28 @@ impl Action {
         match self {
             Self::Keys(_) => TITLE,
             Self::Pad(m) => m.target.port().title(),
+            Self::Stages(_) => stages::TITLE,
         }
     }
     pub fn summary(&self) -> String {
         match self {
             Self::Keys(s) => s.summary(),
             Self::Pad(m) => m.summary(),
+            Self::Stages(s) => s.summary(),
         }
     }
     pub fn available(&self, p: &Product, b: &Input) -> bool {
         match self {
             Self::Keys(_) => available(p, b),
             Self::Pad(m) => m.target.port().available(p, b),
+            Self::Stages(s) => s.available(p, b),
         }
     }
     fn validate(&self, model: u16) -> Result<()> {
         match self {
             Self::Keys(s) => s.validate(model),
             Self::Pad(m) => m.validate(model),
+            Self::Stages(s) => s.validate(model),
         }
     }
 }
@@ -116,7 +219,7 @@ impl Mappings {
     pub fn sensor_rules(&self, p: &Product) -> Self {
         let mut result = self.clone();
         for b in &p.layout().buttons {
-            if pad::digital(p, b)
+            if (pad::digital(p, b) && !matches!(self.0.get(&b.id), Some(Action::Stages(_))))
                 || self
                     .0
                     .get(&b.id)
@@ -142,18 +245,18 @@ impl Mappings {
                 .iter()
                 .find(|b| b.id == *id && rule.available(p, b))
                 .context("This key doesn’t support dynamic actions")?;
-            if !pad::digital(p, input) {
+            if !pad::digital(p, input) || rule.stages().is_some() {
                 ensure!(
                     addresses.insert(sensor(p, input).context("Unknown switch")?),
                     "Duplicate dynamic switch"
                 );
             }
             rule.validate(p.model)?;
-            if let Some(m) = rule.mapping() {
+            for target in rule.targets() {
                 ensure!(
-                    outputs.insert(m.target),
+                    outputs.insert(target),
                     "{} is already assigned to a different key",
-                    m.target.name()
+                    target.name()
                 );
             }
         }
@@ -299,6 +402,36 @@ pub struct Travel {
     pub held: [bool; 4],
 }
 impl Travel {
+    pub fn update_mapping(
+        &mut self,
+        model: u16,
+        action: &Action,
+        value: u16,
+        mut edge: impl FnMut(usize, Edge),
+    ) {
+        match action {
+            Action::Keys(s) => self.update(s, value, edge),
+            Action::Stages(pair) => {
+                self.position = value;
+                pair.update(model, &mut self.held, value, |i, e| {
+                    if pair.stages[i].output.row().is_some() {
+                        edge(i, e);
+                    }
+                });
+            }
+            Action::Pad(_) => {}
+        }
+    }
+    pub fn buttons<'a>(
+        &'a self,
+        pair: &'a stages::Pair,
+    ) -> impl Iterator<Item = pad::Destination> + 'a {
+        pair.stages
+            .iter()
+            .zip(self.held)
+            .filter(|(_, held)| *held)
+            .filter_map(|(s, _)| s.output.target())
+    }
     pub fn update(&mut self, rule: &Stroke, value: u16, mut edge: impl FnMut(usize, Edge)) {
         let old = std::mem::replace(&mut self.position, value);
         for (i, level) in rule.levels.iter().enumerate() {

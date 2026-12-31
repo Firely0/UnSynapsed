@@ -7,6 +7,7 @@ mod preview;
 mod tone;
 use super::{Output, Rgb, layout::Layout};
 use anyhow::{Result, ensure};
+pub(crate) use arrangement::SPAN;
 pub(super) use arrangement::validate_arrangement;
 pub use arrangement::{Extents, Placement, default_extent};
 pub use preview::{Preview, preview, preview_lights};
@@ -182,12 +183,14 @@ pub(crate) use footprint::{Detail, Tile};
 
 #[derive(Clone, Copy)]
 pub(crate) struct View {
+    pub(crate) turn: super::Orientation,
     origin: [i64; 2],
     size: [i64; 2],
     union: [i64; 2],
 }
 impl View {
     pub(crate) const WHOLE: Self = Self {
+        turn: super::Orientation::Upright,
         origin: [0, 0],
         size: [1, 1],
         union: [1, 1],
@@ -240,6 +243,7 @@ impl View {
                     origin,
                     size,
                     union: [0; 2],
+                    turn: super::Orientation::Upright,
                 },
             );
         }
@@ -436,7 +440,7 @@ impl Projection {
         color
     }
 
-    pub(super) fn color(&self, cell: u16) -> Option<Rgb> {
+    pub(crate) fn color(&self, cell: u16) -> Option<Rgb> {
         self.cells.get(&cell).map(|p| p.1.rgb())
     }
 }
@@ -446,6 +450,25 @@ mod tests {
     use super::*;
     use crate::studio::Timeline;
     use crate::studio::layout;
+
+    #[test]
+    fn rotated_samples_follow_the_same_cell_bounds_as_the_editor() {
+        let patch = [10, 30, 8, 4];
+        let size = [100, 50];
+        for (turn, expected) in super::super::Orientation::ALL.into_iter().zip([
+            [6, 56, 14, 64],
+            [36, 6, 44, 14],
+            [86, 36, 94, 44],
+            [56, 86, 64, 94],
+        ]) {
+            let v = View {
+                turn,
+                ..View::WHOLE
+            };
+            assert_eq!(v.tile(size, Some(patch)).pixels([100, 100]), expected);
+            assert_eq!(v.tile(size, None).pixels([100, 100]), [0, 0, 100, 100]);
+        }
+    }
 
     #[test]
     fn arranged_devices_sample_their_side_of_a_shared_region() -> Result<()> {

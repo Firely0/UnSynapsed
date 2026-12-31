@@ -380,9 +380,16 @@ impl Default for Binding {
     }
 }
 impl Binding {
+    pub const REPEAT_RATE: u8 = 7;
+
     pub fn new(kind: ActionKind) -> Self {
         Self {
             kind,
+            count: if kind.is_turbo() {
+                Self::REPEAT_RATE
+            } else {
+                1
+            },
             value: match kind {
                 ActionKind::MacroQueue => 0,
                 ActionKind::Shortcut | ActionKind::TurboKey => 4,
@@ -444,6 +451,12 @@ impl Binding {
         (key_action(encoded) == key_action(*report)).then_some(out)
     }
 
+    /// Onboard Turbo actions store the interval as an integer number of
+    /// milliseconds. Several fast settings can share the same interval.
+    pub fn repeat_period_ms(&self) -> u16 {
+        1000 / u16::from(self.count.max(1))
+    }
+
     pub fn encode(&self) -> Result<[u8; 7]> {
         use ActionKind::*;
         let Self {
@@ -453,7 +466,7 @@ impl Binding {
             count: n,
         } = *self;
         let [h, l] = v.to_be_bytes();
-        let [a, b] = (1000u16 / n.max(1) as u16).to_be_bytes();
+        let [a, b] = self.repeat_period_ms().to_be_bytes();
         let mut data = [0; 7];
         let (code, payload): (u8, &[u8]) = match kind {
             Disabled | SavedSetting => (0, &[]),
@@ -801,7 +814,7 @@ mod tests {
         assert!(Sequence::decode(String::new(), &bytes[..9]).is_err());
         let stored: Sequence = serde_json::from_slice(&serde_json::to_vec(&seq)?)?;
         assert_eq!(stored, seq);
-        assert!(seq.expand_with(&Default::default(), true).is_err());
+        assert!(seq.local_steps(&[], |_, _| Ok(())).is_err());
         for step in [
             Step::Cursor(2000, 0),
             Step::Offset(2000, 0),
@@ -809,7 +822,7 @@ mod tests {
         ] {
             seq.steps = vec![step, Step::Delay(8)];
             assert!(seq.encode().is_err());
-            assert_eq!(seq.expand_with(&Default::default(), true)?, seq.steps);
+            assert_eq!(seq.local_steps(&[], |_, _| Ok(()))?, seq.steps);
         }
         Ok(())
     }
@@ -846,7 +859,20 @@ mod tests {
         ];
         for (id, kind) in ActionKind::ALL.into_iter().enumerate() {
             let action = Binding::new(kind);
-            let saved = serde_json::json!({"kind":id, "value":action.value, "count":1, "mods":0});
+            let count = if matches!(kind, ActionKind::TurboKey | ActionKind::TurboMouse) {
+                // A legacy explicit rate of 1 must survive the change in editor default.
+                let saved =
+                    serde_json::json!({"kind":id, "value":action.value, "count":1, "mods":0});
+                let old: Binding = serde_json::from_value(saved.clone()).unwrap();
+                assert_eq!(old.count, 1);
+                assert_eq!(old.repeat_period_ms(), 1000);
+                assert_eq!(serde_json::to_value(old).unwrap(), saved);
+                7
+            } else {
+                1
+            };
+            let saved =
+                serde_json::json!({"kind":id, "value":action.value, "count":count, "mods":0});
             assert_eq!(
                 serde_json::from_value::<Binding>(saved.clone()).unwrap(),
                 action
@@ -886,6 +912,30 @@ mod tests {
         assert_eq!(profile.maps[&321].kind, ActionKind::MacroHeld);
         assert_eq!(profile.maps[&322].kind, ActionKind::SavedSetting);
         assert_eq!(serde_json::to_value(&profile).unwrap(), saved);
+    }
+
+    #[test]
+    fn onboard_repeat_preserves_period_even_when_labels_coincide() {
+        for kind in [ActionKind::TurboKey, ActionKind::TurboMouse] {
+            let mut b = Binding::new(kind);
+            assert_eq!((b.count, b.repeat_period_ms()), (7, 142));
+            let mut periods = std::collections::BTreeSet::new();
+            for count in 1..=50 {
+                b.count = count;
+                let bytes = b.encode().unwrap();
+                let period = b.repeat_period_ms();
+                periods.insert(period);
+                let end = usize::from(bytes[1]) + 2;
+                assert_eq!(bytes[end - 2..end], period.to_be_bytes());
+                let parsed = Binding::from_report(&bytes).unwrap();
+                assert_eq!(parsed.repeat_period_ms(), period);
+                if count <= 20 {
+                    assert_eq!(parsed, b)
+                }
+            }
+            assert_eq!(periods.len(), 43);
+        }
+        assert_eq!(Binding::new(ActionKind::MacroRepeat).count, 1);
     }
 
     #[test]

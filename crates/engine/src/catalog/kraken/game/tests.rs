@@ -158,6 +158,97 @@ fn game_paint() -> Paint {
 }
 
 #[test]
+fn display_and_idle_rules_switch_only_the_ram_mode_and_restore_the_original_editor() -> Result<()> {
+    for pid in [0x0527, 0x0560] {
+        scoped(pid, |rig, _, _| {
+            let (mut editor, _) = rig.inspect()?;
+            scenes::adaptive::Rules::prepare_headset(pid, &mut editor);
+            assert!(matches!(
+                editor.1,
+                Some(SpecialSession::Kraken(Session { io: None, .. }))
+            ));
+            scenes::adaptive::exercise_headset_rule(rig.0, |rules, dark| {
+                let (mut editor, mut rows) = rig.inspect()?;
+                assert_eq!(
+                    rig.1.lock().unwrap().state,
+                    if dark {
+                        State { mode: 0, ..SAVED }
+                    } else {
+                        SAVED
+                    }
+                );
+                rules.overlay(pid, &mut editor, &mut rows);
+                assert_eq!(rows[0].1.as_ref().unwrap(), &Value::Effect(2, [21, 22, 23]));
+                Ok(())
+            })?;
+            let r = rig.1.lock().unwrap();
+            assert_eq!(r.writes.len(), 6);
+            for (n, mode) in r.writes.iter().enumerate() {
+                assert_eq!(
+                    mode,
+                    &[
+                        4,
+                        0x40,
+                        1,
+                        0x17,
+                        0x2d,
+                        if n % 2 == 0 { 0 } else { SAVED.mode }
+                    ]
+                );
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn display_rules_yield_to_external_rgb_and_verify_a_lost_mode_reply() -> Result<()> {
+    for pid in [0x0527, 0x0560] {
+        for before_dark in [false, true] {
+            scoped(pid, |rig, _, _| {
+                let mut dimmer = Dimmer::start(rig.0)?;
+                assert!(rig.1.lock().unwrap().writes.is_empty());
+                if before_dark {
+                    rig.1.lock().unwrap().state.colour[0] ^= 1;
+                    dimmer.apply(true)?;
+                    assert!(dimmer.settle().is_err());
+                    assert!(rig.1.lock().unwrap().writes.is_empty());
+                } else {
+                    rig.1.lock().unwrap().lose = Some(1);
+                    dimmer.apply(true)?;
+                    dimmer.settle()?;
+                    rig.1.lock().unwrap().state.colour[3] ^= 1;
+                    assert!(dimmer.stop().is_err());
+                    assert_eq!(rig.1.lock().unwrap().writes.len(), 1);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn display_rules_cancel_queued_mode_writes_and_never_acquire_a_hidden_effect() -> Result<()> {
+    scoped(0x0560, |rig, _, _| {
+        for mode in [0, 5, 0x7e] {
+            rig.1.lock().unwrap().state.mode = mode;
+            assert!(Dimmer::start(rig.0).is_err());
+        }
+        assert!(rig.1.lock().unwrap().writes.is_empty());
+        rig.1.lock().unwrap().state = SAVED;
+        let mut dimmer = Dimmer::start(rig.0)?;
+        dimmer.apply(true)?;
+        dimmer.stop()?;
+        let state = rig.1.lock().unwrap();
+        assert_eq!(state.state, SAVED);
+        assert!(matches!(state.writes.len(), 0 | 2));
+        Ok(())
+    })
+}
+
+#[test]
 fn every_supported_model_uses_only_its_two_ram_controls_and_preserves_intensity() -> Result<()> {
     for pid in MODELS {
         assert!(scenes::game_candidate(pid));

@@ -4,6 +4,87 @@ This optional client lets a game or application you develop send live colors to 
 
 **The application must opt in.** Link the matching library when you build your application, or explicitly load it from a trusted path in an integration you control. Use the provided C header or bind only the functions your application calls. The [full Unicode loader](https://github.com/WyvrnOfficial/CSDK_ChromaSDK_GameSample/blob/b8b93e912793a7ae39c0376c401cf3936689fff4/Razer/UnicodeChromaAnimationAPI.cpp#L663-L1214) checks for additional symbols at startup, even in a game that only uses a few calls. Games that require that loader, a particular vendor library or a signed runtime still need support from their developers. The client installs no service or driver, changes no system files and does nothing at startup.
 
+## Which clients can initialize?
+
+| Client or requirement | Windows x64 and Win32 | Linux x64 | macOS arm64 and x86_64 |
+| --- | --- | --- | --- |
+| Cooperative C client built with this kit | Direct core calls | Direct core calls | Direct core calls |
+| Cooperative C++20 client loading selected calls | Check profiles below | Check profiles below | Check profiles below |
+| Named events through the Unicode core | Three calls in `plugin-events` | Same | Same |
+| Desktop window notifications | Register your own window | Poll status | Poll status |
+| Full Unicode reference loader pinned above | Fails required export check | Same missing exports | Same missing exports |
+| Game requiring Razer-signed libraries, cloud streaming or vendor lifecycle calls | Unsupported | Unsupported | Unsupported |
+| REST or WebSocket application | Connect to the host directly | Same | Same |
+
+The compiler and library must agree on architecture, calling convention and parameter layouts. The full reference loader checks 552 names and encounters `PluginCoreStreamBroadcast` as the first missing entry. The 13 cloud methods, two SDK unload methods and the unsized memory reader are intentionally absent. Use `USC_OpenAnimationBytes` when the length is known. Export counts alone cannot establish game compatibility.
+
+## Check the calls you use
+
+The optional [C++20 loader](UnSynapsedChromaLoader.h) takes your application's resolver for one trusted, already-loaded module. Keep the module open until all calls finish, including cleanup. The [probe example](probe.cpp) loads only the absolute path you provide and checks the installed library without opening a host session. Loading an executable library runs its initialization code, so use only your own trusted kit.
+
+```sh
+chroma-probe "/absolute/path/to/libUnSynapsedChroma.so"
+```
+
+On Windows run `chroma-probe.exe` with the path to the matching DLL. On macOS pass the path to the dylib. The probe prints `ready` for a complete group of symbols, the first missing function, or an unavailable platform feature. Exit codes are 0 for all applicable groups present, 1 for a missing call and 2 for a file or loader error. A client can proceed with any complete group it needs.
+
+| Profile | Calls checked alongside initialization and cleanup |
+| --- | --- |
+| status | Priority and device counts |
+| classes, plugin-classes | All six class effects, selection and deletion |
+| model | GUID query, generic effect, selection and deletion |
+| events, plugin-events | Named event in the respective API |
+| notifications | Windows registration and removal |
+| files, bytes | Open, loop, check, stop and close. The bounded reader also checks frame count. |
+| frames | Create, edit and play the keyboard example |
+| labels | Explicit session, selected public events and indexed local playback |
+| numeric | Script initialization status, play, stop and close by name |
+
+This example checks the three calls it needs to send a public event after the user enables lighting. A missing cleanup function also disables the workflow.
+
+```cpp
+#include "UnSynapsedChromaLoader.h"
+
+template<class Resolve>
+USC_Result SendCue(Resolve resolve, bool enabled, const USC_AppInfo& app) {
+    using namespace unsynapsed::chroma;
+    if (!enabled) return USC_SERVICE_NOT_ACTIVE;
+    const auto client = Bindings::load(resolve);
+    if (!client.check(Profile::plugin_events)) return USC_NOT_SUPPORTED;
+    USC_Result result = client.PluginCoreInitSDK(&app);
+    if (result != USC_SUCCESS) return result;
+    result = client.PluginCoreSetEventName(USC_TEXT("@Idle_Red"));
+    const auto closed = client.PluginCoreUnInit();
+    return result == USC_SUCCESS ? closed : result;
+}
+```
+
+The loader resolves pointers and reports availability. It makes no registration request and supplies no replacement for an absent call. Keep one session open for repeated events. Check the return value of initialization and every operation. A device can still be unavailable, blocked or unsupported after initialization.
+
+### Start a client that mixes names and files
+
+[LabelSession](UnSynapsedChromaLoader.h) is an optional startup adapter. Keep it on one lighting thread, with the module loaded throughout its lifetime. Supply a user-controlled switch and a list of reviewed public labels. The list defaults to empty. Each entry must be an exact event name of 1–128 Unicode characters. The adapter refuses paths, filenames, event options, control characters and leading or trailing whitespace. Use a separate explicit `SetEventName` call for options. The adapter checks all entries before registering and accepts up to 256.
+
+```cpp
+using namespace unsynapsed::chroma;
+// api is the Bindings instance for your module. Use your own public title.
+USC_AppInfo app{USC_TEXT("My lighting example"), {}, {}, USC_SUPPORT_ALL, USC_GAME};
+LabelSession player(api);
+const auto started = player.start(user_enabled_lighting, app, {USC_TEXT("@Idle_Red")});
+if (started == USC_SUCCESS) {
+    const auto cue = player.play(USC_TEXT("@Idle_Red"), false);
+    const auto local = player.play(USC_TEXT("intro.chroma"), true);
+    // Use cue.status and local.status. Keep the session alive during playback.
+    player.close();
+}
+```
+
+On each call, `event_requested` reports an explicit event attempt and `clip` gives the local animation ID or −1. The adapter sends an event only for an exact match, then uses indexed playback for an open clip or trusted local file. Even if another call enables global forwarding, playing a file through the adapter sends only its colors. A private label with no matching clip returns 1168. An accepted event can still lack a mapping on the host. Avoid mixing independent session owners in one process.
+
+Disabled startup returns 1062 without contacting the host. Before startup or after cleanup the adapter returns 5023. Duplicate initialization returns 1247 and leaves the current session alone. Call `close` after successful startup to check cleanup errors. Destruction also closes a session this instance owns. Every startup resets the list.
+
+Outside the adapter, call `InitSDK` or the corresponding plugin initializer yourself. There is no automatic registration. Before initialization, `PluginGetLibraryLoadedState` returns 5023, `PluginOpenAnimation` returns −1 and `PluginPlayAnimationName` sends nothing. The default client keeps forwarding off. Use `SetEventName` to request an event directly.
+
 ## Try the sample
 
 1. In UnSynapsed, open **Settings > Lighting**. Enable **Manage device lighting** for the app and the devices you want to use. Turn on **Allow Chroma game lighting** and leave UnSynapsed running.
@@ -56,7 +137,7 @@ cmake --install target/chroma --config Release --prefix "$PWD/target/chroma-sdk"
 
 Link with `libUnSynapsedChroma.so` on Linux or `libUnSynapsedChroma.dylib` on macOS. These builds use the platform's native C calling convention. Text is UTF-16 on all platforms. Use `USC_TEXT("Example")` for literals, since Unix `wchar_t` is typically 32 bits.
 
-The install step stages files in the named output directory. It omits the sample executable and all test targets. Omit `-DBUILD_TESTING=ON` and the `ctest` step for a build without test dependencies. The tests run against two private HTTP listeners on ephemeral loopback ports and do not start UnSynapsed or open devices.
+The install step stages files in the named output directory. It includes both example sources and headers, omitting example executables and test targets. Omit `-DBUILD_TESTING=ON` and the `ctest` step for a build without test dependencies. The tests run against two private HTTP listeners on ephemeral loopback ports and do not start UnSynapsed or open devices.
 
 ## Build the sample from the staged kit
 
@@ -78,17 +159,31 @@ c++ -std=c++20 -pthread sample.cpp -L. -lUnSynapsedChroma -Wl,-rpath,'$ORIGIN' -
 c++ -std=c++20 sample.cpp -L. -lUnSynapsedChroma -Wl,-rpath,@loader_path -o chroma-sample
 ```
 
+Build the standalone probe from the same directory with `cl /std:c++20 /EHsc probe.cpp /Fe:chroma-probe.exe` on Windows or `c++ -std=c++20 probe.cpp -o chroma-probe` on macOS. Linux also needs `-ldl`.
+
 ## Integrate a client
 
 - Start one session with `InitSDK(&app)`. Zero-initialize `USC_AppInfo`, set a nonempty, NUL-terminated title, OR the desired `USC_SUPPORT_*` flags into `supported`, and choose `USC_GAME` or `USC_APPLICATION`. The first 64 Unicode characters of the title identify the client in Settings. The optional `Init()` shortcut registers all six classes under the generic title “UnSynapsed native game” at game priority.
 - `IsActive(&active)` reports priority for at least one registered class. For `IsConnected(&device)`, set `device.type` to a `USC_DEVICE_*` selector. On success, `device.connected` holds the number of visible devices of that type. Use `USC_DEVICE_ALL` for the total. Device selectors and registration flags have different numeric values.
 - `QueryDevice(model, &info)` fills both fields of `USC_DeviceInfo`. It reports the public model’s device type and the number of matching devices available to UnSynapsed. A count of zero is valid. This call only queries registered classes and does not change any lights.
 - Pass a null output ID to any `Create*Effect` call to display the frame immediately. Pass a writable `USC_Guid*` to store it for `SetEffect(id)`. `DeleteEffect(id)` drops the stored ID. It leaves the current frame visible. IDs belong to the session. A `USC_NONE` frame displays black.
-- `SetEventName(USC_TEXT("@Idle_Red"))` sends a named lighting event to the host. Use 1–128 Unicode characters. A [well-formed event without a mapping](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/#event-naming-conventions) returns success and leaves lighting alone. This includes haptic-only events. A null pointer, a path separator in the event name or malformed options return 87.
-- During a live session, `SetEventName(USC_TEXT(""))` acknowledges the [WYVRN stop-haptics signal](https://doc.wyvrn.com/docs/wyvrn-sdk/cpp/#set-event-name) locally. It sends no request and leaves lights and hotkeys unchanged.
+- `SetEventName(USC_TEXT("@Idle_Red"))` sends a named lighting event to the host. Use 1–128 Unicode characters. A [well-formed event without a mapping](https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/#event-naming-conventions) returns success and leaves lighting alone. This includes haptic-only events. A null pointer, a path separator in the event name or malformed options return 87. Users can map an event to different local lighting actions by exact registered title. A configured fallback takes precedence over the client’s inline fallback. Each selected class resolves independently. The host shows the latest decision for each registration in **Live lighting details**.
+- Native games negotiate optional haptic event routing with `unsynapsed_haptics: 1` on registration. The player must also save an exact title and event pattern for a USB seat and explicitly select the live session in UnSynapsed. Success indicates request handling only. The host does not report a device, gain, playback permission or motor status to the game.
+- During a live session, `SetEventName(USC_TEXT(""))` sends the [WYVRN stop-haptics signal](https://doc.wyvrn.com/docs/wyvrn-sdk/cpp/#set-event-name) if the host negotiated that extension. It cancels this session’s pending pulses and leaves lights and hotkeys unchanged. On older hosts it remains a local no-op.
 - Call `UnInit()` once after every successful initialization, **before unloading the library**. It stops the heartbeat, releases the session and joins the worker, even if the host has gone away. The worker holds a library reference until cleanup, so unloading alone can leave a session running. Never initialize or stop it from a loader callback such as `DllMain`.
 
 The core functions return zero on success. Useful status codes include 8 for capacity, 13 for an invalid reply, 50 for an unsupported operation, 87 for bad parameters, 1062 for an unavailable host, 1168 for a missing effect, 1235 for a timeout, 1247 for repeated initialization, 4319 for an unavailable device and 5023 for calls outside a session. After losing a session, close it and initialize again when ready. Recreate stored effects. The client does not automatically reconnect or resubmit frames.
+
+### Wire compatibility
+
+| Client | Apply immediately | Store and select | Failure cases covered by the local tests |
+| --- | --- | --- | --- |
+| REST v4 | `PUT` on the class, `devid=` model or Desktop | `POST` to the same endpoint, then `PUT /effect` with the returned ID | Bad plane, missing class registration or Reactive without negotiation returns 87. A deleted ID returns 1168. HTTP 200 alone does not indicate success. |
+| WebSocket v4 | `endpoint` with class or model GUID, `devid=` for Desktop | Unavailable | Sending `effect` as the endpoint returns 87. The same color, key masks and class restrictions apply as on REST. |
+| Unity REST path form | Bare color or plane with the operation in the path | Same path plus REST ID operations | Endpoint names and accepted shapes are specific to the operation. |
+| Native core and Unicode facade | Class constants or the host’s supported model GUIDs, including the older v3.4 set | Pass an output ID, then call `SetEffect` | Unsupported effect constants return 50. An unregistered class returns 87. The core takes an ID by value and the facade takes a pointer. |
+
+Use the constants in the bundled header for the client’s revision. For example, registration bit 4 selects a headset. Query selector 4 counts mouse mats. Query selector 3 counts headsets, 6 counts systems and 7 counts speakers. Disconnecting a device changes the reported count. A stored ID remains available to the same live session. User permissions and the current device inventory independently determine which lights can display it.
 
 ### Effect data
 
@@ -105,7 +200,7 @@ Use unsigned 32-bit colors in `0x00BBGGRR` order, with red in the low byte. Arra
 | `CreateEffect` with a supported model GUID | `USC_GenericStatic` | `USC_GenericCustom` with a padded 30 × 30 plane. For both structs, set `size` to the struct size and `param` to zero. |
 | `CreateEffect` with virtual Desktop GUID `EB96AB11-E327-4BC0-B3E3-862BBB963B5D` | One color | 19 × 37 colors |
 
-Use the class-specific constants in the header. Effect numbers differ across classes. The host determines which model GUIDs have a routing rule. Reactive effects that would require monitoring user input and reserved effect IDs remain unsupported.
+Use the class-specific constants in the header. Effect numbers differ across classes. The host determines which model GUIDs have a routing rule. Reserved effect IDs remain unsupported.
 
 ### Older games and lighting effects
 
@@ -120,6 +215,21 @@ UnSynapsed renders these [legacy patterns](https://assets.razerzone.com/dev_port
 Mouse `BLINKING` uses `USC_MouseStatic`. Mouse `NONE` accepts the same selector as spectrum cycling. Selectors 1, 2 and 3 address the wheel, logo and backlight. The left strip uses 4–10 and the right strip uses 11–17. Physical zones depend on the mouse.
 
 Give the session a full mouse frame first, for example with `USC_MOUSE_STATIC2`. A single-LED change patches that session’s current frame and its model overrides at application time. It leaves other LEDs alone. With no class frame, an immediate call or `SetEffect` returns 50 and leaves all lights unchanged. A new full frame replaces previous partial changes. The client uses an explicit `USC_MOUSE_LED` host message so older servers reject partial changes safely.
+
+### Reactive lighting with foreground approval
+
+The kit offers `unsynapsed_reactive` version 1 when registering a keyboard, keypad or mouse. The host must acknowledge this extension for a Reactive call. The user must separately [approve this live registration](../../docs/game-lighting.md#try-reactive-lighting-in-the-foreground), choose the controls and one eligible direct USB output, and keep UnSynapsed focused on the lighting settings. No key, button, input device or action history is sent to the client. The extension is unavailable over WebSocket or from a browser.
+
+| Function | Effect | Data |
+| --- | --- | --- |
+| `CreateKeyboardEffect` | `USC_KEYBOARD_REACTIVE` | `USC_Reactive` |
+| `CreateKeypadEffect` | `USC_KEYPAD_REACTIVE` | `USC_Reactive` |
+| `CreateMouseEffect` | `USC_MOUSE_REACTIVE` | `USC_MouseReactive` with `USC_MOUSE_ALL_LEDS` or one of the LED selectors above |
+| `CreateEffect` for one supported model in these classes | `USC_GENERIC_REACTIVE` | `USC_GenericReactive` with `size` set to the struct size and `param` set to zero |
+
+Use `USC_DURATION_SHORT`, `USC_DURATION_MEDIUM` or `USC_DURATION_LONG` and a 24-bit color. The corresponding core facade calls accept the same data. Desktop and the flat color-array facade do not accept Reactive. A successful store has no playback authority. Immediate application and `SetEffect` return 50 without a matching live grant. An older host also causes the kit to return 50. A denied request does not replace the previous lighting.
+
+The worker lights the approved output on a selected press and fades to black over 500, 1,500 or 2,000 ms. The mouse LED form requires this session's own class frame and preserves other positions. Physical LED placement and sample timing depend on the device. The worker may miss short taps. A competing paint, focus loss, pause, device change or disconnect can end the grant. Approval never follows a title to another session.
 
 ### Windows notifications
 
@@ -257,7 +367,7 @@ void leave_intro(int id) {
 
 Use application-controlled paths in trusted local directories. Relative paths start in your process's current working directory. The client never changes it or searches a game installation. The loader accepts regular `.chroma` files with relative or absolute paths and rejects parent traversal (`..`) and symbolic links. Windows also rejects UNC paths, mapped network drives, reparse points and alternate streams. On Unix, choose a local filesystem. Use the byte API with indexed playback if your application manages storage or accepts untrusted names. File playback sends color frames to the host. File playback keeps paths and source bytes in the client. A separate editor transfer requires explicit approval. Named event forwarding is optional.
 
-The loader accepts the seven layouts above, up to 1,024 frames, 790,538 bytes and one hour per file. It requires an exact byte count, 24-bit colors and finite, nonnegative frame durations. Values below 0.033 seconds become 0.033 seconds. Version 1 files have one color plane and no key overrides. The session limits below apply to all open animations.
+The loader accepts the seven layouts above, up to 1,024 frames, 790,538 bytes and one hour per file. It requires an exact byte count, 24-bit colors and finite, nonnegative frame durations. Queries and exports preserve source timing, including a 10 ms sample. Each frame counts for at least 33 ms in the one-hour file budget. The automatic player schedules updates at most 30 times per second. Version 1 files have one color plane and no key overrides. The session limits below apply to all open animations.
 
 ### Sending a clip to the editor
 
@@ -273,7 +383,7 @@ Use `PluginCreateAnimation(path, type, device)` for a **new** file containing on
 
 - Supply a trusted local directory that already exists. Use a new destination when editing an imported file. A clip can replace only its **own latest unchanged export**. Opening a file, copying an animation or reusing a name after closing it gives no permission to overwrite a file.
 - The client stages a complete file before publishing it. On Linux and macOS, the destination filesystem must support hard links. Coordinate separate applications writing the same path. Checking the existing file and replacing it are separate operations.
-- Version 1 stores a single color plane. Export bakes enabled keyboard overrides into their mapped cells, including explicit black. The outer border of extended keyboards stays intact. The file uses the same 0.033-second minimum and one-hour total as the reader.
+- Version 1 stores a single color plane. Export bakes enabled keyboard overrides into their mapped cells, including explicit black. The outer border of extended keyboards stays intact. The file retains the requested frame duration. The one-hour budget counts each frame for at least 33 ms, as on import.
 
 ### Playing a set across devices
 
@@ -310,7 +420,7 @@ Use the combined `USC_IDLE_*` selectors with `PluginUseIdleAnimation`. Both keyb
 
 - The idle clip loops whenever its class has no foreground animation. Pausing preserves the foreground frame. Stopping a foreground animation or reaching its end restarts the idle clip at frame 0.
 - Idle playback has its own playhead. It does not change foreground playback queries, counts or indexes. `PluginStopAnimationType` leaves it enabled.
-- A direct class paint or a preview disables idle playback for that class. `PluginStopAll` and immediate Desktop paints disable it for every class. Resetting, unloading or closing the selected clip removes its idle binding. A failed idle frame disables playback on that class until you enable it again.
+- A successful direct paint, preview or `SetEffect` disables idle playback for the affected class. A model-specific paint also disables its class’s idle clip. `PluginStopAll` and Desktop paints disable it for every class. Resetting, unloading or closing the selected clip removes its idle binding. A failed idle frame disables playback on that class until you enable it again.
 
 ### Creating and controlling animations
 
@@ -322,7 +432,16 @@ Use the combined `USC_IDLE_*` selectors with `PluginUseIdleAnimation`. Both keyb
 
 Animation operations returning an integer ID use −1 for failure. Integer queries also use −1 for failure, duration queries use zero and boolean queries use false. Void operations ignore invalid requests. Editing copies all input before returning. Acceptable frame durations are finite, positive and at most 3,600 seconds. Playback is limited to 30 automatic updates per second per class. Durations report the requested values. Slow requests delay later frames.
 
-A session holds up to 64 animations and 2,048 frames in total, with at most 1,024 frames in any animation. One animation can play per device class. Both keyboard layouts share the same class. Starting a new animation or sending an immediate class frame stops the previous animation on that class. Immediate Desktop frames stop all animations. Use `PluginStopAll()` before switching to stored effects, physical model frames or named events if you need those colors to persist.
+A session holds up to 64 animations and 2,048 frames in total, with at most 1,024 frames in any animation. One animation can play per device class. Both keyboard layouts share the same class for playback, `PluginIsPlayingType` and `PluginStopAnimationType`.
+
+| Successful operation in this session | Effect on local playback |
+| --- | --- |
+| Start a foreground animation | Replaces the previous animation on that class. If idle was enabled, it restarts when foreground playback ends. |
+| Select a stored effect with `SetEffect` or send an immediate paint | Stops any playing or paused animation and disables idle on the targeted class. A Desktop effect takes all registered classes. |
+| Apply a physical model effect, stored or direct | Stops playback for that model’s class. The latest shared frame stays on the other models. A later class paint replaces all earlier model colors in that class. |
+| Store an effect without applying it, delete it or make a rejected request | Leaves playback unchanged. |
+
+The native kit requests `"unsynapsed_routing":1` at registration. A successful REST PUT returns `published_mask` with the same six bits used at registration. This identifies the logical targets even with no hardware attached. Acknowledgement does not confirm that the user granted access or a physical light displayed anything. Older hosts omit this field. When targeting those hosts, stop playback explicitly before applying stored or physical model effects. Named events are layered separately at the host. Stop competing local playback if those events must remain visible.
 
 `PluginSetDevice(id, type, device)` keeps the ID and name. Changing the target stops the clip, clears its idle binding and replaces its content with one blank frame. Requesting the current target leaves the clip alone.
 

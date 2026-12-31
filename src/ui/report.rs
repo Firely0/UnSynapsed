@@ -13,6 +13,7 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct State {
+    before_sleep: Option<(operation::Scope, unsynapsed_engine::lighting::SleepCheck)>,
     pending: Option<Request>,
     last: Option<Completed>,
     preview: Option<Preview>,
@@ -111,7 +112,7 @@ impl App {
             return None;
         }
         let master = self.hardware.radios.get(&pid).copied().unwrap_or(pid);
-        if master != pid && (!unique(master) || !crate::pairing::supports(master, pid)) {
+        if master != pid && (!unique(master) || !crate::pairing::carries(master, pid)) {
             return None;
         }
         let unit = self.hardware.arrival(pid)?;
@@ -145,6 +146,10 @@ impl App {
             .filter(|r| r.request.device == device && r.request.current(self))
     }
 
+    #[cfg(test)]
+    pub(in crate::ui) fn catalog_report_text(&self, pid: u16) -> String {
+        self.report_lines(Some(self.catalog_device(pid))).join("\n")
+    }
     fn report_lines(&self, device: Option<Device>) -> Vec<String> {
         let inventory = if self.stopped {
             "worker stopped"
@@ -190,7 +195,12 @@ impl App {
             {
                 format!("Radio {pid:04X} via {} ({})", p.name, p.connection_id())
             } else if unit.is_none() {
-                format!("{pid:04X} (selected ID)")
+                match product {
+                    Some(p) if p.bluetooth_address() => {
+                        format!("{} (selected ID)", p.connection_id())
+                    }
+                    _ => format!("{pid:04X} (selected ID)"),
+                }
             } else if let Some(p) = product {
                 p.connection_id()
             } else {
@@ -222,6 +232,24 @@ impl App {
                 .filter(|_| !switching)
                 .and_then(|_| self.report_slot(device));
             lines.push(format!("Active slot = {}", number(slot)));
+            if device == Device::Mouse(DOCK)
+                && !switching
+                && let Some(check) = self.dock_sleep_report()
+            {
+                lines.push(format!(
+                    "Mouse before suspend = {}, {} zones at zero brightness, effects checked {}, attempted {}, confirmed off {}",
+                    if check.charging { "docked or charging" } else { "charging unconfirmed" },
+                    check.zero_levels, check.checked, check.attempted, check.confirmed
+                ));
+            }
+            if matches!(device, Device::Catalog(_))
+                && !switching
+                && unit.is_some()
+                && unit == self.hardware.lighting_arrival(pid)
+                && let Some(sample) = self.live_frame_counts(pid)
+            {
+                lines.push(sample.diagnostic());
+            }
             // Reuse only diagnostics that accept this exact route. In
             // particular --via supports catalog mice, not paired keyboards.
             if let (Some(p), Some(unit)) = (product, unit)

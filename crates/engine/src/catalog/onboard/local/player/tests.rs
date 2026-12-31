@@ -57,6 +57,36 @@ fn desktop_button6_holds_until_release_and_cleans_up_on_cancellation() -> Result
 }
 
 #[test]
+fn cancellation_releases_both_layer_chords_before_their_shared_modifier() -> Result<()> {
+    for modifier in [224, 225] {
+        let sink = Trace::default();
+        let mut p = Player::new(&sink, 2);
+        let layered = Program::Layers(Box::new([
+            Program::Chord(vec![modifier, 4]),
+            Program::Chord(vec![modifier, 5]),
+        ]));
+        p.event(0, &layered, true)?;
+        p.external_shift(true)?;
+        p.event(1, &layered, true)?;
+        p.external_shift(false)?;
+        p.release_all()?;
+        drop(p);
+        assert_eq!(
+            *sink.0.borrow(),
+            [
+                (Keyboard(modifier), true),
+                (Keyboard(4), true),
+                (Keyboard(5), true),
+                (Keyboard(4), false),
+                (Keyboard(5), false),
+                (Keyboard(modifier), false),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn cancellation_retries_only_declined_releases_and_continues() -> Result<()> {
     #[derive(Default)]
     struct Interrupted {
@@ -173,7 +203,11 @@ fn desktop_button6_and_a_playing_macro_release_independently() -> Result<()> {
 
 #[test]
 fn disabling_is_silent_and_needs_no_virtual_output() -> Result<()> {
-    let program = compile(Route::Special, &assignment(ActionKind::Disabled, 0), &[])?;
+    let program = compile(
+        Route::Special(0x20),
+        &assignment(ActionKind::Disabled, 0),
+        &[],
+    )?;
     let rules = [Rule {
         input: "",
         caption: Caption::Default(None),
@@ -284,6 +318,55 @@ fn local_loops_can_call_another_macro_and_preserve_a_held_button() -> Result<()>
 }
 
 #[test]
+fn local_turbo_uses_deadlines_without_catching_up_after_a_stall() -> Result<()> {
+    let start = Instant::now();
+    for rate in [7, 20, 30] {
+        let program = Program::Turbo(vec![Mouse(9)], rate);
+        let sink = Trace::default();
+        let mut p = Player::new(&sink, 1);
+        p.event(0, &program, true)?;
+        for ms in (0..1000).step_by(3) {
+            p.tick(0, &program, start + Duration::from_millis(ms))?;
+        }
+        assert_eq!(
+            sink.0.borrow().as_slice(),
+            vec![(Mouse(9), true); usize::from(rate)]
+        );
+        let later = start + Duration::from_secs(10);
+        for ms in 0..10 {
+            p.tick(0, &program, later + Duration::from_millis(ms))?;
+        }
+        assert_eq!(sink.0.borrow().len(), usize::from(rate) + 1);
+        p.event(0, &program, false)?;
+        p.tick(0, &program, later + Duration::from_secs(1))?;
+        assert_eq!(sink.0.borrow().len(), usize::from(rate) + 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn turbo_cancellation_balances_the_chord_and_restarts_immediately() -> Result<()> {
+    let keys = Program::Turbo(vec![Keyboard(224), Keyboard(4)], 7);
+    let sink = Trace::default();
+    let mut p = Player::new(&sink, 1);
+    let now = Instant::now();
+    for t in [0, 10] {
+        p.event(0, &keys, true)?;
+        p.tick(0, &keys, now + Duration::from_millis(t))?;
+        p.event(0, &keys, false)?;
+    }
+    p.tick(0, &keys, now + Duration::from_secs(1))?;
+    let chord = [
+        (Keyboard(224), true),
+        (Keyboard(4), true),
+        (Keyboard(4), false),
+        (Keyboard(224), false),
+    ];
+    assert_eq!(*sink.0.borrow(), chord.repeat(2));
+    Ok(())
+}
+
+#[test]
 fn only_holdable_controls_can_run_turbo_or_held_macros() -> Result<()> {
     let seq = sequence(vec![Step::Down(4), Step::Up(4)]);
     for kind in [
@@ -294,7 +377,7 @@ fn only_holdable_controls_can_run_turbo_or_held_macros() -> Result<()> {
         let mut a = assignment(kind, if kind == ActionKind::TurboKey { 4 } else { 1 });
         a.binding.count = 10;
         assert!(compile(Route::Volume(false), &a, std::slice::from_ref(&seq)).is_err());
-        let program = compile(Route::Special, &a, std::slice::from_ref(&seq))?;
+        let program = compile(Route::Special(0x20), &a, std::slice::from_ref(&seq))?;
         if kind == ActionKind::MacroHeld {
             continue;
         }
@@ -337,7 +420,7 @@ fn direct_mouse_scroll_media_and_double_click_use_the_same_output_codes_as_macro
     }
     for &(code, _) in crate::bindings::MEDIA {
         let a = assignment(ActionKind::Media, code);
-        let program = compile(Route::Special, &a, &[]);
+        let program = compile(Route::Special(0x20), &a, &[]);
         if output::supports_media(code) {
             assert_eq!(program?, Program::Direct(Media(code)));
         } else {
@@ -446,12 +529,15 @@ fn sequence_advances_on_distinct_presses_and_wraps() -> Result<()> {
             .collect::<Vec<_>>()
     );
     assert!(
-        validate_steps(&[
-            Part(MacroPart::Sequence),
-            Down(4),
-            Part(MacroPart::Sequence),
-            Up(4)
-        ])
+        validate_steps(
+            &[
+                Part(MacroPart::Sequence),
+                Down(4),
+                Part(MacroPart::Sequence),
+                Up(4)
+            ],
+            &[]
+        )
         .is_err()
     );
     Ok(())
@@ -480,7 +566,7 @@ fn held_chord_repairs_only_explicit_single_chords_and_keeps_release_order() -> R
     desktop::revision("test", std::slice::from_ref(&held))?;
     let once = assignment(ActionKind::MacroRepeat, 0);
     assert!(compile(Route::Volume(true), &once, std::slice::from_ref(&held)).is_err());
-    compile(Route::Special, &once, std::slice::from_ref(&held))?;
+    compile(Route::Special(0x20), &once, std::slice::from_ref(&held))?;
     assert!(desktop::held_chord(&held).is_none());
     let recorded = sequence(vec![Down(225), Buttons(3), Up(225), Buttons(0)]);
     assert_eq!(
@@ -694,6 +780,142 @@ fn empty_hold_waits_for_release_and_short_taps_skip_hold() -> Result<()> {
 }
 
 #[test]
+fn only_an_explicit_desktop_shortcut_uses_literal_text_including_nested_ascii() -> Result<()> {
+    use Step::*;
+    let assignment = assignment(ActionKind::MacroRepeat, 0);
+    for text in ["zy@", "^'~", "zy@é", "e\u{301}", "👍"] {
+        let child = Sequence {
+            name: "child".into(),
+            steps: vec![Text(text.into())],
+        };
+        let root = sequence(vec![LoopStart(2), Macro("child".into()), LoopEnd]);
+        let library = [root, child];
+        let events = macro_steps("test", &library)?;
+        assert_eq!(events, [Text(text.into()), Text(text.into())]);
+        let mapped = Program::compile(&assignment, &library);
+        if text.is_ascii() {
+            let mut keys = crate::bindings::type_text(text)?;
+            keys.extend_from_within(..);
+            let previous = [sequence(keys.clone())];
+            assert_eq!(library[0].encode_in(&library)?, previous[0].encode()?);
+            assert_eq!(mapped?, Program::compile(&assignment, &previous)?);
+            // In particular, approval for physical keys on Linux cannot
+            // grant a new clipboard action after an app upgrade.
+            let old = desktop::revision("test", &previous)?;
+            assert!(desktop::check("test", &library, old, &[]).is_err());
+        } else {
+            assert!(mapped.is_err() && library[0].encode_in(&library).is_err());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn mapping_review_matches_the_real_assignment_compiler_for_each_destination() -> Result<()> {
+    use Step::*;
+    for (step, onboard, mapping, shortcut) in [
+        (Text("z".repeat(251)), true, true, false),
+        (Text("Grüße".into()), false, false, true),
+        (Text("ok".into()), true, true, true),
+        (
+            Audio(crate::catalog::levels::MicAction::Up),
+            false,
+            false,
+            true,
+        ),
+        (MouseDelta(1, 2), true, false, false),
+        (HorizontalWheel(true), false, true, true),
+        (RunCommand("inactive".into()), false, false, false),
+    ] {
+        let example = sequence(vec![step]);
+        let library = std::slice::from_ref(&example);
+        assert_eq!(example.encode_in(library).is_ok(), onboard, "{example:?}");
+        assert_eq!(
+            desktop::check_mapping_draft(&example, library).is_ok(),
+            mapping,
+            "{example:?}"
+        );
+        assert_eq!(
+            desktop::check_draft(&example, library).is_ok(),
+            shortcut,
+            "{example:?}"
+        );
+        assert_eq!(desktop::revision("test", library).is_ok(), shortcut);
+        assert_eq!(
+            Program::compile(&assignment(ActionKind::MacroRepeat, 0), library).is_ok(),
+            mapping
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn local_issues_retain_editor_rows_after_expansion_and_section_changes() {
+    use MacroPart::{Hold, Press, Release};
+    use Step::*;
+    for (steps, row) in [
+        (
+            vec![
+                LoopStart(3),
+                DoubleClick(true),
+                DoubleClick(false),
+                LoopEnd,
+                Up(5),
+            ],
+            5,
+        ),
+        (
+            vec![
+                Part(MacroPart::Sequence),
+                Wheel(true),
+                Part(MacroPart::Sequence),
+                Down(4),
+            ],
+            4,
+        ),
+        (
+            vec![
+                Part(Press),
+                Down(4),
+                Part(Hold),
+                Wheel(true),
+                Part(Release),
+                Up(7),
+            ],
+            6,
+        ),
+        (
+            vec![
+                Part(Press),
+                Down(4),
+                Part(Hold),
+                Down(4),
+                Up(4),
+                Part(Release),
+                Up(4),
+            ],
+            4,
+        ),
+        (vec![Buttons(3), Buttons(2)], 1),
+        (vec![LoopStart(10_000), Wheel(false), LoopEnd], 3),
+    ] {
+        let draft = sequence(steps);
+        for check in [desktop::check_mapping_draft, desktop::check_draft] {
+            let err = check(&draft, &[]).unwrap_err().to_string();
+            assert!(err.to_lowercase().contains(&format!("row {row}")), "{err}");
+        }
+    }
+    let root = sequence(vec![Macro("Save".into())]);
+    let child = Sequence {
+        name: "Save".into(),
+        steps: vec![Wheel(true), Text("文字".into())],
+    };
+    let err = desktop::check_mapping_draft(&root, &[child])
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("Macro Save · Row 2 · "), "{err}");
+}
+
+#[test]
 fn unicode_text_is_an_explicit_desktop_action_and_preserves_the_row() -> Result<()> {
     use Step::*;
     let seq = sequence(vec![LoopStart(2), Text("a👍β".into()), LoopEnd]);
@@ -727,6 +949,10 @@ fn unicode_text_is_an_explicit_desktop_action_and_preserves_the_row() -> Result<
 fn unicode_playback_rejects_held_keys_and_oversize_expansion() {
     use Step::*;
     for steps in [
+        vec![Text(String::new())],
+        vec![Text("a".repeat(251))],
+        vec![Down(225), Text("zy@".into()), Up(225)],
+        vec![Text("abc\u{1b}".into())],
         vec![Down(224), Text("β".into()), Up(224)],
         vec![Buttons(1), Text("β".into()), Buttons(0)],
         vec![
@@ -850,6 +1076,7 @@ fn queue_and_latched_actions_do_not_leak_into_the_next_keymap() -> Result<()> {
             start: 1,
             order: vec![1, 2],
             commands: vec![first, Program::Disabled],
+            travel: vec![],
         })
     };
     let toggle = bank(Program::Macro(

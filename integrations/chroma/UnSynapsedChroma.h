@@ -90,20 +90,21 @@ enum {
 // STATIC. CUSTOM inputs are contiguous row-major arrays of uint32_t.
 enum {
     USC_NONE = 0,
-    USC_KEYBOARD_BREATHING = 1, USC_KEYBOARD_CUSTOM = 2, USC_KEYBOARD_STATIC = 4,
+    USC_KEYBOARD_BREATHING = 1, USC_KEYBOARD_CUSTOM = 2, USC_KEYBOARD_REACTIVE = 3,
+    USC_KEYBOARD_STATIC = 4,
     USC_KEYBOARD_SPECTRUMCYCLING = 5, USC_KEYBOARD_WAVE = 6,
     USC_KEYBOARD_CUSTOM_KEY = 8, USC_KEYBOARD_CUSTOM2 = 9,
     USC_MOUSE_BLINKING = 1, USC_MOUSE_BREATHING = 2, USC_MOUSE_CUSTOM = 3,
-    USC_MOUSE_SPECTRUMCYCLING = 5, USC_MOUSE_STATIC = 6, USC_MOUSE_WAVE = 7,
+    USC_MOUSE_REACTIVE = 4, USC_MOUSE_SPECTRUMCYCLING = 5, USC_MOUSE_STATIC = 6, USC_MOUSE_WAVE = 7,
     USC_MOUSE_CUSTOM2 = 8, USC_MOUSE_STATIC2 = 9,
     USC_HEADSET_STATIC = 1, USC_HEADSET_BREATHING = 2,
     USC_HEADSET_SPECTRUMCYCLING = 3, USC_HEADSET_CUSTOM = 4,
     USC_MOUSEPAD_BREATHING = 1, USC_MOUSEPAD_CUSTOM = 2, USC_MOUSEPAD_SPECTRUMCYCLING = 3,
     USC_MOUSEPAD_STATIC = 4, USC_MOUSEPAD_WAVE = 5, USC_MOUSEPAD_CUSTOM2 = 6,
-    USC_KEYPAD_BREATHING = 1, USC_KEYPAD_CUSTOM = 2, USC_KEYPAD_SPECTRUMCYCLING = 4,
+    USC_KEYPAD_BREATHING = 1, USC_KEYPAD_CUSTOM = 2, USC_KEYPAD_REACTIVE = 3, USC_KEYPAD_SPECTRUMCYCLING = 4,
     USC_KEYPAD_STATIC = 5, USC_KEYPAD_WAVE = 6,
     USC_LINK_CUSTOM = 1, USC_LINK_STATIC = 2,
-    USC_GENERIC_STATIC = 6, USC_GENERIC_CUSTOM = 7
+    USC_GENERIC_REACTIVE = 5, USC_GENERIC_STATIC = 6, USC_GENERIC_CUSTOM = 7
 };
 
 typedef struct USC_KeyboardKeys {
@@ -144,8 +145,29 @@ typedef struct USC_MouseBreathing {
     uint32_t color2;
 } USC_MouseBreathing;
 
+// Foreground response only. The user must choose the controls and exact
+// output and authorize this session in UnSynapsed. No input is returned.
+enum { USC_DURATION_SHORT = 1, USC_DURATION_MEDIUM = 2, USC_DURATION_LONG = 3 };
+typedef struct USC_Reactive { // Keyboard and keypad
+    uint32_t duration;
+    uint32_t color;
+} USC_Reactive;
+
+typedef struct USC_MouseReactive {
+    uint32_t led;
+    uint32_t duration;
+    uint32_t color;
+} USC_MouseReactive;
+
 // For model GUIDs, initialize size to sizeof(the whole struct) and param to
 // zero. The virtual Desktop GUID instead takes uint32_t or uint32_t[19][37].
+typedef struct USC_GenericReactive {
+    size_t size;
+    uint32_t param;
+    uint32_t duration;
+    uint32_t color;
+} USC_GenericReactive;
+
 typedef struct USC_GenericStatic {
     size_t size;
     uint32_t param;

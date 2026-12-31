@@ -1,5 +1,8 @@
 //! Map public SDK device identifiers to catalog models, independently of hardware I/O.
-use super::{Frame, Kind, frame::legacy};
+use super::{
+    Frame, Kind,
+    frame::{Response, legacy},
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -80,22 +83,61 @@ const DEVICES: &[(&str, Kind, &[u16])] = &{
     ]
 };
 
+/// The public REST model address, where one exists. This describes the
+/// client's vocabulary. It cannot grant access to any particular device.
+pub fn model_guid(model: u16) -> Option<&'static str> {
+    DEVICES
+        .iter()
+        .find(|(_, _, models)| models.contains(&model))
+        .map(|&(id, _, _)| id)
+}
+
 /// Only lightable devices from the desktop's current inventory. No path,
 /// address, serial, process or unit identity reaches the local service.
 #[derive(Default)]
 pub struct Inventory {
     pub(super) classes: u8,
-    unaddressed: u8,
+    virtuals: u8,
+    dedicated: BTreeMap<Kind, u32>,
     models: BTreeMap<u16, (Kind, u32)>,
 }
 
 impl Inventory {
+    /// Multiple editors can share the same virtual stream.
     pub fn include(&mut self, class: Kind) {
         self.classes |= class.bit();
-        self.unaddressed |= class.bit();
+        self.virtuals |= class.bit();
     }
 
+    /// One verified physical endpoint, deduplicated locally by the caller.
+    /// The public address is still a canvas shared by all such endpoints.
+    pub fn add_endpoint(&mut self, class: Kind) {
+        self.classes |= class.bit();
+        *self.dedicated.entry(class).or_default() += 1;
+    }
+
+    /// The caller filters by physical arrival and owner. Also require the
+    /// exact catalog game route here, even when a model has a known GUID.
+    /// Dedicated players and virtual streams use separate canvas counts.
     pub fn add(&mut self, product: &crate::catalog::Product) {
+        if !crate::catalog::scenes::classic::candidate(product.pid)
+            && crate::catalog::scenes::game_candidate(product.pid)
+            && let Some(catalog) = crate::catalog::PRODUCTS.get(&product.pid)
+            && catalog.model == product.model
+        {
+            self.add_model(catalog);
+        }
+    }
+
+    // Address and selector tests can populate a hypothetical inventory
+    // without changing what can ever appear in the desktop inventory.
+    pub fn add_classic(&mut self, ready: crate::catalog::scenes::classic::Ready) {
+        if let Some(product) = crate::catalog::PRODUCTS.get(&ready.unit().pid) {
+            self.add_model(product);
+        }
+    }
+
+    pub(super) fn add_model(&mut self, product: &crate::catalog::Product) {
         let kind = Kind::for_product(product);
         self.classes |= kind.bit();
         self.models.entry(product.model).or_insert((kind, 0)).1 += 1;
@@ -118,11 +160,11 @@ impl Inventory {
                 counts[device_type(kind, model) as usize - 1] += count;
             }
         }
-        // A dedicated route or virtual stream without model information
-        // supplies presence only. Repeated reports set the same bit.
         for kind in Kind::ALL {
-            if visible & self.unaddressed & kind.bit() != 0 {
-                counts[canvas_type(kind) as usize - 1] += 1;
+            if visible & kind.bit() != 0 {
+                counts[canvas_type(kind) as usize - 1] +=
+                    self.dedicated.get(&kind).copied().unwrap_or_default()
+                        + u32::from(self.virtuals & kind.bit() != 0);
             }
         }
         counts
@@ -134,7 +176,8 @@ impl Inventory {
         let classes = classes & self.classes;
         classes != 0
             && (claimed.is_empty()
-                || classes & self.unaddressed != 0
+                || classes & self.virtuals != 0
+                || self.dedicated.keys().any(|kind| classes & kind.bit() != 0)
                 || self.models.iter().any(|(model, (kind, _))| {
                     classes & kind.bit() != 0 && !claimed.contains(model)
                 }))
@@ -144,7 +187,7 @@ impl Inventory {
     pub(super) fn classes(classes: u8) -> Self {
         Self {
             classes,
-            unaddressed: classes,
+            virtuals: classes,
             ..Default::default()
         }
     }
@@ -222,6 +265,12 @@ impl<'a> Endpoint<'a> {
         }
         let frames: Box<[_]> = match self {
             Self::Device(kind, models) if !models.is_empty() => {
+                if let [model] = models
+                    && let Some(response) = Response::parse(kind, v)
+                    && !response.partial()
+                {
+                    return Some(Effect::Reactive(Address(kind, Some(*model)), response));
+                }
                 let frame = Arc::new(match (kind, models) {
                     (Kind::Link, [HDK]) => Frame::hdk(v)?,
                     _ => Frame::device(kind, v)?,
@@ -237,6 +286,9 @@ impl<'a> Endpoint<'a> {
                 .map(|frame| (Address(frame.kind, None), Arc::new(frame)))
                 .collect(),
             Self::Class(kind) => {
+                if let Some(response) = Response::parse(kind, v) {
+                    return Some(Effect::Reactive(Address(kind, None), response));
+                }
                 if let Some(program) = legacy::Program::parse(kind, v) {
                     return Some(Effect::Legacy(Address(kind, None), program));
                 }
@@ -254,19 +306,21 @@ impl<'a> Endpoint<'a> {
 pub(super) enum Effect {
     Frames(Box<[(Address, Arc<Frame>)]>),
     Legacy(Address, legacy::Program),
+    Reactive(Address, Response),
 }
 
 impl Effect {
     pub(super) fn addresses(&self) -> impl Iterator<Item = Address> + '_ {
         let (frames, extra) = match self {
             Self::Frames(items) => (&**items, None),
-            Self::Legacy(target, _) => (&[][..], Some(*target)),
+            Self::Legacy(target, _) | Self::Reactive(target, _) => (&[][..], Some(*target)),
         };
         frames.iter().map(|(address, _)| *address).chain(extra)
     }
 
     pub(super) fn partial(&self) -> bool {
         matches!(self, Self::Legacy(_, program) if program.partial())
+            || matches!(self, Self::Reactive(_, response) if response.partial())
     }
 
     pub(super) fn publish(&self, frames: &mut BTreeMap<Address, legacy::Canvas>) -> bool {
@@ -279,6 +333,7 @@ impl Effect {
             Self::Legacy(target, program) => {
                 return program.apply(*target, frames, std::time::Instant::now());
             }
+            Self::Reactive(..) => return false, // Requires a live per-registration grant.
         }
         true
     }
@@ -291,7 +346,7 @@ impl Effect {
                     size_of_val(&**items)
                         + items.iter().map(|(_, frame)| frame.bytes()).sum::<usize>()
                 }
-                Self::Legacy(..) => 0,
+                Self::Legacy(..) | Self::Reactive(..) => 0,
             }
     }
 }
@@ -319,7 +374,7 @@ mod tests {
                 _ => canvas_type(kind),
             };
             let mut inventory = Inventory::default();
-            inventory.add(product);
+            inventory.add_model(product);
             let mut expected = [0; 8];
             expected[selector as usize - 1] = 1;
             assert_eq!(inventory.counts_by_type(kind.bit()), expected, "{pid:04X}");
@@ -342,6 +397,7 @@ mod tests {
             assert!(guid.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()));
             for &model in targets {
                 assert!(models.insert(model));
+                assert_eq!(model_guid(model), Some(guid));
                 assert_eq!(PRODUCTS[&model].model, model);
                 assert_eq!(Kind::for_product(&PRODUCTS[&model]), kind);
             }
@@ -379,7 +435,55 @@ mod tests {
             0x0221, 0x0226, 0x0041, 0x0073, 0x0521, 0x0c04, 0x0f1a, 0x0b00,
         ] {
             assert!(!models.contains(&id));
+            assert_eq!(model_guid(id), None);
         }
+    }
+
+    #[test]
+    fn opted_in_publications_report_registered_routes_independent_of_inventory() {
+        let feed = Feed::default();
+        let mut info = registration("Mix", "game");
+        let mut plain = Session::open(&feed, &info).unwrap();
+        let desktop = format!("/chromasdk/devid={DESKTOP}");
+        assert_eq!(
+            plain.command("PUT", &desktop, &color(9)),
+            json!({"result":0})
+        );
+
+        info["unsynapsed_routing"] = json!(1);
+        let mut session = Session::open(&feed, &info).unwrap();
+        let effect = "/chromasdk/effect";
+        for (id, kind, _) in DEVICES {
+            let path = format!("/chromasdk/devid={id}");
+            let mask = json!({"result":0, "published_mask":kind.bit()});
+            assert_eq!(session.command("PUT", &path, &color(9)), mask);
+            let saved = session.command("POST", &path, &color(7));
+            assert!(saved.get("published_mask").is_none());
+            assert_eq!(session.command("PUT", effect, &saved), mask);
+            assert_eq!(
+                session.command("DELETE", effect, &saved),
+                json!({"result":0})
+            );
+            assert_eq!(
+                session.command("PUT", effect, &saved),
+                json!({"result":1168})
+            );
+        }
+        info["device_supported"] = json!(["keyboard", "chromalink"]);
+        let mut pair = Session::open(&feed, &info).unwrap();
+        let expected = json!({"result":0,"published_mask":33});
+        let id = pair.command("POST", &desktop, &color(0));
+        assert_eq!(pair.command("PUT", effect, &id), expected);
+        assert_eq!(pair.command("PUT", &desktop, &color(1)), expected);
+        assert_eq!(
+            pair.command("PUT", "/chromasdk/mouse", &color(2)),
+            json!({"result":87})
+        );
+        let keys = pair.command("POST", "/chromasdk/keyboard", &color(3));
+        assert_eq!(
+            pair.command("PUT", effect, &json!({"ids":[id["id"],keys["id"]]})),
+            json!({"results":[expected,{"result":0,"published_mask":1}]})
+        );
     }
 
     #[test]

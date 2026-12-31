@@ -96,6 +96,7 @@ impl Input {
 
     pub fn editable(&self, product: &Product) -> bool {
         self.enabled
+            && !product.controller_mode_only()
             && !(product.family == "Mouse" && self.input == "LeftClick")
             && (legacy_keyboard_layout(product.model).is_none()
                 || crate::game_keys::assignments::keyboard_input(product.model, &self.id).is_some())
@@ -176,6 +177,38 @@ impl Product {
                             names.push(title);
                         }
                         for panel in crate::panels::for_tab(p.model, tab) {
+                            if p.panel_unavailable(&panel.title) {
+                                continue;
+                            }
+                            if panel.title == "Effects"
+                                && let Some(mask) = p.bluetooth_presets()
+                            {
+                                names.extend(["Effects", "Quick Effect"]);
+                                names.extend(crate::catalog::presets::names(mask));
+                                continue;
+                            }
+                            if p.family == "Gamepad"
+                                && p.variant == "Receiver"
+                                && panel.title == "Wired Polling Rate"
+                            {
+                                names.push("Polling Rate");
+                                for field in &panel.fields {
+                                    names.extend(
+                                        field
+                                            .options
+                                            .iter()
+                                            .filter(|value| {
+                                                value.parse().is_ok_and(|hz| {
+                                                    p.controls
+                                                        .iter()
+                                                        .any(|c| c.rates_for(p.pid).contains(&hz))
+                                                })
+                                            })
+                                            .map(String::as_str),
+                                    );
+                                }
+                                continue;
+                            }
                             if panel.fields.is_empty()
                                 && !crate::catalog::system::screen::handles(p.pid, &panel.title)
                             {
@@ -195,6 +228,9 @@ impl Product {
         INDEX.get(&self.pid).is_some_and(|s| s.contains(query))
     }
     pub fn layout(&self) -> &'static Layout {
+        if self.controller_mode_only() {
+            return &EMPTY;
+        }
         if crate::catalog::switchblade::supported(self.model) {
             return &crate::catalog::switchblade::LAYOUT;
         }
@@ -207,14 +243,14 @@ impl Product {
         LAYOUTS.get(&model).unwrap_or(&EMPTY)
     }
     pub fn tabs(&self) -> Vec<&'static str> {
-        // An identification-only ARGB Bluetooth endpoint shares the model's
-        // panel registry, not its USB controls. Do not expose inherited local
-        // ARGB/lighting editors as if the endpoint could configure the device.
-        if self.bluetooth
-            && crate::catalog::strips::spec(self.model).is_some()
-            && self.controls.is_empty()
-        {
-            return vec!["Overview"];
+        // The wireless controller's USB port editor is never available on
+        // Bluetooth. A port can still have its own built-in lighting preset.
+        if self.bluetooth && crate::catalog::strips::spec(self.model).is_some() {
+            return if self.controls.iter().any(|c| c.device_lighting()) {
+                vec!["Lighting", "Overview"]
+            } else {
+                vec!["Overview"]
+            };
         }
         // The Emote's original layout describes the whole kit. The volume
         // controls live on a separate USB Audio adapter (0524).
@@ -240,8 +276,9 @@ impl Product {
                 || (t == "Demo" && crate::catalog::levels::surround::demo(self.pid).is_some())
                 || self.controls.iter().any(|c| c.tab_for(self.pid) == t)
                 || crate::panels::for_tab(self.model, t).iter().any(|g| {
-                    !g.fields.is_empty()
-                        || crate::catalog::system::screen::handles(self.pid, &g.title)
+                    !self.panel_unavailable(&g.title)
+                        && (!g.fields.is_empty()
+                            || crate::catalog::system::screen::handles(self.pid, &g.title))
                 });
             if usable && !matches!(t.as_str(), "Help" | "Overview") && !tabs.contains(&t.as_str()) {
                 tabs.push(t.as_str());
@@ -318,12 +355,14 @@ pub enum Preference {
     KeyPairs(crate::game_keys::Pairs),
     Strokes(crate::game_keys::depth::Mappings),
     LocalSwitches(crate::game_keys::response::Settings),
+    LocalInterrupt(crate::catalog::onboard::actuation::behavior::Interrupt),
     Turn(crate::catalog::turn::Game),
     SystemLighting(Box<crate::catalog::system::banks::Banks>),
     Cooling(Box<crate::catalog::system::cooling::profile::Plan>),
     Fans(Box<crate::catalog::vent::Plans>),
     Surfaces(Box<crate::catalog::calibration::surfaces::Bank>),
     Wiring(Box<crate::catalog::strips::Wiring>),
+    BoardLayout(Box<crate::catalog::board_ports::Layout>),
     Emote(crate::catalog::emote::Animation),
     Switchblade(Box<crate::catalog::switchblade::Screens>),
     CameraViews(Box<crate::catalog::camera::Views>),
@@ -334,12 +373,14 @@ pub enum Preference {
     Keymap(keymaps::Member),
     SpeakerPair(crate::catalog::levels::outputs::Pair),
     BossKey(Binding),
+    // Inert suggestions only. Active stand rules are kept on this computer.
+    StandReview(stand::Review),
 }
 
 impl Preference {
     /// Copies keep the game selection. Only a verified assignment on this
     /// device and profile can arm a foreground rule.
-    pub(crate) fn clear_hardware_approval(&mut self) {
+    pub fn clear_hardware_approval(&mut self) {
         if let Self::Turn(game) = self {
             game.approved_for = None;
         }
@@ -357,7 +398,9 @@ pub fn preference_key(section: &str, title: &str, label: &str) -> String {
 
 pub type Preferences = BTreeMap<String, Preference>;
 pub mod boss;
+pub mod hue;
 pub mod keymaps;
+pub mod stand;
 pub type Layers = [BTreeMap<String, Assignment>; 2];
 // The hardware table cannot represent hidden stages or equal but unlinked axes.
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -554,9 +597,9 @@ mod tests {
         }
         let p = &PRODUCTS[&0x0f2d];
         assert_eq!(p.model, strips::WIRELESS);
-        assert!(p.bluetooth && p.controls.is_empty());
+        assert!(p.bluetooth && p.controls.iter().all(|c| c.device_lighting()));
         assert!(strips::spec(p.pid).is_none());
-        assert_eq!(p.tabs(), vec!["Overview"]);
+        assert_eq!(p.tabs(), vec!["Lighting", "Overview"]);
     }
 
     #[test]

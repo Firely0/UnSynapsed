@@ -14,6 +14,9 @@ mod edit;
 /// Limit both source bytes and decoded frame overhead, including small strips.
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FRAMES: usize = 32_768;
+/// The optional native client keeps a smaller per-file limit. The desktop
+/// can still play and exchange larger clips without discarding any frames.
+pub const NATIVE_MAX_FRAMES: usize = 1024;
 pub const MAX_DURATION: Duration = Duration::from_secs(3600);
 pub const MIN_FRAME_DURATION: Duration = Duration::from_millis(33);
 const VERSION: u32 = 1;
@@ -120,7 +123,7 @@ fn file_seconds(time: Duration) -> f32 {
     time.as_secs_f64() as f32
 }
 
-fn hold_time(seconds: f32) -> Result<Duration> {
+fn source_time(seconds: f32) -> Result<Duration> {
     ensure!(
         (0.0..=MAX_DURATION.as_secs_f32()).contains(&seconds),
         "Invalid Chroma frame duration."
@@ -134,10 +137,21 @@ fn hold_time(seconds: f32) -> Result<Duration> {
     } else {
         Duration::from_secs_f32(seconds)
     };
-    Ok(duration.max(MIN_FRAME_DURATION))
+    Ok(duration)
+}
+
+fn hold_time(seconds: f32) -> Result<Duration> {
+    Ok(source_time(seconds)?.max(MIN_FRAME_DURATION))
 }
 
 impl Animation {
+    pub(crate) fn frame_limit(kind: Kind, rows: usize, cols: usize) -> Option<usize> {
+        CANVASES
+            .into_iter()
+            .find(|c| (c.kind, c.rows, c.cols) == (kind, rows, cols))
+            .map(Canvas::limit)
+    }
+
     /// Create a file from row-major RGB planes using a supported canvas.
     /// Like an imported file, durations are quantized to float seconds.
     pub fn from_frames(
@@ -217,6 +231,18 @@ impl Animation {
 
     pub fn duration(&self) -> Duration {
         self.duration
+    }
+
+    /// The duration stored in the file, before applying the playback floor.
+    pub fn source_duration(&self, index: usize) -> Option<Duration> {
+        source_time(self.frames.get(index)?.seconds).ok()
+    }
+
+    /// All seven canvases fit the native 790,538-byte cap at 1,024
+    /// frames. Individual sessions can have less capacity left.
+    pub fn fits_native_player(&self) -> bool {
+        self.frame_count() <= NATIVE_MAX_FRAMES
+            && HEADER + self.frame_count() * self.canvas.stride() <= 790_538
     }
 
     pub fn frame_duration(&self, index: usize) -> Option<Duration> {

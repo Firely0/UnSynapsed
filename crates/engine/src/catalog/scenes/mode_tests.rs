@@ -4,6 +4,10 @@ use super::*;
 use crate::{catalog::tests::fake, link::Transport};
 use std::{cell::RefCell, rc::Rc};
 
+mod blackwidow;
+mod power;
+mod wrist;
+
 pub(super) struct State {
     pub(super) mode: Vec<u8>,
     // Get Edition Information carries the regional layout first,
@@ -20,6 +24,7 @@ pub(super) struct State {
     reject_default_name: bool,
     lose_ack: bool,
     pub(super) fail_lighting: Option<(u8, u8)>,
+    pub(super) replace_profile: Option<(u8, u8)>,
     pub(super) writes: Vec<Vec<u8>>,
 }
 struct Device {
@@ -33,6 +38,18 @@ impl Transport for Device {
     }
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         self.request = *b;
+        if b[6] == 15 {
+            let mut state = self.state.borrow_mut();
+            if let Some((op, left)) = &mut state.replace_profile
+                && b[7] == *op
+                && *left > 0
+            {
+                *left -= 1;
+                if *left == 0 {
+                    state.identity += 1;
+                }
+            }
+        }
         if b[6] == 15
             && let Some((op, remaining)) = &mut self.state.borrow_mut().fail_lighting
             && b[7] == *op
@@ -42,7 +59,7 @@ impl Transport for Device {
             ensure!(*remaining != 0, "Simulated interrupted lighting report");
         }
         let tx = match self.lights.pid {
-            0x290 | 0x296 | 0x2d5 => 0x80,
+            0x290 | 0x296 | 0x2d5 | 0x2f5 => 0x80,
             0xa4 => 0xff,
             0xa7 => 0x1f,
             _ => 0,
@@ -148,6 +165,7 @@ pub(super) fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         reject_default_name: false,
         lose_ack: false,
         fail_lighting: None,
+        replace_profile: None,
         writes: Vec::new(),
     }));
     let io = Box::new(Device {
@@ -456,14 +474,299 @@ fn edition_specific_layouts_require_the_exact_product_and_variant() -> Result<()
     Ok(())
 }
 
+fn sampled_keys(pid: u16, saved: u8, keys: &[(u16, usize)]) -> (Program, Group) {
+    use crate::studio::{Layer, Timeline, layout};
+    let layers = keys
+        .iter()
+        .enumerate()
+        .map(|(i, &(id, _))| {
+            let mut layer = Layer::new(Kind::Static, 4000);
+            layer.target = Some(Output::Product(pid));
+            layer.pixels = Some(layout::Selection {
+                layout: saved,
+                cells: [id].into(),
+            });
+            layer.stops.insert(0, [20 + i as u8, 37, 91]);
+            layer
+        })
+        .collect();
+    let program = Program::Layers(Timeline {
+        layers,
+        level: 35,
+        ..Default::default()
+    });
+    let group = Group {
+        pid: 0,
+        slot: 0,
+        token: 1,
+        start: Instant::now(),
+        targets: Default::default(),
+        panels: Default::default(),
+        replacing: Default::default(),
+    };
+
+    (program, group)
+}
+
+fn check_rows(rows: &[Vec<u8>], width: usize, keys: &[(u16, usize)]) {
+    for (row, packet) in rows.iter().enumerate() {
+        assert_eq!(&packet[..7], &[15, 3, 0, 0, row as u8, 0, width as u8 - 1]);
+        assert_eq!(packet.len(), 7 + 3 * width);
+        for (col, rgb) in packet[7..].chunks_exact(3).enumerate() {
+            let color = keys
+                .iter()
+                .position(|&(_, addr)| addr == row * 32 + col)
+                .map_or([0; 3], |i| [20 + i as u8, 37, 91]);
+            assert_eq!(rgb, color);
+        }
+    }
+}
+
+#[test]
+fn huntsman_tkl_reused_key_shapes_keep_their_own_positions_and_reports() -> Result<()> {
+    use crate::studio::layout;
+    const PID: u16 = 0x02e5;
+    let routes = radio::Routes::new();
+    // DeviceManifest_741_0. Right Shift is drawn as 40C on both ISO
+    // diagrams, but layout 6 has the key and LED at 40D. The Japanese
+    // extra key shares the drawing in 720_0 while moving from 30D to 30E.
+    assert!(!layout::same_frame_map(PID, 6, 4));
+    for (id, source, key, old, usage, wire) in [
+        (6, (PID, 4), 0x40d, 0x40c, 0xe5, 0x8d),
+        (12, (0x02d0, 12), 0x30e, 0x30d, 0x31, 0x6d),
+    ] {
+        let map = layout::find(PID, id).unwrap();
+        let reference = layout::find(source.0, source.1).unwrap();
+        let shape = reference.visible().find(|c| c.id == old).unwrap();
+        let cell = map.visible().find(|c| c.id == key).unwrap();
+        assert_eq!(cell.bounds, shape.bounds);
+        assert_eq!(cell.key, Some(usage));
+        assert_eq!(cell.leds, [wire]);
+        assert!(map.cells.iter().all(|c| c.id != old));
+        let keys = [(key, usize::from(wire))];
+        let (program, group) = sampled_keys(PID, id, &keys);
+        let (mut link, state) = device(PID, &[3]);
+        state.borrow_mut().edition = id;
+        state.borrow_mut().regions = vec![5, 1, 3, 6, 22];
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        assert_eq!(panel.lighting_map(), Some((id, true)));
+        let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+        player.frame()?;
+        player.restore()?;
+        let writes = &state.borrow().writes;
+        assert_eq!(writes[0], [15, 2, 0, 0, 8, 0, 0, 0]);
+        assert_eq!(writes[1], [15, 4, 0, 5, 89]);
+        check_rows(&writes[2..8], 22, &keys);
+        assert_eq!(
+            &writes[8..],
+            [
+                vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0],
+                vec![15, 4, 0, 5, 127],
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn reclusa_iso_has_one_apostrophe_and_exactly_one_address_per_visible_key() -> Result<()> {
+    use crate::studio::layout;
+    // DeviceManifest_756_0 and _757_0 declare the same 5x16 physical
+    // matrix. The three ISO selections share one address and scan map.
+    let reference = layout::find(0x02e4, 3).unwrap();
+    let keys = [
+        (0, 0),
+        (14, 14),
+        (0x10d, 0x4d),
+        (0x20a, 0x4a),
+        (0x20b, 0x4b),
+        (0x20d, 0x2d),
+        (0x301, 0x61),
+        (0x400, 0x80),
+        (0x40f, 0x8f),
+    ];
+    let routes = radio::Routes::new();
+    for id in [3, 4, 6] {
+        let map = layout::find(0x02f4, id).unwrap();
+        assert!(layout::same_frame_map(0x02f4, 3, id));
+        assert_eq!(map.visible().count(), 68);
+        assert_eq!(map.cells.len(), 68);
+        let mut count = 0;
+        for cell in map.visible() {
+            assert!(!matches!(cell.id, 0xf | 0x20c));
+            if cell.key.is_some() {
+                let matched = reference
+                    .visible()
+                    .find(|other| other.key == cell.key)
+                    .unwrap();
+                assert_eq!(cell.leds, matched.leds);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 67);
+        let apostrophe = map.visible().find(|c| c.id == 0x20b).unwrap();
+        assert_eq!(apostrophe.key, Some(52));
+        assert_eq!(apostrophe.leds, [0x4b]);
+        for pid in [0x02f4, 0x02f5] {
+            let (program, group) = sampled_keys(0x02f4, id, &keys);
+            let (mut link, state) = device(pid, &[3]);
+            state.borrow_mut().edition = id;
+            state.borrow_mut().regions = vec![5, 1, 3, 5, 16];
+            let panel = Panel::capture(&mut link, &routes)?.0;
+            assert_eq!(panel.lighting_map(), Some((id, true)));
+            let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+            player.frame()?;
+            player.restore()?;
+            let writes = &state.borrow().writes;
+            assert_eq!(writes[0], [15, 2, 0, 0, 8, 0, 0, 0]);
+            assert_eq!(writes[1], [15, 4, 0, 5, 89]);
+            check_rows(&writes[2..7], 16, &keys);
+            assert_eq!(
+                &writes[7..],
+                [
+                    vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0],
+                    vec![15, 4, 0, 5, 127]
+                ]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reclusa_iso_rechecks_the_direct_cable_or_receiver_before_its_first_row() -> Result<()> {
+    let routes = radio::Routes::new();
+    for pid in [0x02f4, 0x02f5] {
+        let start = || -> Result<_> {
+            let (mut link, state) = device(pid, &[0, 0]);
+            state.borrow_mut().edition = 4;
+            state.borrow_mut().regions = vec![5, 1, 3, 16, 5];
+            let panel = Panel::capture(&mut link, &routes)?.0;
+            let (program, group) = sampled_keys(0x02f4, 3, &[(0x20b, 0x4b)]);
+            let player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+            Ok((player, state))
+        };
+        for change in 0..7 {
+            let (mut player, state) = start()?;
+            {
+                let mut s = state.borrow_mut();
+                match change {
+                    0 => s.variant = 128,
+                    1 => s.edition = 12,
+                    2 => s.frames = false,
+                    3 => s.paired = true,
+                    4 => s.regions[4] = 6,
+                    5 => s.regions.extend([4, 1, 3, 1, 1]),
+                    _ => s.identity += 1,
+                }
+            }
+            assert!(player.frame().is_err(), "{pid:04X} {change}");
+            assert!(state.borrow().writes.is_empty());
+        }
+        let (mut player, state) = start()?;
+        state.borrow_mut().drop_row = Some(2);
+        assert!(player.frame().is_err());
+        player.restore()?;
+        let writes = &state.borrow().writes;
+        assert_eq!(writes.len(), 7);
+        assert_eq!(writes[4][..7], [15, 3, 0, 0, 2, 0, 15]);
+        assert_eq!(writes[5], [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]);
+        assert_eq!(writes[6], [15, 4, 0, 5, 127]);
+    }
+    assert!(!candidate(0x02f6));
+    for id in [1, 3, 4, 6, 8, 9, 12] {
+        assert!(!matrix::supports_edition(0x02f6, 0x02f4, id, 0));
+        assert!(!matrix::supports_edition(0x02e4, 0x02f4, id, 0));
+        assert!(!matrix::supports_edition(0x02f4, 0x02f4, id, 1));
+    }
+    Ok(())
+}
+
+#[test]
+fn ornata_requires_an_independent_edition_and_preserves_each_corner() -> Result<()> {
+    use crate::studio::layout;
+    for (pid, saved, editions, top_right) in [
+        (0x021e, 1, &[0, 128, 129][..], (0x12, 0x11)),
+        (0x021e, 12, &[0], (0x12, 0x11)),
+        (0x025d, 1, &[0, 128], (0x16, 0x15)),
+    ] {
+        let mut keys = vec![(1, 1), top_right, (0x501, 0xa1), (0x516, 0x95)];
+        if saved == 12 {
+            // The five JIS keys, punctuation and both rows of Enter.
+            // The upper half has no second address at row 2, column 14.
+            keys.extend([
+                (0x10e, 0x15),
+                (0x40d, 0x8d),
+                (0x504, 0xa4),
+                (0x50a, 0xa9),
+                (0x50b, 0xaa),
+                (0x20c, 0x4c),
+                (0x20d, 0x4d),
+                (0x30e, 0x6d),
+                (0x30f, 0x6e),
+            ]);
+        }
+        let (program, group) = sampled_keys(pid, saved, &keys);
+        let routes = radio::Routes::new();
+        for &variant in editions {
+            let (mut link, state) = device(pid, &[0, 0]);
+            state.borrow_mut().edition = saved;
+            state.borrow_mut().variant = variant;
+            state.borrow_mut().regions = vec![5, 1, 3, 22, 6];
+            let panel = Panel::capture(&mut link, &routes)?.0;
+            assert_eq!(panel.lighting_map(), Some((saved, true)));
+            let mut player = Player::prepare(link, &routes, &panel, &group, program.clone(), None)?;
+            player.frame()?;
+            player.restore()?;
+            let trace = state.borrow();
+            check_rows(&trace.writes[..6], 22, &keys);
+            assert_eq!(trace.writes[6], [15, 2, 0, 0, 8, 0, 0, 0]);
+            assert_eq!(
+                &trace.writes[trace.writes.len() - 2..],
+                [
+                    vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0],
+                    vec![15, 4, 0, 5, 127]
+                ]
+            );
+        }
+        let other = if saved == 1 { 12 } else { 1 };
+        for (id, variant) in [(1, 255), (3, 128), (12, 128), (12, 129), (other, 0)] {
+            let (mut link, state) = device(pid, &[0, 0]);
+            state.borrow_mut().edition = saved;
+            let checked = Panel::capture(&mut link, &routes)?.0;
+            state.borrow_mut().edition = id;
+            state.borrow_mut().variant = variant;
+            let current = Panel::capture(&mut link, &routes)?.0;
+            let live = (pid == 0x021e && variant == 0).then_some((other, true));
+            assert_eq!(current.lighting_map(), live);
+            assert!(!current.supports(&program));
+            assert!(current.supports(&Program::Preset(Light::default())));
+            assert!(
+                Player::prepare(link, &routes, &checked, &group, program.clone(), None).is_err()
+            );
+            assert!(state.borrow().writes.is_empty());
+        }
+    }
+    for (model, id) in [(0x02e3, 1), (0x0574, 0)] {
+        let drawing = layout::design::find(model, id).unwrap();
+        assert!(drawing.preview_only() && drawing.cells.iter().all(|c| c.leds.is_empty()));
+        for variant in [0, 128, 129, 131] {
+            assert!(!matrix::supports_edition(model, model, id, variant));
+            assert!(layout::find(model, id).is_none());
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn conflicting_led_or_input_maps_retain_only_quick_effects() -> Result<()> {
     for (pid, id, variant) in [
-        (0x228, 2, 128),
-        (0x228, 4, 129),
-        (0x24e, 1, 128),
+        (0x228, 2, 130),
+        (0x228, 4, 130),
+        (0x24e, 1, 131),
+        (0x24e, 5, 129),
         (0x24e, 5, 134),
-        (0x24e, 12, 129),
+        (0x24e, 12, 130),
         (0x26c, 8, 128),
         (0x26c, 8, 129),
         (0x295, 16, 128),
@@ -591,7 +894,7 @@ fn blackwidow_v4_tkl_accepts_its_wider_grid_by_cable_and_receiver() {
 fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()> {
     let usb = if cfg!(windows) { 2 } else { 1 };
     for (pid, rows, cols, interface, editions) in [
-        (0x21e, 6, 22, usb, 17),
+        (0x21e, 6, 22, usb, 18),
         (0x25d, 6, 22, 2, 16),
         (0x25e, 6, 22, usb, 15),
         (0x2e3, 5, 16, 2, 0),
@@ -627,6 +930,18 @@ fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()>
             assert!(panel.supports(&Program::Preset(Light::default())));
             assert_eq!(panel.lighting_map(), None);
             assert_eq!(panel.ambient_lights(), Some(0));
+            let mut timeline = crate::studio::Timeline::default();
+            timeline.layers[0].target = Some(Output::Product(pid));
+            assert!(!timeline.layers[0].preview_only());
+            timeline.layers[0].pixels = Some(crate::studio::layout::Selection {
+                layout: 1,
+                cells: [0, 0x40f].into(),
+            });
+            timeline.validate()?;
+            assert!(timeline.layers[0].preview_only());
+            let preview = Program::Layers(timeline);
+            assert!(!panel.supports(&preview));
+            assert!(matrix::Stream::create(&panel, &preview).is_err());
             let mut wrong = panel.clone();
             wrong.receiver = Some(0x00a4);
             assert_eq!(wrong.ambient_lights(), None);
@@ -645,8 +960,8 @@ fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()>
             let panel = Panel::capture(&mut link, &Default::default())?.0;
             assert_eq!(panel.lighting_map(), Some((edition, true)));
         }
-        if matches!(pid, 0x21e | 0x25d) {
-            // The Japanese diagrams assign one wire address to two cells.
+        if pid == 0x25d {
+            // The V2 assigns one wire address to two selectable keys.
             state.borrow_mut().edition = 12;
             let panel = Panel::capture(&mut link, &Default::default())?.0;
             assert_eq!(panel.frame_check(), Err(FrameIssue::UnknownLayout));
@@ -656,6 +971,139 @@ fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()>
         let panel = Panel::capture(&mut link, &Default::default())?.0;
         assert_eq!(panel.frame_check(), Err(FrameIssue::NoCustomFrame));
         assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn committed_restart_restores_the_huntsman_before_the_next_startup_probe() -> Result<()> {
+    struct Shared(Rc<RefCell<Box<dyn Transport>>>);
+    impl Transport for Shared {
+        fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+            self.0.borrow_mut().send(packet)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.0.borrow_mut().recv()
+        }
+    }
+    for lost_ack in [false, true] {
+        let pid = 0x026c;
+        let routes = radio::Routes::new();
+        let (mut player, state) = keyboard_player(pid, 6, 22, 0x61)?;
+        player.frame()?;
+        let io = Rc::new(RefCell::new(player.link.io));
+        player.link.io = Box::new(Shared(io.clone()));
+        let mut probe = Link {
+            pid,
+            io: Box::new(Shared(io)),
+        };
+        let before = state.borrow().writes.len();
+        // No process-local receipt means an active or abandoned Custom
+        // effect is indistinguishable from another controller.
+        let error = Panel::capture(&mut probe, &routes).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Stop the other lighting controller")
+        );
+        assert_eq!(state.borrow().writes.len(), before);
+        state.borrow_mut().lose_ack = lost_ack;
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(pid), player);
+        with_recovery_deadline(Instant::now() + Duration::from_secs(5), || {
+            bank.stop(None, None, None)
+        })?;
+        let (panel, _, baseline) = Panel::capture(&mut probe, &routes)?;
+        assert_eq!(panel.lighting_map(), Some((1, true)));
+        assert_eq!(baseline[&5].color, Value::Effect(1, [0, 255, 0]));
+        assert_eq!(baseline[&5].level, Value::Brightness(127));
+        assert_eq!(
+            &state.borrow().writes[before..],
+            &[
+                vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0],
+                vec![15, 4, 0, 5, 127]
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_stream_stays_untouched_until_an_explicit_static_recovery() -> Result<()> {
+    for (pid, address) in [(0x026c, 0x61), (0x02d7, 0x62)] {
+        assert!(reset_candidate(pid));
+        let routes = radio::Routes::new();
+        let (mut player, state) = keyboard_player(pid, 6, 22, address)?;
+        player.frame()?;
+        let mut link = player.link;
+        let before = state.borrow().writes.len();
+        for _ in 0..3 {
+            assert_eq!(
+                Panel::capture(&mut link, &routes)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                UNOWNED_CUSTOM
+            );
+        }
+        assert!(
+            with_recovery_deadline(Instant::now(), || reset_static_on(&mut link, &routes)).is_err()
+        );
+        assert_eq!(state.borrow().writes.len(), before);
+        reset_static_on(&mut link, &routes)?;
+        let (_, _, baseline) = Panel::capture(&mut link, &routes)?;
+        assert_eq!(baseline[&5].color, Value::Effect(1, [255; 3]));
+        assert_eq!(
+            &state.borrow().writes[before..],
+            &[vec![15, 2, 0, 5, 1, 0, 0, 1, 255, 255, 255]]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shutdown_release_refuses_changed_or_expired_keyboard_receipts() -> Result<()> {
+    let pid = 0x026c;
+    let unit = Unit::new(pid, b"selected", 1);
+    for change in [
+        "arrival",
+        "controller",
+        "geometry",
+        "deadline",
+        "slot",
+        "identity",
+        "disabled",
+    ] {
+        let policy = DeviceLighting::default();
+        with_device_lighting(policy.clone(), || -> Result<()> {
+            device_lighting_routes([(pid, unit)].into());
+            let (mut player, state) =
+                Scope::Device(unit).run(|| keyboard_player(pid, 6, 22, 0x61))?;
+            player.frame()?;
+            let before = state.borrow().writes.len();
+            let mut deadline = Instant::now() + Duration::from_secs(5);
+            match change {
+                "arrival" => device_lighting_routes([(pid, Unit::new(pid, b"selected", 2))].into()),
+                "controller" => {
+                    state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 3, 4, 5])
+                }
+                "geometry" => state.borrow_mut().regions = vec![5, 1, 3, 1, 1],
+                "slot" => state.borrow_mut().slot = 2,
+                "identity" => state.borrow_mut().identity += 1,
+                "deadline" => deadline = Instant::now(),
+                "disabled" => {
+                    policy.update(&[unit.folder()].into());
+                }
+                _ => unreachable!(),
+            }
+            let mut bank = Bank::default();
+            bank.0.insert(Output::Product(pid), player);
+            let result = with_recovery_deadline(deadline, || bank.stop(None, None, None));
+            assert_eq!(state.borrow().writes.len(), before, "{change}");
+            assert!(bank.0.is_empty());
+            assert_eq!(result.is_ok(), change == "disabled", "{change}");
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -748,6 +1196,8 @@ fn keyboards_play_the_selected_us_key_at_the_verified_wire_address() -> Result<(
         (0x25d, 6, 22, 0x62),
         (0x25e, 6, 22, 0x62),
         (0x2ea, 6, 18, 0x62),
+        (0x2f4, 5, 16, 0x42),
+        (0x2f5, 5, 16, 0x42),
     ] {
         let (mut player, state) = keyboard_player(pid, nrows, cols, address)?;
         state.borrow_mut().frames = false;
@@ -1030,7 +1480,6 @@ fn studio_preset_timing_uses_only_verified_leds_and_keeps_native_spectrum() -> R
     Ok(())
 }
 
-#[cfg(windows)]
 #[test]
 fn blackwidow_audio_meter_lights_physical_key_rows_without_addressing_a_ninth_row() -> Result<()> {
     let (mut link, state) = device(0x28d, &[3]);
@@ -1069,6 +1518,115 @@ fn blackwidow_audio_meter_lights_physical_key_rows_without_addressing_a_ninth_ro
     assert!(lit(&image(800, 0.125)?) > lit(&image(200, 0.125)?));
     assert_eq!(image(800, 0.125)?, image(100, 1.)?);
     assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn output_grant_is_required_and_revocation_restores_the_checked_backlight() -> Result<()> {
+    use crate::meter::{Mode, Session, Signal, Status};
+    let pid = 0x28d;
+    let target = Output::Product(pid);
+    let program = Program::Preset(Light {
+        effect: 10,
+        level: 34,
+        rgb: [38, 25, 150],
+        alt: [0, 122, 255],
+        ..Default::default()
+    });
+    let live = |left| Status::Live {
+        signal: Signal::synthetic(
+            Mode::Spectrum,
+            1.,
+            std::array::from_fn(|i| if (i < 16) == left { 60 } else { 0 }),
+        ),
+        sounding: true,
+    };
+    let routes = radio::Routes::new();
+    for reason in [
+        None,
+        Some(meter::STOPPED),
+        Some(meter::QUIET),
+        Some(meter::MISSING),
+    ] {
+        let (mut link, state) = device(pid, &[3]);
+        state.borrow_mut().regions = vec![5, 1, 3, 9, 24];
+        let (panel, _, saved) = Panel::capture(&mut link, &routes)?;
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 91,
+            targets: [(target, program.clone())].into(),
+            panels: [(pid, panel.clone())].into(),
+            replacing: Default::default(),
+            start: Instant::now(),
+        };
+        let prepare = || Player::prepare(link, &routes, &panel, &group, program.clone(), None);
+        let Some(reason) = reason else {
+            assert!(prepare().is_err());
+            assert!(state.borrow().writes.is_empty());
+            continue;
+        };
+        let session = Session::simulated(live(true));
+        let player = session.during(prepare)?;
+        assert!(state.borrow().writes.is_empty());
+        let mut bank = Bank::default();
+        bank.0.insert(target, player);
+        let rows = || {
+            state
+                .borrow()
+                .writes
+                .iter()
+                .filter(|w| w[1] == 3)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for left in [true, false] {
+            session.advance(live(left));
+            bank.tick()?;
+            let mut pixels = [[false; 24]; 8];
+            for row in rows() {
+                assert!(row[4] < 8 && row[5] <= row[6] && row[6] < 24);
+                for (col, rgb) in row[7..].chunks_exact(3).enumerate() {
+                    pixels[usize::from(row[4])][usize::from(row[5]) + col] = rgb == [0, 122, 255];
+                }
+            }
+            // Edge strips and wrist-rest LEDs can be wired in reverse.
+            // Check key addresses against physical locations on this edition.
+            let map = crate::studio::layout::find(pid, panel.lighting_map().unwrap().0).unwrap();
+            let mut sides = [0, 0];
+            for c in map.visible().filter(|c| c.key.is_some()) {
+                let x = c.bounds[0];
+                if x > map.size[0] / 4 && x < 3 * map.size[0] / 4 {
+                    continue;
+                }
+                let low = x <= map.size[0] / 4;
+                for &address in &c.leds {
+                    let [r, col] = [address / 32, address % 32].map(usize::from);
+                    assert_eq!(pixels[r][col], left == low, "{r} {col}");
+                    sides[usize::from(low)] += 1;
+                }
+            }
+            assert!(sides.into_iter().all(|n| n > 8));
+        }
+        let frames = rows();
+        assert!(frames.len() > 8);
+        if reason == meter::STOPPED {
+            session.update(false);
+        } else {
+            session.advance(Status::Ended(reason));
+        }
+        let error = bank.tick().unwrap_err();
+        assert_eq!(error.root_cause().to_string(), reason);
+        assert!(bank.0.is_empty());
+        assert_eq!(rows(), frames);
+        let last = state.borrow();
+        let restored = last.writes.iter().rev().find(|row| row[1] == 2).unwrap();
+        assert_eq!(restored[2..4], [0, 5]);
+        let color = super::super::presets::decode(&restored[2..], panel.zones[&5].mask, 0, 5)?;
+        assert_eq!(color, saved[&5].color);
+        let level = last.writes.iter().rev().find(|row| row[1] == 4).unwrap();
+        assert_eq!(Value::Brightness(level[4]), saved[&5].level);
+    }
     Ok(())
 }
 
@@ -1338,6 +1896,7 @@ fn dim(bank: &mut Bank, pid: u16, slot: Option<u8>) -> Result<u8> {
             pid,
             slot,
             turns: &turns,
+            origin: Default::default(),
         },
     )
 }
@@ -1509,6 +2068,64 @@ fn ambient_samples_verified_keyboard_leds_and_restores_without_changing_brightne
 }
 
 #[test]
+fn ornata_v2_jis_selections_stay_offline_on_every_layout_of_the_same_model() -> Result<()> {
+    use crate::studio::{Layer, Timeline, layout};
+    let pid = 0x025d;
+    let map = layout::design::find(pid, 12).unwrap();
+    let media = map.visible().find(|c| c.id == 0x16).unwrap();
+    let yen = map.visible().find(|c| c.id == 0x10e).unwrap();
+    assert_eq!(yen.key, Some(0x89));
+    assert_eq!(media.groups, 1 << 7);
+    let routes = radio::Routes::new();
+    let group = Group {
+        pid: 0,
+        slot: 0,
+        token: 1,
+        start: Instant::now(),
+        targets: Default::default(),
+        panels: Default::default(),
+        replacing: Default::default(),
+    };
+    for (kind, cells) in [
+        (Kind::Static, [media.id].into()),
+        (Kind::Reactive, map.all()),
+    ] {
+        let mut layer = Layer::new(kind, 4000);
+        layer.target = Some(Output::Product(pid));
+        layer.pixels = Some(layout::Selection { layout: 12, cells });
+        layer.stops.insert(0, [23, 57, 99]);
+        assert!(layer.preview_only());
+        let mut t = Timeline {
+            layers: vec![layer],
+            ..Default::default()
+        };
+        if kind == Kind::Static {
+            assert_eq!(t.pixel(0, 5, map, media, 0.)?, [23, 57, 99]);
+            assert_eq!(t.pixel(0, 5, map, yen, 0.)?, [0; 3]);
+            // A global layer underneath cannot turn this into a zone write.
+            t.layers.push(Layer::new(Kind::Static, 4000));
+        }
+        t.validate()?;
+        let program = Program::Layers(t);
+        for reported in [1, 3, 12] {
+            let (mut link, state) = device(pid, &[0, 0]);
+            state.borrow_mut().edition = reported;
+            let panel = Panel::capture(&mut link, &routes)?.0;
+            assert_eq!(
+                panel.lighting_map(),
+                (reported != 12).then_some((reported, true))
+            );
+            assert!(panel.supports(&Program::Preset(Light::default())));
+            assert!(!panel.supports(&program));
+            assert!(matrix::Stream::create(&panel, &program).is_err());
+            assert!(Player::prepare(link, &routes, &panel, &group, program.clone(), None).is_err());
+            assert!(state.borrow().writes.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_preview_only_selection_never_streams_to_a_keyboard_with_the_same_layout_id() -> Result<()> {
     use crate::studio::{Layer, Timeline, layout};
 
@@ -1642,14 +2259,14 @@ fn battery_effect_follows_one_live_mouse_then_restores_without_a_brightness_writ
         (pid, Unit::new(pid, b"dock", 0)),
         (0x7b, Unit::new(0x7b, b"mouse", 0)),
     ]);
-    let mut levels = BTreeMap::from([(0x7b, (4, false))]);
+    let mut levels = BTreeMap::from([(0x7b, (4, crate::catalog::Charge::Known(false)))]);
     bank.dock_levels(&devices, &[], &routes, &levels);
     bank.prepare_dock(pid, &mut program)?;
     let player = Player::prepare(link, &routes, &panel, &group, program, None)?;
     bank.0.insert(target, player);
     bank.tick()?;
     bank.tick()?;
-    levels.insert(0x7b, (45, true));
+    levels.insert(0x7b, (45, crate::catalog::Charge::Known(true)));
     bank.dock_levels(&devices, &[], &routes, &levels);
     bank.tick()?;
     // A different arrival at the same port is not the selected device.

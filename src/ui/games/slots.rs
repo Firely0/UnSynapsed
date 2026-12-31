@@ -3,6 +3,47 @@
 use super::*;
 use crate::catalog::{onboard, units::Unit};
 
+/// Count a saved association only while the local copy still represents
+/// the bank that was chosen. A new UUID on the same number and label must
+/// not inherit it. Direct links deliberately have no local owner.
+pub(super) fn bank_name<'a>(game: &Game, library: &'a Library, model: u16) -> Option<&'a str> {
+    if game.direct_slots.contains(&model) {
+        return None;
+    }
+    let key = game.devices.get(&model)?;
+    if !(1..=onboard::MODELS.get(&model)?.slots).contains(&key.id) {
+        return None;
+    }
+    let group = if model == WIRED {
+        profiles::Group::Dedicated(Target::Mouse)
+    } else {
+        profiles::Group::Catalog(model)
+    };
+    let (name, saved) = switching::saved_slot(library, group, key.id)?;
+    if model == WIRED {
+        if !library
+            .profiles
+            .iter()
+            .any(|p| p.target == Target::Mouse && p.name == name)
+        {
+            return None;
+        }
+    } else if !library.products.get(&model)?.entries.contains_key(name) {
+        return None;
+    }
+    // Catalog Bluetooth choices use the fixed slot number. A USB link
+    // carrying a UUID can never match that placeholder. The dedicated
+    // mouse retains its USB key on both transports.
+    let bluetooth = || {
+        model != WIRED
+            && key == &Slot::named(key.id, &format!("Profile {}", key.id))
+            && PRODUCTS
+                .values()
+                .any(|p| p.model == model && onboard::bluetooth(p.pid))
+    };
+    (key == &saved || bluetooth()).then_some(name)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Reader {
     model: u16,
@@ -10,7 +51,7 @@ pub(super) struct Reader {
     unit: Unit,
 }
 impl Reader {
-    fn accepts(self, key: &Slot) -> bool {
+    pub(super) fn accepts(self, key: &Slot) -> bool {
         let (capacity, controller) = if self.model == WIRED {
             (5, false)
         } else if let Some(spec) = onboard::spec(self.pid) {
@@ -98,20 +139,11 @@ impl App {
         self.games.draft.slots.finish(reader, result);
     }
 
-    // The library menu picks one bank per profile name. Here the user is
-    // selecting a slot, including separate copies with the same local name.
     pub(super) fn game_choices(&self) -> Vec<Selection> {
-        let mut choices = Vec::new();
+        let mut choices = self.stored_choices();
         // A paired Naga can confirm numbers only. Keep the existing USB
         // keys in its local links, never extend direct switching to BLE.
-        if self.online {
-            choices.extend(
-                self.library
-                    .onboard
-                    .keys()
-                    .filter_map(|&id| self.mouse_slot_selection(id)),
-            );
-        } else if self.hardware.connected.contains(&switching::NAGA_BLE) {
+        if !self.online && self.hardware.connected.contains(&switching::NAGA_BLE) {
             for (&id, name) in &self.library.onboard {
                 if let Some(slot) = self.library.mouse_slot(id) {
                     choices.push(Selection {
@@ -125,37 +157,73 @@ impl App {
                 }
             }
         }
-        for pid in self.hardware.connected_models() {
-            let Some(p) = PRODUCTS.get(&pid).filter(|p| !p.dedicated()) else {
-                continue;
-            };
-            if let Some(set) = self.library.products.get(&p.model) {
-                for (&id, name) in &set.onboard {
-                    if set.entries.contains_key(name)
-                        && let Some(choice) = self.catalog_slot_selection(p, id)
-                    {
-                        choices.push(choice);
-                    }
-                }
-            }
-        }
         choices
     }
 
     pub(in crate::ui) fn direct_game_slot(&self, s: &Selection) -> bool {
-        let Origin::Game(key) = &s.origin else {
-            return false;
+        matches!(s.origin, Origin::Game(_)) && s.name.is_empty() && self.queued_game_slot_current(s)
+    }
+
+    pub(super) fn game_slot(
+        &self,
+        rule: &Game,
+        model: u16,
+        choices: &[Selection],
+        readers: &BTreeMap<u16, Reader>,
+    ) -> Option<Selection> {
+        let key = rule.devices.get(&model)?;
+        // Old settings may combine a named slot and local input on the same device.
+        // Keep both references editable, but never switch the slot under the input.
+        if rule.uses_local_device(model) {
+            return None;
+        }
+        let selection = if rule.direct_slots.contains(&model) {
+            let mut s = readers.get(&model).filter(|r| r.accepts(key))?.choice(key);
+            if model == WIRED {
+                s.from = self.current_mouse_slot();
+            }
+            s
+        } else {
+            let name = bank_name(rule, &self.library, model)?;
+            choices
+                .iter()
+                .find(|s| s.model == model && s.name == name && s.slot == *key)?
+                .clone()
         };
-        s.name.is_empty()
-            && self.game_links().get(key).is_some_and(|game| {
-                !game.removed
-                    && game.direct_slots.contains(&s.model)
-                    && game.devices.get(&s.model) == Some(&s.slot)
+        // A known replacement in the active bank also invalidates a direct
+        // choice. The worker still verifies the complete directory on use.
+        let active = if model == WIRED {
+            self.current_mouse_slot()
+        } else {
+            self.switching.identities.get(&selection.pid).cloned()
+        };
+        if let Some(actual) = active
+            && actual.id == key.id
+            && !key.matches(&actual)
+        {
+            return None;
+        }
+        Some(selection)
+    }
+
+    // A long-running operation can delay a queued switch while the game
+    // stays open. Recheck both the game rule and the saved identity.
+    pub(in crate::ui) fn queued_game_slot_current(&self, s: &Selection) -> bool {
+        let Origin::Game(id) = &s.origin else {
+            return true;
+        };
+        if self.games.overridden_slot(s.model, id) {
+            return false;
+        }
+        self.game_links()
+            .get(id)
+            .filter(|g| !g.removed && g.direct_slots.contains(&s.model) == s.name.is_empty())
+            .and_then(|game| {
+                self.game_slot(game, s.model, &self.game_choices(), &self.slot_readers())
             })
-            && self
-                .slot_readers()
-                .get(&s.model)
-                .is_some_and(|reader| reader.pid == s.pid && reader.accepts(&s.slot))
+            .is_some_and(|current| {
+                current.pid == s.pid && current.name == s.name && current.slot == s.slot
+            })
     }
 
     pub(super) fn next_game_slots(&mut self) -> Vec<Selection> {
@@ -176,22 +244,8 @@ impl App {
             let Some(rule) = games.get(game).filter(|g| !g.removed) else {
                 continue;
             };
-            for (&model, key) in &rule.devices {
-                let pick = if rule.direct_slots.contains(&model) {
-                    readers.get(&model).filter(|r| r.accepts(key)).map(|r| {
-                        let mut s = r.choice(key);
-                        if model == WIRED {
-                            s.from = self.current_mouse_slot();
-                        }
-                        s
-                    })
-                } else {
-                    choices
-                        .iter()
-                        .find(|s| s.model == model && key.matches(&s.slot))
-                        .cloned()
-                };
-                if let Some(item) = pick {
+            for &model in rule.devices.keys() {
+                if let Some(item) = self.game_slot(rule, model, &choices, &readers) {
                     wanted.insert(model, (game.clone(), item));
                 }
             }
@@ -301,7 +355,7 @@ impl Directory {
                 |(key, direct)| {
                     entries
                         .iter()
-                        .find(|s| s.name.is_empty() == *direct && key.matches(&s.slot))
+                        .find(|s| s.name.is_empty() == *direct && key == &s.slot)
                         .map_or_else(|| trf!("Slot {0} · Unavailable", key.id), label)
                 },
             );

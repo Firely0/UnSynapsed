@@ -7,6 +7,14 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+/// Discovery and profile information captured by the desktop worker.
+/// None of these fields come from the game.
+pub struct GameSource<'a> {
+    pub slot: u8,
+    pub key: Option<&'a Slot>,
+    pub pairing: Option<&'a Inventory>,
+}
+
 // The game borrows the existing dedicated link. Both a mouse and its
 // dock are tied to the verified physical connection for the whole claim.
 pub(super) struct Layer {
@@ -14,9 +22,11 @@ pub(super) struct Layer {
     scene: Scene,
     route: u16,
     arrival: Option<Unit>,
+    dock: Option<Inventory>,
+    asleep: bool,
 }
 
-fn check(link: &Link, connection: u16, arrival: Option<Unit>) -> Result<()> {
+pub(super) fn check(link: &Link, connection: u16, arrival: Option<Unit>) -> Result<()> {
     let pid = route(connection).pid;
     scenes::require_device_management(pid)?;
     let master = link.io.paired_receiver().map_or(pid, |r| r.0);
@@ -37,7 +47,23 @@ impl Layer {
 
     fn restore(self, link: &mut Link) -> Result<()> {
         check(link, self.route, self.arrival)?;
-        self.scene.restore(link)
+        if self.scene.zones.is_empty() {
+            return Ok(()); // No first frame before the game stopped.
+        }
+        if let Some(dock) = self.dock {
+            let current = Inventory::read_for_scan(link)?;
+            ensure!(
+                dock.same_pairing(&current) && current.status(DONGLE) == Status::Awake,
+                "Dock has no matching awake mouse. Check pairing and wake the mouse"
+            );
+            if self.asleep {
+                link.verify_sensor()?;
+                let slot = link.slot()?;
+                self.scene.check_slot(link, slot, true)?;
+                self.scene.check_game_colors(link)?;
+            }
+        }
+        self.scene.restore_checked(link, self.dock)
     }
 }
 
@@ -69,6 +95,7 @@ impl LiveEffects {
         }
         Ok(link)
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn game(
         &mut self,
         link: &mut Link,
@@ -77,6 +104,28 @@ impl LiveEffects {
         paint: &Paint,
         begin: bool,
     ) -> Result<()> {
+        self.game_at(
+            link,
+            target,
+            GameSource {
+                slot,
+                key: None,
+                pairing: None,
+            },
+            paint,
+            begin,
+        )
+    }
+
+    pub fn game_at(
+        &mut self,
+        link: &mut Link,
+        target: Target,
+        source: GameSource<'_>,
+        paint: &Paint,
+        begin: bool,
+    ) -> Result<()> {
+        let slot = source.slot;
         ensure!(
             paint.owner != 0
                 && matches!(
@@ -96,16 +145,86 @@ impl LiveEffects {
         let arrival = scenes::lighting_arrival(route(link.pid).pid);
         check(link, link.pid, arrival)?;
         self.interrupt_ambient(None, Some(target));
-        ensure!(
-            slot != 0 && self.handoff_slot(link)? == slot,
-            "Refresh the lighting profile"
-        );
-        let slot_key = if let Some((_, previous)) = self.previews.get(&target) {
-            previous.check_slot(link, slot, true)?;
-            previous.slot_key.clone()
+        ensure!(slot != 0, "Refresh the lighting profile");
+        let dock = if link.pid == DOCK {
+            let current = Inventory::read_for_scan(link)?;
+            ensure!(
+                source
+                    .pairing
+                    .is_none_or(|prior| prior.same_pairing(&current))
+                    && matches!(current.status(DONGLE), Status::Awake | Status::Asleep),
+                "Receiver pairings changed. Check the receiver again."
+            );
+            Some(current)
         } else {
             None
         };
+        let asleep = dock.is_some_and(|d| d.status(DONGLE) == Status::Asleep);
+        let mut slot_key = self
+            .previews
+            .get(&target)
+            .and_then(|(_, s)| s.key().cloned());
+        if dock.is_some()
+            && let Some(key) = source.key
+        {
+            ensure!(
+                slot_key.as_ref().is_none_or(|old| old == key),
+                "The profile changed. Choose the scene again."
+            );
+            slot_key = Some(key.clone());
+        }
+        // A game can start while the receiver is present but the mouse
+        // sleeps. Make no reads through the child until it wakes. An empty
+        // zone set denotes this unpainted layer only.
+        let zones = if asleep {
+            ensure!(
+                slot == 1 || slot_key.is_some(),
+                "Refresh the lighting profile"
+            );
+            self.invalidate();
+            BTreeMap::new()
+        } else {
+            ensure!(
+                self.handoff_slot(link)? == slot,
+                "Refresh the lighting profile"
+            );
+            if dock.is_some() || slot != 1 {
+                let current = link.mouse_key(slot)?;
+                ensure!(
+                    current.identifies_bank()
+                        && slot_key.as_ref().is_none_or(|key| *key == current),
+                    "The profile changed. Choose the scene again."
+                );
+                slot_key = Some(current);
+            }
+            self.game_zones(link, target, slot)?
+        };
+        self.games.insert(
+            target,
+            Layer {
+                paint: paint.clone(),
+                route: link.pid,
+                arrival,
+                dock,
+                asleep,
+                scene: Scene {
+                    owner: None,
+                    program: None,
+                    screen: None,
+                    slot,
+                    slot_key,
+                    start: Instant::now(),
+                    meter: None,
+                    zones,
+                },
+            },
+        );
+        Ok(())
+    }
+    fn game_zones(&self, link: &mut Link, target: Target, slot: u8) -> Result<BTreeMap<u8, Zone>> {
+        if let Some((_, previous)) = self.previews.get(&target) {
+            previous.check_slot(link, slot, true)?;
+        }
         let ids: Vec<_> = match target {
             Target::Mouse => route(link.pid).model.zones.iter().map(|p| p.0).collect(),
             Target::Dock if route(link.pid).paired().is_some() => vec![DOCK_ZONE],
@@ -116,9 +235,6 @@ impl LiveEffects {
             let (last, raw) = link
                 .read_light_raw(id, 0)
                 .context("Cannot preserve the current lighting")?;
-            if last.disabled || raw == 0 || last.effect == 0 {
-                continue;
-            }
             if let Some(previous) = self
                 .previews
                 .get(&target)
@@ -129,6 +245,9 @@ impl LiveEffects {
                     previous.last.matches_device(&last) && previous.last_raw == raw,
                     "Another controller changed the lighting"
                 );
+            }
+            if last.disabled || raw == 0 || last.effect == 0 {
+                continue;
             }
             zones.insert(
                 id,
@@ -143,25 +262,70 @@ impl LiveEffects {
         }
         ensure!(!zones.is_empty(), "All lighting zones are off");
         ensure!(link.slot()? == slot, "The lighting profile changed");
-        self.games.insert(
-            target,
-            Layer {
-                paint: paint.clone(),
-                route: link.pid,
-                arrival,
-                scene: Scene {
-                    program: None,
-                    screen: None,
-                    slot,
-                    slot_key,
-                    start: Instant::now(),
-                    meter: None,
-                    zones,
-                },
-            },
-        );
-        Ok(())
+        Ok(zones)
     }
+
+    pub(super) fn game_slot(&mut self, link: &mut Link) -> Result<Option<(u8, bool)>> {
+        for layer in self.games.values() {
+            check(link, layer.route, layer.arrival)?;
+        }
+        if !self.games.values().any(|layer| layer.dock.is_some()) {
+            return self.live_slot(link).map(Some);
+        }
+        // Share one slot-list request across both outputs on every frame.
+        // A cached sensor verification cannot prove that a child is awake.
+        ensure!(link.pid == DOCK, "Lighting connection changed");
+        let current = Inventory::read_for_scan(link)?;
+        self.check_dock(&current)?;
+        for layer in self.games.values() {
+            ensure!(
+                layer.dock.is_some_and(|prior| prior.same_pairing(&current)),
+                "Receiver pairings changed. Check the receiver again."
+            );
+        }
+        match current.status(DONGLE) {
+            Status::Asleep => {
+                for layer in self.games.values_mut() {
+                    layer.asleep = true;
+                }
+                return Ok(None);
+            }
+            Status::Awake => {}
+            _ => anyhow::bail!("Receiver pairings changed. Check the receiver again."),
+        }
+        let now = Instant::now();
+        let verify = !self.verified(link.pid, now) || self.games.values().any(|layer| layer.asleep);
+        if verify {
+            self.invalidate();
+            link.verify_sensor()?;
+            self.checked = Some((link.pid, now));
+        }
+        let slot = link.slot()?;
+        // Check every paused zone before the first write to either canvas.
+        // A foreign edit, a new occupant, or a reused profile ends the claim.
+        for target in [Target::Dock, Target::Mouse] {
+            let Some(layer) = self.games.get(&target).filter(|layer| layer.asleep) else {
+                continue;
+            };
+            layer.scene.check_slot(link, slot, true)?;
+            let first = if layer.scene.zones.is_empty() {
+                Some(self.game_zones(link, target, slot)?)
+            } else {
+                layer.scene.check_game_colors(link)?;
+                None
+            };
+            let layer = self
+                .games
+                .get_mut(&target)
+                .context("No dedicated lighting target")?;
+            if let Some(zones) = first {
+                layer.scene.zones = zones;
+            }
+            layer.asleep = false;
+        }
+        Ok(Some((slot, verify)))
+    }
+
     pub fn stop_game(&mut self, link: &mut Link, target: Target) -> Result<()> {
         if let Some(layer) = self.games.remove(&target)
             && let Err(e) = layer.restore(link)
@@ -194,6 +358,17 @@ impl LiveEffects {
     }
 }
 impl Scene {
+    fn check_game_colors(&self, link: &mut Link) -> Result<()> {
+        for (&id, zone) in &self.zones {
+            let (actual, raw) = link.read_light_raw(id, 0)?;
+            ensure!(
+                actual.matches_device(&zone.last) && raw == zone.last_raw,
+                "Another controller changed the lighting"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn game_frame(
         &mut self,
         l: &mut Link,

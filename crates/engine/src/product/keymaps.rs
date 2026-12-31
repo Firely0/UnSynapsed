@@ -13,7 +13,16 @@ pub struct Member {
     pub id: u8,
 }
 pub fn supported(model: u16) -> bool {
-    matches!(model, 0x22b | 0x244)
+    isolated(model) || desktop(model)
+}
+/// Only these devices have a separate switch reader. A desktop bank
+/// must never authorize an input mode, private report or global shortcut.
+pub fn isolated(model: u16) -> bool {
+    matches!(model, 0x22b | 0x244 | 0x2eb)
+}
+/// See the factory key diagrams and manual references in docs/legacy-usb.md.
+pub fn desktop(model: u16) -> bool {
+    matches!(model, 0x0111 | 0x0113 | 0x0201 | 0x0207 | 0x0208)
 }
 pub fn member<'a>(set: &'a Profiles, name: &str) -> Option<&'a Member> {
     match set.preferences.get(name)?.get(FIELD)? {

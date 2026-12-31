@@ -1,16 +1,13 @@
 //! Some USB keyboards publish both a boot and an extended typing interface.
 //! Never choose by enumeration order or take both. Only a user-initiated,
 //! unambiguous Left Shift check can resolve this particular tie.
-use super::*;
+use super::{identity::NodeId, *};
 use std::sync::Mutex;
 
 const SHIFT: u16 = 42; // Linux KEY_LEFTSHIFT
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct NodeId(u64, u64, u64);
 fn id(file: &File) -> io::Result<NodeId> {
-    let meta = file.metadata()?;
-    Ok(NodeId(meta.dev(), meta.ino(), meta.rdev()))
+    NodeId::of(file)
 }
 
 // The ordered pair is specific to a physical arrival and both device nodes.
@@ -34,8 +31,14 @@ pub fn identified(unit: units::Unit) -> bool {
         .is_ok_and(|choices| choices.contains_key(&unit))
 }
 pub(super) fn preference(unit: units::Unit, files: &[(File, bool)]) -> Option<[usize; 2]> {
+    preferred(
+        unit,
+        &files.iter().map(|(f, _)| id(f).ok()).collect::<Vec<_>>(),
+    )
+}
+pub(super) fn preferred(unit: units::Unit, files: &[Option<NodeId>]) -> Option<[usize; 2]> {
     let [active, other] = *CHOICES.lock().ok()?.get(&unit)?;
-    let find = |target| files.iter().position(|(f, _)| id(f).ok() == Some(target));
+    let find = |target| files.iter().position(|id| *id == Some(target));
     Some([find(active)?, find(other)?])
 }
 

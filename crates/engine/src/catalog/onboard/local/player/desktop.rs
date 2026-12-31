@@ -10,7 +10,9 @@ mod x11;
 pub mod assignments;
 pub mod controls;
 mod guard;
+mod timing;
 pub use super::hold::held_chord;
+pub use timing::{Delays, DraftTiming, mapping_timing, shortcut_timing};
 
 pub(super) const SESSION_LIMIT: Duration = Duration::from_secs(120);
 
@@ -95,8 +97,31 @@ pub fn multimedia(
     } else {
         LinuxOutput::X11(Box::new(desktop_output(&Program::Disabled)?))
     };
+    #[cfg(target_os = "linux")]
+    let desktop_key = |code: u16| {
+        let send = |down| match &output {
+            LinuxOutput::Portal(a) => a.key(code, down),
+            LinuxOutput::X11(x) => x.keyboard(Some(code), down),
+        };
+        send(true)?;
+        send(false).or_else(|_| send(false))
+    };
     match action {
         Media::Keyboard(_) => bail!("Unsupported media control"),
+        Media::Desktop(key) => {
+            #[cfg(windows)]
+            return output::Output::desktop(key);
+            #[cfg(target_os = "linux")]
+            {
+                use crate::product::function_row::DesktopKey::*;
+                desktop_key(match key {
+                    Mail => 155,
+                    Refresh => 173,
+                    Calculator => 140,
+                    Computer => 157,
+                })
+            }
+        }
         Media::Screen(up) => {
             #[cfg(windows)]
             return crate::catalog::system::screen::step_brightness(pid, up);
@@ -104,13 +129,7 @@ pub fn multimedia(
             {
                 // KEY_BRIGHTNESSUP / DOWN. Keep these out of arbitrary
                 // consumer-key bindings and the user macro vocabulary.
-                let code = if up { 225 } else { 224 };
-                let send = |down| match &output {
-                    LinuxOutput::Portal(a) => a.key(code, down),
-                    LinuxOutput::X11(x) => x.keyboard(Some(code), down),
-                };
-                send(true)?;
-                send(false)
+                desktop_key(if up { 225 } else { 224 })
             }
         }
         Media::Consumer(_) | Media::Project => {
@@ -156,7 +175,13 @@ pub fn key_voices(
 }
 /// Validate the actual timeline before it has a saved name or a shortcut.
 pub fn check_draft(draft: &Sequence, library: &[Sequence]) -> Result<()> {
-    draft.local_steps(library, validate_steps).map(drop)
+    shortcut_timing(draft, library).map(drop)
+}
+/// Keypads and focused per-device mappings use the local key compiler.
+/// This only checks the timeline. Choosing a trigger and approving its
+/// source and destination remain separate steps.
+pub fn check_mapping_draft(draft: &Sequence, library: &[Sequence]) -> Result<()> {
+    mapping_timing(draft, library).map(drop)
 }
 fn program(name: &str, library: &[Sequence]) -> Result<Program> {
     Ok(Program::Macro(
@@ -175,20 +200,20 @@ fn revision_of(p: &Program) -> Result<[u8; 32]> {
 }
 pub struct Revision {
     pub hash: [u8; 32],
+    pub contains_text: bool,
     #[cfg(target_os = "linux")]
     pub access: crate::hotkeys::wayland::Kind,
 }
 pub fn review(name: &str, library: &[Sequence]) -> Result<Revision> {
     let p = program(name, library)?;
+    let Program::Macro(_, _, steps) = &p else {
+        bail!("Invalid macro")
+    };
     Ok(Revision {
         hash: revision_of(&p)?,
+        contains_text: steps.iter().any(|s| matches!(s, Step::Text(_))),
         #[cfg(target_os = "linux")]
-        access: {
-            let Program::Macro(_, _, steps) = &p else {
-                bail!("Invalid macro")
-            };
-            crate::hotkeys::wayland::Kind::timeline(steps)
-        },
+        access: crate::hotkeys::wayland::Kind::timeline(steps),
     })
 }
 pub fn revision(name: &str, library: &[Sequence]) -> Result<[u8; 32]> {
@@ -226,7 +251,7 @@ fn reviewed(
         !cfg!(target_os = "linux")
             || !triggers.contains(&PASTE)
             || !steps.iter().any(|s| matches!(s, Step::Text(_))),
-        "Remove the Ctrl+V shortcut before pasting Unicode text."
+        "Remove the Ctrl+V shortcut before pasting text."
     );
     Ok(p)
 }
@@ -969,7 +994,7 @@ mod tests {
         };
         assert_eq!(
             access(vec![Step::Text("abc".into())]),
-            Kind::KeyMacro { text: false }
+            Kind::KeyMacro { text: true }
         );
         assert_eq!(
             access(vec![Step::Text("你好".into())]),

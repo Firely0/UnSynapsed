@@ -456,6 +456,20 @@ impl Settings {
                 "Voice Gate Level",
                 &d["micSensitivity"]["value"],
             );
+            if self
+                .descriptor("Mic", title, "Voice Gate Level")
+                .is_some_and(panels::Field::wide_gate)
+                && self.local.contains_key(&crate::product::preference_key(
+                    "Mic",
+                    title,
+                    "Voice Gate Level",
+                ))
+            {
+                self.local.insert(
+                    crate::product::preference_key("Mic", title, panels::GATE_SCALE),
+                    Preference::Number(100),
+                );
+            }
         }
         self.equalizer_profiles(d);
     }
@@ -501,14 +515,22 @@ impl Settings {
 fn curve(eq: &crate::equalizer::Editor<'_>, source: &Value, model: u16) -> Option<Vec<i32>> {
     let list = source.as_array()?;
     let gain = |v: &Value| i32::try_from(v.as_i64()?).ok();
+    let speakers =
+        PRODUCTS[&model].family == "Laptop" && eq.group().name == "Standard" && eq.bands.len() == 7;
     if list.iter().any(Value::is_object) {
-        if list.len() != eq.bands.len() {
+        let padded = speakers && list.len() == 10;
+        if !padded && list.len() != eq.bands.len() {
             return None;
         }
         let values = list
             .iter()
             .map(|v| Some((v["frequency"].as_u64()?, gain(&v["decibel"])?)))
             .collect::<Option<BTreeMap<_, _>>>()?;
+        if values.len() != list.len()
+            || (padded && ![31, 63, 125].iter().all(|hz| values.contains_key(hz)))
+        {
+            return None;
+        }
         return eq
             .bands
             .iter()
@@ -523,10 +545,7 @@ fn curve(eq: &crate::equalizer::Editor<'_>, source: &Value, model: u16) -> Optio
             .collect();
     }
     // Some Blade speakers omit the low end of the full ten-band model.
-    let values = if PRODUCTS[&model].family == "Laptop"
-        && matches!(list.len(), 10 | 13)
-        && eq.bands.len() == 7
-    {
+    let values = if speakers && matches!(list.len(), 10 | 13) {
         &list[list.len() - 7..]
     } else {
         list.as_slice()
@@ -581,7 +600,7 @@ fn read_presets(
                 };
                 let on = (name.is_empty() || mode == name) && selected.eq_ignore_ascii_case(label);
                 if !eq.select(&name, label)
-                    || !seen.insert((eq.mode, eq.index()))
+                    || !seen.insert((eq.mode(), eq.index()))
                     || !update(eq, &row["current"])
                 {
                     invalid |= on;

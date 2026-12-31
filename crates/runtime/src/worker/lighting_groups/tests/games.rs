@@ -106,12 +106,85 @@ fn a_replaced_arrival_cannot_receive_a_frame_or_rollback() -> Result<()> {
                         .is_err()
                 );
             }
-            assert!(s.pause_games().is_err());
+            let error = s.pause_games().unwrap_err();
+            assert!(error.to_string().contains("Lighting connection changed"));
+            assert!(!s.games.active());
+            s.pause_games()?;
             assert_eq!(writes.get(), 0);
             assert!(!s.live.has_sessions());
         }
         Ok(())
     })
+}
+
+#[cfg(windows)]
+#[test]
+fn committed_shutdown_restores_only_current_local_claims_and_retires_the_worker() -> Result<()> {
+    for change in [
+        "none",
+        "arrival",
+        "owner",
+        "paired",
+        "disabled",
+        "revoked",
+        "pairing or suspended",
+        "timeout",
+    ] {
+        let policy = scenes::DeviceLighting::default();
+        scenes::with_device_lighting(policy.clone(), || -> Result<()> {
+            let (mut s, writes) = active()?;
+            let mut deadline = Instant::now() + Duration::from_secs(10);
+            match change {
+                "arrival" => {
+                    s.arrivals.insert(DOCK, Unit::new(DOCK, b"dock", 2));
+                    s.reconcile_device_lighting();
+                }
+                "owner" | "paired" => {
+                    let pid = if change == "owner" { DOCK } else { DONGLE };
+                    s.owners.insert(pid, Owner::Windows);
+                }
+                "disabled" => {
+                    policy.update(&[s.arrivals[&DOCK].folder()].into()).unwrap();
+                }
+                "revoked" => s.lighting_revoked.store(true, Ordering::Release),
+                "timeout" => deadline = Instant::now(),
+                _ => (),
+            }
+            let result =
+                s.end_session_lighting(deadline, change == "pairing or suspended", &|_| ());
+            if matches!(
+                change,
+                "timeout" | "arrival" | "pairing or suspended" | "revoked"
+            ) {
+                assert!(result.is_err(), "{change}");
+            } else {
+                result?;
+            }
+            assert_eq!(writes.get() != 0, change == "none", "{change}");
+            for id in [DOCK_ZONE, route(DOCK).model.zones[0].0] {
+                let (light, _) = s.link.as_mut().unwrap().read_light_raw(id, 0)?;
+                assert_eq!(
+                    light.rgb,
+                    if change == "none" {
+                        [4, 5, 6]
+                    } else {
+                        [0x56, 0x34, 0x12]
+                    }
+                );
+            }
+            assert!(s.lighting_disabled && !s.live.has_sessions() && !s.games.active());
+            assert!(s.reset_lighting.is_empty());
+            let pending = Arc::default();
+            s.replace_lighting_permission(Arc::clone(&pending));
+            assert!(pending.load(Ordering::Acquire) && s.lighting_disabled);
+            assert!(s.lighting_request(|_| Ok(())).is_err());
+            let reset = LightingRelease::Reset(DOCK, s.arrivals[&DOCK]);
+            assert!(s.release_local_lighting(&reset, deadline, false).is_err());
+            assert!(s.reset_lighting.is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

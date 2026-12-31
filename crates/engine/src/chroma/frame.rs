@@ -6,6 +6,8 @@ mod desktop;
 mod keyboard;
 pub(super) mod legacy;
 mod mouse;
+mod response;
+pub(super) use response::Response;
 #[cfg(test)]
 mod tests;
 use crate::studio::{
@@ -137,6 +139,20 @@ fn grid<T>(
 }
 
 impl Frame {
+    // A local bridge opts into individual channels, even when one is
+    // black. Do not substitute the base color from an unselected channel
+    // or reinterpret a model-specific HDK strip as a public Link canvas.
+    pub(super) fn link_channels(&self) -> Option<[Rgb; 5]> {
+        if self.kind != Kind::Link {
+            return None;
+        }
+        match &self.image {
+            Image::Solid(color) => Some([*color; 5]),
+            Image::Colors(plane) => plane.data.as_ref().try_into().ok(),
+            Image::Hdk(_) => None,
+        }
+    }
+
     // A generated frame uses the same master canvas for both SDK effects
     // and named game events. Only received frame sizes need validation.
     pub(super) fn pattern(kind: Kind, pixel: impl Fn(f32, f32) -> Rgb) -> Self {

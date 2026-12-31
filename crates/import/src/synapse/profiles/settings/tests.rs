@@ -547,6 +547,38 @@ fn keyboard_import_keeps_function_keys_and_snap_tap_on_the_right_pages() {
 }
 
 #[test]
+fn keypad_interruptions_keep_the_active_selection_and_reject_unknown_switches() {
+    use crate::game_keys::{depth, interrupt};
+    let p = &PRODUCTS[&0x2eb];
+    let b = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| depth::original(p, b).is_ok())
+        .unwrap();
+    let scan = depth::sensor(p, b).unwrap();
+    let read = |rule| {
+        let data = json!({"interruptKey":rule});
+        let mut settings = Settings::read(p, &data);
+        settings.switches(p, &data, None);
+        interrupt::read(p, &settings.local)
+    };
+    for names in [json!([b.input]), json!({"0":b.input})] {
+        let rule = read(json!({"isEnabled":true,"interruptionKey":"dedicated","interrupts":names}))
+            .unwrap();
+        assert!(rule.enabled && rule.dedicated);
+        assert_eq!(rule.keys, [scan]);
+        let any =
+            read(json!({"isEnabled":true,"interruptionKey":"any","interrupts":names})).unwrap();
+        assert!(any.enabled && !any.dedicated && any.keys.is_empty());
+    }
+    let any = read(json!({"isEnabled":true,"interrupts":["KEY_ANY"]})).unwrap();
+    assert!(any.enabled && !any.dedicated && any.keys.is_empty());
+    for names in [json!([]), json!(["KEY_UNKNOWN"]), json!([b.input, b.input])] {
+        assert!(read(json!({"isEnabled":true,"interrupts":names})).is_none());
+    }
+}
+#[test]
 fn playback_and_timer_fields_follow_each_products_own_page() {
     let source = json!({"voiceClarity":{"isEnabled":true,"value":100},"soundNormalization":{"isEnabled":true,"value":38}});
     for pid in [1330, 1443] {
@@ -584,6 +616,30 @@ fn playback_and_timer_fields_follow_each_products_own_page() {
         assert_eq!(c[Control::SilenceDetection.label()], Setting::Toggle(true));
     }
 }
+#[test]
+fn mic_volume_import_targets_the_os_endpoint_without_projecting_usb_gain() {
+    for pid in [0x529, 0x52d, 0x58c] {
+        let p = &PRODUCTS[&pid];
+        let prefs = Settings::read(p, &json!({"micVolume":{"isEnabled":false,"value":62}}));
+        let field = |name| prefs.local.get(&preference_key("Mic", "Microphone", name));
+        assert_eq!(
+            field("Microphone Volume"),
+            Some(&Preference::Number(62)),
+            "{pid:04X}"
+        );
+        assert_eq!(
+            field("Enabled").cloned(),
+            (pid != 0x529).then_some(Preference::Toggle(false))
+        );
+        for values in prefs.connections.values() {
+            assert!(
+                !values.contains_key("Mute microphone")
+                    && !values.contains_key("Microphone Volume")
+            );
+        }
+    }
+}
+
 #[test]
 fn headsets_preserve_signed_band_gains_from_the_selected_preset_only() {
     let mut data = json!({
@@ -689,13 +745,68 @@ fn camera_import_uses_the_selected_image_dataset_and_preserves_white_balance() {
 }
 
 #[test]
+fn mixer_phantom_power_mic_mode_and_gain_are_never_profile_edits() {
+    let p = &PRODUCTS[&0x053e];
+    let mut data = Profiles::default();
+    for enabled in [true, false] {
+        let settings = Settings::read(
+            p,
+            &json!({
+                "micSetup": {
+                    "useMode": "BASIC",
+                    "xlr": {"isEnabled":enabled, "value":95, "min":0, "max":100},
+                    "mic": {"isEnabled":enabled, "value":80}
+                },
+                "status48v": enabled,
+                "phantomPower": enabled,
+                "micGain": 96
+            }),
+        );
+        assert!(settings.local.is_empty());
+        assert!(settings.connections.values().all(|m| m.is_empty()));
+        assert_eq!(settings.merge(&mut data, "Studio", Layers::default()).2, 0);
+    }
+}
+
+#[test]
+fn seiren_rates_import_as_explicit_choices_without_reopening_inputs() {
+    use crate::catalog::levels::rates::{TITLE, choice};
+    let key = crate::product::preference_key("Mic", "Microphone", TITLE);
+    for pid in [0x542, 0x543, 0x56a, 0x56f, 0x58e, 0x5a6] {
+        let p = &PRODUCTS[&pid];
+        assert!(can_import(p));
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let settings = Settings::read(p, &json!({"samplingRate":rate}));
+            let expected = match rate {
+                44_100 => !matches!(pid, 0x58e | 0x5a6),
+                48_000 => true,
+                96_000 => pid != 0x543,
+                _ => false,
+            };
+            assert_eq!(
+                settings.local.get(&key).cloned(),
+                expected.then(|| Preference::Choice(choice(pid, rate))),
+                "{pid:X} / {rate}"
+            );
+            assert!(
+                settings
+                    .connections
+                    .values()
+                    .all(|c| !c.contains_key(TITLE))
+            );
+        }
+    }
+}
+
+#[test]
 fn monitoring_import_survives_profile_selection_and_does_not_override_edits() {
     let p = &PRODUCTS[&0xd03];
     let path = format!("/account/devices/{}/profiles/", p.model);
     let data = json!({
         "guid":"id","name":"Capture",
-        "masterVolume":{"value":67},"pcVolume":{"value":25},
-        "hdmiVolume":{"value":50},"micVolume":{"value":43}
+        "masterVolume":{"value":67, "isEnabled":false},"pcVolume":{"value":25, "isEnabled":true},
+        "hdmiVolume":{"value":50},"micVolume":{"value":43,"isEnabled":0},
+        "pcMicVolume":{"value":20,"isEnabled":false}
     });
     let docs = vec![
         json!({"path":path,"common":{"itemsMap":{"id":true}}}),
@@ -707,6 +818,9 @@ fn monitoring_import_survives_profile_selection_and_does_not_override_edits() {
     for (name, n) in [("Master Volume", 67), ("PC", 25), ("HDMI", 50), ("Mic", 43)] {
         assert_eq!(settings[name], Setting::Monitor(n));
     }
+    assert_eq!(settings.len(), 6);
+    assert_eq!(settings["Mute master output"], Setting::Toggle(true));
+    assert_eq!(settings["Mute PC monitor"], Setting::Toggle(false));
     profiles
         .settings
         .get_mut("Capture")
@@ -831,6 +945,49 @@ fn imported_speaker_default_is_not_mislabeled_as_game() {
 }
 
 #[test]
+fn blade_curves_keep_distinct_output_grids_for_shuffled_frequency_records() {
+    use crate::equalizer::Editor;
+    let mut records: Vec<_> = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+        .into_iter()
+        .enumerate()
+        .map(|(i, frequency)| json!({"frequency":frequency,"decibel":i as i32-5}))
+        .collect();
+    records.reverse();
+    for pid in [694, 695, 696, 709, 710, 711, 736, 737] {
+        let product = &PRODUCTS[&pid];
+        let read = |standard: &[serde_json::Value], headphones: &[serde_json::Value]| {
+            Settings::read(
+                product,
+                &json!({"audioEqualizer":{"selectedMode":"standard","presets":{
+                    "selectedPreset":{"standard":"music","headphones":"custom"},
+                    "standard":[{"name":"music","current":standard}],
+                    "headphones":[{"name":"custom","current":headphones}]
+                }}}),
+            )
+        };
+        let panel = panels::for_tab(pid, "Sound")
+            .iter()
+            .find(|p| p.equalizer.is_some())
+            .unwrap();
+        for speakers in [&records[..7], &records[..]] {
+            let saved = read(speakers, &records);
+            assert_eq!(saved.skipped, 0);
+            let mut eq = Editor::open("Sound", panel, |k| saved.local.get(k)).unwrap();
+            assert_eq!(eq.gains(), [-2, -1, 0, 1, 2, 3, 4]);
+            eq.set_mode(1);
+            assert_eq!(eq.gains(), [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4]);
+        }
+        assert_eq!(read(&records, &records[..7]).skipped, 1);
+        for hz in [63, 32] {
+            let mut wrong = records.clone();
+            wrong[9]["frequency"] = json!(hz);
+            assert_eq!(read(&wrong, &records).skipped, 1);
+            assert_eq!(read(&records, &wrong).skipped, 1);
+        }
+    }
+}
+
+#[test]
 fn blade_speaker_presets_align_by_frequency() {
     let data = json!({"audioEqualizer":{"selectedMode":"standard","presets":{
         "selectedPreset":{"standard":"music"},
@@ -944,6 +1101,76 @@ fn audio_assignments_import_per_model_and_only_for_existing_connections() {
         assert!(!s.contains_key("Double press"));
     }
     assert!(settings.skipped > 0);
+}
+
+#[test]
+fn headset_gestures_preserve_missing_empty_and_three_independent_disables() {
+    use crate::catalog::headset::Setting as F;
+    let p = &PRODUCTS[&0x0593];
+    let fields = [F::Single, F::Double, F::Hold];
+    let disabled = json!({"mappingList":[
+        {"trigger":"doublepress","function":255},
+        {"trigger":"longpress","function":255},
+        {"trigger":"singlepress","function":255}
+    ]});
+    for (data, inferred) in [
+        (json!({"mfbMappings":[]}), true),
+        (json!({"mfbMappings":{"mappingList":[]}}), true),
+        (json!({"mfbMappings":disabled}), false),
+        (json!({"mfbMappings":disabled["mappingList"]}), false),
+    ] {
+        let settings = Settings::read(p, &data);
+        assert_eq!(settings.empty_headset_gestures, inferred);
+        assert_eq!(settings.skipped, 0);
+        let path = format!("/account/devices/{}/profiles/", p.model);
+        let mut record = data;
+        record["guid"] = json!("id");
+        record["name"] = json!("Headset");
+        let docs = vec![
+            json!({"path":path,"common":{"itemsMap":{"id":true}}}),
+            json!({"path":format!("{path}id"),"common":{"body":json!({"payload":record.to_string()}).to_string()}}),
+        ];
+        let (lib, report) = convert_buttons(p, &Library::default(), &docs, &[]).unwrap();
+        assert_eq!(
+            report.contains("empty headset button list"),
+            inferred,
+            "{report}"
+        );
+        assert_eq!(settings.connections.len(), 2);
+        let stored = &lib.products[&p.model].settings["Headset"];
+        for pid in [0x0592, 0x0593] {
+            for field in fields {
+                assert_eq!(stored[&pid][field.label()], Setting::Headset(field, 255));
+            }
+        }
+    }
+    for data in [
+        json!({}),
+        json!({"mfbMappings":null}),
+        json!({"mfbMappings":{}}),
+        json!({"mfbMappings":{"mappingList":false}}),
+        json!({"mfbMappings":[{}]}),
+    ] {
+        let settings = Settings::read(p, &data);
+        assert!(!settings.empty_headset_gestures);
+        assert!(settings.connections.is_empty());
+    }
+    let partial = Settings::read(
+        p,
+        &json!({"mfbMappings":[
+            {"trigger":"doublepress","function":255},
+            {"trigger":"doublepress","function":null},
+            {"trigger":"longpress","function":4}
+        ]}),
+    );
+    assert!(!partial.empty_headset_gestures);
+    assert_eq!(partial.skipped, 2);
+    for v in partial.connections.values() {
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[F::Hold.label()], Setting::Headset(F::Hold, 4));
+    }
+    let other = Settings::read(&PRODUCTS[&0x0567], &json!({"mfbMappings":[]}));
+    assert!(!other.empty_headset_gestures && other.connections.is_empty());
 }
 
 #[test]
@@ -1543,6 +1770,20 @@ fn cooling_import_requires_a_supported_custom_cpu_and_gpu_pair() {
         (0x02b7, 4, 2, None),
         (0x02b7, 1, 3, None),
         (0x02c6, 3, 1, None),
+        (0x02c5, 2, 2, None),
+        (0x02c6, 2, 2, None),
+        (0x02e0, 2, 2, None),
+        (0x02c5, 2, 1, Some([2, 1])),
+        (0x02c6, 1, 2, Some([1, 2])),
+        (0x02e0, 1, 1, Some([1, 1])),
+        (0x02c7, 2, 2, Some([2, 2])),
+        (0x0234, 1, 2, Some([1, 2])),
+        (0x0245, 0, 1, Some([0, 1])),
+        (0x024c, 2, 2, Some([2, 2])),
+        (0x0245, 3, 1, None),
+        (0x02c7, 3, 3, Some([3, 3])),
+        (0x02e1, 1, 3, Some([1, 3])),
+        (0x02e1, 3, 4, None),
     ] {
         let data = json!({"performance":{"plugged":{"mode":"custom",
             "custom":{"cpu":cpu,"gpu":gpu}}}});
@@ -1553,6 +1794,29 @@ fn cooling_import_requires_a_supported_custom_cpu_and_gpu_pair() {
         plan.validate(pid).unwrap();
         assert_eq!(plan.plugged.tuning().levels, expected, "{pid:04X}");
         assert_eq!(settings.skipped, usize::from(expected.is_none()));
+    }
+}
+
+#[test]
+fn cooling_import_never_maps_external_override_or_component_controls_to_a_preset() {
+    use crate::catalog::system::cooling::profile;
+    let data = json!({"performance":{"plugged":{"mode":"custom",
+        "custom":{"cpu":4,"gpu":2,"cpuPowerLimit":60,
+            "cpuVoltageOptimizer":-5,"isCpuOptimizeEnabled":true,
+            "nvidiaGpuOc":true,"maxFanSpeedModeEnabled":true}
+    }}});
+    // Preserve only the independently selected Custom operating mode.
+    let mut expected = profile::Plan::default();
+    expected.plugged.mode = 4;
+    for pid in [
+        0x029d, 0x029f, 0x02a0, 0x02b6, 0x02b7, 0x02b8, 0x02c5, 0x02c6, 0x02c7, 0x02e0, 0x02e1,
+    ] {
+        let settings = Settings::read(&PRODUCTS[&pid], &data);
+        let Preference::Cooling(plan) = &settings.local[&profile::key()] else {
+            panic!()
+        };
+        assert_eq!(**plan, expected, "{pid:04X}");
+        assert_eq!(settings.skipped, 1);
     }
 }
 
@@ -1607,6 +1871,56 @@ fn watermark_import_preserves_all_six_positions_when_visibility_is_off() {
         }
     }
 }
+#[test]
+fn old_camera_manual_focus_imports_one_combined_value() {
+    for pid in [0xe03, 0xe05, 0xe06] {
+        for camera in [
+            json!({"cameraMode":"manual","cameraValue":68}),
+            json!({"autoFocus":{"isEnabled":false,"manualFocus":68}}),
+        ] {
+            let imported = Settings::read(&PRODUCTS[&pid], &json!({"camera":camera}));
+            let key = |k| preference_key("Customize", "Camera", k);
+            assert_eq!(
+                imported.local[&key("Auto Focus")],
+                Preference::Toggle(false)
+            );
+            assert_eq!(imported.local[&key("Manual Focus")], Preference::Number(68));
+            #[cfg(any(windows, target_os = "linux"))]
+            assert!(
+                matches!(imported.connections[&pid].get("Focus"),Some(Setting::Optics(d)) if d.auto==Some(false) && d.value==68)
+            );
+        }
+    }
+}
+#[test]
+fn v2_pro_shutter_guard_imports_an_exposure_limit_only() {
+    let key = preference_key("Camera", "Camera", "Shutter Guard");
+    for (mode, enabled) in [("normal", false), ("bright", true)] {
+        let data =
+            json!({"camera":{"autoExposure":{"isEnabled":false,"shutterLimitControl":mode}}});
+        for pid in [0xe08, 0xe0a, 0xe0b, 0xe0c] {
+            let imported = Settings::read(&PRODUCTS[&pid], &data);
+            if pid == 0xe0a {
+                assert_eq!(imported.local[&key], Preference::Toggle(enabled));
+                #[cfg(any(windows, target_os = "linux"))]
+                assert!(
+                    matches!(imported.connections[&pid].get("Auto exposure limit"), Some(Setting::Optics(d)) if d.value == i32::from(enabled))
+                );
+            } else {
+                assert!(!imported.local.contains_key(&key));
+            }
+        }
+    }
+    for value in [json!(1), json!(true), json!("manual"), json!(null)] {
+        let imported = Settings::read(
+            &PRODUCTS[&0xe0a],
+            &json!({"camera":{"autoExposure":{"shutterLimitControl":value}}}),
+        );
+        assert!(!imported.local.contains_key(&key));
+        assert!(imported.skipped > 0);
+    }
+}
+
 #[test]
 fn camera_presets_and_processing_survive_reordered_source_rows() {
     use crate::catalog::camera::{Framing, Views};
@@ -1775,6 +2089,43 @@ fn basic_and_advanced_cycling_preserve_the_entire_active_table() {
                     }
                 );
                 assert!(s.axes.get(&route).is_none_or(|o| o.disabled.is_empty()));
+            }
+        }
+    }
+}
+
+#[test]
+fn gaming_sleep_import_uses_only_the_boards_own_fn_chord() {
+    use crate::product::preference_key;
+    for pid in [
+        0x0257, 0x02d1, 0x02e3, 0x02e4, 0x02f4, 0x02d0, 0x02cc, 0x02f0,
+    ] {
+        let label = match pid {
+            0x0257 => Some("Disable FN + Z"),
+            0x02d1 | 0x02e3 | 0x02e4 | 0x02f4 => Some("Disable FN + U"),
+            _ => None,
+        };
+        for on in [true, false] {
+            for data in [
+                json!({"gamingMode":{"state":1,"isFnSleepEnabled":on}}),
+                json!({"gamingMode":{"state":1,"isFnZDisabled":on,"isFnUDisabled":on}}),
+                json!({"gamingMode":{"state":1,"isFnZDisabled":!on,"isFnUDisabled":!on,"isFnSleepEnabled":on}}),
+            ] {
+                let imported = Settings::read(&PRODUCTS[&pid], &data);
+                for name in ["Disable FN + Z", "Disable FN + U"] {
+                    let got = ["Gaming mode", "Gaming Mode"]
+                        .into_iter()
+                        .find_map(|group| {
+                            imported
+                                .local
+                                .get(&preference_key("Customize", group, name))
+                        });
+                    assert_eq!(
+                        got,
+                        (Some(name) == label).then_some(&Preference::Toggle(on)),
+                        "{pid:04X} · {name}"
+                    );
+                }
             }
         }
     }

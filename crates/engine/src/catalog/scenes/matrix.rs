@@ -8,6 +8,7 @@ use crate::studio::{
     layout::{self, Cell, Layout},
 };
 
+mod blackwidow;
 mod hdk;
 
 pub(super) const CUSTOM: Value = Value::Effect(8, [0; 3]);
@@ -28,6 +29,10 @@ pub enum FrameIssue {
 pub(super) enum Coverage {
     Full,
     Hdk([u8; 4]),
+    // Preserve the observed edition across preflight and periodic checks,
+    // including transitions between two editions with the same omissions.
+    EliteSingleMedia(u8),
+    V3WithoutMedia(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,9 +41,9 @@ pub(super) struct Map {
     pub(super) frames: Result<Coverage, FrameIssue>,
     pub(super) ports: Option<strips::Ports>,
 }
-fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
+fn edition(l: &mut Link, model: u16, tx: u8) -> Option<(u8, u8)> {
     if layout::find(model, 0).is_some() {
-        return Some(0);
+        return Some((0, 0));
     }
     // Protocol 2.5 Get Edition Information. Only use a known layout.
     let data = l.request(tx, 0, 0x86, 3, &[]).ok()?;
@@ -50,7 +55,11 @@ fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
     if !supports_edition(l.pid, model, id, edition) {
         return None;
     }
-    layout::find(model, id).map(|_| id)
+    layout::find(model, id).map(|_| (id, edition))
+}
+
+pub(super) fn media_editions(model: u16) -> bool {
+    matches!(model, 0x0228 | 0x024e)
 }
 
 pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> bool {
@@ -58,7 +67,38 @@ pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> boo
     // Some layouts exist only on a particular edition. Other editions reuse
     // a layout number with different LED or key addresses. In those cases
     // keep quick effects available but never stream an unverified map.
+    if media_editions(model) {
+        if pid != model {
+            return false;
+        }
+        if blackwidow::reduced(pid, id, edition).is_some() {
+            return true;
+        }
+    }
     match (model, id) {
+        (elite_lighting::PID, _) => pid == model && id == 0 && edition == 0,
+        (0x05b6, _) => pid == model && id == 0 && matches!(edition, 0 | 128 | 129),
+        (0x059f | wired::MAKO_X | 0x05b9, _) => pid == model && id == 0 && edition == 0,
+        (0x1013, 0) => pid == model && matches!(edition, 0 | 128..=133),
+        (0x1013, _) => false,
+        // On the Ornata Chroma a single Enter key owns both halves of
+        // the JIS outline. The V2 also aliases two selectable keys, the
+        // Yen and Media 4 keys, so it has no verified JIS frame map.
+        (0x021e, 12) => pid == model && edition == 0,
+        (0x025d, 12) => false,
+        (0x021e, 1) => matches!(edition, 0 | 128 | 129),
+        (0x025d, 1) => matches!(edition, 0 | 128),
+        (0x021e | 0x025d, _) => edition == 0 && layout::find(model, id).is_some(),
+        // The embedded products are 02E4 and 0573 respectively. No
+        // matching child map has been verified for these parent products.
+        (0x02e3 | 0x0574, _) => false,
+        // The Reclusa Mini has separate USB and receiver definitions.
+        // The BLE definition explicitly disables Studio.
+        (0x02f4, _) => {
+            matches!(pid, 0x02f4 | 0x02f5)
+                && edition == 0
+                && matches!(id, 1 | 3 | 4 | 6 | 8 | 9 | 12)
+        }
         (0x0257, 18) => edition == 129,
         (0x0293, 16..=18) | (0x02b1, 2 | 10 | 16 | 18) => edition == 128,
         (0x0298, 5) => matches!((pid, edition), (0x0296, 128 | 130) | (0x0298, 128)),
@@ -78,8 +118,15 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
     let model = PRODUCTS.get(&l.pid)?.model;
     layout::variants(model).next()?;
     let tx = zones.values().next()?.tx;
-    let id = edition(l, model, tx)?;
+    if model == 0x02f4
+        && (!matches!((l.pid, tx), (0x02f4, 0x1f) | (0x02f5, 0x9f))
+            || l.io.paired_receiver().is_some())
+    {
+        return None;
+    }
+    let (id, variant) = edition(l, model, tx)?;
     let geometry = layout::find(model, id)?;
+    let reduced = blackwidow::reduced(l.pid, id, variant);
     let external = strips::spec(l.pid).is_some();
     let ports = external
         .then(|| strips::Ports::read(l).ok())
@@ -87,6 +134,13 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
         .filter(|p| p.limits(l.pid).is_ok() && p.total() > 0);
     let frames = if !geometry.frames {
         Err(FrameIssue::ZonesOnly)
+    } else if let Some(coverage) = reduced
+        && (tx != 0x1f
+            || l.io.paired_receiver().is_some()
+            || !zones.keys().copied().eq([5])
+            || !blackwidow::matches_map(geometry, coverage))
+    {
+        Err(FrameIssue::Unverified)
     } else if external
         && !ports.is_some_and(|p| {
             (0..6).all(|i| p.physical[i] == 0 || zones.contains_key(&(26 + i as u8)))
@@ -98,7 +152,7 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
     } else if zones.values().any(|z| z.mask & (1 << 8) == 0) {
         Err(FrameIssue::NoCustomFrame)
     } else {
-        verify(l, tx, zones, geometry, ports)
+        verify(l, tx, zones, geometry, ports).map(|normal| reduced.unwrap_or(normal))
     };
     let ports = if l.pid == strips::USB {
         ports.map(strips::Ports::playback_inventory)
@@ -115,6 +169,26 @@ fn verify(
     layout: &Layout,
     inventory: Option<strips::Ports>,
 ) -> Result<Coverage, FrameIssue> {
+    if wired::supported(l.pid) {
+        let zone = wired::region(l).map_err(|_| FrameIssue::Unverified)?;
+        if (layout.rows, layout.cols) != (1, wired::width(l.pid))
+            || zones.len() != 1
+            || zones.get(&zone.id) != Some(&zone)
+        {
+            return Err(FrameIssue::OtherRegions);
+        }
+        return Ok(Coverage::Full);
+    }
+    if l.pid == kitsune::PID {
+        let strip = kitsune::region(l).map_err(|_| FrameIssue::Unverified)?;
+        if (layout.rows, layout.cols) != (1, 32)
+            || zones.len() != 1
+            || zones.get(&strip.id) != Some(&strip)
+        {
+            return Err(FrameIssue::OtherRegions);
+        }
+        return Ok(Coverage::Full);
+    }
     if let Some(spec) = legacy_matrix::find(l.pid) {
         let (&id, zone) = zones.first_key_value().ok_or(FrameIssue::OtherRegions)?;
         if zones.len() != 1 || (layout.rows, layout.cols) != spec.size {
@@ -129,6 +203,11 @@ fn verify(
             return Err(FrameIssue::Dimensions([size.1, size.0]));
         }
         return Ok(Coverage::Full);
+    }
+    if matches!(l.pid, 0x02f4 | 0x02f5)
+        && ((layout.rows, layout.cols) != (5, 16) || zones.len() != 1 || !zones.contains_key(&5))
+    {
+        return Err(FrameIssue::OtherRegions);
     }
     // These captures are for the direct USB backlight.
     // A different selector or another region cannot share this map.
@@ -388,6 +467,7 @@ pub(super) struct Stream {
     id: u8,
     ids: Vec<u8>,
     pub(super) reactive: Option<reactive::Input>,
+    pub(super) timing: Box<cadence::Meter>,
     last: Vec<u8>,
     refresh: Option<Instant>,
     fade_at: Option<Duration>,
@@ -424,14 +504,19 @@ impl Stream {
             && layer.screen().is_none()
             && (layer.preset_rate.is_some() || layer.quick.is_some())
             && self.ports.is_none()
-            && self.coverage == Coverage::Full
+            && !matches!(self.coverage, Coverage::Hdk(_))
             && PRODUCTS
                 .get(&l.pid)
                 .is_some_and(|p| p.variant == "Main" && !p.bluetooth)
             && l.io.paired_receiver().is_none()
+            && !frame_effects_only(l.pid)
             && legacy_matrix::find(l.pid).is_none()
             && legacy_matrix::staged(l.pid).is_none()
             && !direct_blackwidow_tkl(l)
+    }
+
+    pub(super) fn last_refresh(&self) -> Option<Instant> {
+        self.refresh
     }
 
     pub(super) fn sample_ms(
@@ -465,6 +550,10 @@ impl Stream {
     pub(super) fn matches_frame_panel(&self, panel: &Panel) -> bool {
         self.ports.is_none()
             && panel.lighting_map() == Some((self.id, true))
+            && panel
+                .map
+                .as_ref()
+                .is_some_and(|m| m.frames == Ok(self.coverage))
             && panel.zones.keys().copied().eq(self.ids.iter().copied())
             && panel.zones.values().all(|r| r.tx == self.tx)
     }
@@ -477,13 +566,17 @@ impl Stream {
             return Ok(None);
         };
         let mut stream = Self::open(panel, id)?;
-        if t.reactive() {
+        if t.local_reactive() {
             stream.reactive = Some(reactive::Input::open(panel, t, &stream.layout)?);
         }
         Ok(Some(stream))
     }
 
     pub(super) fn open(panel: &Panel, id: u8) -> Result<Self> {
+        ensure!(
+            panel.pid != elite_lighting::PID,
+            "No Chroma discovery endpoint"
+        );
         let model = PRODUCTS[&panel.pid].model;
         let layout = match panel.port_map() {
             Some(layout) => std::sync::Arc::new(layout),
@@ -514,6 +607,7 @@ impl Stream {
             ports,
             coverage,
             reactive: None,
+            timing: Box::default(),
             layout,
             tx,
             id,
@@ -526,7 +620,12 @@ impl Stream {
             fast: None,
         })
     }
-    pub(super) fn render(&mut self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
+    pub(super) fn render(
+        &mut self,
+        t: &Timeline,
+        ms: u32,
+        peak: impl Into<crate::meter::Signal> + Copy,
+    ) -> Result<Vec<u8>> {
         if let Some(input) = &mut self.reactive {
             input.sample()?;
         }
@@ -575,13 +674,13 @@ impl Stream {
         if staged.is_none() && zones.values().all(|z| z.last.color == CUSTOM) {
             return Ok(());
         }
-        key.check(l, true)?;
         for zone in zones.values() {
             ensure!(
                 zone.region.read(l)? == zone.last,
                 "Lighting changed before entering Studio"
             );
         }
+        key.check(l, true)?;
         // Effect 8 selects streaming on all regions. Account for a lost
         // acknowledgement or a partial transition one region at a time.
         if let Some(image) = staged {
@@ -618,7 +717,7 @@ impl Stream {
         if staged.is_some() {
             ack?;
         }
-        Ok(())
+        key.check(l, true)
     }
     /// Stop and join before a local control write, game takeover or rollback.
     /// A failed sender does not prevent guarded restoration of the old mode.
@@ -668,7 +767,7 @@ impl Stream {
             // Do not start a second sender until custom mode is confirmed.
             let elapsed = (start.elapsed().as_millis() % u128::from(t.length.max(1))) as u32;
             let image = self.render(t, elapsed, 0.)?;
-            self.update(l, key, zones, image, Some(level), full)?;
+            let _ = self.update(l, key, zones, image, Some(level), full)?;
             let (ports, output) = self
                 .ports
                 .as_ref()
@@ -756,11 +855,20 @@ impl Stream {
         l: &mut Link,
         key: &Profile,
         zones: &mut BTreeMap<u8, Zone>,
-        image: Vec<u8>,
+        mut image: Vec<u8>,
         level: Option<Levels>,
         full: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<cadence::Rows>> {
         self.stop_fast();
+        // Apply the observed edition after all rendering and adjustments.
+        // Games and whole-board effects can color even hidden media cells.
+        for &column in blackwidow::omitted(self.coverage) {
+            image
+                .get_mut(column * 3..column * 3 + 3)
+                .context("Lighting layout changed")?
+                .fill(0);
+        }
+        let mut sent = cadence::Rows::default();
         let staged = legacy_matrix::staged(l.pid).map(|_| image.as_slice());
         let refresh = full
             || (staged.is_some() && self.last != image)
@@ -768,7 +876,32 @@ impl Stream {
                 .refresh
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
         if refresh {
+            let start = Instant::now();
             self.verify_layout(l, zones)?;
+            sent.layout = Some(start.elapsed());
+        }
+        if frame_effects_only(l.pid) {
+            // The brightness register on these devices belongs to
+            // profile one. Apply scene and idle dimming in RGB only.
+            if let Some(level) = level {
+                let value = level.override_level.unwrap_or(255);
+                for c in &mut image {
+                    let dimmed = (u16::from(*c) * u16::from(value) + 127) / 255;
+                    *c = adaptive::scale(dimmed as u8, level.scale);
+                }
+            }
+            if refresh || self.last != image {
+                if wired::supported(l.pid) {
+                    wired::present(l, zones, &image)?;
+                } else {
+                    kitsune::present(l, zones, &image)?;
+                }
+                self.last = image;
+                if refresh {
+                    self.refresh = Some(Instant::now());
+                }
+            }
+            return Ok(None);
         }
         // Staged keyboards check every register before staging their next
         // picture. Only an already confirmed custom mode may follow dimming.
@@ -779,7 +912,9 @@ impl Stream {
             && !zones.is_empty()
             && zones.values().all(Zone::unowned_level);
         if refresh && follow_levels {
+            let start = Instant::now();
             follow_unowned_levels(l, zones)?;
+            sent.ownership = Some(start.elapsed());
         }
         // The Tenkeyless needs one additional mode command for each changed
         // picture. A periodic ownership check alone is not a new picture.
@@ -799,6 +934,8 @@ impl Stream {
                 None => z.last.level,
             };
             if (refresh && !shared_refresh && !follow_levels) || z.last.level != level {
+                let verify =
+                    (refresh && z.last.level == level && z.last.color == CUSTOM).then(Instant::now);
                 let result = z.put(
                     l,
                     key,
@@ -816,6 +953,9 @@ impl Stream {
                     );
                 }
                 result?;
+                if let Some(start) = verify {
+                    *sent.ownership.get_or_insert(Duration::ZERO) += start.elapsed();
+                }
             }
         }
         if staged.is_some() {
@@ -823,7 +963,7 @@ impl Stream {
                 self.last = image;
                 self.refresh = Some(Instant::now());
             }
-            return Ok(());
+            return Ok(None);
         }
         if let Some((p, device)) = &self.ports {
             if refresh || self.last != image {
@@ -831,16 +971,15 @@ impl Stream {
                 self.last = image;
                 self.refresh = Some(Instant::now())
             }
-            return Ok(());
+            return Ok(None);
         }
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
         let resend = if latch { entering } else { refresh };
-        let mut changed = false;
         for (i, row) in image.chunks_exact(stride).enumerate() {
             let start = i * stride;
             let row = match self.coverage {
-                Coverage::Full => row,
+                Coverage::Full | Coverage::EliteSingleMedia(_) | Coverage::V3WithoutMedia(_) => row,
                 Coverage::Hdk(lengths) => &row[..3 * usize::from(lengths[i])],
             };
             if row.is_empty() || (!resend && self.last.get(start..start + row.len()) == Some(row)) {
@@ -850,6 +989,11 @@ impl Stream {
                 key.check(l, false)?;
                 guard = Instant::now();
             }
+            if sent.count == 0 {
+                // Rows bypass the acknowledged command path. Check at the
+                // frame boundary before sending even a partial update.
+                crate::catalog::mode_slider::require_windows(l)?;
+            }
             let result = l.lighting_row(self.tx, i as u8, row);
             if frame_debug(l.pid)
                 && let Err(e) = &result
@@ -857,9 +1001,9 @@ impl Stream {
                 eprintln!("[FRAME {:04X}] 0F/03 row={i} FAILED: {e:#}", l.pid);
             }
             result?;
-            changed = true;
+            sent.count += 1;
         }
-        if changed && latch {
+        if sent.count > 0 && latch {
             // Repeating the mode could take the lighting back from another
             // controller, so look right before every repeat.
             for (id, z) in zones.iter() {
@@ -875,7 +1019,7 @@ impl Stream {
         if refresh {
             self.refresh = Some(Instant::now())
         }
-        Ok(())
+        Ok(Some(sent))
     }
 }
 
@@ -898,6 +1042,154 @@ mod legacy;
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn direct_player(
+        pid: u16,
+        rows: u8,
+        cols: u8,
+    ) -> Result<(Player, Rc<RefCell<super::super::mode_tests::State>>)> {
+        let (mut link, state) = super::super::mode_tests::device(pid, &[3]);
+        state.borrow_mut().regions = vec![5, 1, 3, rows, cols];
+        let routes = radio::Routes::new();
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        let program = Program::Preset(Light {
+            effect: 6,
+            playback: crate::studio::Playback {
+                fps: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let target = Output::Product(PRODUCTS[&pid].model);
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 1,
+            targets: [(target, program.clone())].into(),
+            panels: [(pid, panel.clone())].into(),
+            replacing: Default::default(),
+            start: Instant::now(),
+        };
+        let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+        assert!(
+            player
+                .early_check(Instant::now() + Duration::from_millis(950), false)
+                .is_none()
+        );
+        player.frame()?;
+        Ok((player, state))
+    }
+
+    #[test]
+    fn early_checks_stagger_identity_but_keep_layout_and_owner_deadlines() -> Result<()> {
+        for (pid, rows, cols) in [(0x028d, 9, 24), (0x026c, 6, 22)] {
+            let (mut player, _) = direct_player(pid, rows, cols)?;
+            let now = Instant::now();
+            let ms = Duration::from_millis;
+            player.verified = now - ms(600);
+            player.stream.as_mut().unwrap().refresh = Some(now - ms(570));
+            assert!(player.early_check(now, false).is_some());
+            player.scale = 0;
+            assert!(player.early_check(now, false).is_none());
+            player.scale = 100;
+            player.frame()?;
+            let counts = |p: &Player| p.stream.as_ref().unwrap().timing.counts().unwrap();
+            let first = counts(&player);
+            assert_eq!((first.profiles, first.layouts), (1, 1));
+            assert!(player.early_check(Instant::now(), false).is_none());
+            player.verified = now - ms(480);
+            player.stream.as_mut().unwrap().refresh = Some(now - ms(1010));
+            player.frame()?;
+            let refreshed = counts(&player);
+            assert_eq!((refreshed.profiles, refreshed.layouts), (1, 2));
+            assert_eq!(refreshed.ownership, first.ownership + 1);
+            player.verified = Instant::now() - ms(960);
+            assert!(player.early_check(Instant::now(), false).is_some());
+            // A forced or late check must still validate everything.
+            player.verified -= ms(100);
+            player.frame()?;
+            let forced = counts(&player);
+            assert_eq!((forced.profiles, forced.layouts), (2, 3));
+            assert_eq!(forced.ownership, refreshed.ownership + 1);
+            player.restore()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_direct_streams_share_one_early_read_without_delaying_required_checks() -> Result<()> {
+        let mut bank = Bank::default();
+        let pro = Output::Product(0x028d);
+        let other = Output::Product(0x026c);
+        bank.0.insert(pro, direct_player(0x028d, 9, 24)?.0);
+        bank.0.insert(other, direct_player(0x026c, 6, 22)?.0);
+        let now = Instant::now();
+        for (target, player) in &mut bank.0 {
+            player.verified = now - Duration::from_millis(if *target == pro { 600 } else { 560 });
+            player.stream.as_mut().unwrap().refresh = Some(player.verified);
+        }
+        assert_eq!(bank.next_check(now), Some((pro, cadence::Check::Profile)));
+        bank.tick()?;
+        let profiles = |t| {
+            bank.0[&t]
+                .stream
+                .as_ref()
+                .unwrap()
+                .timing
+                .counts()
+                .unwrap()
+                .profiles
+        };
+        assert_eq!((profiles(pro), profiles(other)), (1, 0));
+        assert_eq!(
+            bank.next_check(Instant::now()),
+            Some((other, cadence::Check::Profile))
+        );
+        bank.tick()?;
+        let now = Instant::now();
+        for (target, player) in &mut bank.0 {
+            player.stream.as_mut().unwrap().refresh =
+                Some(now - Duration::from_millis(if *target == pro { 930 } else { 960 }));
+        }
+        assert_eq!(bank.next_check(now), Some((other, cadence::Check::Layout)));
+        for player in bank.0.values_mut() {
+            player.verified = now - Duration::from_secs(1);
+        }
+        assert!(bank.next_check(now).is_none());
+        bank.tick()?;
+        for player in bank.0.values() {
+            let counts = player.stream.as_ref().unwrap().timing.counts().unwrap();
+            assert_eq!((counts.profiles, counts.layouts), (2, 2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_identity_layout_mode_or_effect_stops_a_staggered_stream_before_rows() -> Result<()> {
+        for change in 0..4 {
+            let (mut player, state) = direct_player(0x028d, 9, 24)?;
+            let age = Duration::from_millis(580);
+            player.verified = Instant::now() - age;
+            player.stream.as_mut().unwrap().refresh = Some(player.verified);
+            if change == 0 {
+                state.borrow_mut().identity += 1;
+            } else {
+                player.frame()?;
+                player.stream.as_mut().unwrap().refresh =
+                    Some(Instant::now() - Duration::from_secs(1));
+                let mut state = state.borrow_mut();
+                match change {
+                    1 => state.regions = vec![5, 1, 3, 6, 22],
+                    2 => state.mode = vec![0, 1],
+                    _ => state.custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]),
+                }
+            }
+            let verified = state.borrow().writes.len();
+            assert!(player.frame().is_err(), "{change}");
+            assert_eq!(verified, state.borrow().writes.len(), "{change}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn generated_fades_ease_a_slow_check_and_return_to_the_same_clock() {
         let ms = Duration::from_millis;
@@ -957,6 +1249,9 @@ mod tests {
         let before = state.borrow().writes.len();
         edit(&mut player, [4, 5, 6]);
         assert!(player.frame().is_err());
+        let counts = player.stream.as_ref().unwrap().timing.counts().unwrap();
+        // Never count a partial image or a row rejected at the latch.
+        assert_eq!((counts.submitted, counts.skipped, counts.rows), (2, 1, 7));
         let writes = &state.borrow().writes[before..];
         assert_eq!(writes.len(), 1);
         assert_eq!((writes[0][1], writes[0][4]), (3, 3));

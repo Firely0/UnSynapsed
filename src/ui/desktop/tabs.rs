@@ -4,11 +4,34 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[derive(Clone, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Layout {
+    // Old builds saved a set. Only actual closes have a known order.
+    recent: Vec<String>,
+    order: Vec<String>,
+}
+
+impl Layout {
+    pub(super) fn is_empty(&self) -> bool {
+        self.recent.is_empty() && self.order.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Command {
+    Close,
+    Reopen,
+    Select(bool),
+    Move(bool),
+}
+
 // Closing a window tab never disconnects a device or clears its editor.
 // This state travels with the window, including while a second unit is active.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(in crate::ui) struct Visibility {
     pub(super) closed: BTreeSet<String>,
+    pub(super) layout: Layout,
     changed: bool,
 }
 
@@ -16,22 +39,80 @@ impl Visibility {
     pub(super) fn restore_all(&mut self) {
         self.changed |= !self.closed.is_empty();
         self.closed.clear();
+        self.layout.recent.clear();
     }
 
-    pub(in crate::ui) fn take_changes(&mut self) -> Option<BTreeSet<String>> {
-        std::mem::take(&mut self.changed).then(|| self.closed.clone())
+    pub(super) fn custom_order(&self) -> bool {
+        !self.layout.order.is_empty()
+    }
+    pub(super) fn reset_order(&mut self) {
+        self.changed |= self.custom_order();
+        self.layout.order.clear();
+    }
+    pub(in crate::ui) fn take_changes(&mut self) -> Option<Self> {
+        std::mem::take(&mut self.changed).then(|| self.clone())
     }
     fn close(&mut self, key: String) {
-        self.changed |= self.closed.insert(key);
+        if self.closed.insert(key.clone()) {
+            self.layout.recent.retain(|k| k != &key);
+            self.layout.recent.push(key);
+            self.changed = true;
+        }
     }
     fn visible(&mut self, item: &Item) -> bool {
         let Some(key) = &item.key else { return true };
         if item.selected {
             // Opening from the dashboard, a shortcut, or history restores the tab.
-            self.changed |= self.closed.remove(key);
+            if self.closed.remove(key) {
+                self.changed = true;
+                self.layout.recent.retain(|k| k != key);
+            }
             true
         } else {
             !self.closed.contains(key)
+        }
+    }
+
+    fn arrange(&self, items: &mut [Item]) {
+        // The dashboard stays first. Unknown or newly connected devices
+        // keep their relative order after the last manually placed tab.
+        if self.custom_order() {
+            items.sort_by_key(|item| {
+                item.key.as_ref().map(|key| {
+                    self.layout
+                        .order
+                        .iter()
+                        .position(|k| k == key)
+                        .unwrap_or(usize::MAX)
+                })
+            });
+        }
+    }
+
+    fn move_tab(&mut self, items: &[Item], index: usize, right: bool, all: &[Item]) {
+        let Some(other) = (if right {
+            index.checked_add(1)
+        } else {
+            index.checked_sub(1)
+        })
+        .and_then(|i| items.get(i)) else {
+            return;
+        };
+        let (Some(key), Some(next)) = (&items[index].key, &other.key) else {
+            return;
+        };
+        let order = &mut self.layout.order;
+        for value in all.iter().filter_map(|item| item.key.as_ref()) {
+            if !order.contains(value) {
+                order.push(value.clone());
+            }
+        }
+        if let (Some(a), Some(b)) = (
+            order.iter().position(|k| k == key),
+            order.iter().position(|k| k == next),
+        ) {
+            order.swap(a, b);
+            self.changed = true;
         }
     }
 }
@@ -152,7 +233,7 @@ impl App {
         }
     }
 
-    fn window_items(&mut self) -> Vec<Item> {
+    fn all_window_items(&self) -> Vec<Item> {
         let group = self.page.group();
         let mut items = vec![
             Item::module(
@@ -282,8 +363,60 @@ impl App {
                 ));
             }
         }
-        items.retain(|item| self.desk.tabs.visible(item));
+        self.desk.tabs.arrange(&mut items);
         items
+    }
+
+    fn window_items(&mut self) -> Vec<Item> {
+        let mut items = self.all_window_items();
+        let leaving = self.devices.returning_home();
+        items.retain(|item| !(leaving && item.selected) && self.desk.tabs.visible(item));
+        items
+    }
+
+    fn last_closed(&self) -> Option<Open> {
+        if self.desk.tabs.layout.recent.is_empty() {
+            return None;
+        }
+        let items = self.all_window_items();
+        self.desk.tabs.layout.recent.iter().rev().find_map(|key| {
+            items
+                .iter()
+                .find(|item| item.key.as_ref() == Some(key) && self.desk.tabs.closed.contains(key))
+                .map(|item| item.destination)
+        })
+    }
+    pub(super) fn can_reopen(&self) -> bool {
+        self.last_closed().is_some()
+    }
+    pub(super) fn tab_command(&mut self, cmd: Command) {
+        if cmd == Command::Reopen {
+            // Visibility changes only once the destination actually opens.
+            if let Some(open) = self.last_closed() {
+                self.open_tab(open);
+            }
+            return;
+        }
+        let items = self.window_items();
+        let Some(index) = items.iter().position(|item| item.selected) else {
+            return;
+        };
+        match cmd {
+            Command::Close => {
+                if let Some(key) = &items[index].key {
+                    self.close_active_tab(key.clone());
+                }
+            }
+            Command::Select(forward) if items.len() > 1 => {
+                let offset = if forward { 1 } else { items.len() - 1 };
+                self.open_tab(items[(index + offset) % items.len()].destination);
+            }
+            Command::Move(right) => {
+                let all = self.all_window_items();
+                self.desk.tabs.move_tab(&items, index, right, &all);
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn workspace_tabs(&mut self, ui: &mut Ui, o: Pos2, w: f32) -> f32 {
@@ -405,19 +538,22 @@ impl App {
             ui.ctx().request_repaint();
             return x;
         }
+        if let Some(action) = action {
+            self.open_tab(action);
+        }
+        x
+    }
+    fn open_tab(&mut self, action: Open) {
         match action {
             #[cfg(target_os = "linux")]
-            Some(Open::Raptor(index)) => self.open_raptor(index),
-            Some(Open::Physical(dest)) => self.change_device(dest),
-            Some(Open::Module(page)) => self.go(page),
-            Some(Open::Device(pid))
-                if self.page != Screen::Product || !self.product.opened(pid) =>
-            {
+            Open::Raptor(index) => self.open_raptor(index),
+            Open::Physical(dest) => self.change_device(dest),
+            Open::Module(page) => self.go(page),
+            Open::Device(pid) if self.page != Screen::Product || !self.product.opened(pid) => {
                 self.open_product(pid)
             }
             _ => {}
         }
-        x
     }
 }
 
@@ -427,6 +563,69 @@ mod tests {
     fn workspace() -> App {
         let ctx = Context::default();
         App::workspace(&ctx)
+    }
+    #[test]
+    fn reopening_follows_close_order_and_skips_missing_tabs_without_reassigning_them() {
+        let mut app = workspace();
+        let pid = 0x00c4;
+        app.hardware.discovered(Ok(vec![pid]));
+        for page in [Screen::Settings, Screen::Macro, Screen::Games] {
+            app.go(page);
+            app.tab_command(Command::Close);
+            assert_eq!(app.page, Screen::Dashboard);
+        }
+        app.open_product(pid);
+        app.tab_command(Command::Close);
+        app.hardware.discovered(Ok(vec![0x46]));
+        for page in [Screen::Games, Screen::Macro, Screen::Settings] {
+            app.tab_command(Command::Reopen);
+            assert_eq!(app.page, page);
+            app.window_items();
+        }
+        assert!(!app.can_reopen());
+        assert_eq!(app.desk.tabs.closed.len(), 1);
+        app.hardware.discovered(Ok(vec![0x46, pid]));
+        assert!(app.can_reopen());
+        app.tab_command(Command::Reopen);
+        assert!(app.product.opened(pid));
+        app.window_items();
+        assert!(app.desk.tabs.closed.is_empty());
+        assert!(app.desk.tabs.layout.recent.is_empty());
+    }
+
+    #[test]
+    fn tab_order_and_close_history_round_trip_while_home_stays_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = workspace();
+        app.test_desktop(&dir);
+        app.tab_command(Command::Select(true));
+        assert_eq!(app.page, Screen::Macro);
+        app.tab_command(Command::Move(false));
+        assert!(!app.desk.tabs.custom_order());
+        app.tab_command(Command::Move(true));
+        app.tab_command(Command::Select(false));
+        assert_eq!(app.page, Screen::Games);
+        app.tab_command(Command::Close);
+        app.tab_command(Command::Select(false));
+        assert_eq!(app.page, Screen::Settings);
+        app.tab_command(Command::Close);
+        let state = app.desk.tabs.take_changes().unwrap();
+        assert!(app.save_tab_visibility(state));
+        let mut loaded = workspace();
+        loaded.test_desktop(&dir);
+        assert_eq!(loaded.window_items().len(), 2);
+        for page in [Screen::Settings, Screen::Games] {
+            loaded.tab_command(Command::Reopen);
+            assert_eq!(loaded.page, page);
+            loaded.window_items();
+        }
+        loaded.tab_command(Command::Select(true));
+        assert_eq!(loaded.page, Screen::Macro);
+        loaded.desk.tabs.reset_order();
+        loaded.tab_command(Command::Select(false));
+        assert_eq!(loaded.page, Screen::Dashboard);
+        loaded.tab_command(Command::Close);
+        assert_eq!(loaded.window_items().len(), 4);
     }
     #[test]
     fn clicking_the_cross_hides_only_that_tab_and_reopening_it_is_remembered() {
@@ -466,12 +665,12 @@ mod tests {
         assert_eq!(app.page, Screen::Dashboard);
         let closed = app.desk.tabs.take_changes().unwrap();
         let mut restored = workspace();
-        restored.desk.tabs.closed = closed;
+        restored.desk.tabs = closed;
         assert_eq!(restored.window_items().len(), 3);
         assert!(restored.desk.tabs.take_changes().is_none());
         restored.go(Screen::Macro);
         assert_eq!(restored.window_items().len(), 4);
-        assert!(restored.desk.tabs.take_changes().unwrap().is_empty());
+        assert!(restored.desk.tabs.take_changes().unwrap().closed.is_empty());
         restored.go(Screen::Dashboard);
         assert_eq!(restored.window_items().len(), 4);
     }
@@ -582,6 +781,23 @@ mod tests {
         assert_eq!(shown.len() + hidden.len(), 9);
         assert!(shown.iter().map(|v| v.width + 3.).sum::<f32>() + 42. <= 770.);
     }
+    #[test]
+    fn history_skips_a_previous_usb_arrival_of_the_same_product() {
+        let mut app = workspace();
+        let pid = 0x00c4;
+        app.hardware.discovered(Ok(vec![pid]));
+        let unit = |n| crate::catalog::units::Unit::new(pid, b"same", n);
+        app.hardware.arrivals.insert(pid, unit(1));
+        app.go(Screen::Settings);
+        app.open_product(pid);
+        app.go(Screen::Macro);
+        app.hardware.arrivals.insert(pid, unit(2));
+        app.jump(false);
+        assert_eq!(app.page, Screen::Settings);
+        app.jump(true);
+        assert_eq!(app.page, Screen::Macro);
+    }
+
     #[test]
     fn back_and_forward_restore_a_device_subpage_and_macro_tab() {
         let mut app = workspace();

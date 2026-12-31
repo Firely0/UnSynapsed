@@ -43,8 +43,10 @@ fn mix(form: &Form, pid: u16) -> Mix {
         _ => 0,
     };
     Mix {
+        speaker_curve: [0; 10],
         headphones: None,
         mic: None,
+        blade: None,
         master: n(VOLUME, "Master", 0, 100) as u8,
         front: n(VOLUME, "Front Speakers", 0, 100) as u8,
         rear: n(VOLUME, "Rear Speakers", 0, 100) as u8,
@@ -166,39 +168,59 @@ fn route_options(ui: &mut Ui, list: &List, r: &mut Route) {
 }
 impl App {
     pub(in crate::ui) fn processing_apps(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            !self.app_audio.is_empty()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
+        !self.app_audio.is_empty()
     }
     pub(in crate::ui) fn routing_audio(&self) -> bool {
-        self.surround.is_some() || self.processing_apps() || self.audio_route.active()
+        self.surround.is_some()
+            || self.processing_apps()
+            || self.audio_route.active()
+            || self.product.mic_check.is_some()
     }
     pub(in crate::ui) fn poll_surround(&mut self, ctx: &egui::Context) {
+        self.poll_mic_check(ctx);
         let Some(s) = &mut self.surround else { return };
         let owner = crate::catalog::PRODUCTS
             .get(&s.route.pid)
             .and_then(|p| self.library.products.get(&p.model))
             .map_or("Default", |v| v.selected.as_str());
-        let mic = s.mode == Mode::Mic;
+        let mic = s.mode.captures_mic();
+        let sidetone = s.mode == Mode::Sidetone;
         let on_mic = self.page == Screen::Product
             && self.product.pid == Some(s.route.pid)
             && self.hardware.selected == Some(s.route.pid)
             && self.hardware.connected.contains(&s.route.pid)
-            && crate::catalog::PRODUCTS
-                .get(&s.route.pid)
-                .is_some_and(|p| p.tabs().get(self.product.section) == Some(&"Mic"))
+            && (sidetone
+                || crate::catalog::PRODUCTS
+                    .get(&s.route.pid)
+                    .is_some_and(|p| p.tabs().get(self.product.section) == Some(&"Mic")))
             && !ctx.input(|i| i.viewport().minimized == Some(true));
-        if owner != s.profile || (mic && !on_mic) {
+        if owner != s.profile
+            || (mic && !on_mic)
+            || (sidetone
+                && (self.product.preview
+                    || !self.hardware.mixer.mic_still_selected(Route {
+                        rear: None,
+                        ..s.route
+                    })
+                    || self
+                        .hardware
+                        .mixer
+                        .preview_channel(s.route.pid)
+                        .is_some_and(|m| m.muted == Some(true))))
+        {
             s.stop();
         }
         if let Some(result) = s.poll() {
             self.surround = None;
             if let Err(e) = result {
+                if sidetone {
+                    self.info(format!(
+                        "{} · {}",
+                        tr("Local sidetone"),
+                        notice(e.to_string())
+                    ));
+                    return;
+                }
                 let feature = if mic {
                     "Mic preview"
                 } else {
@@ -208,6 +230,44 @@ impl App {
             }
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(if mic { 40 } else { 150 }));
+        }
+    }
+    pub(super) fn speaker_mix(&self, form: &Form, pid: u16, mode: Mode) -> Mix {
+        let base = mix(form, pid);
+        if mode == Mode::Live
+            && let Some((pair, style)) = self.game_curves(pid)
+            && let Some(mixes) = base.speaker_title_pair([pair.immersive, pair.competitive])
+        {
+            return mixes[usize::from(style == crate::catalog::game_audio::Style::Competitive)];
+        }
+        base
+    }
+    fn speaker_titles(&mut self, ui: &mut Ui, p: &Product) {
+        use crate::catalog::game_audio::{Mode as GameMode, Output};
+        self.game_profile_card(ui, p, Output);
+        let Some((pair, style)) = self.game_curves(p.model) else {
+            return;
+        };
+        caption(
+            ui,
+            format!("{} · {}", tr(GameMode::Title(style).label()), pair.name),
+        );
+        if let Some(s) = &self.surround
+            && s.route.pid == p.pid
+            && s.mode == Mode::Live
+            && s.opened()
+            && let (Some(front), Some(rear)) = (s.route.front, s.route.rear)
+            && let Some(Ok(list)) = self.output_list()
+        {
+            let label = |k| list.label_or(k, tr("Unavailable"));
+            if let Some(src) = s.route.source {
+                caption(
+                    ui,
+                    format!("{} → {} + {}", label(src), label(front), label(rear)),
+                );
+            } else {
+                caption(ui, format!("{} → {}", label(front), label(rear)));
+            }
         }
     }
     pub(super) fn surround_card(
@@ -246,12 +306,15 @@ impl App {
                 if !surround(form) && s.mode == Mode::Live {
                     s.stop();
                 } else {
-                    s.update(mix(form, pid));
+                    s.update(self.speaker_mix(form, pid, s.mode));
                 }
             }
         }
         if !matches!(g.name, MODE | DEMO | DELAY) {
             return;
+        }
+        if g.name == MODE {
+            self.speaker_titles(ui, p);
         }
         let show = demo || surround(form) || playing.is_some();
         if !show {
@@ -335,6 +398,7 @@ impl App {
                     Mode::Align => "Playing alignment clicks",
                     Mode::Live => "Surround is playing",
                     Mode::Mic => "Listening to mic preview",
+                    Mode::Sidetone => "Local sidetone",
                 }
             };
             ui.horizontal_wrapped(|ui| {
@@ -353,7 +417,7 @@ impl App {
             (Mode::Live, "Start surround")
         };
 
-        let current = mix(form, pid);
+        let current = self.speaker_mix(form, pid, mode);
         let ready = self
             .output_list()
             .is_some_and(|s| s.as_ref().is_ok_and(|list| route.ready(list)));
@@ -386,6 +450,39 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn clio_and_soma_keep_their_dual_speaker_routes_and_preview_levels() {
+        use crate::catalog::game_audio::{Curves, Mode as GameMode, Output, Profiles, Style};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let form = Form::default();
+        for pid in [0x570, 0x5a2, 0xf66] {
+            let p = &crate::catalog::PRODUCTS[&pid];
+            let mut profiles = Profiles::default();
+            profiles.set(Output, Some(GameMode::Current));
+            let curves = Curves {
+                name: "Weekend".into(),
+                immersive: [4; 10],
+                competitive: [-3; 10],
+            };
+            assert!(profiles.select_curves(curves, Style::Competitive));
+            assert!(profiles.valid(pid));
+            app.simulate_title_audio(pid, profiles);
+            let base = mix(&form, pid);
+            let live = app.speaker_mix(&form, pid, Mode::Live);
+            assert_eq!(live.speaker_curve, [-3; 10]);
+            assert_eq!(live.rear, base.rear);
+            assert!(live.headphones.is_none() && live.mic.is_none() && live.valid());
+            for mode in [Mode::Test, Mode::Align] {
+                assert_eq!(app.speaker_mix(&form, pid, mode), base);
+            }
+            let _ = crate::ui::offscreen_frame(&ctx, Default::default(), |ui| {
+                ui.set_width(275.);
+                app.speaker_titles(ui, p);
+            });
+            assert!(app.surround.is_none());
+        }
+    }
     #[test]
     fn surround_volume_master_uses_header_without_changing_default() {
         let panel = panels::for_tab(1392, "Surround")

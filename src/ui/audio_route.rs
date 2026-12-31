@@ -10,6 +10,7 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Instant,
 };
+mod check;
 mod controls;
 #[cfg(windows)]
 mod mixer;
@@ -48,6 +49,7 @@ pub(super) struct State {
     remembered: Option<Devices>,
     first_scan_done: bool,
     speaker: super::speakers::Focus,
+    setup: check::Setup,
     #[cfg(windows)]
     apps: mixer::Editor,
     #[cfg(windows)]
@@ -71,7 +73,7 @@ pub(super) struct State {
     recovery_pending: bool,
     recovery_notice: bool,
     error: Option<String>,
-    levels: [u8; 8],
+    levels: [u8; 12],
     last_meter: Option<Instant>,
 }
 
@@ -120,6 +122,20 @@ impl State {
             !self.direct()
         }
     }
+    fn height_source(&self) -> bool {
+        // A scan can become stale. Once opened, the active stream map
+        // decides whether the four upper speakers are available.
+        if let Some(session) = &self.playback {
+            return session.heights();
+        }
+        self.separate_source()
+            && self.choices.as_ref().is_some_and(|choices| {
+                choices
+                    .sources
+                    .iter()
+                    .any(|&(key, n)| Some(key) == self.source && n == 12)
+            })
+    }
     fn reset_permissions(&mut self) {
         self.take_default = false;
         #[cfg(target_os = "macos")]
@@ -155,6 +171,7 @@ impl State {
         let settings = saved.settings;
         if self.settings != settings {
             self.settings = settings;
+            self.setup.invalidate_test();
             if let Some(s) = &self.playback {
                 s.update(settings);
             }
@@ -248,10 +265,11 @@ impl State {
         true
     }
     fn finish(&mut self, result: anyhow::Result<()>) {
+        self.setup.finish(result.is_ok(), self.stopping);
         self.playback = None;
         self.stopping = false;
         self.reset_permissions();
-        self.levels = [0; 8];
+        self.levels = [0; 12];
         self.last_meter = None;
         self.error = result.err().map(|e| {
             if e.is::<system::RestoreError>() && !self.recovery_pending {
@@ -262,6 +280,7 @@ impl State {
         });
     }
     fn refresh(&mut self) {
+        self.setup.invalidate_test();
         self.choices = None;
         self.error = None;
         self.reset_permissions();
@@ -328,6 +347,7 @@ impl State {
         #[cfg(target_os = "macos")]
         self.players.poll(ctx);
         self.poll_apps(ctx);
+        self.setup.clients.expire();
         if let Some(rx) = &self.scan {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(75)),
@@ -354,6 +374,10 @@ impl State {
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
         {
             let peaks = playback.peaks();
+            if self.setup.show && remember {
+                self.setup
+                    .observe(peaks, playback.source_map(), Instant::now());
+            }
             for (level, value) in self.levels.iter_mut().zip(peaks) {
                 *level = ((u16::from(*level) * 7 / 10) as u8).max(value);
             }
@@ -405,6 +429,7 @@ impl State {
                 .then(|| list.label(key).to_owned())
         });
         if before != self.output {
+            self.setup.invalidate_test();
             if self.source == self.output {
                 self.source = None;
             }
@@ -677,7 +702,12 @@ impl State {
         self.error = None;
         self.failed_exit = false;
         match playback {
-            Ok(session) => self.playback = Some(session),
+            Ok(session) => {
+                if session.testing() && session.solo().is_none() {
+                    self.setup.sweep(self.output, session.heights());
+                }
+                self.playback = Some(session);
+            }
             Err(e) => self.finish(Err(e)),
         }
     }
@@ -706,7 +736,7 @@ impl App {
             if state.choices.is_some() {
                 let help = if state.separate_source() {
                     tr(
-                        "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.",
+                        "Choose another output as the source. It stays audible. Start at low volume. If stereo sounds louder, check for upmixing in the player or system mixer. No audio is saved.",
                     )
                 } else {
                     tr(
@@ -737,7 +767,7 @@ impl App {
                     )
                 } else {
                     tr(
-                        "To process other audio, select a separate playback output as the source. Monitoring keeps that output audible and never saves audio.",
+                        "Choose another output as the source. It stays audible. Start at low volume. If stereo sounds louder, check for upmixing in the player or system mixer. No audio is saved.",
                     )
                 };
                 caption(ui, help);
@@ -779,18 +809,35 @@ impl App {
                         state.start(choice);
                     }
                     if ui
-                        .add_enabled(!busy && state.output.is_some(), Button::new(tr("Test 7.1")))
+                        .add_enabled(
+                            !busy && state.output.is_some(),
+                            Button::new(if state.height_source() {
+                                tr("Test 7.1.4")
+                            } else {
+                                tr("Test 7.1")
+                            }),
+                        )
                         .clicked()
                         && let Some(output) = state.output
                     {
-                        state.begin(Playback::test(output, state.settings));
+                        state.begin(if state.height_source() {
+                            Playback::test_heights(output, state.settings)
+                        } else {
+                            Playback::test(output, state.settings)
+                        });
                     }
                 });
                 caption(
                     ui,
-                    tr(
-                        "Test 7.1 plays eight short sounds on the selected headphones without changing your system output.",
-                    ),
+                    if state.height_source() {
+                        tr(
+                            "Test 7.1.4 plays twelve short sounds on the selected headphones without changing your system output.",
+                        )
+                    } else {
+                        tr(
+                            "Test 7.1 plays eight short sounds on the selected headphones without changing your system output.",
+                        )
+                    },
                 );
             }
             if let Some(error) = &state.error {
@@ -805,7 +852,17 @@ impl App {
     pub(super) fn audio_app_settings(&mut self, ui: &mut Ui) {
         let state = &mut self.audio_route;
         #[cfg(windows)]
-        compact_card(ui, |ui| state.apps.show(ui));
+        compact_card(ui, |ui| {
+            let source = state.source.filter(|_| {
+                state.setup.show
+                    && !state.stopping
+                    && state
+                        .playback
+                        .as_ref()
+                        .is_some_and(|s| s.opened() && !s.testing())
+            });
+            state.apps.show(ui, source);
+        });
         #[cfg(target_os = "linux")]
         if let Some(session) = &state.playback
             && session.opened()
@@ -818,7 +875,11 @@ impl App {
     }
     #[cfg(windows)]
     pub(super) fn audio_input_channels(&mut self, ui: &mut Ui) {
-        compact_card(ui, |ui| controls::meter(ui, &self.audio_route));
+        let state = &mut self.audio_route;
+        compact_card(ui, |ui| {
+            state.check_setup(ui);
+            controls::meter(ui, state);
+        });
     }
     pub(super) fn audio_processing_settings(&mut self, ui: &mut Ui) {
         let busy =
@@ -827,15 +888,20 @@ impl App {
         let original = state.settings;
         let can_test =
             !busy && !state.active() && state.choices.is_some() && state.output.is_some();
+        let heights = state.height_source();
         let requested = controls::sound(
             ui,
             &mut state.settings,
             &mut state.speaker,
             &state.levels,
+            heights,
             can_test,
         );
         #[cfg(not(windows))]
-        compact_card(ui, |ui| controls::meter(ui, state));
+        compact_card(ui, |ui| {
+            state.check_setup(ui);
+            controls::meter(ui, state);
+        });
         controls::enhancement(ui, &mut state.settings);
         if let Some(channel) = requested
             && let Some(output) = state.output
@@ -843,6 +909,7 @@ impl App {
             state.begin(Playback::test_channel(output, state.settings, channel));
         }
         if state.settings != original {
+            state.setup.invalidate_test();
             state.dirty = true;
             if let Some(s) = &state.playback {
                 s.update(state.settings);
@@ -859,6 +926,8 @@ fn channel_label(n: u16) -> String {
     // In particular a six-channel layout need not include an LFE channel.
     if n == 2 {
         tr("Stereo").to_owned()
+    } else if n == 12 {
+        "7.1.4 PCM".to_owned()
     } else {
         trf!("Source channels · {0}", n)
     }
@@ -900,6 +969,7 @@ mod tests {
             key: [i; 32],
             label: "Audio".into(),
             pid: None,
+            blade: None,
         };
         Choices {
             outputs: List {
@@ -917,6 +987,76 @@ mod tests {
             loopback: None,
             redirect_targets: vec![[1; 32]],
         }
+    }
+
+    #[test]
+    fn setup_guide_never_opens_devices_or_saves_a_listening_confirmation() {
+        let mut state = State::default();
+        let ctx = Context::default();
+        assert!(!state.setup.show);
+        state.setup.show = true;
+        for ready in [false, true] {
+            if ready {
+                state.accept(choices());
+                state.source = Some([2; 32]);
+                state.output = Some([1; 32]);
+                state.setup.sweep(state.output, false);
+                state.setup.finish(true, false);
+            }
+            let frame = crate::ui::offscreen_frame(&ctx, Default::default(), |ui| {
+                ui.set_width(285.);
+                state.check_setup(ui);
+            });
+            assert!(!frame.shapes.is_empty());
+            assert!(state.scan.is_none() && !state.active() && !state.take_default);
+            assert!(state.take_changes().is_none());
+            assert!(state.setup.clients.checked.is_none());
+        }
+    }
+
+    #[test]
+    fn height_controls_require_a_current_declared_twelve_channel_source() {
+        let mut state = State {
+            source: Some([2; 32]),
+            output: Some([1; 32]),
+            ..Default::default()
+        };
+        #[cfg(target_os = "linux")]
+        {
+            state.existing = true;
+        }
+        let mut choices = choices();
+        choices.sources[0].1 = 12;
+        state.accept(choices);
+        assert!(state.height_source());
+        assert_eq!(channel_label(12), "7.1.4 PCM");
+        let ctx = Context::default();
+        state.speaker.upper = true;
+        state.speaker.selected = 10;
+        for channels in [12, 8, 6, 2] {
+            state.choices.as_mut().unwrap().sources[0].1 = channels;
+            let heights = state.height_source();
+            assert_eq!(heights, channels == 12);
+            let frame = crate::ui::offscreen_frame(&ctx, Default::default(), |ui| {
+                ui.set_width(300.);
+                controls::meter(ui, &state);
+                assert_eq!(
+                    controls::sound(
+                        ui,
+                        &mut state.settings,
+                        &mut state.speaker,
+                        &state.levels,
+                        heights,
+                        true
+                    ),
+                    None
+                );
+            });
+            assert!(!frame.shapes.is_empty());
+            assert_eq!(state.speaker.upper, heights);
+        }
+        assert!(state.speaker.selected < 7);
+        assert!(!state.active() && !state.take_default);
     }
 
     #[test]
@@ -1001,7 +1141,7 @@ mod tests {
         let mut manual = choices();
         let standard = "1 FL · 2 FR · 3 C · 4 LFE · 5 BL · 6 BR · 7 SL · 8 SR";
         let manual_order = system::Loopback {
-            lanes: [1, 2, 3, 4, 5, 6, 7, 8],
+            lanes: [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0],
             manual: true,
         };
         manual.loopback = Some(([2; 32], manual_order));
@@ -1020,7 +1160,7 @@ mod tests {
         assert!(state.selection().unwrap().loopback.is_none());
         let mut named = choices();
         let factory = system::Loopback {
-            lanes: [1, 2, 3, 4, 5, 6, 10, 11],
+            lanes: [1, 2, 3, 4, 5, 6, 10, 11, 0, 0, 0, 0],
             manual: false,
         };
         named.loopback = Some(([2; 32], factory));

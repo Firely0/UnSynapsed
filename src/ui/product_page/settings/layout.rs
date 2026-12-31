@@ -74,7 +74,8 @@ fn shared_customize_grid(p: &Product, section: &str) -> bool {
     use crate::catalog::onboard::actuation::behavior;
     section == "Customize"
         && (super::super::controller::available(p)
-            || (behavior::zones(p.pid) && behavior::interrupts(p.pid)))
+            || (behavior::zones(p.pid)
+                && (behavior::interrupts(p.pid) || crate::game_keys::interrupt::supported(p.pid))))
 }
 
 // Keep standalone links inside existing two-column Customize pages too.
@@ -130,36 +131,19 @@ pub(super) fn unofficial_matcher(p: &Product) -> bool {
         && !extras(p.model, "Performance").any(|name| name == MATCHER)
 }
 
-// Device search includes the local tools and instructions that aren't
-// ordinary firmware fields. Use the same registration as the visible cards.
-pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
-    static INDEX: std::sync::LazyLock<BTreeMap<u16, String>> = std::sync::LazyLock::new(|| {
-        PRODUCTS
-            .values()
-            .map(|p| {
-                let mut words = p
-                    .tabs()
-                    .into_iter()
-                    .flat_map(|tab| extras(p.model, tab))
-                    .collect::<Vec<_>>();
-                if pairing_card(p, "Customize") {
-                    words.push(PAIRING);
-                }
-                if crate::game_keys::software_snap_tap(p) {
-                    words.push(crate::game_keys::PANEL);
-                }
-                if crate::catalog::gaming::software(p) {
-                    words.push(crate::catalog::gaming::TITLE);
-                }
-                (p.pid, words.join("\n").to_lowercase())
-            })
-            .collect()
-    });
-    INDEX.get(&p.pid).is_some_and(|s| s.contains(query))
-        || (unofficial_matcher(p) && "sensitivity matcher".contains(query))
-}
+mod search;
+pub(in crate::ui) use search::{Hit, matches_extra};
 
 pub(super) const PAIRING: &str = "HyperSpeed Multi-Device Pairing";
+pub(super) const PRODUCTIVITY: &str = "Multi-Device Pairing";
+
+pub(super) fn pairing_name(p: &Product) -> &'static str {
+    if matches!(p.model, 0x009a | 0x0277) {
+        PRODUCTIVITY
+    } else {
+        PAIRING
+    }
+}
 
 // The layout determines placement. Availability comes from the radio
 // compatibility registry, independently of the presence of a scroll wheel.
@@ -167,7 +151,8 @@ pub(super) fn pairing_card(p: &Product, section: &str) -> bool {
     section == "Customize"
         && !p.bluetooth
         && p.has_hardware()
-        && plan(p.model, section).is_some_and(|layout| layout.names().any(|name| name == PAIRING))
+        && plan(p.model, section)
+            .is_some_and(|layout| layout.names().any(|name| name == pairing_name(p)))
         && crate::pairing::MICE
             .iter()
             .chain(crate::pairing::KEYBOARDS)
@@ -175,16 +160,16 @@ pub(super) fn pairing_card(p: &Product, section: &str) -> bool {
                 PRODUCTS
                     .get(&radio)
                     .is_some_and(|device| device.model == p.model)
-                    && crate::pairing::RECEIVERS
-                        .iter()
-                        .any(|&(receiver, _)| crate::pairing::supports(receiver, radio))
+                    && (crate::pairing::original::host(radio)
+                        || crate::pairing::receivers()
+                            .any(|&(receiver, _)| crate::pairing::supports(receiver, radio)))
             })
 }
 
 pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
-    if pairing_card(p, section) && !groups.iter().any(|g| g.name == PAIRING) {
+    if pairing_card(p, section) && !groups.iter().any(|g| g.name == pairing_name(p)) {
         groups.push(Group {
-            name: PAIRING,
+            name: pairing_name(p),
             hardware: None,
             fields: vec![],
             model_fields: vec![],
@@ -375,6 +360,10 @@ impl App {
         form: &mut Form,
         backend: CardBackend,
     ) {
+        if self.product.reveal_setting == Some((section, g.name)) {
+            ui.scroll_to_cursor(Some(Align::Min));
+            self.product.reveal_setting = None;
+        }
         if section == "Customize"
             && g.name == "Switch Dead-Zone"
             && self.inline_controller_switches(p)
@@ -403,7 +392,9 @@ impl App {
             ("Customize", "Scroll Wheel") => Some(tr(
                 "Adjust scrolling mode, Smart-Reel and scroll acceleration.",
             )),
-            ("Customize", PAIRING) => Some(tr("Open the pairing utility for compatible devices.")),
+            ("Customize", PAIRING | PRODUCTIVITY) => {
+                Some(tr("Open the pairing utility for compatible devices."))
+            }
             ("Performance", "Sensitivity") if p.family == "Mouse" => Some(tr(
                 "Select a DPI stage. Hover over a row for axis settings where available.",
             )),
@@ -435,7 +426,10 @@ impl App {
             ("Lighting", "Effects") => Some(tr(
                 "Choose a quick effect or edit individual lighting zones.",
             )),
-            ("Lighting", "Switch Off Lighting") => Some(tr(
+            ("Lighting", "Switch Off Lighting") if adaptive::unavailable(p.pid, g) => {
+                Some(adaptive::unavailable_note())
+            }
+            ("Lighting" | "Customize", "Switch Off Lighting") => Some(tr(
                 "Configure lighting rules for display power and inactivity.",
             )),
             ("Lighting", "Smart Dimming")
@@ -558,8 +552,20 @@ impl App {
                 ui.add_space(6.);
                 caption(ui, problem);
                 ui.horizontal_wrapped(|ui| {
+                    let lighting = section == "Lighting"
+                        && p.controls
+                            .iter()
+                            .any(|c| matches!(c, crate::catalog::Control::Chroma(_)));
+                    let ready = !lighting
+                        || self.scene_ready()
+                            && self.inventory_available()
+                            && self.hardware.selected == Some(p.pid)
+                            && self.hardware.arrival(p.pid).is_some()
+                            && self.hardware.allows_lighting(p.pid)
+                            && !self.hardware.pending_read(p.pid)
+                            && !self.catalog_preview(p.pid);
                     if self.hardware.connected.contains(&p.pid)
-                        && primary(ui, tr("Read controls"), self.pending.is_none())
+                        && primary(ui, tr("Read controls"), ready && self.pending.is_none())
                     {
                         self.send(Job::Inspect(p.pid));
                     }

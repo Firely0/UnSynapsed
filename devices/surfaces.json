@@ -150,6 +150,36 @@
       "table": 3,
       "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyhyperfluxcloth","fireflyhyperfluxhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
     },
+    "122": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
+    "124": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","sphexv3","strider","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
+    "131": {
+      "custom": false,
+      "engine": "FocusHeight",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","sphexv3","strider","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
+    "132": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","sphexv3","strider","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
+    "133": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","sphexv3","strider","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
+    "134": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
     "138": {
       "custom": false,
       "engine": "Pixart",
@@ -162,17 +192,42 @@
       "table": 1,
       "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","sphexv3","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
     },
+    "141": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","sphexv3","strider","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
+    "143": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
+    "145": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","sphexv3","strider","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
     "147": {
       "custom": true,
       "engine": "Pixart",
       "table": 0,
       "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyhyperfluxcloth","fireflyhyperfluxhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","vespulacontrol","vespulaspeed"]
     },
+    "148": {
+      "custom": false,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","sphexv3","strider","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
+    },
     "150": {
       "custom": false,
       "engine": "Pixart",
       "table": 0,
       "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","vespulacontrol","vespulaspeed"]
+    },
+    "153": {
+      "custom": true,
+      "engine": "Focus",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","kabuto","manticor","megasoma2","sphex","sphexv2","vespulacontrol","vespulaspeed","vespulav2cloth","vespulav2hard"]
     },
     "156": {
       "custom": false,
@@ -190,6 +245,11 @@
       "engine": "Height",
       "table": 1,
       "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantus","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","sphexv2","sphexv3","strider","vespulav2cloth","vespulav2hard"]
+    },
+    "185": {
+      "custom": false,
+      "engine": "Height",
+      "mats": ["acari","destructor2","fireflycloth","fireflyhard","fireflyv2","gigantusv2","goliathusspeed","goliathuscontrol","goliathusmobile","goliathuschroma","invictacontrol","invictaspeed","sphexv2","sphexv3","strider","vespulav2cloth","vespulav2hard"]
     },
     "2594": {
       "custom": true,

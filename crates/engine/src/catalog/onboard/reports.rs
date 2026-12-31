@@ -4,12 +4,23 @@
 // The legacy mice and lighting accessories can share interface zero with
 // configuration traffic. Still require the exact DKM input descriptor.
 pub(crate) fn input_interface(pid: u16, interface: i32) -> bool {
+    if let Some(expected) = tap_interface(pid) {
+        return interface == expected;
+    }
     if crate::catalog::switchblade::supported(pid) {
         return interface == 1;
     }
     interface != 0
         || crate::catalog::levels::outputs::supported(pid)
         || matches!(pid, 0x0046 | 0x005c | 0x0f59 | 0x0f5c)
+}
+
+pub(super) fn tap_interface(pid: u16) -> Option<i32> {
+    match pid {
+        0x056a => Some(2),
+        0x056f | 0x058e | 0x05a6 => Some(3),
+        _ => None,
+    }
 }
 
 pub fn code(model: u16, id: &str) -> Option<u8> {
@@ -113,6 +124,10 @@ pub(super) fn special_width(pid: u16, desc: &[u8]) -> Option<usize> {
 }
 
 impl MouseKeys {
+    pub(super) fn simultaneous(&self) -> bool {
+        self.0 >= 2
+    }
+
     pub(super) fn layout(pid: u16, desc: &[u8]) -> Option<Self> {
         if !legacy_mouse(pid) {
             return None;
@@ -240,6 +255,7 @@ mod tests {
                 let mut desc = KEYS;
                 desc[18] = n;
                 let layout = MouseKeys::layout(pid, &desc).unwrap();
+                assert_eq!(layout.simultaneous(), n > 1);
                 let mut report = vec![0; n as usize + 1];
                 report[0] = 4;
                 report[1] = 0x21;

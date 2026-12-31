@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub mod folders;
 pub mod recovery;
 pub mod reuse;
+pub mod switches;
 
 pub use crate::routes::{Connection, ROUTES, default_route, route};
 pub use naga_v3_pro::{DOCK, DONGLE, WIRED};
@@ -426,9 +427,17 @@ impl Profile {
         }
         Ok(())
     }
-    pub fn desired(&self, battery: Option<u8>, charging: bool, full: bool, game: &str) -> u16 {
-        if self.eco && !charging && battery.is_some_and(|n| n <= self.low) {
-            return self.eco_hz.min(self.hz);
+    pub fn desired(
+        &self,
+        battery: Option<u8>,
+        charging: crate::catalog::Charge,
+        full: bool,
+        game: &str,
+    ) -> Option<u16> {
+        // Keep the confirmed rate while a low reading is missing its
+        // charge report. Neither applying nor lifting the cap is justified.
+        if self.eco && battery.is_some_and(|n| n <= self.low) && !charging.active()? {
+            return Some(self.eco_hz.min(self.hz));
         }
         let filter = self.games.trim();
         if self.smart
@@ -438,9 +447,9 @@ impl Profile {
                     .split(',')
                     .any(|s| !game.is_empty() && s.trim().eq_ignore_ascii_case(game)))
         {
-            self.game_hz
+            Some(self.game_hz)
         } else {
-            self.hz
+            Some(self.hz)
         }
     }
 }
@@ -463,11 +472,11 @@ impl Slot {
     /// The first bank can be a built-in default without a UUID. Number
     /// and label alone cannot pin a replaceable named bank for later writes.
     pub fn identifies_bank(&self) -> bool {
-        self.id == 1
-            || (self.id != 0
-                && self
-                    .identity
-                    .is_some_and(|id| id != [0; 16] && id != [u8::MAX; 16]))
+        self.id == 1 || self.stable_identity().is_some()
+    }
+    pub fn stable_identity(&self) -> Option<[u8; 16]> {
+        self.identity
+            .filter(|&id| self.id != 0 && id != [0; 16] && id != [u8::MAX; 16])
     }
     pub fn matches(&self, actual: &Self) -> bool {
         self.id == actual.id
@@ -478,6 +487,10 @@ impl Slot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Library {
+    /// References imported for review only. Never a hardware mapping or a
+    /// shortcut grant, and never included in portable shares or backups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_switches: Vec<switches::Hint>,
     #[serde(default, skip_serializing_if = "folders::Folders::is_empty")]
     pub folders: folders::Folders,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -573,7 +586,7 @@ impl Library {
 
     // Older installations already have profiles and macros under a model
     // name. Keep using that file in place so upgrades never split a library.
-    fn path_in(dir: &Path, model: &Model) -> Result<std::path::PathBuf> {
+    pub fn path_in(dir: &Path, model: &Model) -> Result<std::path::PathBuf> {
         let legacy = dir.join(format!("{}.json", model.key));
         if legacy.try_exists()? {
             return Ok(legacy);
@@ -599,6 +612,8 @@ impl Library {
         Self::decode(model, data.as_deref())
     }
     fn clear_hardware_history(&mut self) {
+        self.pending_switches.clear();
+        crate::bindings::switch::clear_local_approvals(&mut self.macros);
         self.onboard.clear();
         self.stored_slots.clear();
         for book in self.products.values_mut() {
@@ -624,6 +639,7 @@ impl Library {
 
     pub fn validate(&self, model: &Model) -> Result<()> {
         use anyhow::Context as _;
+        switches::validate(&self.pending_switches)?;
         self.folders.validate(&self.macros)?;
         for (i, seq) in self.macros.iter().enumerate() {
             seq.validate_structure()
@@ -650,7 +666,7 @@ impl Library {
 
     fn save_at(&self, path: &Path, model: &Model, previous: &Self) -> Result<()> {
         self.validate(model)?;
-        let _lock = crate::storage::lock(path)?;
+        let _lock = crate::storage::lock_workspace_file(path)?;
         let original = read_optional(path)?;
         ensure!(
             &Self::decode(model, original.as_deref())? == previous,
@@ -723,7 +739,7 @@ impl Library {
         session: &mut reuse::Session,
     ) -> Result<BTreeMap<&'a str, String>> {
         let mut names = BTreeMap::new();
-        let mut resolver = reuse::Resolver::default();
+        let mut resolver = reuse::Resolver::for_group(drafts);
         let start = self.macros.len();
         let checkpoint = session.checkpoint();
         for source in crate::bindings::Sequence::dependency_order(drafts, drafts)? {
@@ -740,7 +756,7 @@ impl Library {
         Ok(names)
     }
     pub fn merge_one(&mut self, seq: crate::bindings::Sequence) -> usize {
-        reuse::Resolver::default().insert(self, seq)
+        reuse::Resolver::default().insert(self, seq, |_| true)
     }
 }
 impl Library {
@@ -782,6 +798,47 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_unit_needs_fresh_review_of_local_switches() {
+        use crate::bindings::{
+            Sequence, Step,
+            switch::{Action, Local},
+        };
+        let local = Local {
+            model: WIRED,
+            name: "Desk".into(),
+            program: [1; 32],
+            approval: [2; 32],
+            scene: None,
+        };
+        let expected = local.unapproved(Some("Desk"));
+        let mut lib = Library::default();
+        lib.macros.push(Sequence {
+            name: "Switch".into(),
+            steps: vec![Step::Switch(Box::new(Action::Local(Box::new(local))))],
+        });
+        lib.pending_switches.push(switches::Hint {
+            source: switches::Local {
+                model: WIRED,
+                name: "Office".into(),
+            },
+            source_id: Some("office".into()),
+            button: switches::Button::Mouse(3),
+            target: switches::Reference {
+                model: WIRED,
+                id: "desk".into(),
+                lighting: None,
+            },
+            suggestion: None,
+        });
+        let mut copy = lib.clone();
+        copy.clear_hardware_history();
+        assert!(copy.pending_switches.is_empty());
+        assert_eq!(copy.macros[0].steps, [Step::Switch(Box::new(expected))]);
+        assert_eq!(lib.pending_switches.len(), 1);
+        assert_ne!(copy.macros, lib.macros);
+    }
+
     #[test]
     fn separate_libraries_keep_drafts_but_drop_hardware_slot_claims() {
         use crate::catalog::turn::Game;

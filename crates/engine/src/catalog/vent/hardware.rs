@@ -239,7 +239,11 @@ impl Reading {
                 Mode::Fixed => Self::Pad {
                     software: true,
                     mode: p.fixed,
-                    step: (p.levels[p.fixed as usize] / 50) as u8,
+                    step: (p
+                        .fixed_speed()
+                        .filter(|n| (500..=2700).contains(n) && n % 50 == 0)
+                        .context("Missing fixed fan speed")?
+                        / 50) as u8,
                 },
             },
             Self::Pwm { port, duty, .. } => {
@@ -362,7 +366,7 @@ fn pad_read(l: &mut Link, bound: Option<u8>) -> Result<(u8, Reading)> {
     Ok((tx, first))
 }
 
-fn pad_setting(l: &mut Link, tx: u8, owner: u8) -> Result<Reading> {
+pub(super) fn pad_setting(l: &mut Link, tx: u8, owner: u8) -> Result<Reading> {
     // The default query is zero-filled, but its reply can indicate
     // either owner. A second GET specifically requests the software target.
     let args: &[u8] = if owner == 0 { &[] } else { &[1] };
@@ -461,6 +465,21 @@ impl Driver {
             changed: false,
         }
     }
+    // A key press is a single verified change, never a curve lease.
+    // Keep the approved transaction even if a later read loses power.
+    pub(super) fn advance(l: &mut Link, tx: u8, old: Reading, plan: Program) -> Result<Reading> {
+        plan.validate(PAD)?;
+        let target = old.target(&plan, None)?;
+        let mut driver = Self::new(1, old);
+        driver.pad_tx = Some(tx);
+        driver.write(l, target)?;
+        ensure!(
+            target.same(driver.current),
+            "Cooling pad speed changed outside UnSynapsed."
+        );
+        Ok(target)
+    }
+
     fn observe(&mut self, l: &mut Link) -> Result<Reading> {
         if l.pid == PAD && self.port == 1 {
             let (tx, reading) = pad_read(l, self.pad_tx)?;

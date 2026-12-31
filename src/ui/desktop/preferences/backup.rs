@@ -1,9 +1,8 @@
-//! Local workspace backup. Unlike profile import, the review has no apply
-//! action. Only saved scenes and the library enter an export job, and only
-//! names from this workspace enter a restore preview.
+//! Verify portable data in a separate workspace before offering a restore.
+//! The original files and devices do not participate in the preview.
 use super::*;
 use crate::{
-    profile_file::backup::{self, Export, Kind, Names, Report, Status},
+    profile_file::backup::{self, Export, Kind, Names, Report, Restore, Status},
     ui::{
         file_browser::{self, Browser, Kind as Picker},
         games::device_name,
@@ -22,9 +21,14 @@ enum Phase {
     Preparing(Pending<Export>),
     Export(Export),
     Choose,
-    Reading(Pending<Report>),
-    Preview(Report),
+    Reading(Pending<Box<Restore>>),
+    Preview(Box<Restore>),
+    Folder(Box<Restore>),
+    Merging(Pending<Box<workspace::Merge>>),
+    Merge(Box<workspace::Merge>),
     Writing(Pending<PathBuf>),
+    Creating(Pending<PathBuf>),
+    Created(PathBuf),
     Written(PathBuf),
     Error(&'static str),
 }
@@ -33,6 +37,13 @@ const PREPARE_ERROR: &str = "Could not prepare the backup. Check your saved item
 const READ_ERROR: &str =
     "Could not verify this backup. Choose an intact local .unsynapsed-backup file.";
 const WRITE_ERROR: &str = "Could not save the backup. Choose a writable local folder.";
+const MERGE_ERROR: &str =
+    "Could not merge this backup. Check the current workspace and review the file again.";
+
+enum Request {
+    Review(Box<Restore>),
+    Add(Box<workspace::Merge>),
+}
 
 fn failure(error: anyhow::Error, fallback: &'static str) -> Phase {
     use backup::Problem::*;
@@ -50,11 +61,15 @@ pub(super) struct Panel {
     browser: Browser,
     path: String,
     page: usize,
+    request: Option<Request>,
 }
 
 impl App {
     pub(in crate::ui) fn backup_writing(&self) -> bool {
-        matches!(self.desk.prefs.backup.phase, Phase::Writing(_))
+        matches!(
+            self.desk.prefs.backup.phase,
+            Phase::Writing(_) | Phase::Creating(_)
+        )
     }
 
     // A confirmed write must finish even when Settings is no longer visible.
@@ -71,6 +86,12 @@ impl App {
     }
 
     pub(super) fn backup_settings(&mut self, ui: &mut Ui) {
+        let ready = self.pending.is_none()
+            && !self.edits_pending()
+            && !self.assignment_pending()
+            && self.recorder.is_none()
+            && !self.dirty()
+            && !self.import_modal();
         card(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 let prefs = &mut self.desk.prefs;
@@ -79,9 +100,24 @@ impl App {
                     &self.library,
                     &prefs.data,
                     self.load_error.is_none() && !self.devices.desktop_unavailable,
+                    ready,
                 );
             });
         });
+        if let Some(request) = self.desk.prefs.backup.request.take() {
+            self.desk.prefs.backup = Panel::default();
+            self.desk.prefs.backup.phase = match request {
+                Request::Review(review) => self
+                    .review_merge(review)
+                    .map_or(Phase::Error(MERGE_ERROR), Phase::Merging),
+                Request::Add(plan) => match plan.save {
+                    Some(save) if ready => self
+                        .save_workspace(save)
+                        .map_or(Phase::Error(MERGE_ERROR), |_| Phase::Idle),
+                    _ => Phase::Error(MERGE_ERROR),
+                },
+            };
+        }
     }
 }
 
@@ -94,16 +130,22 @@ impl Panel {
             Phase::Reading(task) => task
                 .poll(ctx)
                 .map(|result| result.map_or_else(|e| failure(e, READ_ERROR), Phase::Preview)),
+            Phase::Merging(task) => task
+                .poll(ctx)
+                .map(|result| result.map_or_else(|e| failure(e, MERGE_ERROR), Phase::Merge)),
             Phase::Writing(task) => task
                 .poll(ctx)
                 .map(|result| result.map_or(Phase::Error(WRITE_ERROR), Phase::Written)),
+            Phase::Creating(task) => task
+                .poll(ctx)
+                .map(|result| result.map_or(Phase::Error(WRITE_ERROR), Phase::Created)),
             _ => None,
         };
         if let Some(mut phase) = next {
-            if let Phase::Preview(report) = &mut phase {
+            if let Phase::Preview(review) = &mut phase {
                 // A scene removed elsewhere may still be named by a game,
                 // startup choice or shortcut. Never offer it as a free name.
-                for row in &mut report.rows {
+                for row in &mut review.report.rows {
                     if row.kind == Kind::Scene
                         && row.status == Status::Included
                         && prefs.scene_linked(&row.name)
@@ -116,15 +158,22 @@ impl Panel {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, library: &Library, prefs: &Preferences, available: bool) {
-        if !matches!(self.phase, Phase::Writing(_)) {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        library: &Library,
+        prefs: &Preferences,
+        available: bool,
+        ready: bool,
+    ) {
+        if !matches!(self.phase, Phase::Writing(_) | Phase::Creating(_)) {
             self.poll(ui.ctx(), prefs);
         }
         heading_with_status(ui, tr("Portable backup"), tr("BETA"));
         caption(
             ui,
             tr(
-                "Export saved profiles, macros and lighting. Keep your original workspace. This beta supports restore previews only.",
+                "Export and restore saved profiles, macros and lighting. Keep your original workspace.",
             ),
         );
         if !available {
@@ -156,14 +205,14 @@ impl Panel {
                 });
                 return;
             }
-            Phase::Preparing(_) | Phase::Reading(_) => {
+            Phase::Preparing(_) | Phase::Reading(_) | Phase::Merging(_) => {
                 ui.spinner();
                 if command(ui, tr("Cancel")).clicked() {
                     *self = Self::default();
                 }
                 return;
             }
-            Phase::Writing(_) => {
+            Phase::Writing(_) | Phase::Creating(_) => {
                 ui.spinner();
                 caption(ui, tr("Saving…"));
                 return;
@@ -195,9 +244,76 @@ impl Panel {
                 self.choose(ui, Picker::Backup, library, prefs, available);
                 return;
             }
-            Phase::Preview(report) => {
+            Phase::Preview(review) => {
                 ui.label(tr("Previewed in a temporary workspace. Your files, settings and devices are unchanged."));
-                summary(ui, report, &mut self.page);
+                summary(ui, &review.report, &mut self.page);
+                let included = !review.report.included.empty();
+                if included
+                    && command(ui, tr("Restore to a new folder")).clicked()
+                    && let Phase::Preview(review) = std::mem::take(&mut self.phase)
+                {
+                    self.phase = Phase::Folder(review);
+                    self.path.clear();
+                    return;
+                }
+                if available
+                    && included
+                    && command(ui, tr("Review merge")).clicked()
+                    && let Phase::Preview(review) = std::mem::take(&mut self.phase)
+                {
+                    self.request = Some(Request::Review(review));
+                    self.page = 0;
+                    return;
+                }
+            }
+            Phase::Merge(plan) => {
+                if plan.save.is_some() {
+                    caption(
+                        ui,
+                        tr(
+                            "Add missing items without replacing any saved settings. A private local copy of the current files is saved first.",
+                        ),
+                    );
+                } else {
+                    ui.strong(tr("No new changes"));
+                }
+                summary(ui, &plan.report, &mut self.page);
+                if !plan.banks.is_empty() {
+                    ScrollArea::vertical().max_height(110.).show(ui, |ui| {
+                        for (model, from, to) in &plan.banks {
+                            let detail = trf!("Keymaps · {0} → {1}", from, to);
+                            ui.add(
+                                Label::new(format!("{} · {detail}", device_name(*model))).wrap(),
+                            );
+                        }
+                    });
+                }
+                if plan.save.is_some() && available {
+                    if !ready {
+                        caption(
+                            ui,
+                            tr("Finish the current edit or device operation before restoring."),
+                        );
+                    }
+                    if primary(ui, tr("Add to this workspace"), ready)
+                        && let Phase::Merge(plan) = std::mem::take(&mut self.phase)
+                    {
+                        self.request = Some(Request::Add(plan));
+                        return;
+                    }
+                }
+            }
+            Phase::Folder(review) => {
+                ui.label(tr("Create a new folder here. Files are unencrypted and may include keystrokes. Your current workspace stays unchanged."));
+                summary(ui, &review.report, &mut self.page);
+                self.choose(ui, Picker::Folder, library, prefs, available);
+                return;
+            }
+            Phase::Created(dir) => {
+                ui.add(Label::new(trf!("Restored to {0}", dir.display())).wrap());
+                if command(ui, tr("Copy folder path")).clicked() {
+                    ui.ctx().copy_text(dir.display().to_string());
+                }
             }
             Phase::Written(path) => {
                 ui.label(trf!("Exported to {0}", path.display()));
@@ -230,8 +346,7 @@ impl Panel {
         prefs: &Preferences,
         available: bool,
     ) {
-        let export = mode == Picker::Folder;
-        let hint = if export {
+        let hint = if mode == Picker::Folder {
             tr("Destination folder")
         } else {
             ".unsynapsed-backup"
@@ -258,32 +373,43 @@ impl Panel {
                 return;
             }
             let ready = !picking && !self.path.trim().is_empty();
-            if !primary(ui, if export { tr("Export") } else { tr("Preview") }, ready) {
+            let label = match self.phase {
+                Phase::Export(_) => tr("Export"),
+                Phase::Folder(_) => tr("Restore"),
+                _ => tr("Preview"),
+            };
+            if !primary(ui, label, ready) {
                 return;
             }
             let path = file_browser::input_path(&self.path).to_owned();
             self.browser.close();
-            self.phase = if let Phase::Export(checked) = std::mem::take(&mut self.phase) {
-                Pending::spawn(move || checked.write(&path))
-                    .map_or(Phase::Error(WRITE_ERROR), Phase::Writing)
-            } else {
-                let names = if available {
-                    Names::new(library, &prefs.scenes, &prefs.timelines)
-                } else {
-                    Names::default()
-                };
-                Pending::spawn_cancellable(move |flag| {
-                    backup::preview_cancellable(&path, &names, || {
-                        flag.load(std::sync::atomic::Ordering::Relaxed)
+            self.phase = match std::mem::take(&mut self.phase) {
+                Phase::Export(checked) => Pending::spawn(move || checked.write(&path))
+                    .map_or(Phase::Error(WRITE_ERROR), Phase::Writing),
+                Phase::Folder(review) => {
+                    Pending::spawn(move || workspace::restore_folder(&path, *review))
+                        .map_or(Phase::Error(WRITE_ERROR), Phase::Creating)
+                }
+                _ => {
+                    let names = if available {
+                        Names::new(library, &prefs.scenes, &prefs.timelines)
+                    } else {
+                        Names::default()
+                    };
+                    Pending::spawn_cancellable(move |flag| {
+                        backup::review_cancellable(&path, &names, || {
+                            flag.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .map(Box::new)
                     })
-                })
-                .map_or(Phase::Error(READ_ERROR), Phase::Reading)
+                    .map_or(Phase::Error(READ_ERROR), Phase::Reading)
+                }
             };
         });
     }
 }
 
-fn summary(ui: &mut Ui, report: &Report, page: &mut usize) {
+pub(super) fn summary(ui: &mut Ui, report: &Report, page: &mut usize) {
     let included = report.included;
     ui.separator();
     let groups = |counts: backup::Counts| {
@@ -352,10 +478,7 @@ fn summary(ui: &mut Ui, report: &Report, page: &mut usize) {
     }
     for row in report.rows.iter().skip(*page * PAGE).take(PAGE) {
         let kind = match row.kind {
-            Kind::Profile(pid) if PRODUCTS.get(&pid).is_some_and(|p| p.variant == "BLE") => {
-                format!("{} · {}", device_name(pid), tr("Bluetooth Low Energy"))
-            }
-            Kind::Profile(model) => device_name(model),
+            Kind::Profile(pid) => crate::ui::profiles::editor_name(pid),
             Kind::Macro => tr("Macro").to_owned(),
             Kind::Scene => tr("Lighting").to_owned(),
         };
@@ -363,6 +486,8 @@ fn summary(ui: &mut Ui, report: &Report, page: &mut usize) {
         let detail = match &row.status {
             Status::Included => continue,
             Status::NameTaken => tr("Name already used in this workspace").to_owned(),
+            Status::AddAs(name) => trf!("Add as {0}", name),
+            Status::Reuse(name) => trf!("Already saved as {0}", name),
             Status::Duplicate => tr("Skipped duplicate name").to_owned(),
             Status::Unsupported(id) => format!("{} · {id:04X}", tr("Unknown device")),
             Status::Missing(name) => trf!("Missing local macro “{0}”", name),

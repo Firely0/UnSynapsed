@@ -118,6 +118,7 @@ fn ellipsis_opens_a_menu_for_each_editor_and_rename_stays_in_the_selector() {
             "Add",
             "Import",
             "Link Games",
+            "Profile status",
             "Rename",
             "Duplicate",
             "Export",
@@ -255,7 +256,7 @@ fn renames_keep_the_verified_button_owner_until_a_different_activation() {
         group
             .change(&mut app.library, Action::Rename, from, to)
             .unwrap();
-        app.switching.rename_local(p.model, from, to);
+        app.switching.rename_local(group, from, to);
         assert!(app.live_catalog_profile(p.pid));
         assert_eq!(app.live_button_owner(p.pid), Some("Default"));
     }
@@ -275,7 +276,7 @@ fn local_reset_preserves_the_next_explicit_release_until_disconnect_or_slot_chan
     for all in [false, true] {
         let mut app = activated_mouse();
         reset::reset(&mut app.library, Group::Catalog(p.model), "Default", all).unwrap();
-        app.forget_local_activation(p.model, "Default");
+        app.forget_local_activation(Group::Catalog(p.model), "Default");
         app.preview_catalog_profile(p, "Default");
         assert!(app.catalog_preview(p.pid));
         assert!(app.live_button_owner(p.pid).is_none());
@@ -302,7 +303,7 @@ fn offline_reset_and_selection_do_not_queue_a_release_for_a_new_connection() {
     app.hardware.connected.clear();
     app.switching.disconnect(p.pid);
     reset::reset(&mut app.library, Group::Catalog(p.model), "Default", true).unwrap();
-    app.forget_local_activation(p.model, "Default");
+    app.forget_local_activation(Group::Catalog(p.model), "Default");
     app.select_catalog_profile(p, "Default");
     app.hardware.connected.push(p.pid);
     assert!(app.manual_plan(p, "Default").unwrap().is_none());
@@ -334,6 +335,39 @@ fn deleting_the_active_copy_leaves_a_release_for_an_empty_or_implicit_default() 
             app.live_buttons_applied(release);
             assert_eq!(app.live_button_owner(p.pid), Some("Empty"));
         }
+    }
+}
+
+#[test]
+fn full_keypad_reset_restores_new_keyboard_defaults_only_for_that_profile() {
+    use crate::game_input::quick::Keyboard;
+
+    let model = 0x02eb;
+    for legacy in [false, true] {
+        let mut lib = Library::default();
+        let set = lib.products.entry(model).or_default();
+        set.entries.insert("Other".into(), Default::default());
+        if !legacy {
+            Keyboard::initialize(model, set, "Default");
+        }
+        let map = keymaps::Member {
+            bank: "Tools".into(),
+            id: 4,
+        };
+        keymaps::attach(set, "Default", Some(map.clone())).unwrap();
+        assert_eq!(Keyboard::get(set).override_mapped, legacy);
+
+        reset::reset(&mut lib, Group::Catalog(model), "Default", false).unwrap();
+        let set = &lib.products[&model];
+        assert_eq!(Keyboard::get(set).override_mapped, legacy);
+        assert_eq!(keymaps::member(set, "Default"), Some(&map));
+
+        reset::reset(&mut lib, Group::Catalog(model), "Default", true).unwrap();
+        let set = lib.products.get_mut(&model).unwrap();
+        assert_eq!(Keyboard::get(set), Keyboard::initial(model));
+        assert_eq!(keymaps::member(set, "Default"), Some(&map));
+        set.selected = "Other".into();
+        assert!(Keyboard::get(set).override_mapped);
     }
 }
 
@@ -380,6 +414,35 @@ fn reset_clears_both_layers_and_preserves_keymap_membership_and_slots() {
 }
 
 #[test]
+fn linked_games_action_keeps_the_named_profile_and_the_unit_that_opened_the_menu() {
+    let mut app = App::workspace(&Context::default());
+    let (worker, _script) = Worker::scripted();
+    app.worker = worker;
+    app.open_product(NAGA_V2);
+    let set = app.library.products.entry(NAGA_V2).or_default();
+    set.entries.insert("Work".into(), Default::default());
+    set.selected = "Work".into();
+    let arrival = |n| crate::catalog::units::Unit::new(NAGA_V2, b"a", n);
+    app.hardware.arrivals.insert(NAGA_V2, arrival(1));
+    app.desk.game_filter = "retained search".into();
+    let owner = app.menu_owner(Group::Catalog(NAGA_V2), NAGA_V2).unwrap();
+    app.profile_action(Request {
+        owner,
+        item: Item::Games,
+    });
+    assert!(app.profile_games_active() && app.profile_games_current());
+    assert!(app.desk.game_filter.is_empty());
+    let mut game = crate::games::Game::new_link();
+    let target = crate::studio::Output::model(NAGA_V2);
+    game.profile_lighting.insert(target, "Default".into());
+    assert!(!app.show_game_link("demo", &game));
+    game.profile_lighting.insert(target, "Work".into());
+    assert!(app.show_game_link("demo", &game));
+    app.hardware.arrivals.insert(NAGA_V2, arrival(2));
+    assert!(!app.profile_games_current());
+}
+
+#[test]
 fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
     use crate::{
         games::{Game, Games, LocalKeys},
@@ -390,7 +453,7 @@ fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
     let owner = Owner {
         group: Group::Dedicated(Target::Dock),
         pid: DOCK,
-        unit: None,
+        source: Source::capture(&App::workspace(&Context::default()), DOCK, DOCK),
         slot_id: None,
         slot: None,
         name: "Work".into(),
@@ -416,6 +479,10 @@ fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
     };
     assert_eq!(mouse.count_links(&library, &games), 1);
     let mut library = library;
+    library.profiles.push(Profile {
+        name: "Work".into(),
+        ..Default::default()
+    });
     library.onboard.insert(2, "Work".into());
     let other = games.get_mut("a").unwrap();
     other.devices.insert(WIRED, Slot::named(2, "Work"));
@@ -423,5 +490,17 @@ fn profile_menu_counts_lighting_only_links_once_per_game_for_this_device() {
     // A direct device link keeps working if the local copy is removed.
     assert_eq!(mouse.count_links(&library, &games), 1);
     games.get_mut("a").unwrap().direct_slots.clear();
+    assert_eq!(mouse.count_links(&library, &games), 2);
+    let ble = Owner {
+        group: Group::Catalog(WIRED),
+        pid: crate::ui::switching::NAGA_BLE,
+        ..mouse.clone()
+    };
+    assert_eq!(ble.count_links(&library, &games), 0);
+    games.entry("bluetooth".into()).or_default().mouse = Some(LocalKeys {
+        model: ble.pid,
+        profile: "Work".into(),
+    });
+    assert_eq!(ble.count_links(&library, &games), 1);
     assert_eq!(mouse.count_links(&library, &games), 2);
 }

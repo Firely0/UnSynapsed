@@ -23,6 +23,71 @@ impl Scene {
     }
 }
 
+/// Only the local review identifies the executable and device. A backup or
+/// macro export must never become a source of executable permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Local {
+    pub model: u16,
+    pub name: String,
+    pub program: [u8; 32],
+    pub approval: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Scene>,
+}
+
+impl Local {
+    /// Keep only the editable suggestion after a rename, workspace change
+    /// or transfer. Deletion also clears the suggested profile name.
+    pub fn unapproved(&self, name: Option<&str>) -> Action {
+        let mut source = serde_json::json!({"targetModel": self.model});
+        if let Some(name) = name {
+            source["localProfile"] = name.into();
+        }
+        if let Some(scene) = &self.scene {
+            source["localLighting"] = scene.name.clone().into();
+        }
+        Action::Choose {
+            lighting: false,
+            source,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.model != 0
+                && !self.name.trim().is_empty()
+                && self.name.len() <= 512
+                && !self.name.chars().any(char::is_control)
+                && self.program != [0; 32]
+                && self.approval != [0; 32]
+                && self
+                    .scene
+                    .as_ref()
+                    .is_none_or(|s| s.action().validate().is_ok()),
+            "Invalid device or lighting switch."
+        );
+        Ok(())
+    }
+}
+
+/// Keep user-facing names across local file exchange. Neither the program,
+/// the reviewed physical device nor permission to run a scene travels.
+pub fn clear_local_approvals(macros: &mut [super::Sequence]) -> bool {
+    let mut changed = false;
+    for step in macros.iter_mut().flat_map(|m| &mut m.steps) {
+        if let super::Step::Switch(action) = step
+            && let Action::Local(local) = action.as_ref()
+        {
+            **action = local.unapproved(Some(&local.name));
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub const REVIEW_LOCAL: &str =
+    "Select the application and approve local profile shortcuts again after import.";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Choose {
@@ -33,9 +98,14 @@ pub enum Action {
         model: u16,
         name: String,
         slot: Slot,
+        /// A numbered Bluetooth choice must match both the reviewed connection
+        /// and the saved USB bank. An older USB choice grants no Bluetooth access.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bluetooth: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scene: Option<Scene>,
     },
+    Local(Box<Local>),
     Navigate {
         model: u16,
         backward: bool,
@@ -58,6 +128,13 @@ pub fn scene_revision(p: &Program) -> Result<[u8; 32]> {
     Ok(digest(&SHA256, &encoding).as_ref().try_into()?)
 }
 impl Action {
+    pub fn scene(&self) -> Option<&Scene> {
+        match self {
+            Self::Profile { scene, .. } => scene.as_ref(),
+            Self::Local(local) => local.scene.as_ref(),
+            _ => None,
+        }
+    }
     pub fn lighting(&self) -> bool {
         matches!(
             self,
@@ -76,6 +153,10 @@ impl Action {
                 ..
             } => format!("Switch profile · {name} + {}", s.name),
             Self::Profile { name, .. } => format!("Switch profile · {name}"),
+            Self::Local(local) => match &local.scene {
+                Some(s) => format!("Switch profile · {} + {}", local.name, s.name),
+                None => format!("Switch profile · {}", local.name),
+            },
             Self::Lighting { name, .. } => format!("Switch lighting · {name}"),
             Self::Navigate { backward, wrap, .. } => match (backward, wrap) {
                 (true, true) => "Cycle down profile",
@@ -98,13 +179,22 @@ impl Action {
                     model,
                     slot,
                     name,
+                    bluetooth,
                     scene,
                 } =>
                     *model != 0
                         && slot.id != 0
                         && slot.label.len() <= 512
+                        && bluetooth.is_none_or(|pid| {
+                            slot.identifies_bank()
+                                && crate::catalog::onboard::bluetooth(pid)
+                                && crate::catalog::PRODUCTS
+                                    .get(&pid)
+                                    .is_some_and(|p| p.model == *model)
+                        })
                         && name_ok(name)
                         && scene.as_ref().is_none_or(|s| s.action().validate().is_ok()),
+                Self::Local(local) => local.validate().is_ok(),
                 Self::Navigate { model, .. } => *model != 0,
                 Self::Lighting {
                     target,
@@ -114,6 +204,42 @@ impl Action {
             },
             "Invalid device or lighting switch."
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::games::Game;
+
+    #[test]
+    fn local_switches_identify_the_exact_program_without_exposing_its_path() -> Result<()> {
+        let mut game = Game::new_link();
+        assert_eq!(game.shortcut_id(), None);
+        game.program = Some("player.exe".into());
+        assert_eq!(game.shortcut_id(), None);
+        let path = std::env::temp_dir().join("Private").join("player.exe");
+        game.program = Some(path.clone());
+        let mut local = Local {
+            model: 23,
+            name: "Game".into(),
+            program: game.shortcut_id().unwrap(),
+            approval: [2; 32],
+            scene: None,
+        };
+        game.program = Some(std::env::temp_dir().join("Elsewhere").join("player.exe"));
+        assert_ne!(game.shortcut_id(), Some(local.program));
+        game.program = Some(path);
+        game.removed = true;
+        assert_eq!(game.shortcut_id(), None);
+        let action = Action::Local(Box::new(local.clone()));
+        action.validate()?;
+        let wire = serde_json::to_string(&action)?;
+        assert!(!wire.contains("Private"));
+        assert_eq!(serde_json::from_str::<Action>(&wire)?, action);
+        local.approval = [0; 32];
+        assert!(Action::Local(Box::new(local)).validate().is_err());
         Ok(())
     }
 }

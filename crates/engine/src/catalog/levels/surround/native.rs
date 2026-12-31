@@ -21,6 +21,7 @@ pub(super) use apple::{
 };
 #[cfg(windows)]
 type Listener = Stream;
+pub(super) mod check_mic;
 mod system;
 pub(super) use system::system;
 
@@ -117,6 +118,11 @@ fn render_to<R: Render>(
             device.build_output_stream(
                 config,
                 move |data: &mut [$ty], _| {
+                    if data.len() >= channels
+                        && let Some(guard) = &bus.cable
+                    {
+                        guard.tick(false);
+                    }
                     sink.render(data.len(), channels, |i, v| {
                         data[i] = <$ty as cpal::FromSample<f32>>::from_sample_(v)
                     });
@@ -204,6 +210,11 @@ fn fanout(input: &Source, shared: &Shared, count: usize) -> Result<(Listener, Ve
             device.build_input_stream(
                 config,
                 move |data: &[$ty], _| {
+                    if data.len() >= channels
+                        && let Some(guard) = &session.cable
+                    {
+                        guard.tick(true);
+                    }
                     if session.stopped() || !session.opened.load(Ordering::Acquire) {
                         return;
                     }
@@ -275,6 +286,7 @@ pub(super) fn play(devices: Endpoints, bus: Shared, mode: Mode) -> Result<()> {
     }
     let (source, front, rear) = if let Some(id) = &devices.source {
         let (s, a, b) = monitor(id, &bus, devices.front.is_some())?;
+        b.offer(id, &bus);
         (Some(s), a, Some(b))
     } else {
         (None, None, None)
@@ -314,6 +326,9 @@ pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Resu
             return Ok(());
         }
         let (stream, taps) = fanout(id, &live.bus, count)?;
+        if let Some(first) = taps.first() {
+            first.offer(id, &live.bus);
+        }
         inputs.push(stream);
         for (bus, tap) in wires
             .outputs

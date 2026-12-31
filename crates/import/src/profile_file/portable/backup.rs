@@ -1,6 +1,5 @@
-//! A backup contains portable data for one workspace. The only writable
-//! operation is creating a new export. A restore preview builds and validates
-//! a fresh library in memory, then drops it before returning to the caller.
+//! A backup contains portable data for one workspace. Stage a fresh
+//! library independently of the destination before offering any changes.
 use super::*;
 use crate::{
     catalog::saved,
@@ -9,11 +8,13 @@ use crate::{
 use unsynapsed_engine::studio::{Timeline, exchange};
 
 mod archive;
+mod merge;
 mod policy;
 #[cfg(test)]
 mod tests;
 
-pub use archive::{EXTENSION, preview, preview_cancellable};
+pub use archive::{EXTENSION, preview, preview_cancellable, restore_folder, review_cancellable};
+pub use merge::{Destination, Merged};
 
 const MAX_ENTRIES: usize = 4096;
 
@@ -77,9 +78,15 @@ pub enum Kind {
     Scene,
 }
 
+/// Canonical catalog editor. A dedicated product may have a separate
+/// catalog connection for its Bluetooth drafts.
+pub fn catalog_pid(model: u16) -> u16 {
+    policy::product(model).map_or(model, |p| p.pid)
+}
+
 impl Kind {
-    fn catalog(model: u16) -> Self {
-        Self::Profile(policy::product(model).map_or(model, |p| p.pid))
+    pub(crate) fn catalog(model: u16) -> Self {
+        Self::Profile(catalog_pid(model))
     }
 
     fn profile(model: u16, item: &Item) -> Self {
@@ -94,6 +101,8 @@ impl Kind {
 pub enum Status {
     Included,
     NameTaken,
+    AddAs(String),
+    Reuse(String),
     Duplicate,
     Unsupported(u16),
     Missing(String),
@@ -353,6 +362,7 @@ pub fn prepare_cancellable(
         }
     }
     let duplicates = ProfileNames::new(&mut profiles);
+    let order = policy::map_order(&profiles);
     profiles.retain_mut(|(id, item)| {
         if cancelled() {
             return false;
@@ -381,7 +391,7 @@ pub fn prepare_cancellable(
         true
     });
     checkpoint(&cancelled)?;
-    policy::resolve_keymaps(&mut profiles, &mut report);
+    policy::resolve_keymaps(&mut profiles, &order, &mut report);
     macros.retain(|m| linked.contains(&m.name));
     let mut scenes = scenes;
     let mut studio = studio;
@@ -565,16 +575,16 @@ fn link_macros(macros: &[Sequence], report: &mut Report) -> BTreeSet<String> {
 }
 
 #[derive(Default)]
-struct Trial {
-    library: Library,
-    scenes: BTreeMap<String, Light>,
-    studio: BTreeMap<String, Timeline>,
-    report: Report,
+pub struct Restore {
+    pub library: Library,
+    pub scenes: BTreeMap<String, Light>,
+    pub studio: BTreeMap<String, Timeline>,
+    pub report: Report,
 }
 
 impl Bundle {
     #[cfg(test)]
-    fn stage(self, existing: &Names) -> Result<Trial> {
+    fn stage(self, existing: &Names) -> Result<Restore> {
         self.stage_on(existing, saved::accepts, &|| false)
     }
     fn stage_on(
@@ -582,9 +592,9 @@ impl Bundle {
         existing: &Names,
         available: impl Fn(u16, &str, Value) -> bool,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Trial> {
+    ) -> Result<Restore> {
         checkpoint(cancelled)?;
-        let mut trial = Trial::default();
+        let mut trial = Restore::default();
         let lib = &mut trial.library;
         let report = &mut trial.report;
         let studio = self
@@ -642,6 +652,7 @@ impl Bundle {
             "Invalid backup profile name"
         );
         let duplicates = ProfileNames::new(&mut self.profiles);
+        let order = policy::map_order(&self.profiles);
         let mut eligible = Vec::new();
         let mut totals = BTreeMap::new();
         for (id, mut item) in self.profiles {
@@ -685,7 +696,7 @@ impl Bundle {
             report.profile_omissions(skipped);
             eligible.push((id, item));
         }
-        policy::resolve_keymaps(&mut eligible, report);
+        policy::resolve_keymaps(&mut eligible, &order, report);
         for (id, item) in eligible {
             // Validate the complete library once, after all inserts.
             report.staged(existing, Kind::profile(id, &item), item.name());

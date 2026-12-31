@@ -209,6 +209,7 @@ mod tests {
                     key: [n; 32],
                     label: format!("Device {n}"),
                     pid: None,
+                    blade: None,
                 })
                 .collect(),
         }

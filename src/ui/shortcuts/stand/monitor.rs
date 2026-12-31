@@ -7,6 +7,8 @@ use crate::catalog::levels::{
     },
 };
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+#[cfg(test)]
+mod approvals;
 
 type Reading = (Instant, StandEvent, Option<Window>);
 pub(super) struct Watch {
@@ -177,7 +179,7 @@ fn stand_drops_blocked_stale_or_disconnected_events() {
         }),
         ..Default::default()
     };
-    let approval = state.launch_approval();
+    let approval = state.approval();
     state.queue.push_back(Task {
         time: Instant::now(),
         event: StandEvent::Lift,

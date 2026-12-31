@@ -23,6 +23,9 @@ pub struct Mode {
     pub name: String,
     selected: String,
     pub curves: Vec<(String, Vec<i32>)>,
+    /// Some laptop outputs expose bass bands below the speaker grid.
+    #[serde(default)]
+    low: Vec<Field>,
 }
 fn normalize(label: &str) -> String {
     let s = label
@@ -38,6 +41,9 @@ fn normalize(label: &str) -> String {
     }
 }
 impl Mode {
+    fn grid<'a>(&'a self, panel: &'a Panel) -> impl Iterator<Item = &'a Field> {
+        self.low.iter().chain(shared_bands(panel))
+    }
     fn find(&self, name: &str) -> Option<usize> {
         let target = normalize(name);
         self.curves.iter().position(|(n, _)| normalize(n) == target)
@@ -47,13 +53,20 @@ impl Mode {
     }
 }
 
+fn shared_bands(panel: &Panel) -> impl Iterator<Item = &Field> {
+    panel
+        .fields
+        .iter()
+        .filter(|f| f.kind == "range" && f.unit == "dB")
+}
+
 #[derive(Clone)]
 pub struct Editor<'a> {
     pub spec: &'a Spec,
     pub bands: Vec<&'a Field>,
     section: &'a str,
-    title: &'a str,
-    pub mode: usize,
+    panel: &'a Panel,
+    mode: usize,
     selected: Vec<usize>,
     modified: BTreeMap<(usize, usize), Vec<i32>>,
     existing: std::collections::BTreeSet<(usize, usize)>,
@@ -65,11 +78,6 @@ impl<'a> Editor<'a> {
         get: impl Fn(&str) -> Option<&'b Preference>,
     ) -> Option<Self> {
         let spec = panel.equalizer.as_ref()?;
-        let bands = panel
-            .fields
-            .iter()
-            .filter(|f| f.kind == "range" && f.unit == "dB")
-            .collect::<Vec<_>>();
         let title = panel.title.as_str();
         let field = |s: &str| get(&preference_key(section, title, s));
         let choice = |s: &str| match field(s) {
@@ -103,15 +111,30 @@ impl<'a> Editor<'a> {
             selected.push(preset);
             for (n, (name, defaults)) in m.curves.iter().enumerate() {
                 let mut current = defaults.clone();
-                if field(&curve_key(m, name, 0)).is_some() {
+                let saved = field(&curve_key(m, name, m.low.len())).is_some();
+                if saved {
                     existing.insert((i, n));
                 }
-                for (b, f) in bands.iter().enumerate() {
-                    let stored = if (i, n) == (mode, preset) {
+                let active = (i, n) == (mode, preset);
+                // Before output-specific grids we saved only the upper seven
+                // gains. Existing curves had flat bass, including inactive
+                // ones. Virgin presets should use their full factory curves.
+                let preserve_bass = if active {
+                    !m.low.is_empty() && shared_bands(panel).any(|f| field(&f.label).is_some())
+                } else {
+                    saved
+                };
+                if preserve_bass {
+                    current[..m.low.len()].fill(0);
+                }
+                for (b, f) in m.grid(panel).enumerate() {
+                    let stored = if active {
                         // Previous builds used a common set of labels
                         // for differing hardware frequency grids.
-                        if page.is_none() && !spec.legacy.is_empty() {
-                            field(&spec.legacy[b])
+                        if page.is_none()
+                            && let Some(legacy) = spec.legacy.get(b)
+                        {
+                            field(legacy)
                         } else {
                             field(&f.label)
                         }
@@ -131,14 +154,25 @@ impl<'a> Editor<'a> {
         }
         Some(Self {
             spec,
-            bands,
+            bands: spec.modes[mode].grid(panel).collect(),
             section,
-            title,
+            panel,
             mode,
             selected,
             modified,
             existing,
         })
+    }
+    pub fn mode(&self) -> usize {
+        self.mode
+    }
+    pub fn set_mode(&mut self, mode: usize) {
+        if self.mode != mode
+            && let Some(group) = self.spec.modes.get(mode)
+        {
+            self.mode = mode;
+            self.bands = group.grid(self.panel).collect();
+        }
     }
     pub fn group(&self) -> &'a Mode {
         &self.spec.modes[self.mode]
@@ -166,7 +200,7 @@ impl<'a> Editor<'a> {
         let Some((mode, index)) = self.locate(group, name) else {
             return false;
         };
-        self.mode = mode;
+        self.set_mode(mode);
         self.choose(index);
         true
     }
@@ -214,7 +248,7 @@ impl<'a> Editor<'a> {
     pub fn preferences(&self) -> Preferences {
         let mut changes = Preferences::new();
         let mut add = |label: &str, v| {
-            changes.insert(preference_key(self.section, self.title, label), v);
+            changes.insert(preference_key(self.section, &self.panel.title, label), v);
         };
         add(
             "Preset group",
@@ -254,7 +288,13 @@ fn curve_key(m: &Mode, name: &str, b: usize) -> String {
     } else {
         name
     };
-    format!("{} / {name} / {b}", m.name)
+    // Keep the existing zero-based suffix for every shared band. On
+    // Blades, e.g. "Headphones / Custom / 0" always means 250 Hz.
+    if let Some(f) = m.low.get(b) {
+        format!("{} / {name} / {}", m.name, f.label)
+    } else {
+        format!("{} / {name} / {}", m.name, b - m.low.len())
+    }
 }
 
 /// The editor generates additional preference keys to keep inactive curves
@@ -272,23 +312,31 @@ pub fn accepts_preference(panel: &Panel, label: &str, value: &Preference) -> boo
                 && m.curves.iter().any(|(name, _)| name == preset)
         }),
         Preference::Number(gain) => {
-            let legacy = spec.legacy.iter().position(|name| name == label);
-            let Some(band) = legacy.or_else(|| label.rsplit_once(" / ")?.1.parse().ok()) else {
-                return false;
+            let valid = |f: &Field| (f.min..=f.max).contains(gain);
+            if let Some(band) = spec.legacy.iter().position(|name| name == label) {
+                return shared_bands(panel).nth(band).is_some_and(valid);
+            }
+            let Some((_, suffix)) = label.rsplit_once(" / ") else {
+                return spec
+                    .modes
+                    .iter()
+                    .any(|m| m.low.iter().any(|f| f.label == label && valid(f)));
             };
-            let mut grid = panel
-                .fields
+            spec.modes
                 .iter()
-                .filter(|f| f.kind == "range" && f.unit == "dB");
-            grid.nth(band)
-                .is_some_and(|f| (f.min..=f.max).contains(gain))
-                && (legacy.is_some()
-                    || spec.modes.iter().any(|m| {
-                        label.starts_with(&m.name)
-                            && m.curves
-                                .iter()
-                                .any(|(name, _)| curve_key(m, name, band) == label)
-                    }))
+                .filter(|m| label.starts_with(&m.name))
+                .any(|m| {
+                    let band = match suffix.parse::<usize>() {
+                        Ok(b) if shared_bands(panel).nth(b).is_some_and(valid) => b + m.low.len(),
+                        _ => match m.low.iter().position(|f| f.label == suffix && valid(f)) {
+                            Some(b) => b,
+                            None => return false,
+                        },
+                    };
+                    m.curves
+                        .iter()
+                        .any(|(name, _)| curve_key(m, name, band) == label)
+                })
         }
         _ => false,
     }
@@ -340,6 +388,49 @@ mod tests {
         let mut migrated = legacy;
         migrated.extend(mic.preferences());
         assert_eq!(load(777, "Mic", &migrated).gains(), mic.gains());
+    }
+    #[test]
+    fn blade_legacy_speaker_and_headphone_fields_keep_their_old_frequencies() {
+        let key = |name: &str| preference_key("Sound", "Audio Equalizer", name);
+        let speaker = [-7, -6, -5, -4, -3, -2, -1];
+        let mut saved = Preferences::from([
+            (
+                key("Preset group"),
+                Preference::Choice("Standard".to_owned()),
+            ),
+            (key("Preset"), Preference::Choice("Music".to_owned())),
+            (
+                key("Headphones preset"),
+                Preference::Choice("Music".to_owned()),
+            ),
+        ]);
+        for (b, f) in load(710, "Sound", &saved).bands.iter().enumerate() {
+            saved.insert(key(&f.label), Preference::Number(speaker[b]));
+            saved.insert(
+                key(&format!("Headphones / Music / {b}")),
+                Preference::Number(-speaker[b]),
+            );
+        }
+        let restore = |eq: &Editor<'_>| load(710, "Sound", &eq.preferences());
+        let mut eq = load(710, "Sound", &saved);
+        assert_eq!(eq.gains(), speaker);
+        eq.set_mode(1);
+        assert_eq!(eq.gains(), [0, 0, 0, 7, 6, 5, 4, 3, 2, 1]);
+        let mut eq = restore(&eq);
+        eq.reset();
+        assert_eq!(eq.gains(), [1, 1, 1, 0, 0, 2, 3, 3, 2, 1]);
+        eq.set_mode(0);
+        assert_eq!(eq.gains(), speaker);
+        let mut eq = restore(&eq);
+        eq.set_mode(1);
+        assert_eq!(&eq.gains()[..3], &[1, 1, 1]);
+        saved.insert(
+            key("Preset group"),
+            Preference::Choice("Headphones".to_owned()),
+        );
+        let eq = load(710, "Sound", &saved);
+        assert_eq!(eq.gains(), [0, 0, 0, -7, -6, -5, -4, -3, -2, -1]);
+        assert_eq!(restore(&eq).gains(), eq.gains());
     }
     #[test]
     fn all_model_curves_fit_the_correct_frequency_grid_and_round_trip() {

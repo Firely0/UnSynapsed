@@ -71,6 +71,11 @@ impl Route {
         })
     }
 
+    fn fits(self, action: &[u8; 7]) -> bool {
+        // The two thresholds precede the function and length in a 10-byte report.
+        self.op != ANALOG || action[1] <= 3
+    }
+
     fn check(self, link: &Link, tx: u8) -> Result<()> {
         ensure!(
             link.pid == self.pid && tx == self.tx,
@@ -320,7 +325,7 @@ pub(super) fn physical(p: &Product, s: Spec, b: &Input) -> Option<u8> {
     }
 }
 
-pub(super) fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
+pub(super) fn supported(p: &Product, s: Spec, key: &str, a: &Assignment) -> bool {
     use ActionKind::*;
     let v = a.binding.value;
     match a.binding.kind {
@@ -350,10 +355,21 @@ pub(super) fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
         Profile => s.permits(v),
         ProfileSlot => s.navigation.contains('S') && (1..=u16::from(s.slots)).contains(&v),
         WheelMode | Controller | ScrollStage => {
-            crate::product::defaults::allows_extra(p, "", false, &a.binding)
+            crate::product::defaults::allows_extra(p, key, false, &a.binding)
         }
         Perfect180 | NativeDefault | LocalKeymap | MacroQueue | DpiStage | SavedSetting => false,
     }
+}
+
+/// Width only. A local switch does not consume a stored action. The full
+/// planner still validates addresses, layers, macro IDs and action contents.
+pub fn exceeds_payload(p: &Product, b: &Input, binding: &super::Binding) -> bool {
+    let Some(&s) = spec(p.pid) else { return false };
+    Route::new(p, s).is_ok_and(|route| {
+        binding.encode().is_ok_and(|a| !route.fits(&a))
+            && crate::catalog::onboard::inputs::route(p, b).is_none()
+            && super::stored_address(p, b).is_some()
+    })
 }
 
 type Changes = BTreeMap<u8, [Option<Assignment>; 2]>;
@@ -399,7 +415,7 @@ fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
                 ) {
                     crate::product::defaults::allows_extra(p, &b.id, layer == 1, &a.binding)
                 } else {
-                    supported(p, s, a)
+                    supported(p, s, key, a)
                 },
                 "{} cannot store {} on {}",
                 p.name,
@@ -422,7 +438,7 @@ fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
             }
             let action = binding.encode()?;
             ensure!(
-                route.op != ANALOG || action[1] <= 3,
+                route.fits(&action),
                 "{} exceeds the analog assignment payload",
                 b.label
             );
@@ -794,13 +810,21 @@ impl StoredKeys {
 /// Reserve even dangling macro IDs before allocating new macros. An unknown
 /// function may reference storage that looks free in the macro directory.
 pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> {
+    Ok(macro_references(link, tx, slots)?.into_keys().collect())
+}
+
+pub(crate) fn macro_references(
+    link: &mut Link,
+    tx: u8,
+    slots: &[u8],
+) -> Result<BTreeMap<u16, BTreeSet<u8>>> {
     let p = PRODUCTS.get(&link.pid).context("Unknown device")?;
     let s = *spec(link.pid).context("No profile storage")?;
     let route = Route::new(p, s)?;
     route.check(link, tx)?;
     ensure!(s.feature("macroGroup"), "No stored macros on this device");
     let ids = route.inventory(link)?;
-    let mut reserved = BTreeSet::new();
+    let mut reserved = BTreeMap::<u16, BTreeSet<u8>>::new();
     for slot in std::iter::once(0).chain(slots.iter().copied().filter(|&slot| slot != 0)) {
         ensure!(slot <= s.slots, "Invalid profile number");
         for &id in &ids {
@@ -817,7 +841,7 @@ pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet
                             n != 0,
                             "Invalid macro reference on input {id} in slot {slot}"
                         );
-                        reserved.insert(n);
+                        reserved.entry(n).or_default().insert(slot);
                     }
                     // Known non-macro functions include keyboard-only media,
                     // lighting, controller, and system keys.

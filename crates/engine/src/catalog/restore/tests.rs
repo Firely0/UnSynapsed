@@ -1,4 +1,7 @@
 use super::*;
+
+mod speaker_recall;
+
 const HAPTIC: Control = Control::Sound(sound::Setting::Haptic);
 fn nari() -> Unit {
     Unit::new(0x51a, b"headset", 1)
@@ -431,7 +434,7 @@ fn eq_switch_and_preset_are_remembered_independently() -> Result<()> {
         let saved = &book[&unit.folder()].profiles["Gaming"];
         Request::new(unit, saved, None).unwrap().fields[0]
             .1
-            .resolve(control, live)
+            .resolve(unit.pid, control, live)
     };
     confirm(&mut book, bank(7, 1, true), bank(7, 1, false));
     assert_eq!(resolve(&book, bank(8, 2, true))?, bank(8, 2, false));
@@ -466,7 +469,7 @@ fn eq_switch_and_preset_are_remembered_independently() -> Result<()> {
         enabled: Some(false),
         preset: None,
     };
-    assert_eq!(obsolete.resolve(control, current)?, current);
+    assert_eq!(obsolete.resolve(unit.pid, control, current)?, current);
     Ok(())
 }
 #[test]
@@ -493,6 +496,70 @@ fn headset_restore_scope_excludes_mixer_privacy_and_source_controls() {
     haptic.sort_unstable();
     assert_eq!(haptic, [0x51a, 0x52c, 0x52d, 0x533, 0x567, 0x568, 0x59f]);
 }
+#[test]
+fn bluetooth_profile_edits_require_the_reviewed_slot_and_confirmed_setting() -> Result<()> {
+    for (pid, id, control, previous, next) in [
+        (
+            0xe9,
+            2,
+            Control::BluetoothThreshold,
+            Value::Threshold(13),
+            Value::Threshold(26),
+        ),
+        (
+            0x2f6,
+            6,
+            Control::BluetoothEffect { zone: 0, mask: 6 },
+            Value::Effect(1, [255; 3]),
+            Value::Effect(2, [255; 3]),
+        ),
+    ] {
+        let unit = Unit::paired(pid, b"profile approval");
+        let slot = Slot::named(id, &format!("Profile {id}"));
+        let change = Change {
+            pid,
+            control,
+            previous,
+            next,
+        };
+        let review = || Edit::new(unit, "Home".into(), change).unwrap();
+        assert!(review().pin(None).is_none());
+        let mut book = Book::new();
+        let confirm = |book: &mut Book, value| {
+            review()
+                .pin(Some(slot.clone()))
+                .unwrap()
+                .confirm(&vec![(control, Ok(value))], book);
+        };
+        confirm(&mut book, previous);
+        assert!(book.is_empty());
+        confirm(&mut book, next);
+        let saved = &book[&unit.folder()].profiles["Home"];
+        let key = setting_key(control);
+        assert!(Request::new(unit, saved, Some(&[(key.clone(), previous)].into())).is_none());
+        let request = Request::new(unit, saved, Some(&[(key, next)].into())).unwrap();
+        assert_eq!(request.slot.as_ref(), Some(&slot));
+        assert_eq!(
+            request.run(
+                |_| false,
+                |edit| {
+                    if let Some(actual) = edit {
+                        assert_eq!(
+                            (actual.pid, actual.control, actual.next),
+                            (pid, control, next)
+                        );
+                        Ok(vec![(control, Ok(next))])
+                    } else {
+                        Ok(vec![(control, Ok(previous))])
+                    }
+                }
+            )?,
+            1
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn bluetooth_brightness_follows_the_profile_after_a_scan_and_requires_the_same_scale() -> Result<()>
 {
@@ -631,6 +698,7 @@ fn power_calibration_and_audio_follow_their_model_scope() {
         Property::View,
         Property::Isp(Feature::ViewAngle),
         Property::Isp(Feature::Tracking),
+        Property::Isp(Feature::ExposureLimit),
     ] {
         assert!(!eligible(0xe0a, Control::Camera(property)));
     }

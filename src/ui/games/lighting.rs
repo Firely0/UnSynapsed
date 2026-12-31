@@ -4,10 +4,10 @@ use super::*;
 use crate::{games::LocalKeys, studio::Output};
 
 pub(super) struct Choices {
-    target: Output,
-    label: &'static str,
-    profiles: Vec<String>,
-    scenes: Vec<String>,
+    pub(super) target: Output,
+    pub(super) label: &'static str,
+    pub(super) profiles: Vec<String>,
+    pub(super) scenes: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -90,9 +90,8 @@ pub(super) fn follow_selection(
     choices: &[Choices],
     game: &mut Game,
     old: Option<&LocalKeys>,
-    mouse: bool,
+    next: Option<&LocalKeys>,
 ) {
-    let next = if mouse { &game.mouse } else { &game.keyboard }.as_ref();
     if old == next {
         return;
     }
@@ -193,17 +192,17 @@ mod tests {
             mouse: Some(key("One")),
             ..Game::new_link()
         };
-        follow_selection(&choices, &mut game, None, true);
+        follow_selection(&choices, &mut game, None, Some(&key("One")));
         assert_eq!(game.profile_lighting[&target], "One");
         game.mouse = Some(key("Two"));
-        follow_selection(&choices, &mut game, Some(&key("One")), true);
+        follow_selection(&choices, &mut game, Some(&key("One")), Some(&key("Two")));
         assert_eq!(game.profile_lighting[&target], "Two");
         game.profile_lighting.clear();
         game.mouse = Some(key("One"));
-        follow_selection(&choices, &mut game, Some(&key("Two")), true);
+        follow_selection(&choices, &mut game, Some(&key("Two")), Some(&key("One")));
         assert!(game.profile_lighting.is_empty());
         game.scenes.insert(target, "One".into());
-        follow_selection(&choices, &mut game, None, true);
+        follow_selection(&choices, &mut game, None, Some(&key("One")));
         assert!(game.profile_lighting.is_empty());
         assert_eq!(game.scenes[&target], "One");
     }

@@ -321,7 +321,7 @@ impl Gate {
     fn new(channels: usize) -> Self {
         // A large AUHAL slice can contain more than 384 blocks at 7.1.
         // Keep room for the next slice while the worker validates this one.
-        let per_slice = (io::MAX_FRAMES as usize).div_ceil(SAMPLES / channels.clamp(2, 8));
+        let per_slice = (io::MAX_FRAMES as usize).div_ceil(SAMPLES / channels.clamp(2, 12));
         Self {
             channels,
             blocks: ArrayQueue::new(384.max(2 * per_slice)),
@@ -332,7 +332,7 @@ impl Gate {
         }
     }
     fn record(&self, previous: &mut usize, data: &[f32]) -> bool {
-        if !(2..=8).contains(&self.channels)
+        if !matches!(self.channels, 2..=8 | 12)
             || data.is_empty()
             || !data.len().is_multiple_of(self.channels)
             || !data.iter().all(|v| v.is_finite())
@@ -548,13 +548,13 @@ impl Route<'_> {
                 })?;
                 playing = active;
             }
-            meters.set_channels(
+            meters.set_map(
                 if phase == Phase::Playing
                     || (!self.delivery.mutes() && playing && watch.activity == Activity::Playing)
                 {
-                    map.channels()
+                    map.present()
                 } else {
-                    0
+                    [false; 12]
                 },
             );
             bus.opened.store(phase != Phase::Probe, Ordering::Release);

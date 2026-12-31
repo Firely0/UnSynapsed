@@ -34,6 +34,7 @@ fn route() -> (Route, outputs::Endpoints) {
     (
         Route {
             pid: 1392,
+            blade: None,
             front: Some(outputs::key("a")),
             rear: Some(outputs::key("b")),
             source: None,
@@ -89,14 +90,19 @@ fn preview_bus(solo: Option<usize>) -> Shared {
 
 #[test]
 fn preview_waits_for_the_last_complete_buffer_at_the_actual_output_rate() {
-    for (rate, solo) in [
-        (32_000, Some(0)),
-        (44_100, Some(3)),
-        (48_000, None),
-        (96_000, Some(5)),
-        (192_000, Some(7)),
+    for (rate, solo, heights) in [
+        (32_000, Some(0), false),
+        (44_100, Some(3), false),
+        (48_000, None, false),
+        (48_000, None, true),
+        (48_000, Some(11), true),
+        (96_000, Some(5), false),
+        (192_000, Some(7), false),
     ] {
-        let bus = preview_bus(solo);
+        let mut bus = preview_bus(solo);
+        Arc::get_mut(bus.meters.as_mut().unwrap())
+            .unwrap()
+            .test_heights = heights;
         let mut sink = Sink::new(bus.clone(), Mode::Test, rate, true, None);
         let frames = rate as usize / 10;
         // Outputs can receive several silent buffers before the first
@@ -106,7 +112,13 @@ fn preview_waits_for_the_last_complete_buffer_at_the_actual_output_rate() {
         }
         let start = Instant::now();
         let mut preview = Preview::begin(&bus, start).unwrap();
-        let steps = if solo.is_some() { 10 } else { 80 };
+        let steps = if solo.is_some() {
+            10
+        } else if heights {
+            120
+        } else {
+            80
+        };
         for step in 1..=steps {
             let data = block(&mut sink, frames);
             if step % 10 == 3 {
@@ -271,4 +283,177 @@ fn mirror_and_mute_change_during_playback() {
     assert!(block(&mut s, 1000).iter().all(|v| (*v - 0.4).abs() < 0.002));
     shared.mix.lock().unwrap().mute = true;
     assert!(block(&mut s, 100).iter().all(|v| *v == 0.));
+}
+
+#[test]
+fn changing_blade_output_does_not_apply_a_headphone_curve_to_speakers() {
+    use blade::Port;
+    let speaker = Mix {
+        blade: Some(Port::Speakers),
+        headphones: Some(spatial::Plan {
+            enabled: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut phones = speaker;
+    phones.headphones.as_mut().unwrap().eq[0] = 6;
+    assert!(!phones.valid());
+    phones.blade = Some(Port::Headphones);
+    assert!(phones.valid());
+    let session = Session {
+        route: Route {
+            pid: 0x2e1,
+            blade: speaker.blade,
+            source: Some([1; 32]),
+            rear: Some([2; 32]),
+            ..Default::default()
+        },
+        mode: Mode::Live,
+        profile: "Default".into(),
+        handle: None,
+        shared: Shared::new(speaker),
+    };
+    session.update(phones);
+    assert!(session.shared.stopped());
+    assert_eq!(*session.shared.mix.lock().unwrap(), speaker);
+}
+
+#[test]
+fn seiren_app_mic_uses_the_processed_signal_without_monitor_attenuation() {
+    for preview in [false, true] {
+        let route = Route {
+            pid: 0x542,
+            source: Some([1; 32]),
+            rear: preview.then_some([2; 32]),
+            ..Default::default()
+        };
+        let mix = Mix {
+            mic: Some(voice::Plan {
+                high_pass: true,
+                limiter: true,
+                ..Default::default()
+            }),
+            rear: 100,
+            ..Default::default()
+        };
+        let mut s = Session::spawn(route, "Test".into(), mix, Mode::Mic, move |bus| {
+            let tap = Tap::new(48_000);
+            let mut sink = Sink::new(bus.clone(), Mode::Mic, 48_000, true, Some(tap.clone()));
+            bus.opened.store(true, Ordering::Release);
+            assert_eq!(bus.sidetone.is_some(), preview);
+            let mut peak = 0_f32;
+            for _ in 0..40 {
+                tap.feed(480, 1, |n| (std::f32::consts::TAU * n as f32 / 48.).sin());
+                peak = block(&mut sink, 480).into_iter().fold(peak, f32::max);
+            }
+            let limit = if preview { 0.12 } else { 0.8 };
+            assert!(peak <= limit + 0.0001 && peak > limit - 0.01, "peak {peak}");
+            assert_eq!(bus.stopped(), preview);
+            Ok(())
+        })
+        .unwrap();
+        s.handle.take().unwrap().join().unwrap().unwrap();
+    }
+}
+
+fn sidetone_sink(level: u8, rate: u32) -> (Session, Tap, Sink) {
+    let route = Route {
+        pid: 0x56d,
+        source: Some([1; 32]),
+        rear: Some([2; 32]),
+        ..Route::default()
+    };
+    let session = Session {
+        route,
+        mode: Mode::Sidetone,
+        profile: "Local".into(),
+        shared: Shared {
+            #[cfg(any(windows, target_os = "macos"))]
+            watched_mic: Some(route),
+            sidetone: Some(Arc::new(Sidetone {
+                loud: AtomicBool::new(false),
+            })),
+            ..Shared::new(Mix::sidetone(level))
+        },
+        handle: None,
+    };
+    let tap = Tap::new(rate);
+    let sink = Sink::new(
+        session.shared.clone(),
+        Mode::Sidetone,
+        rate,
+        true,
+        Some(tap.clone()),
+    );
+    session.shared.opened.store(true, Ordering::Release);
+    (session, tap, sink)
+}
+
+#[test]
+fn sidetone_drops_stale_audio_and_limits_dry_monitor_gain() {
+    assert_eq!(Mode::Mic.duration(), Some(Duration::from_secs(60)));
+    assert_eq!(Mode::Sidetone.duration(), None);
+    let (s, tap, mut output) = sidetone_sink(100, 48_000);
+    tap.feed(4800, 1, |_| -1.);
+    tap.feed(480, 1, |_| 0.1);
+    let first = block(&mut output, 240);
+    assert!(first.iter().all(|&v| (0.0..=0.0151).contains(&v)));
+    assert!(first.iter().any(|&v| v > 0.001));
+    for (percent, expected) in [(100, 0.015), (20, 0.003), (50, 0.0075)] {
+        s.update(Mix::sidetone(percent));
+        for _ in 0..48 {
+            tap.feed(240, 1, |_| 0.1);
+            block(&mut output, 240);
+        }
+        tap.feed(240, 1, |_| 0.1);
+        let peak = block(&mut output, 240).into_iter().fold(0., f32::max);
+        assert!((peak - expected).abs() < 0.0002, "{percent}: {peak}");
+    }
+    s.update(Mix::sidetone(0));
+    assert!(!s.opened());
+    tap.feed(480, 1, |_| 0.1);
+    assert!(block(&mut output, 480).iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn sidetone_stops_on_sustained_loud_input_and_never_adds_gain_or_eq() {
+    for rate in [32_000, 44_100, 48_000, 96_000] {
+        let (s, tap, mut output) = sidetone_sink(100, rate);
+        let count = rate as usize / 100;
+        for i in 0..45 {
+            tap.feed(count, 1, |n| {
+                if i == 1 {
+                    1.
+                } else if i < 19 {
+                    0.04
+                } else {
+                    (std::f32::consts::TAU * 1000. * n as f32 / rate as f32).sin()
+                }
+            });
+            assert!(block(&mut output, count).iter().all(|x| x.abs() <= 0.15001));
+            if i < 35 {
+                assert!(s.opened())
+            }
+        }
+        assert!(!s.opened());
+        assert!(
+            s.shared
+                .sidetone
+                .as_ref()
+                .unwrap()
+                .loud
+                .load(Ordering::Acquire)
+        );
+        assert!(block(&mut output, count).iter().all(|&x| x == 0.));
+    }
+    let (s, _, _) = sidetone_sink(25, 48_000);
+    s.update(Mix {
+        mic: Some(voice::Plan {
+            normalize: 100,
+            ..Default::default()
+        }),
+        ..Mix::sidetone(25)
+    });
+    assert!(!s.opened());
 }

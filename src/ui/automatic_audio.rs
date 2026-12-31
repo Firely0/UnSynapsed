@@ -999,6 +999,7 @@ mod tests {
                         key: speakers.key,
                         pid: None,
                         label: speakers.label.clone(),
+                        blade: None,
                     }],
                     active: speakers.key,
                 }),

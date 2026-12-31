@@ -26,6 +26,7 @@ pub(super) struct Session {
     feed: Feed,
     pub id: u64,
     kinds: BTreeSet<Kind>,
+    report_routing: bool,
     effects: BTreeMap<String, Effect>,
     effect_bytes: usize,
     pub last: Instant,
@@ -77,6 +78,7 @@ impl Session {
             feed: feed.clone(),
             id,
             kinds,
+            report_routing: info["unsynapsed_routing"].as_u64() == Some(1),
             effects: BTreeMap::new(),
             effect_bytes: 0,
             last: Instant::now(),
@@ -93,6 +95,7 @@ impl Session {
                 state.disconnect_editor();
             }
             state.clients.remove(&self.id);
+            state.remove_haptic_client(self.id);
             drop(state);
             self.effects.clear();
             self.effect_bytes = 0;
@@ -119,14 +122,22 @@ impl Session {
             }
             ("POST", "/event") => body["name"].as_str().and_then(|text| {
                 let mut state = self.feed.state();
+                if text.is_empty() && state.clients.get(&self.id)?.haptic_source {
+                    state.haptic_event(self.id, text, now);
+                    return Some(result(0));
+                }
+                state.settle_wheels(now, 0);
                 let library = state.library.clone();
                 let client = state.clients.get_mut(&self.id)?;
-                Some(result(client.events.fire(
-                    &library,
-                    client.registered,
-                    text,
-                    now,
-                )))
+                let rgb =
+                    client
+                        .events
+                        .fire_for(&library, &client.title, client.registered, text, now);
+                state.settle_wheels(now, 0);
+                if matches!(rgb, 0 | NOT_FOUND) && state.haptic_event(self.id, text, now) {
+                    return Some(result(0));
+                }
+                Some(result(rgb))
             }),
             ("GET" | "PUT", "/editor") => self.feed.editor_request(self.id, method, body),
             ("GET", "/status") => self.status(),
@@ -136,9 +147,19 @@ impl Session {
                     let Some(value) = focus.as_bool() else {
                         return result(BAD_PARAMETER);
                     };
-                    if let Some(client) = self.feed.state().clients.get_mut(&self.id) {
+                    let mut state = self.feed.state();
+                    // A renewal after a gap only qualifies future events.
+                    state.settle_wheels(now, 0);
+                    if let Some(client) = state.clients.get_mut(&self.id) {
+                        let expired = client.focus_expired(now);
                         client.foreground = value;
+                        client.focus_reported = true;
+                        client.last_focus = Some(now);
+                        if !value || expired {
+                            state.cancel_haptics(self.id);
+                        }
                     }
+                    state.settle_wheels(now, 0);
                 }
                 self.tick += 1;
                 Some(json!({"tick":self.tick}))
@@ -161,7 +182,7 @@ impl Session {
     fn status(&self) -> Option<Value> {
         // Read the grant and the matching inventory in one snapshot. The
         // native client's bounded reply parser expects a flat object.
-        let state = self.feed.state();
+        let mut state = self.feed.state();
         let status = state.availability(self.id)?;
         let [
             keyboards,
@@ -199,7 +220,7 @@ impl Session {
             Endpoint::Device(kind, models) => (kind, models),
             _ => return None,
         };
-        let state = self.feed.state();
+        let mut state = self.feed.state();
         let (_, visible) = state.status_for(self.id)?;
         let count = if visible & kind.bit() != 0 {
             state.inventory.count(models)
@@ -211,21 +232,42 @@ impl Session {
         )
     }
 
+    // The optional native client can have a running player for each
+    // canvas. Identify a successful publication by its logical routes,
+    // never by the currently attached or permitted physical devices.
+    fn publication(&self, applied: bool, effect: &Effect) -> Value {
+        if !applied {
+            return result(NOT_SUPPORTED);
+        }
+        if self.report_routing {
+            let mask = effect
+                .addresses()
+                .fold(0, |mask, address| mask | address.0.bit());
+            return json!({"result":0,"published_mask":mask});
+        }
+        result(0)
+    }
+
     fn draw(&mut self, path: &str, body: &Value, store: bool) -> Option<Value> {
         let endpoint = Endpoint::parse(path, &self.kinds)?;
         if matches!(endpoint, Endpoint::Device(_, [])) {
             return Some(result(DEVICE_NOT_AVAILABLE));
         }
-        let parse = |v| endpoint.decode(&self.kinds, v);
+        let parse = |v| {
+            let effect = endpoint.decode(&self.kinds, v)?;
+            if matches!(effect, Effect::Reactive(..))
+                && !self.feed.state().clients.get(&self.id)?.reactive.eligible
+            {
+                return None;
+            }
+            Some(effect)
+        };
         if !store {
             let effect = parse(body)?;
-            let applied = self
-                .feed
-                .state()
-                .clients
-                .get_mut(&self.id)?
-                .publish(&effect);
-            return Some(result(if applied { 0 } else { NOT_SUPPORTED }));
+            let mut state = self.feed.state();
+            let applied = state.clients.get_mut(&self.id)?.publish(&effect);
+            state.settle_wheels(Instant::now(), 0);
+            return Some(self.publication(applied, &effect));
         }
         let group = body.get("effects");
         if group.is_some()
@@ -288,24 +330,21 @@ impl Session {
         let client = feed.clients.get_mut(&self.id)?;
         let mut results = Vec::with_capacity(keys.len());
         for id in keys {
-            let code = if delete {
+            let reply = if delete {
                 if let Some(effect) = self.effects.remove(&id) {
                     self.effect_bytes -= effect.bytes();
-                    0
+                    result(0)
                 } else {
-                    NOT_FOUND
+                    result(NOT_FOUND)
                 }
             } else if let Some(effect) = self.effects.get(&id) {
-                if client.publish(effect) {
-                    0
-                } else {
-                    NOT_SUPPORTED
-                }
+                self.publication(client.publish(effect), effect)
             } else {
-                NOT_FOUND
+                result(NOT_FOUND)
             };
-            results.push(result(code));
+            results.push(reply);
         }
+        feed.settle_wheels(Instant::now(), 0);
         if group.is_some() {
             Some(json!({"results":results}))
         } else {

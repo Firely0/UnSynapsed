@@ -27,7 +27,7 @@ pub(crate) fn mode_tx(pid: u16) -> Option<u8> {
 pub enum Route {
     Paired,
     Volume(bool),
-    Special,
+    Special(u8),
     Cooling(cooling::Button),
     Pod(pod::Gesture),
     Keypad(u8),
@@ -52,7 +52,7 @@ impl Route {
         match self {
             Self::Paired => "The command dial stores one preset for both directions.",
             Self::Volume(_) => "Volume wheel · local playback",
-            Self::Special => "Special key · local playback",
+            Self::Special(_) => "Special key · local playback",
             Self::Cooling(_) => "Short press · local playback",
             Self::Pod(_) => "Control Pod gesture · local playback",
             Self::Keypad(_) => "Button · local playback",
@@ -65,11 +65,26 @@ impl Route {
     pub fn local(self) -> bool {
         !matches!(self, Self::Fixed | Self::Paired | Self::StickGroup)
     }
-    /// Only physical Tartarus controls share the local keypad player.
-    /// The two legacy mouse number pads use the same trigger type.
+    /// These controls have an independent state in a private snapshot or pad.
+    /// A pulse can be a target, but it cannot hold a layer.
     pub fn local_layers(self, model: u16) -> bool {
-        crate::product::keymaps::supported(model)
-            && matches!(self, Self::Keypad(_) | Self::Stick(_))
+        match self {
+            Self::Keypad(_) => super::keypad::supported(model),
+            Self::Stick(_) => matches!(model, 0x22b | 0x244 | 0x2eb),
+            Self::Special(code) => special_keys(model).any(|(key, _)| key == code),
+            _ => false,
+        }
+    }
+    pub fn local_modifier(self, model: u16) -> bool {
+        // 02EB has two independent axes in 4-way mode, but exactly one
+        // direction in 8-way mode. Its other keys run on the device.
+        self.local_layers(model)
+            && !self.pulse()
+            && match self {
+                Self::Special(code) => special_keys(model).any(|(other, _)| other != code),
+                Self::Stick(true) => model != 0x2eb,
+                _ => true,
+            }
     }
     /// Suppressing these native actions is the only part of local playback
     /// that needs per-collection filtering on Windows.
@@ -89,6 +104,44 @@ impl Route {
                 | Self::Keypad(super::keypad::UP | super::keypad::DOWN)
         )
     }
+}
+
+/// Ability to follow a held local shortcut is independent of keymap banks.
+pub fn layer_target(model: u16) -> bool {
+    super::keypad::supported(model) || model == 0x2eb || special_keys(model).next().is_some()
+}
+
+/// Only a private multi-key report may drive a local layer. Final
+/// validation checks the actual connection and report width before use.
+pub(super) fn special_keys(model: u16) -> impl Iterator<Item = (u8, &'static str)> {
+    use std::{collections::BTreeMap, sync::LazyLock};
+    type LayerKeys = BTreeMap<u16, Vec<(u8, &'static str)>>;
+    // Consult the same physical inventory and menu table as the drawer once.
+    // An active editor can query eligibility for every key on every frame.
+    static KEYS: LazyLock<LayerKeys> = LazyLock::new(|| {
+        let mut index = LayerKeys::new();
+        for p in super::PRODUCTS.values().filter(|p| {
+            p.pid == p.model
+                && matches!(p.family, "Keyboard" | "Laptop" | "Mouse")
+                && !crate::catalog::switchblade::supported(p.model)
+        }) {
+            for b in &p.layout().buttons {
+                if let Some(code) = super::reports::code(p.model, &b.id)
+                    && b.editable(p)
+                    && let Some(menu) = crate::product::defaults::menu(p.model, &b.id)
+                    && !menu.locked
+                    && menu.offers(crate::bindings::ActionKind::HyperShift)
+                {
+                    index
+                        .entry(p.model)
+                        .or_default()
+                        .push((code, b.id.as_str()));
+                }
+            }
+        }
+        index
+    });
+    KEYS.get(&model).into_iter().flatten().copied()
 }
 
 /// Exactly one physical wheel with two independently assignable directions.
@@ -145,8 +198,7 @@ pub fn route(p: &Product, b: &Input) -> Option<Route> {
             (b.input == "ScrollUp") ^ matches!(p.model, 0x2b3 | 0x2cc | 0x2d4 | 0x2d7 | 0x2f4),
         )),
         _ if super::keypad::supported(p.model) => super::keypad::position(p.model, id).map(Keypad),
-        _ if super::reports::code(p.model, id).is_some() => Some(Special),
-        _ => None,
+        _ => super::reports::code(p.model, id).map(Special),
     }
 }
 
@@ -159,7 +211,7 @@ pub fn direction_key() -> String {
 pub fn stick_preference(p: &Product, set: &Profiles) -> Option<bool> {
     stick_preference_for(p, set, &set.selected)
 }
-pub(crate) fn stick_preference_for(p: &Product, set: &Profiles, name: &str) -> Option<bool> {
+pub fn stick_preference_for(p: &Product, set: &Profiles, name: &str) -> Option<bool> {
     if p.family != "Keypad" {
         return None;
     }
@@ -203,6 +255,37 @@ pub fn set_stick_preference(set: &mut Profiles, eight: bool) {
             direction_key(),
             Preference::Choice(if eight { "8-Way" } else { "4-Way" }.into()),
         );
+}
+
+/// Digital playback replaces the complete stick. The local fallback is
+/// keyboard navigation. Synapse can fill missing directions with axes on
+/// these layouts, so the importer offers that conversion explicitly.
+pub fn stick_defaults(
+    p: &Product,
+    b: &Input,
+    eight: bool,
+) -> Option<(u8, Option<crate::game_keys::pad::Direction>)> {
+    use crate::game_keys::pad::{Direction::*, Port};
+    if route(p, b) != Some(Route::Stick(eight)) {
+        return None;
+    }
+    let key = super::stick::navigation(&b.id)?;
+    let axis = if (eight || p.model == super::joystick::PID) && Port::Joystick.available(p, b) {
+        match b.id.as_str() {
+            "KEY_UP_ARROW" | "KEY_UP_DPAD" => Some(Up),
+            "KEY_DOWN_ARROW" | "KEY_DOWN_DPAD" => Some(Down),
+            "KEY_LEFT_ARROW" | "KEY_LEFT_DPAD" => Some(Left),
+            "KEY_RIGHT_ARROW" | "KEY_RIGHT_DPAD" => Some(Right),
+            "KEY_UP_LEFT_ARROW" => Some(Nw),
+            "KEY_UP_RIGHT_ARROW" => Some(Ne),
+            "KEY_DOWN_LEFT_ARROW" => Some(Sw),
+            "KEY_DOWN_RIGHT_ARROW" => Some(Se),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Some((key, axis))
 }
 
 fn dial_key() -> String {

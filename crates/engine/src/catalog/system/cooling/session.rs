@@ -60,7 +60,7 @@ impl Rule {
         );
         let plan = match &policy {
             Policy::Follow(plan) => {
-                plan.validate(pid)?;
+                plan.validate_follow(prev)?;
                 plan.clone()
             }
             Policy::HyperBoost { .. } => Plan::new(pid, Some(prev)),
@@ -156,6 +156,7 @@ impl Rule {
             bail!("{reason}");
         }
         let pid = current.pid;
+        self.status.plan.validate_follow(current)?;
         let bank = self.status.plan.bank(current.battery);
         let m = bank.definition(pid, current.battery)?;
         let code = m.code(current.battery);
@@ -174,16 +175,21 @@ impl Rule {
         }
         self.update(|v| v.select(code))?;
         if let Some(pair) = tune.levels {
-            for (idx, v) in pair.into_iter().enumerate() {
+            for _ in 0..2 {
+                let current = self
+                    .status
+                    .setting
+                    .levels
+                    .context("System did not return the current CPU and GPU levels")?;
+                if current == pair {
+                    break;
+                }
+                let next = m.next_levels(current, pair)?;
+                self.update(|s| s.levels = Some(next))?;
                 ensure!(
-                    self.status.setting.levels.is_some(),
-                    "System did not return the current CPU and GPU levels"
+                    self.status.setting.levels == Some(next),
+                    "The system adjusted the performance preset. Refresh to see the current levels."
                 );
-                self.update(|s| {
-                    if let Some(levels) = &mut s.levels {
-                        levels[idx] = v;
-                    }
-                })?;
             }
         }
         self.status.temps = temps;
@@ -319,16 +325,15 @@ impl Rule {
         self.release()
     }
     pub fn tick(&mut self) -> Result<()> {
-        if self.last.elapsed() < Duration::from_secs(1) {
-            return Ok(());
-        }
         if let Some(boost) = &mut self.boost {
-            ensure!(
-                self.last.elapsed() < Duration::from_secs(5),
-                "Temperature sampling was interrupted"
-            );
+            if !hyperboost::due(self.last.elapsed())? {
+                return Ok(());
+            }
             boost.step(&mut self.link, self.power, &mut self.status)?;
             self.last = Instant::now();
+            return Ok(());
+        }
+        if self.last.elapsed() < Duration::from_secs(1) {
             return Ok(());
         }
         let battery = (self.power)()?;
@@ -397,7 +402,7 @@ impl Request {
         let plan = match &self.plan {
             None => return "Stop following power changes?".to_owned(),
             Some((Policy::Follow(plan), _)) => plan,
-            Some((Policy::HyperBoost { .. }, _)) => return "Start HyperBoost on this Blade and the connected cooling pad? Keep the vents clear. The pad runs at 2400 RPM when either temperature is unavailable. Stopping restores the previous automatic mode if power permits. After an unexpected exit, check the laptop and pad settings.".into(),
+            Some((Policy::HyperBoost { .. }, _)) => return "Start HyperBoost on this Blade and the connected cooling pad? Keep the vents clear. The app targets 2400 RPM if either temperature is missing and keeps any higher target. Stopping restores the previous automatic mode if power permits. After an unexpected exit, check the laptop and pad settings.".into(),
         };
         let summary = |battery| {
             let bank = plan.bank(battery);

@@ -15,6 +15,25 @@ pub(super) struct Endpoint {
 }
 
 impl Endpoint {
+    #[cfg(test)]
+    pub(super) fn sample(product: u16) -> Self {
+        let mut source = [0; 32];
+        let name = r"\\.\DISPLAY4";
+        for (at, ch) in source.iter_mut().zip(name.encode_utf16()) {
+            *at = ch;
+        }
+        Self {
+            product,
+            source,
+            path: "private path".into(),
+            hdr: false,
+        }
+    }
+    pub(super) fn output(&self) -> Option<String> {
+        let source = String::from_utf16_lossy(&self.source);
+        super::session::display_name(source.trim_end_matches('\0'))
+    }
+
     // Obtain EDID for this exact active display path. Never associate a
     // monitor by its ordinal, friendly name, desktop position or GPU.
     pub(super) fn serial(&self) -> Option<PanelId> {

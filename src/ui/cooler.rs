@@ -2,6 +2,33 @@
 use super::*;
 use crate::catalog::hanbo::{Mode, Part, Setting};
 
+// One display-only choice for all cooling pages in this window. Keep
+// physical limits, persisted curves and controller packets in Celsius.
+fn unit_id() -> Id {
+    Id::new("cooling-temperature-units")
+}
+
+pub(super) fn fahrenheit(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp(unit_id())).unwrap_or_default()
+}
+
+pub(super) fn choose_unit(ui: &mut Ui) -> bool {
+    let mut selected = usize::from(fahrenheit(ui));
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(120.), 36.), Sense::hover());
+    segments(ui, r, "temperature-units", &["°C", "°F"], &mut selected);
+    let unit = selected == 1;
+    ui.data_mut(|d| d.insert_temp(unit_id(), unit));
+    unit
+}
+
+pub(super) fn temperature(n: u16, fahrenheit: bool) -> String {
+    if fahrenheit {
+        format!("{:.1} °F", f32::from(n) * 0.18 + 32.)
+    } else {
+        format!("{:.1} °C", f32::from(n) / 10.)
+    }
+}
+
 pub(super) fn levels(ui: &mut Ui, x: &mut u8, y: &mut u8) {
     let key = ui.id().with("unified-levels");
     let mut linked = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(true) && x == y;
@@ -70,6 +97,7 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
             tr("CPU temperature · requires UnSynapsed")
         },
     );
+    let fahrenheit = fahrenheit(ui);
     let count = part.count();
     let (r, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 215.), Sense::click_and_drag());
@@ -137,7 +165,7 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
         draw.text(
             point(i, 0) + vec2(0., 13.),
             Align2::CENTER_CENTER,
-            format!("{}°", 20 + i * 10),
+            format!("{}°", if fahrenheit { 68 + i * 18 } else { 20 + i * 10 }),
             FontId::proportional(12.),
             INK,
         );

@@ -9,14 +9,12 @@ mod ui;
 mod update;
 use eframe::egui;
 use storage::APP_NAME;
-use unsynapsed_base::{
-    controls, daytime, foreground, launcher, meter, pointer, programs, storage, wake,
-};
+use unsynapsed_base::{controls, daytime, foreground, launcher, pointer, programs, storage, wake};
 #[cfg(target_os = "macos")]
 use unsynapsed_engine::mac;
 use unsynapsed_engine::{
     bindings, brightness, catalog, chroma, device, equalizer, game_keys, games, hotkeys, link,
-    matching, model, pairing, panels, product, routes, studio, wheel,
+    matching, meter, model, pairing, panels, product, routes, studio, wheel,
 };
 use unsynapsed_import::{profile_file, synapse};
 use unsynapsed_runtime::{game_input, worker};
@@ -29,11 +27,11 @@ fn app_name_matches_the_executable() {
 
 // The UI and worker must see the same hardware guards as the engine.
 #[cfg(test)]
-const _: () = assert!(unsynapsed_engine::TEST_SUPPORT);
+const _: () = assert!(unsynapsed_engine::TEST_SUPPORT && storage::ISOLATED);
 // A release that skips hardware settle times and safety reads must not build.
 #[cfg(not(any(test, debug_assertions)))]
 const _: () = assert!(
-    !unsynapsed_engine::TEST_SUPPORT,
+    !unsynapsed_engine::TEST_SUPPORT && !storage::ISOLATED,
     "test-support disables hardware checks and must stay in dev-dependencies"
 );
 
@@ -74,7 +72,7 @@ fn main() -> eframe::Result {
     }
     // `cargo build --all-targets` builds a debug app with the test features on.
     #[cfg(not(test))]
-    if unsynapsed_engine::TEST_SUPPORT {
+    if unsynapsed_engine::TEST_SUPPORT || storage::ISOLATED {
         eprintln!("This build is for tests only. Use `cargo run` or `cargo build`.");
         std::process::exit(1);
     }
@@ -89,6 +87,11 @@ fn main() -> eframe::Result {
         && flag == "--wheel-input"
     {
         catalog::onboard::local::raw_wheel::helper(pid);
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if args == ["--local-mouse-buttons"] {
+        catalog::onboard::local::mouse_buttons::helper();
         return Ok(());
     }
     #[cfg(windows)]
@@ -281,9 +284,15 @@ fn main() -> eframe::Result {
                 }
                 let direct = catalog::polling::diagnostic::direct(pid);
                 let rows = if let Some(rx) = receiver {
-                    let (rows, info) = catalog::read_paired_mouse(pid, rx)?;
-                    println!("Paired mouse {pid:04X} via receiver {rx:04X}\n{info}");
-                    rows
+                    if pairing::fixed_children(rx).is_some() {
+                        let (rows, info) = catalog::read_fixed_child(pid, rx)?;
+                        println!("{info}");
+                        rows
+                    } else {
+                        let (rows, info) = catalog::read_paired_mouse(pid, rx)?;
+                        println!("Paired mouse {pid:04X} via receiver {rx:04X}\n{info}");
+                        rows
+                    }
                 } else if let Some(p) = direct {
                     let (rows, info) = catalog::polling::diagnostic::read(p, p.open_controls()?)?;
                     println!("Direct mouse connection {pid:04X}\n{info}");
@@ -354,7 +363,10 @@ fn main() -> eframe::Result {
                 if !scan.paired_routes.contains(&pid)
                     && let Some(&(level, charging)) = scan.battery.get(&pid)
                 {
-                    print!("  {level}%{}", if charging { " charging" } else { "" });
+                    print!(
+                        "  {}",
+                        crate::catalog::Value::Battery(level, charging).display()
+                    );
                 }
                 println!();
             }
@@ -365,7 +377,10 @@ fn main() -> eframe::Result {
                     catalog::PRODUCTS[&via].name
                 );
                 if let Some(&(level, charging)) = scan.battery.get(&id) {
-                    print!("  {level}%{}", if charging { " charging" } else { "" });
+                    print!(
+                        "  {}",
+                        crate::catalog::Value::Battery(level, charging).display()
+                    );
                 }
                 println!();
             }
@@ -373,7 +388,10 @@ fn main() -> eframe::Result {
                 let r = model::route(id);
                 print!("{} via {}", r.model.name, r.name);
                 if let Some(&(level, charging)) = scan.battery.get(&id) {
-                    print!("  {level}%{}", if charging { " charging" } else { "" });
+                    print!(
+                        "  {}",
+                        crate::catalog::Value::Battery(level, charging).display()
+                    );
                 }
                 println!();
             }
@@ -503,6 +521,11 @@ fn import_macros(args: &[String]) -> anyhow::Result<()> {
         for note in &drafts.warnings {
             eprintln!("{note}");
         }
+        anyhow::ensure!(
+            drafts.skipped == 0,
+            "Macro verification incomplete. Skipped {} macros.",
+            drafts.skipped
+        );
         let drafts = drafts.drafts;
         for macro_ in &drafts {
             macro_.encode_in(&drafts).with_context(|| {
@@ -522,6 +545,20 @@ fn import_macros(args: &[String]) -> anyhow::Result<()> {
         let mut lib = model::Library::load(model)?;
         println!("{}", synapse::merge(&mut lib, model, drafts)?);
     }
+    Ok(())
+}
+
+#[test]
+fn verification_fails_if_one_macro_was_skipped() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("independent.xml");
+    std::fs::write(
+        &path,
+        "<Macros><Macro><Name>Keep</Name><MacroEvents><MacroEvent><Type>0</Type><Number>0.1</Number></MacroEvent></MacroEvents></Macro><Macro><Name>Broken</Name></Macro></Macros>",
+    )?;
+    let err =
+        import_macros(&["--check-macros".into(), path.to_string_lossy().into_owned()]).unwrap_err();
+    assert!(err.to_string().contains("Skipped 1"), "{err:#}");
     Ok(())
 }
 

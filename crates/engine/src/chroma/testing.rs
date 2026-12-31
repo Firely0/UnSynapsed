@@ -23,7 +23,7 @@ pub(super) fn selector_inventory() -> Inventory {
     for pid in [
         0x0227, 0x0227, 0x0043, 0x0504, 0x0c00, 0x0208, 0x0f09, 0x020f, 0x023b, 0x0517, 0x0532,
     ] {
-        inventory.add(&crate::catalog::PRODUCTS[&pid]);
+        inventory.add_model(&crate::catalog::PRODUCTS[&pid]);
     }
     inventory
 }
@@ -49,6 +49,22 @@ pub fn send(port: u16, method: &str, path: &str, data: &Value) -> Value {
 
 pub fn with_server(f: impl FnOnce(&Feed, u16)) {
     with_servers(|feed, http, _| f(feed, http));
+}
+
+/// One cooperating registration, with no input or lighting approval.
+pub fn with_reactive_client(pid: u16, f: impl FnOnce(&Feed, u16, u64)) {
+    with_server(|feed, discovery| {
+        let mut devices = Inventory::default();
+        devices.add(&crate::catalog::PRODUCTS[&pid]);
+        feed.configure(devices, &Rules::new());
+        let mut info = registration("Local example", "game");
+        info["unsynapsed_reactive"] = json!(1);
+        let joined = send(discovery, "POST", "/razer/chromasdk", &info);
+        assert_eq!(joined["unsynapsed_reactive"], 1);
+        let port = joined["sessionid"].as_u64().unwrap() as u16;
+        let session = feed.applications()[0].session;
+        f(feed, port, session);
+    })
 }
 
 pub fn with_servers(f: impl FnOnce(&Feed, u16, u16)) {

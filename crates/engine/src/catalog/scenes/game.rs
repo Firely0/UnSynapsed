@@ -9,6 +9,16 @@ use std::collections::BTreeSet;
 pub(super) struct Layer {
     paint: Paint,
     pub(super) stream: Option<matrix::Stream>,
+    pub(super) classic: Option<classic::Playback>,
+}
+impl Layer {
+    fn plain(paint: &Paint) -> Self {
+        Self {
+            paint: paint.clone(),
+            stream: None,
+            classic: None,
+        }
+    }
 }
 
 impl Zone {
@@ -21,13 +31,24 @@ impl Zone {
 impl Player {
     pub(super) fn attach_game(&mut self, panel: &Panel, paint: &Paint) -> Result<()> {
         self.check_arrival()?;
+        if let Some(stream) = self.media_stream() {
+            ensure!(
+                panel.pid == self.link.pid && stream.matches_frame_panel(panel),
+                "Lighting layout changed"
+            );
+        }
+        if frame_effects_only(self.link.pid) {
+            ensure!(
+                self.scale > 0
+                    && (self.token == 0
+                        || matches!(&self.program, Program::Layers(t) if t.level > 0)),
+                "All lighting zones are off"
+            );
+        }
         if let Some(hub) = &self.kraken {
             hub.attach_game(&mut self.link, &self.program, self.scale, &paint.frame)?;
             self.ambient.interrupt();
-            self.game = Some(Layer {
-                paint: paint.clone(),
-                stream: None,
-            });
+            self.game = Some(Layer::plain(paint));
             return Ok(());
         }
         // Custom mode switches all hardware regions at once. If any are
@@ -74,18 +95,28 @@ impl Player {
             stream.stop_fast();
         }
         self.game = Some(Layer {
-            paint: paint.clone(),
             stream,
+            ..Layer::plain(paint)
         });
         Ok(())
     }
     pub(super) fn game_frame(&mut self, full: bool) -> Result<()> {
-        let level = self.unowned_frame_levels().then_some(matrix::Levels {
-            override_level: None,
-            scale: 100,
-        });
+        let level = (frame_effects_only(self.link.pid) || self.unowned_frame_levels()).then_some(
+            matrix::Levels {
+                override_level: None,
+                scale: self.scale,
+            },
+        );
         let game = self.game.as_mut().context("No active game frame")?;
+        // The UI can revoke a button grant between a game tick and this
+        // transfer. Wait for normal game release and its restore checks.
+        if !game.paint.can_paint(self.link.pid, self.arrival) {
+            return Ok(());
+        }
         let frame = &game.paint.frame;
+        if let Some(rgb) = &mut game.classic {
+            return rgb.show(&mut self.link, frame, Instant::now());
+        }
         if let Some(mouse) = &mut self.elite {
             return mouse.show(&mut self.link, frame, Instant::now());
         }
@@ -101,14 +132,16 @@ impl Player {
         }
         if let Some(stream) = self.stream.as_mut().or(game.stream.as_mut()) {
             let data = stream.game_image(frame)?;
-            return stream.update(
-                &mut self.link,
-                &self.key,
-                &mut self.zones,
-                data,
-                level,
-                full,
-            );
+            return stream
+                .update(
+                    &mut self.link,
+                    &self.key,
+                    &mut self.zones,
+                    data,
+                    level,
+                    full,
+                )
+                .map(|_| ());
         }
         let count = self.zones.len();
         for (index, (&id, zone)) in self.zones.iter_mut().enumerate() {
@@ -146,20 +179,34 @@ pub(super) fn initial(pid: u16) -> (Program, Group) {
 }
 
 impl Bank {
-    // This direct-only route has no general Chroma command endpoint or
+    // These direct-only routes have no general Chroma command endpoint or
     // profile selector. Never let a partial probe reach the matrix player.
-    pub(in crate::catalog) fn begin_elite(&mut self, mut link: Link, paint: &Paint) -> Result<()> {
-        let pid = elite_lighting::PID;
+    pub(in crate::catalog) fn begin_discrete(
+        &mut self,
+        pid: u16,
+        mut link: Link,
+        paint: &Paint,
+    ) -> Result<()> {
         let target = Output::Product(pid);
         ensure!(
             link.pid == pid
                 && link.io.paired_receiver().is_none()
                 && paint.owner != 0
-                && paint.frame.kind == crate::chroma::Kind::Mouse
+                && paint.can_paint(pid, super::super::units::selected())
+                && PRODUCTS
+                    .get(&pid)
+                    .is_some_and(|p| paint.frame.kind == crate::chroma::Kind::for_product(p))
                 && !self.0.contains_key(&target),
             "Lighting connection changed"
         );
-        let mouse = elite_lighting::Game::open(&mut link)?;
+        let (elite, classic) = if pid == elite_lighting::PID {
+            (
+                Some(Box::new(elite_lighting::Playback::open(&mut link)?)),
+                None,
+            )
+        } else {
+            (None, Some(classic::Playback::open(&mut link)?))
+        };
         let (program, group) = initial(pid);
         self.0.insert(
             target,
@@ -179,10 +226,10 @@ impl Bank {
                 shared_argb_ports: None,
                 nommo: None,
                 kraken: None,
-                elite: Some(Box::new(mouse)),
+                elite,
                 game: Some(Layer {
-                    paint: paint.clone(),
-                    stream: None,
+                    classic,
+                    ..Layer::plain(paint)
                 }),
             },
         );
@@ -209,6 +256,7 @@ impl Bank {
         let receiver = routes.get(&pid).copied();
         ensure!(
             paint.owner != 0
+                && paint.can_paint(pid, arrival)
                 && paint.frame.kind == crate::chroma::Kind::for_product(product)
                 && arrival.is_none_or(|u| !u.bluetooth && u.pid == receiver.unwrap_or(pid))
                 && same_arrival(pid, arrival),
@@ -217,7 +265,7 @@ impl Bank {
         if pid == kraken::HUB {
             ensure!(receiver.is_none(), "Unexpected headset lighting target");
         }
-        if pid == elite_lighting::PID {
+        if pid == elite_lighting::PID || classic::candidate(pid) || frame_effects_only(pid) {
             ensure!(
                 arrival.is_some() && receiver.is_none(),
                 "Lighting connection changed"
@@ -254,14 +302,19 @@ impl Bank {
             if let Some(layer) = p.game.as_mut() {
                 layer.paint = paint.clone();
             } else if begin {
-                if p.kraken.is_some() {
+                if let Some(mouse) = &p.elite {
+                    ensure!(
+                        p.scale > 0 && matches!(&p.program, Program::Layers(t) if t.level > 0),
+                        "All lighting zones are off"
+                    );
+                    mouse.can_cover(&mut p.link)?;
+                    p.ambient.interrupt();
+                    p.game = Some(Layer::plain(paint));
+                } else if p.kraken.is_some() {
                     let panel = kraken::panel(&p.link, routes)?;
                     p.attach_game(&panel, paint)?;
                 } else if p.nommo.is_some() {
-                    p.game = Some(Layer {
-                        paint: paint.clone(),
-                        stream: None,
-                    });
+                    p.game = Some(Layer::plain(paint));
                 } else {
                     let zones = p.zones.iter().map(|(id, z)| (*id, z.region)).collect();
                     let panel = Panel {
@@ -276,8 +329,8 @@ impl Bank {
                 }
             }
         } else if begin {
-            if pid == elite_lighting::PID {
-                return self.begin_elite(radio::controls(pid, routes)?, paint);
+            if pid == elite_lighting::PID || classic::candidate(pid) {
+                return self.begin_discrete(pid, radio::controls(pid, routes)?, paint);
             }
             let (program, group) = initial(pid);
             let panel = Panel::probe(pid, routes)?;
@@ -289,6 +342,16 @@ impl Bank {
     }
 
     pub fn end_games(&mut self, keep: &BTreeSet<Output>) -> Result<()> {
+        self.finish_games(keep, |_| {})
+    }
+
+    /// Retire a connection's game capability if its snapshot could no
+    /// longer be restored. Other units can continue using their own proof.
+    pub fn finish_games(
+        &mut self,
+        keep: &BTreeSet<Output>,
+        mut failed_restore: impl FnMut(u16),
+    ) -> Result<()> {
         let mut error = None;
         if !keep.contains(&cooler::TARGET)
             && let Some(c) = self.1.as_mut()
@@ -312,9 +375,26 @@ impl Bank {
                 remove.push(target);
                 continue;
             }
+            // Verify the game's map before dropping it. The underlying
+            // scene can have a native effect and no map of its own.
+            if p.media_stream().is_some()
+                && let Err(e) = with_device_target(p.link.pid, || {
+                    require_management()?;
+                    p.check_arrival()?;
+                    p.key.check(&mut p.link, true)?;
+                    p.verify_frame_map()
+                })
+            {
+                error = Some(e);
+                remove.push(target);
+                continue;
+            }
             p.game = None;
             if let Some(hub) = &mut p.kraken {
                 hub.resume_studio();
+            }
+            if let Some(mouse) = &mut p.elite {
+                mouse.resume_studio();
             }
             if let Err(e) = p.frame() {
                 error = Some(e);
@@ -322,10 +402,12 @@ impl Bank {
             }
         }
         for t in remove {
-            if let Some(p) = self.0.remove(&t)
-                && let Err(e) = p.restore()
-            {
-                error = Some(e);
+            if let Some(p) = self.0.remove(&t) {
+                let pid = p.link.pid;
+                if let Err(e) = p.restore() {
+                    failed_restore(pid);
+                    error = Some(e);
+                }
             }
         }
         error.map_or(Ok(()), Err)

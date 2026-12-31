@@ -2,8 +2,11 @@
 //! device. Snapshot all receivers once on the hardware worker. Keep the
 //! original receiver handle and verify its slot again before every write.
 use super::*;
+use crate::catalog::units::{self, Scope, Unit};
 use crate::link::Transport;
 use std::collections::{BTreeMap, BTreeSet};
+mod input;
+pub use input::InputSource;
 
 pub type Routes = BTreeMap<u16, u16>;
 
@@ -22,23 +25,55 @@ pub fn discover_with_dock(usb: &[u16]) -> (Routes, Option<Inventory>) {
 /// Preserve the distinction between an observed sleep and an absent,
 /// unreadable or ambiguous child. Reuse the same reads used for routing.
 pub fn discover_slots(usb: &[u16]) -> (Routes, BTreeMap<u16, Inventory>) {
-    let lists = RECEIVERS
-        .iter()
-        .filter(|(pid, _)| usb.contains(pid))
-        .filter_map(|&(pid, _)| {
-            let mut link = open_receiver(pid).ok()?;
-            Some((pid, Inventory::read_for_scan(&mut link).ok()?))
+    discover_slots_at(usb, &BTreeMap::new())
+}
+
+/// Keep each receiver on the USB arrival captured at the start of this
+/// scan, even if another device of the same model appears during discovery.
+pub fn discover_slots_at(
+    usb: &[u16],
+    arrivals: &BTreeMap<u16, Unit>,
+) -> (Routes, BTreeMap<u16, Inventory>) {
+    inspect_receivers(usb, arrivals, |pid| {
+        let mut link = open_controls(pid).ok()?;
+        Inventory::read_for_scan(&mut link).ok()
+    })
+}
+
+fn inspect_receivers(
+    usb: &[u16],
+    arrivals: &BTreeMap<u16, Unit>,
+    mut inspect: impl FnMut(u16) -> Option<Inventory>,
+) -> (Routes, BTreeMap<u16, Inventory>) {
+    let lists = receivers()
+        .map(|r| r.0)
+        .chain(turret::receivers())
+        .filter(|pid| usb.contains(pid))
+        .filter_map(|pid| {
+            let slots = match arrivals.get(&pid) {
+                Some(&unit)
+                    if !unit.bluetooth && unit.pid == pid && units::accepts(pid, || Some(unit)) =>
+                {
+                    Scope::Device(unit).run(|| inspect(pid))
+                }
+                Some(_) => None,
+                None => inspect(pid),
+            };
+            Some((pid, slots?))
         })
         .collect::<BTreeMap<_, _>>();
     (resolve(usb, lists.values().copied()), lists)
 }
 
-fn resolve(usb: &[u16], lists: impl Iterator<Item = Inventory>) -> Routes {
+pub(crate) fn resolve(usb: &[u16], lists: impl Iterator<Item = Inventory>) -> Routes {
     let mut seen = BTreeSet::new();
     let mut routes = Routes::new();
     let mut ambiguous = BTreeSet::new();
     for list in lists.filter(|list| list.known() && usb.contains(&list.receiver)) {
         for d in list.devices().filter(|d| d.awake) {
+            if d.pid == list.receiver {
+                continue;
+            }
             let Some(p) = PRODUCTS.get(&d.pid) else {
                 continue;
             };
@@ -62,8 +97,21 @@ fn resolve(usb: &[u16], lists: impl Iterator<Item = Inventory>) -> Routes {
     routes
 }
 
+fn open_controls(receiver: u16) -> Result<Link> {
+    if fixed_children(receiver).is_some() {
+        return Ok(Link {
+            pid: receiver,
+            io: open_interface(receiver, 0, None)?,
+        });
+    }
+    open_receiver(receiver)
+}
+
 pub fn controls(pid: u16, routes: &Routes) -> Result<Link> {
     if let Some(&receiver) = routes.get(&pid) {
+        if fixed_children(receiver).is_some() {
+            return turret::attach(open_controls(receiver)?, pid);
+        }
         return Radio::attach(open_receiver(receiver)?, pid);
     }
     PRODUCTS
@@ -71,6 +119,7 @@ pub fn controls(pid: u16, routes: &Routes) -> Result<Link> {
         .context("Unknown control device")?
         .open_controls()
 }
+
 pub fn dedicated(pid: u16, routes: &Routes) -> Result<Link> {
     if routes.contains_key(&pid) {
         controls(pid, routes)
@@ -82,12 +131,18 @@ pub fn dedicated(pid: u16, routes: &Routes) -> Result<Link> {
 /// Keep the firmware check, paired slot list and child GETs on the
 /// receiver selected by --via. Do not include names or USB paths.
 pub fn diagnostic(pid: u16, receiver: u16) -> Result<(Link, String)> {
-    diagnostic_on(pid, open_receiver(receiver)?)
+    diagnostic_on(pid, open_controls(receiver)?)
 }
 
 fn diagnostic_on(pid: u16, mut receiver: Link) -> Result<(Link, String)> {
     receiver.io = Box::new(crate::link::ReadOnly(receiver.io));
     let id = receiver.pid;
+    if fixed_children(id).is_some() {
+        return Ok((
+            turret::attach(receiver, pid)?,
+            format!("Fixed receiver {id:04X}  Device {pid:04X} awake"),
+        ));
+    }
     let slots = Inventory::read(&mut receiver)
         .with_context(|| format!("Could not read paired devices on receiver {id:04X}"))?;
     let devices = slots
@@ -121,7 +176,7 @@ fn diagnostic_on(pid: u16, mut receiver: Link) -> Result<(Link, String)> {
         slots == Inventory::read(&mut receiver)?,
         "Receiver pairing changed during read."
     );
-    let link = Radio::from_inventory(receiver, pid, slots)?;
+    let link = Radio::from_inventory(receiver, pid, slots, false)?;
     Ok((
         link,
         format!("Receiver firmware  {firmware}\nPaired devices  {devices}"),
@@ -133,16 +188,19 @@ struct Radio {
     pid: u16,
     checked: Instant,
     attached: Inventory,
+    pin_slot: bool,
     shared: bool,
 }
 impl Radio {
     fn attach(mut receiver: Link, pid: u16) -> Result<Link> {
         let slots = Inventory::read(&mut receiver)?;
-        Self::from_inventory(receiver, pid, slots)
+        Self::from_inventory(receiver, pid, slots, false)
     }
-    fn from_inventory(receiver: Link, pid: u16, slots: Inventory) -> Result<Link> {
+    fn from_inventory(receiver: Link, pid: u16, slots: Inventory, pin_slot: bool) -> Result<Link> {
         ensure!(
-            receiver.pid == slots.receiver && slots.status(pid) == Status::Awake,
+            receiver.pid == slots.receiver
+                && receiver.pid != pid
+                && slots.status(pid) == Status::Awake,
             "Wake the paired device and refresh."
         );
         Ok(Link {
@@ -152,14 +210,19 @@ impl Radio {
                 pid,
                 checked: Instant::now(),
                 attached: slots,
+                pin_slot,
                 shared: slots.devices().count() > 1,
             }),
         })
     }
     fn verify(&mut self) -> Result<Inventory> {
-        let list = Inventory::read(&mut self.receiver)?;
+        let list = self.attached.refresh(&mut self.receiver)?;
+        if original::host(self.receiver.pid) || self.receiver.pid == HYPERPOLLING {
+            self.attached.unchanged(&list)?;
+        }
         ensure!(
-            list.status(self.pid) == Status::Awake,
+            list.status(self.pid) == Status::Awake
+                && (!self.pin_slot || self.attached.same_awake_child(&list, self.pid)),
             "Paired device changed or went to sleep. Refresh the receiver."
         );
         self.shared = list.devices().count() > 1;
@@ -204,13 +267,16 @@ impl Radio {
                 "Polling requires a dedicated high-speed receiver"
             );
             r.rates
-        } else if keyboard(self.pid) {
+        } else if keyboard(self.pid) || original::host(rx) {
             let Some(&control) = PRODUCTS.get(&self.pid).and_then(|p| {
                 p.controls
                     .iter()
                     .find(|c| matches!(c, Control::FastPolling { tx, .. } if *tx == report[1]))
             }) else {
-                bail!("No high-speed polling command for this keyboard")
+                if keyboard(self.pid) {
+                    bail!("No high-speed polling command for this keyboard")
+                }
+                bail!("No high-speed polling command for this mouse and receiver")
             };
             control.rates_for(self.pid)
         } else {
@@ -300,6 +366,36 @@ impl Transport for Radio {
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn a_receiver_scan_cannot_borrow_a_replacement_or_another_workspace() {
+        let usb = [DOCK, 0x271, 0x904];
+        let arrivals = usb
+            .map(|pid| (pid, Unit::new(pid, b"first", 1)))
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let mut checked = BTreeSet::new();
+        Scope::primary().run(|| {
+            inspect_receivers(&usb, &arrivals, |pid| {
+                checked.insert(pid);
+                assert_eq!(units::selected(), Some(arrivals[&pid]));
+                assert!(units::accepts(pid, || Some(arrivals[&pid])));
+                assert!(!units::accepts(pid, || Some(Unit::new(pid, b"first", 2))));
+                assert!(!units::accepts(pid, || Some(Unit::new(pid, b"twin", 1))));
+                None
+            });
+            assert_eq!(units::selected(), None);
+        });
+        assert_eq!(checked, usb.into_iter().collect());
+        Scope::Device(Unit::new(DOCK, b"first", 2)).run(|| {
+            inspect_receivers(&usb, &arrivals, |_| panic!("wrong workspace"));
+        });
+        for wrong in [Unit::paired(DOCK, b"radio"), arrivals[&0x271]] {
+            inspect_receivers(&[DOCK], &BTreeMap::from([(DOCK, wrong)]), |_| {
+                panic!("wrong receiver")
+            });
+        }
+    }
     fn pair(receiver: u16, mouse: u16, keys: u16) -> Inventory {
         let [a, b] = mouse.to_be_bytes();
         let [c, d] = keys.to_be_bytes();
@@ -379,6 +475,7 @@ mod tests {
     #[derive(Default)]
     struct Device {
         slots: [u8; 7],
+        original: Option<u16>,
         opt_out: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         forwarded: Vec<(u8, u8, u8)>,
         threshold: u8,
@@ -391,6 +488,7 @@ mod tests {
         firmware_denied: bool,
         unshare_on_firmware: bool,
         dock_firmware: [u8; 4],
+        hyperpolling: Option<Kind>,
         keyboard_mode: u8,
     }
     struct Fake(Rc<RefCell<Device>>, [u8; 90]);
@@ -398,7 +496,21 @@ mod tests {
         fn send(&mut self, d: &[u8; 90]) -> Result<()> {
             self.1 = *d;
             self.1[0] = 2;
-            if (d[1], d[6], d[7]) == (BASE, 0, 0xbf) {
+            let original = self.0.borrow().original;
+            if let Some(id) = original
+                && d[6..8] == [0, 0xc5]
+            {
+                let [a, b] = id.to_be_bytes();
+                self.1[8..11].copy_from_slice(&[1 + u8::from(keyboard(id)), a, b]);
+            } else if d[1] == BASE && d[6..8] == [0, 0x87] && self.0.borrow().hyperpolling.is_some()
+            {
+                let major = if self.0.borrow().hyperpolling == Some(Kind::Keyboard) {
+                    3
+                } else {
+                    2
+                };
+                self.1[8..16].copy_from_slice(&[major, 1, 0, 0, major, 1, 0, 0]);
+            } else if d[6..8] == [0, 0xbf] && (d[1] == BASE || original.is_some()) {
                 self.1[5] = 7;
                 self.1[8..15].copy_from_slice(&self.0.borrow().slots);
                 if let Some(flag) = self.0.borrow_mut().opt_out.take() {
@@ -424,7 +536,7 @@ mod tests {
                     (BASE, 0, 0x87) | (MOUSE, 0, 0x93) => {
                         self.1[8..12].copy_from_slice(&dev.dock_firmware)
                     }
-                    (MOUSE, 0, 0xc0) => {
+                    (MOUSE | 0x9f, 0, 0xc0) => {
                         dev.polling_requests.push((d[5], d[8]));
                         if d[8] == 0 {
                             self.1[5] = dev.live_len.unwrap_or(2);
@@ -434,7 +546,7 @@ mod tests {
                             self.1[9] = dev.saved_code.unwrap_or(dev.polling_code);
                         }
                     }
-                    (MOUSE, 0, 0x40) => dev.polling_code = d[9],
+                    (MOUSE | 0x9f, 0, 0x40) => dev.polling_code = d[9],
                     (MOUSE, 4, 0x85) => self.1[9..13].copy_from_slice(&[10, 40, 10, 40]),
                     (0x80, 0, 0x84) => self.1[8] = dev.keyboard_mode,
                     (0x80, 0, 4) => dev.keyboard_mode = d[8],
@@ -450,6 +562,87 @@ mod tests {
         fn recv(&mut self) -> Result<[u8; 90]> {
             Ok(self.1)
         }
+    }
+
+    #[test]
+    fn focused_input_checks_the_reviewed_slot_on_open_and_before_restore() -> Result<()> {
+        // A catalog mouse, the dedicated dock, a single-record dock and a
+        // shared original keyboard receiver all use the same review rule.
+        for (receiver, pid, child, before, after) in [
+            (
+                DOCK,
+                0xa8,
+                0xa8,
+                [2, 1, 0, 0xa8, 1, 2, 0x5c],
+                [2, 1, 2, 0x5c, 1, 0, 0xa8],
+            ),
+            (
+                DOCK,
+                DOCK,
+                DONGLE,
+                [2, 0, 255, 255, 1, 0, 0xe8],
+                [2, 1, 0, 0xe8, 0, 255, 255],
+            ),
+            (
+                DOCK,
+                DOCK,
+                DONGLE,
+                [1, 1, 0, 0xe8, 0, 0, 0],
+                [2, 1, 0, 0xe8, 0, 255, 255],
+            ),
+            (
+                DOCK_PRO,
+                0xa8,
+                0xa8,
+                [1, 1, 0, 0xa8, 0, 0, 0],
+                [2, 1, 0, 0xa8, 0, 255, 255],
+            ),
+            (
+                0x025c,
+                0xa8,
+                0xa8,
+                [2, 1, 2, 0x5c, 1, 0, 0xa8],
+                [2, 1, 0, 0xa8, 1, 2, 0x5c],
+            ),
+        ] {
+            let device = Rc::new(RefCell::new(Device {
+                slots: before,
+                original: original::host(receiver).then_some(receiver),
+                ..Default::default()
+            }));
+            let open = || Link {
+                pid: receiver,
+                io: Box::new(Fake(device.clone(), [0; 90])),
+            };
+            let snapshot = Inventory::read_for_scan(&mut open())?;
+            let (slot, count) = snapshot.awake_slot(child).unwrap();
+            let source = InputSource {
+                arrival: Unit::new(receiver, b"dock", 1),
+                child: Some((child, slot, count)),
+            };
+            let routes = if pid == DOCK {
+                Routes::new()
+            } else {
+                Routes::from([(pid, receiver)])
+            };
+            assert!(source.current(pid, &routes, &BTreeMap::from([(receiver, snapshot)])));
+            device.borrow_mut().slots = after;
+            assert!(source.attach(open(), pid).is_err());
+            assert!(device.borrow().forwarded.is_empty());
+
+            device.borrow_mut().slots = before;
+            let mut link = source.attach(open(), pid)?;
+            if before[6] == 0x5c {
+                device.borrow_mut().slots[4] = 0; // Only the other child slept.
+            }
+            let set = |link: &mut Link| link.set(4, 5, 7, &[0, 3, 32, 3, 32, 0, 0]);
+            set(&mut link)?;
+            assert_eq!(device.borrow().forwarded, [(MOUSE, 4, 5)]);
+            device.borrow_mut().slots = after;
+            assert!(set(&mut link).is_err());
+            assert_eq!(device.borrow().forwarded, [(MOUSE, 4, 5)]);
+        }
+        Ok(())
     }
 
     #[test]
@@ -718,6 +911,7 @@ mod tests {
     #[test]
     fn paired_polling_diagnostic_checks_the_selected_receiver_and_only_sends_gets() -> Result<()> {
         let device = Rc::new(RefCell::new(Device {
+            hyperpolling: Some(Kind::Mouse),
             slots: [1, 1, 0, 0xb7, 0, 0, 0],
             firmware: [2, 0, 2, 0],
             polling_code: 8,
@@ -775,6 +969,7 @@ mod tests {
     fn opt_out_during_child_verification_blocks_only_the_pending_lighting_job() -> Result<()> {
         use std::sync::{Arc, atomic::AtomicBool};
         let device = Rc::new(RefCell::new(Device {
+            hyperpolling: Some(Kind::Mouse),
             slots: [1, 1, 0, 0xb7, 0, 0, 0],
             ..Default::default()
         }));
@@ -800,8 +995,40 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_hyperpolling_stays_on_its_bank_and_cannot_use_8000_hz() -> Result<()> {
+        for pid in [0x02c9u16, 0x02d2, 0x02d5] {
+            let [hi, lo] = pid.to_be_bytes();
+            let device = Rc::new(RefCell::new(Device {
+                slots: [2, 0, 255, 255, 1, hi, lo],
+                hyperpolling: Some(Kind::Keyboard),
+                polling_code: 8,
+                ..Default::default()
+            }));
+            let mut keys = Radio::attach(
+                Link {
+                    pid: HYPERPOLLING,
+                    io: Box::new(Fake(device.clone(), [0; 90])),
+                },
+                pid,
+            )?;
+            assert!(keys.request(MOUSE, 0, 0x40, 2, &[0, 2]).is_err());
+            assert!(keys.request(0x9f, 0, 0x40, 2, &[0, 1]).is_err());
+            keys.request(0x9f, 0, 0x40, 2, &[0, 2])?;
+            assert_eq!(keys.request(0x9f, 0, 0xc0, 2, &[0])?, [0, 2]);
+            device.borrow_mut().slots[1..4].copy_from_slice(&[1, 0, 0xab]);
+            assert!(keys.request(0x9f, 0, 0x40, 2, &[0, 8]).is_err());
+            assert_eq!(
+                device.borrow().forwarded,
+                [(0x9f, 0, 0x40), (0x9f, 0, 0xc0)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hyperpolling_deathadder_limits_short_reads_and_rechecks_each_write() -> Result<()> {
         let device = Rc::new(RefCell::new(Device {
+            hyperpolling: Some(Kind::Mouse),
             slots: [1, 1, 0, 0xb7, 0, 0, 0],
             firmware: [2, 0, 2, 0],
             polling_code: 8,
@@ -874,6 +1101,7 @@ mod tests {
     fn high_speed_radio_uses_the_live_rate_and_rechecks_the_mouse() -> Result<()> {
         for rx in [DOCK_PRO, HYPERPOLLING] {
             let device = Rc::new(RefCell::new(Device {
+                hyperpolling: (rx == HYPERPOLLING).then_some(Kind::Mouse),
                 slots: [1, 1, 0, DONGLE as u8, 0, 0, 0],
                 polling_code: 8,
                 ..Default::default()
@@ -971,6 +1199,48 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn bundled_radios_route_only_the_other_device_and_recheck_the_primary() -> Result<()> {
+        for &(host, _) in receivers().filter(|r| original::host(r.0)) {
+            for &(guest, _) in MICE.iter().chain(KEYBOARDS).filter(|r| supports(host, r.0)) {
+                let [a, b] = host.to_be_bytes();
+                let [c, d] = guest.to_be_bytes();
+                let slots = [2, 1, a, b, 1, c, d];
+                let state = Inventory::parse(host, &slots)?;
+                assert_eq!(
+                    resolve(&[host], [state].into_iter()),
+                    [(guest, host)].into()
+                );
+                let cable = PRODUCTS[&guest].model;
+                assert!(resolve(&[host, cable], [state].into_iter()).is_empty());
+                let device = Rc::new(RefCell::new(Device {
+                    slots,
+                    original: Some(host),
+                    ..Default::default()
+                }));
+                let make = || Link {
+                    pid: host,
+                    io: Box::new(Fake(device.clone(), [0; 90])),
+                };
+                let mut link = Radio::attach(make(), guest)?;
+                let child = if keyboard(guest) { 0x9f } else { MOUSE };
+                let tx = if guest == 0x007d { 0x3f } else { child };
+                let (class, op, len) = if keyboard(guest) {
+                    (7, 0x80, 2)
+                } else {
+                    (4, 0x85, 7)
+                };
+                link.request(tx, class, op, len, &[0])?;
+                assert!(link.request(child ^ 0x80, 5, 4, 1, &[1]).is_err());
+                assert!(link.request(child, 0, 0x42, 2, &[a, b]).is_err());
+                device.borrow_mut().original = Some(guest);
+                assert!(link.request(child, 7, 3, 2, &[0, 60]).is_err());
+                assert_eq!(device.borrow().forwarded, [(child, class, op)]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reads_are_class_specific_and_writes_require_the_same_awake_radio() -> Result<()> {
         let device = Rc::new(RefCell::new(Device {
             slots: [2, 1, 0, 0xa8, 1, 2, 0x5c],
@@ -1063,6 +1333,15 @@ mod tests {
     fn every_advertised_keyboard_and_mouse_uses_its_own_bank() {
         for &(pid, _) in MICE.iter().chain(KEYBOARDS) {
             if pid == DONGLE {
+                continue;
+            }
+            if pid == 0x027b {
+                // Pro Type Ultra has controls but no onboard profile protocol.
+                assert!(crate::catalog::onboard::spec(pid).is_none());
+                assert!(matches!(
+                    PRODUCTS[&pid].battery_control(),
+                    Some(crate::catalog::Control::Battery(0x9f))
+                ));
                 continue;
             }
             let spec = crate::catalog::onboard::spec(pid).unwrap();

@@ -96,6 +96,7 @@ pub(super) fn change_reply(
             control,
             Control::PlaybackEq
                 | Control::MicEq
+                | Control::BluetoothEq(_)
                 | Control::Haptics
                 | Control::HapticProfile
                 | Control::HapticGain
@@ -186,6 +187,29 @@ fn sleeping_and_resumed_workers_reject_old_snap_tap_requests() {
     let before = Instant::now();
     devices.pause_snap_tap(false, &send);
     assert!(!devices.allows_snap_tap(before));
+}
+
+#[test]
+fn linked_bluetooth_profiles_have_separate_editors_until_disconnect() {
+    let mut devices = Devices::default();
+    let profiles: Vec<_> = PRODUCTS
+        .keys()
+        .copied()
+        .filter(|&pid| onboard::bluetooth(pid))
+        .collect();
+    assert!(profiles.contains(&0x00e9));
+    for &pid in &profiles {
+        devices.get(pid);
+        // A foreground switch may inspect and clear this editor even when
+        // the user is still adjusting a different device in the window.
+        assert!(devices.linked.contains_key(&pid), "{pid:04X}");
+    }
+    assert_eq!(devices.linked.len(), profiles.len());
+    devices.forget_removed(&[0x00e9]);
+    assert_eq!(devices.linked.len(), 1);
+    assert!(devices.linked.contains_key(&0x00e9));
+    devices.forget_removed(&[]);
+    assert!(devices.linked.is_empty());
 }
 
 #[test]
@@ -337,6 +361,7 @@ impl Devices {
                 .and_then(crate::catalog::gaming::control)
                 .is_some()
             || crate::catalog::turn::capable(pid)
+            || onboard::bluetooth(pid)
             || onboard::spec(pid).is_some_and(|s| s.slots > 1)
             || PRODUCTS.get(&pid).is_some_and(|p| p.switching())
         {
@@ -899,11 +924,18 @@ impl Devices {
             }
         }
     }
+    pub fn receiver_quality(&mut self, pid: u16) -> Option<u8> {
+        self.linked
+            .get_mut(&pid)
+            .unwrap_or(&mut self.other)
+            .receiver_quality(pid)
+    }
+
     pub fn battery(
         &mut self,
         pid: u16,
         routes: &crate::pairing::radio::Routes,
-    ) -> Result<(u8, bool)> {
+    ) -> Result<crate::catalog::Battery> {
         self.linked
             .get_mut(&pid)
             .unwrap_or(&mut self.other)
@@ -940,13 +972,16 @@ impl Devices {
         Reply::Polling(pid, self.status(pid), message)
     }
     pub fn inspected(&mut self, pid: u16, explicit: bool, send: &impl Fn(Reply)) {
-        let editor = if explicit {
+        let editor = if explicit || crate::catalog::display::supported(pid) {
             self.get(pid)
         } else if let Some(session) = self.linked.get_mut(&pid) {
             session
         } else {
             return;
         };
+        if let Some(links) = editor.display_connections(pid) {
+            send(Reply::DisplayConnections(links));
+        }
         let observed = editor.observed();
         let key = if explicit && let Some((device, slot)) = observed {
             let key = editor.observed_control_key();
@@ -1121,10 +1156,7 @@ impl Devices {
             && c.pid == crate::catalog::vent::PAD
             && matches!(c.next, Value::Vent(_))
         {
-            anyhow::ensure!(
-                !self.cooling.values().any(|rule| rule.hyperboost()),
-                "Stop HyperBoost before changing cooling pad settings."
-            );
+            self.pad_available()?;
         }
         // A local or onboard profile handover retires a native table
         // override before the old bank is left. A physical switch has
@@ -1531,20 +1563,30 @@ impl Devices {
 }
 
 impl Devices {
+    pub(super) fn pad_available(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.cooling.values().any(|rule| rule.hyperboost()),
+            "Stop HyperBoost before changing cooling pad settings."
+        );
+        anyhow::ensure!(
+            !self.fans.contains_key(&crate::catalog::vent::PAD),
+            "Stop the current fan session before starting another"
+        );
+        Ok(())
+    }
+
     pub fn fan_edit(&mut self, r: crate::catalog::vent::session::Request) -> Result<()> {
         use crate::catalog::vent::session::Rule;
         let pid = r.pid;
-        if pid == crate::catalog::vent::PAD && r.start.is_some() {
-            anyhow::ensure!(
-                !self.cooling.values().any(|rule| rule.hyperboost()),
-                "Stop HyperBoost before changing cooling pad settings."
-            );
-        }
         if r.start.is_some() {
-            anyhow::ensure!(
-                !self.fans.contains_key(&pid),
-                "Stop the current fan session before starting another"
-            );
+            if pid == crate::catalog::vent::PAD {
+                self.pad_available()?;
+            } else {
+                anyhow::ensure!(
+                    !self.fans.contains_key(&pid),
+                    "Stop the current fan session before starting another"
+                );
+            }
             if let Some(rule) = Rule::begin(self.get(pid), r)? {
                 self.fans.insert(pid, rule);
             }

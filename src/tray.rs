@@ -1,6 +1,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Open,
+    StopAppMic,
     Stored(crate::model::Slot),
     Local(String),
 }
@@ -9,7 +10,12 @@ pub(crate) enum Action {
 pub(crate) struct Item {
     pub device: String,
     pub pid: u16,
+    // Only numbered workspaces have a unit. Every device item, including
+    // one in the primary editor, must still pin its physical transport.
     pub unit: Option<crate::catalog::units::Unit>,
+    pub arrival: Option<crate::catalog::units::Unit>,
+    pub child: Option<(u16, crate::pairing::Inventory)>,
+    pub generation: u64,
     pub connection: u16,
     pub title: String,
     pub action: Action,
@@ -18,7 +24,48 @@ pub(crate) struct Item {
 
 impl Item {
     pub fn same_device(&self, other: &Self) -> bool {
-        (self.unit, self.pid, self.connection) == (other.unit, other.pid, other.connection)
+        self.action != Action::StopAppMic
+            && other.action != Action::StopAppMic
+            && self.arrival.is_some()
+            && (self.unit, self.pid, self.connection) == (other.unit, other.pid, other.connection)
+            && self.arrival == other.arrival
+            && self.child == other.child
+            && self.generation == other.generation
+    }
+}
+
+// Navigation can keep only the latest choice. A request to stop the
+// microphone must survive any subsequent choices until the next logic tick.
+#[derive(Default)]
+struct Selection {
+    item: Option<Item>,
+    stop_mic: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureRequest {
+    StopAppMic,
+    Quit,
+}
+
+impl Selection {
+    // Consume Stop only. Quit still has to pass through the normal exit
+    // flow after any in-progress device handoff or lighting restoration.
+    fn capture_request(&mut self, quit: bool) -> Option<CaptureRequest> {
+        let stop = std::mem::take(&mut self.stop_mic);
+        if quit {
+            Some(CaptureRequest::Quit)
+        } else {
+            stop.then_some(CaptureRequest::StopAppMic)
+        }
+    }
+
+    fn choose(&mut self, item: Item) {
+        if item.action == Action::StopAppMic {
+            self.stop_mic = true;
+        } else {
+            self.item = Some(item);
+        }
     }
 }
 
@@ -54,5 +101,30 @@ pub(crate) fn run_native(
     if options.renderer == eframe::Renderer::Wgpu {
         return presentation::run(name, options, create);
     }
+    #[cfg(windows)]
+    let options = scene_input(options);
     eframe::run_native(name, options, create)
+}
+
+// NativeOptions drops its event loop callback when cloned. Install it on
+// the final options for either renderer, including the DX12 fallback.
+#[cfg(windows)]
+fn scene_input(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    let original = options.event_loop_builder.take();
+    options.event_loop_builder = Some(Box::new(move |builder| {
+        if let Some(setup) = original {
+            setup(builder);
+        }
+        builder.with_msg_hook(|message| {
+            // SAFETY: winit lends a pointer to the current MSG for this
+            // callback only. Do not consume the message or retain its data.
+            let msg =
+                unsafe { &*message.cast::<windows_sys::Win32::UI::WindowsAndMessaging::MSG>() };
+            crate::catalog::scenes::refresh_lock_indicators(msg.message);
+            crate::studio::trigger::foreground_message(msg.message, msg.wParam, msg.lParam);
+            false
+        });
+    }));
+    options
 }

@@ -1,11 +1,13 @@
 //! The game list is shared. Each product independently chooses sound and
 //! haptics. A later-running game wins only the columns it actually links.
 mod device;
+mod title;
 use super::{Control, PRODUCTS, Product};
 use crate::{games::Games, panels};
 pub use device::{Bank, Report, Request, commands};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+pub use title::{Curves, Style};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Field {
@@ -37,6 +39,11 @@ impl Field {
         }
     }
     pub fn available(self, model: u16) -> bool {
+        // Clio and Soma route a front/rear pair from the Surround page.
+        // They have no device preset selector on the Sound page.
+        if self == Output && super::levels::surround::supported(model) {
+            return true;
+        }
         panels::layout::plan(model, self.section())
             .is_some_and(|p| p.names().any(|n| n == self.title()))
     }
@@ -51,7 +58,9 @@ impl Field {
         // family saves EQ changes and the X can erase the custom bands.
         self.available(p.model)
             && p.controls.contains(&self.control())
-            && !(self == Output && super::speakers::v2::supported(p.pid))
+            && !(self == Output
+                && (super::speakers::v2::supported(p.pid)
+                    || super::levels::surround::supported(p.pid)))
     }
     pub fn choices(self, p: &Product) -> Vec<Mode> {
         if !self.available(p.model) {
@@ -65,6 +74,9 @@ impl Field {
                         .map(|s| Mode::Preset(s.to_string())),
                 );
             }
+            return out;
+        }
+        if super::levels::surround::supported(p.pid) {
             return out;
         }
         if let Some((_, panel)) = equalizer(p.model)
@@ -99,6 +111,7 @@ pub enum Mode {
     Preset(String),
     Immersive,
     Competitive,
+    Title(Style),
 }
 impl Mode {
     pub fn label(&self) -> &str {
@@ -107,6 +120,8 @@ impl Mode {
             Self::Preset(t) => t,
             Self::Immersive => "Immersive",
             Self::Competitive => "Competitive",
+            Self::Title(Style::Immersive) => "Title EQ · Immersive",
+            Self::Title(Style::Competitive) => "Title EQ · Competitive",
         }
     }
 }
@@ -115,6 +130,8 @@ impl Mode {
 pub struct Profiles {
     output: Option<Mode>,
     haptics: Option<Mode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    curves: Option<Curves>,
 }
 impl Profiles {
     pub fn get(&self, field: Field) -> Option<&Mode> {
@@ -125,9 +142,32 @@ impl Profiles {
     }
     pub fn set(&mut self, field: Field, mode: Option<Mode>) {
         match field {
-            Output => self.output = mode,
+            Output => {
+                if mode.is_none() {
+                    self.curves = None;
+                }
+                self.output = mode;
+            }
             Haptics => self.haptics = mode,
         }
+    }
+    pub fn choices(&self, field: Field, p: &Product) -> Vec<Mode> {
+        let mut options = field.choices(p);
+        if !options.is_empty() && field == Output && self.curves.is_some() {
+            options.extend(Style::ALL.map(Mode::Title));
+        }
+        options
+    }
+    pub fn curves(&self) -> Option<&Curves> {
+        self.curves.as_ref()
+    }
+    pub fn select_curves(&mut self, curves: Curves, style: Style) -> bool {
+        if self.output.is_none() || !curves.valid() {
+            return false;
+        }
+        self.curves = Some(curves);
+        self.output = Some(Mode::Title(style));
+        true
     }
     pub fn empty(&self) -> bool {
         self.output.is_none() && self.haptics.is_none()
@@ -136,9 +176,13 @@ impl Profiles {
         PRODUCTS.get(&model).is_some_and(|p| {
             p.model == model
                 && !self.empty()
+                && self
+                    .curves
+                    .as_ref()
+                    .is_none_or(|v| self.output.is_some() && v.valid())
                 && Field::ALL.into_iter().all(|field| {
                     self.get(field)
-                        .is_none_or(|choice| field.choices(p).contains(choice))
+                        .is_none_or(|choice| self.choices(field, p).contains(choice))
                 })
         })
     }
@@ -154,10 +198,11 @@ pub fn wanted(games: &Games, running: &[String]) -> Rules {
         for (&model, tuning) in &game.audio {
             for field in Field::ALL {
                 if let Some(mode) = tuning.get(field) {
-                    requested
-                        .entry(model)
-                        .or_default()
-                        .set(field, Some(mode.clone()));
+                    let target = requested.entry(model).or_default();
+                    target.set(field, Some(mode.clone()));
+                    if field == Output {
+                        target.curves = tuning.curves.clone();
+                    }
                 }
             }
         }

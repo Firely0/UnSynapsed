@@ -43,7 +43,7 @@ impl Sender {
         focused: impl Fn() -> bool,
     ) -> Result<()> {
         self.send(action, cancel, &focused)?;
-        if let Action::Profile { scene: Some(s), .. } = action {
+        if let Some(s) = action.scene() {
             self.send(&s.action(), cancel, &focused)
                 .context("Profile switched but the lighting action did not complete")?;
         }
@@ -109,12 +109,19 @@ mod tests {
 
     #[test]
     fn profile_scene_requires_confirmation_and_a_fresh_target() {
-        use crate::{bindings::switch::Scene, model::Slot, studio::Output};
+        use crate::{
+            bindings::switch::{Local, Scene},
+            model::Slot,
+            studio::Output,
+        };
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        for mode in 0..4 {
+        for (local, mode) in [false, true]
+            .into_iter()
+            .flat_map(|v| (0..4).map(move |mode| (v, mode)))
+        {
             let (sender, rx) = channel(&Wake::default());
             let (cancel, stop) = mpsc::channel();
             let light = Scene {
@@ -122,11 +129,22 @@ mod tests {
                 name: "Blue".into(),
                 revision: [9; 32],
             };
-            let action = Action::Profile {
-                model: 13,
-                name: "Game".into(),
-                slot: Slot::named(1, "Game"),
-                scene: Some(light.clone()),
+            let action = if local {
+                Action::Local(Box::new(Local {
+                    model: 13,
+                    name: "Game".into(),
+                    program: [1; 32],
+                    approval: [2; 32],
+                    scene: Some(light.clone()),
+                }))
+            } else {
+                Action::Profile {
+                    model: 13,
+                    name: "Game".into(),
+                    slot: Slot::named(1, "Game"),
+                    bluetooth: None,
+                    scene: Some(light.clone()),
+                }
             };
             let focus = Arc::new(AtomicBool::new(true));
             let live = focus.clone();
@@ -134,7 +152,7 @@ mod tests {
                 sender.switch(&action, &stop, || live.load(Ordering::Acquire))
             });
             let first = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            assert!(matches!(first.action, Action::Profile { .. }));
+            assert_eq!(matches!(first.action, Action::Local(_)), local);
             assert!(rx.try_recv().is_err());
             if mode == 1 {
                 cancel.send(()).unwrap();

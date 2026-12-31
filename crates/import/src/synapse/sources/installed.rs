@@ -9,6 +9,17 @@ use std::{
 struct Sources(Vec<Library>, Vec<String>);
 
 impl Sources {
+    fn synapse4(&mut self, root: &Path, mac: bool) {
+        if let Some(db) = app_engine(root, mac) {
+            let title = if mac {
+                "Synapse 4 · macOS"
+            } else {
+                "Synapse 4"
+            };
+            self.add(title, vec![db]);
+        }
+    }
+
     fn dirs(&mut self, root: &Path) -> Vec<PathBuf> {
         self.scan(root, true, |_| true)
     }
@@ -228,6 +239,32 @@ fn file(root: &Path, name: &str) -> Option<PathBuf> {
     vendors::regular(&path).then_some(path)
 }
 
+// The named database and the dashboard cache are siblings below one
+// AppEngine profile. Either may exist without the other.
+fn profile_data(root: &Path, mac: bool) -> Option<(PathBuf, &'static Path)> {
+    if !root.is_absolute() || !directory(root) {
+        return None;
+    }
+    let relative = Path::new(if mac {
+        super::super::MAC_STORE_PATH
+    } else {
+        super::super::STORE_PATH
+    });
+    let profile = relative.parent()?.parent()?;
+    Some((folder(root, profile)?, relative.strip_prefix(profile).ok()?))
+}
+
+pub(in crate::synapse) fn app_engine(root: &Path, mac: bool) -> Option<PathBuf> {
+    let (profile, origin) = profile_data(root, mac)?;
+    let db = folder(&profile, origin)?;
+    super::database_folder(&db).then_some(db)
+}
+
+pub(in crate::synapse) fn app_cache(root: &Path, mac: bool) -> Option<PathBuf> {
+    let (profile, _) = profile_data(root, mac)?;
+    folder(&profile, "Service Worker/CacheStorage")
+}
+
 pub fn installed() -> Vec<Library> {
     installed_with_warnings().0
 }
@@ -242,11 +279,7 @@ pub fn installed_with_warnings() -> (Vec<Library>, Vec<String>) {
     if cfg!(windows) {
         let user = env::var_os("USERNAME");
         if let Some(local) = root("LOCALAPPDATA") {
-            if let Some(db) = folder(&local, super::super::STORE_PATH)
-                && vendors::regular(&db.join("CURRENT"))
-            {
-                sources.add("Synapse 4", vec![db]);
-            }
+            sources.synapse4(&local, false);
             sources.logitech(&local, false);
         }
         if let Some(shared) = root("PROGRAMDATA").or_else(|| root("ALLUSERSPROFILE")) {
@@ -257,6 +290,7 @@ pub fn installed_with_warnings() -> (Vec<Library>, Vec<String>) {
         }
     } else if let Some(home) = root("HOME") {
         if cfg!(target_os = "macos") {
+            sources.synapse4(&home, true);
             #[cfg(target_os = "macos")]
             if let Some(db) = super::super::mac_store::installed() {
                 sources.add("Synapse 2", vec![db]);

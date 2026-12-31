@@ -9,9 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 pub(crate) mod function;
+mod identity;
 pub mod keyboard;
 pub mod record;
+mod review;
 mod selection;
+pub(crate) use review::Review;
 use selection::Source;
 #[cfg(test)]
 mod tests;
@@ -204,6 +207,7 @@ impl Frame {
 
 struct Node {
     file: File,
+    identity: identity::Identity,
     mirror: Virtual,
     frame: Frame,
     grabbed: bool,
@@ -268,12 +272,13 @@ pub struct Inputs {
     nodes: Vec<Node>,
     arrivals: Vec<units::Unit>,
     opened: Instant,
+    verified: Instant,
     armed: bool,
     native_macros: bool,
 }
 
 impl Inputs {
-    pub fn prepare(sources: &BTreeMap<u8, u16>, pairs: &[[u8; 2]]) -> Result<Self> {
+    pub fn prepare(sources: &BTreeMap<u8, units::Unit>, pairs: &[[u8; 2]]) -> Result<Self> {
         ensure!(
             !crate::TEST_SUPPORT && crate::foreground::LINUX_SESSION.wayland && !sources.is_empty(),
             "Local input is unavailable in test builds"
@@ -281,13 +286,24 @@ impl Inputs {
         let mut nodes = Vec::new();
         let mut native_macros = false;
         let mut arrivals = Vec::new();
-        for pid in sources.values().copied().collect::<BTreeSet<_>>() {
+        for unit in sources.values().copied().collect::<BTreeSet<_>>() {
             let requested = sources
                 .iter()
-                .filter_map(|(&k, &p)| (p == pid).then_some(k))
+                .filter_map(|(&k, &u)| (u == unit).then_some(k))
                 .collect::<Vec<_>>();
-            let unit = units::unique_usb(pid)?;
-            let group = selection::nodes(unit, &requested)?;
+            let device = units::sysfs::Input::mapping(unit)?;
+            if !unit.bluetooth {
+                ensure!(units::unique_usb(unit.pid)? == unit, "Input device changed");
+            }
+            let group = selection::nodes(device, &requested)?;
+            // Resolve BlueZ before the focus check and before grabbing any node.
+            // The open descriptors and event-node identities then pin this arrival.
+            if unit.bluetooth {
+                ensure!(
+                    units::sysfs::Input::mapping(unit)? == device,
+                    "Input device changed"
+                );
+            }
             native_macros |= group.native_macros;
             nodes.extend(group.nodes);
             arrivals.push(unit);
@@ -305,6 +321,7 @@ impl Inputs {
             nodes,
             arrivals,
             opened: Instant::now(),
+            verified: Instant::now(),
             armed: false,
             native_macros,
         })
@@ -358,6 +375,13 @@ impl Inputs {
     }
 
     pub fn drain(&mut self, mut route: impl FnMut(Switch) -> Route) -> Result<()> {
+        if self.verified.elapsed() >= Duration::from_millis(250) {
+            ensure!(
+                self.nodes.iter().all(|n| n.identity.current()),
+                "Input device changed"
+            );
+            self.verified = Instant::now();
+        }
         if !self.armed {
             // Let the compositor discover all output nodes first. If a key
             // was held on entry, its up event belongs to the original device.
@@ -369,9 +393,13 @@ impl Inputs {
                     return Ok(());
                 }
             }
-            for &unit in &self.arrivals {
+            for &unit in self.arrivals.iter().filter(|unit| !unit.bluetooth) {
                 ensure!(units::unique_usb(unit.pid)? == unit, "Input device changed");
             }
+            ensure!(
+                self.nodes.iter().all(|n| n.identity.current()),
+                "Input device changed"
+            );
             for node in &mut self.nodes {
                 exclusive(&node.file)?;
                 node.grabbed = true;

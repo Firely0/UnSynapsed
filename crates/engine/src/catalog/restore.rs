@@ -20,15 +20,27 @@ use std::sync::{
 };
 
 mod scope;
+mod speaker;
 pub mod wireless;
 pub use scope::{
     audio_setting, device_setting, eligible, firmware_profiles, firmware_setting, headset,
     multi_slot, supported,
 };
 
+// A successful selector change can include ten untouched registers
+// in its readback. Only a confirmed band edit may restore those gains.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpeakerEq {
+    Preset(super::speakers::presets::Bank),
+    Bands(Value),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     Setting(Value),
+    // Resolved from Saved.speaker_eq, never serialized inside values.
+    #[serde(skip)]
+    Speaker(SpeakerEq),
     // The switch and the preset are independent edits in the EQ editor.
     Equalizer {
         enabled: Option<bool>,
@@ -36,9 +48,17 @@ pub enum Target {
     },
 }
 impl Target {
-    fn resolve(self, control: Control, current: Value) -> Result<Value> {
+    fn resolve(self, pid: u16, control: Control, current: Value) -> Result<Value> {
         match self {
             Self::Setting(value) => Ok(value),
+            Self::Speaker(SpeakerEq::Preset(bank)) => speaker::select(pid, control, bank, current),
+            Self::Speaker(SpeakerEq::Bands(value)) => {
+                ensure!(
+                    control == Control::PlaybackEq && speaker::custom(pid, value),
+                    "Invalid Custom equalizer bands"
+                );
+                Ok(value)
+            }
             Self::Equalizer { enabled, preset } => {
                 let (Control::PlaybackEq, Value::BandEq(live)) = (control, current) else {
                     anyhow::bail!("Unexpected headset equalizer");
@@ -57,6 +77,9 @@ impl Target {
 pub struct Saved {
     pub paused: bool,
     pub values: BTreeMap<String, Target>,
+    // Older releases cannot deserialize new Target tags inside values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_eq: Option<SpeakerEq>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<live::ConfirmedButton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,7 +116,7 @@ impl Saved {
                 {
                     return None;
                 }
-                let target = *self.values.get(&setting_key(c))?;
+                let target = speaker::checked(pid, c, self)?;
                 match (c, target) {
                     // Only the host's automatic latency rule can resume.
                     (
@@ -219,15 +242,19 @@ impl Edit {
         if !c.previous.app_rule() || c.next.app_rule() {
             return;
         }
+        self.revoke(book, |target| target == Target::Setting(c.previous));
+    }
+
+    fn revoke(&self, book: &mut Book, matches: impl Fn(Target) -> bool) {
         let Some(d) = book
             .get_mut(&self.unit.folder())
             .filter(|d| d.pid == self.unit.pid)
         else {
             return;
         };
-        let key = setting_key(c.control);
+        let key = setting_key(self.change.control);
         let remove = |saved: &mut Saved| {
-            if saved.values.get(&key) == Some(&Target::Setting(c.previous)) {
+            if saved.values.get(&key).copied().is_some_and(&matches) {
                 saved.values.remove(&key);
             }
         };
@@ -251,6 +278,16 @@ impl Edit {
             && !device_setting(self.unit.pid, control)
             && self.slot.is_none()
         {
+            return;
+        }
+        // The older speaker protocol reports Custom gains only after
+        // recall. Retire a superseded selection without saving an upload.
+        if matches!(
+            self.change.next,
+            Value::SpeakerEq(super::speakers::Curve::RecallCustom)
+        ) && self.change.readback(rows) == super::Readback::Confirmed
+        {
+            self.revoke(book, |_| true);
             return;
         }
         if !self
@@ -360,10 +397,17 @@ impl Edit {
                         preset
                     },
                 }
+            } else if control == Control::PlaybackEq {
+                speaker::confirmed(self.unit.pid, self.change.previous, target)
             } else {
                 Target::Setting(target)
             };
-        saved.values.insert(key, confirmed);
+        if let Target::Speaker(approval) = confirmed {
+            saved.values.remove(&key);
+            saved.speaker_eq = Some(approval);
+        } else {
+            saved.values.insert(key, confirmed);
+        }
     }
 }
 
@@ -421,6 +465,26 @@ pub struct Request {
     slot: Option<Slot>,
 }
 impl Request {
+    /// Inspect the settings allowed by the same profile and approval checks
+    /// used at reconnect. The worker still verifies the slot, checks each
+    /// current value and skips busy controls before it can perform a write.
+    pub fn approved_setting(&self, control: Control) -> Option<Target> {
+        let key = setting_key(control);
+        if let Some((c, value)) = self.rules.game
+            && setting_key(c) == key
+        {
+            return Some(Target::Setting(value));
+        }
+        self.fields
+            .iter()
+            .find_map(|&(c, t)| (setting_key(c) == key).then_some(t))
+            .or_else(|| self.zones.get(&key).copied())
+    }
+
+    pub fn approved_buttons(&self) -> usize {
+        self.buttons.as_ref().map_or(0, live::Plan::key_count)
+    }
+
     /// Automatic restore can contain a native indicator write or resume a
     /// Gaming Mode rule. Both need the same worker exclusion as manual edits.
     pub fn touches_gaming_mode(&self) -> bool {
@@ -454,11 +518,15 @@ impl Request {
 
     /// Drop dynamically discovered zones too. An external lighting owner
     /// must not trigger extra reads or suppress non-lighting settings.
-    pub fn skip_lighting(&mut self) {
+    /// Return whether anything was skipped, so a power interruption can
+    /// be reported without suppressing unrelated reconnect settings.
+    pub fn skip_lighting(&mut self) -> bool {
+        let count = self.fields.len();
         self.fields
             .retain(|(control, _)| !control.device_lighting());
+        let skipped = self.fields.len() != count || !self.zones.is_empty();
         self.zones.clear();
-        self.rules.lighting = None;
+        self.rules.lighting.take().is_some() || skipped
     }
     pub fn from_device(unit: Unit, saved: &Saved) -> Option<Self> {
         if saved.paused || !supported(unit.pid) {
@@ -739,6 +807,9 @@ impl Request {
         if lighting_blocked() {
             self.skip_lighting();
         }
+        if master.pid != unit.pid {
+            self.fields.retain(|(c, _)| !c.original_receiver_only());
+        }
         let unavailable = |c: Control| busy(c) || c.device_lighting() && lighting_blocked();
         let slot = self.slot.clone();
         let buttons = self
@@ -750,14 +821,9 @@ impl Request {
             let mut session = Session::default();
             let p = &PRODUCTS[&unit.pid];
             let selected = self.fields.iter().map(|&(c, _)| c).collect::<Vec<_>>();
+            let mut connection = super::ble::RestoreConnection::default();
             let count = self.run(unavailable, |edit| {
                 if let Some(change) = edit {
-                    if let Some(key) = &slot {
-                        ensure!(
-                            session.observed_key().as_ref() == Some(key),
-                            "Profile changed before restoring settings"
-                        );
-                    }
                     // A mixed restore may include unrelated buttons, audio
                     // or polling settings. Bind only the lighting operation
                     // to the permission that was active when it started.
@@ -765,10 +831,10 @@ impl Request {
                         let flag = lighting.context(scenes::MANAGEMENT_DISABLED)?;
                         scenes::with_management(flag, || {
                             scenes::require_management()?;
-                            session.apply(change)
+                            session.apply_checked(change, &mut None, slot.as_ref())
                         })?;
                     } else {
-                        session.apply(change)?;
+                        session.apply_checked(change, &mut None, slot.as_ref())?;
                     }
                 }
                 // Avnera needs two feature transactions per field. Do not
@@ -779,6 +845,9 @@ impl Request {
                     return Ok(rows);
                 }
                 let rows = session.read_via(unit.pid, routes)?;
+                if unit.bluetooth {
+                    connection.hold(&session, unit)?;
+                }
                 if let Some(key) = &slot {
                     let observed = if edit.is_none()
                         && passive_dpi.is_some_and(|pair| reading(&rows, pair.0) == Some(pair))
@@ -863,11 +932,12 @@ impl Request {
             };
             // A legacy timer can report a value outside the writable grid.
             // Only an explicit edit may replace a timer we cannot put back.
-            if matches!(control, Control::Sleep(_)) && !compatible(pid, previous, previous, control)
+            if matches!(control, Control::Sleep(_) | Control::BluetoothMouseSleep)
+                && !compatible(pid, previous, previous, control)
             {
                 continue;
             }
-            let target = target.resolve(control, previous)?;
+            let target = target.resolve(pid, control, previous)?;
             // Repair only the observed firmware reset, never another color,
             // an off state, a custom stream or a newly discovered region.
             if self.wake_color
@@ -955,9 +1025,11 @@ fn difference(pid: u16, control: Control, live: Value, target: Value) -> Result<
         (Control::Dynamic, Value::Dynamic(a), Value::Dynamic(b)) if a.matches(b) => {
             return Ok(None);
         }
-        (Control::Threshold(_), Value::Threshold(a), Value::Threshold(b))
-            if same_threshold(pid, b, a) =>
-        {
+        (
+            Control::Threshold(_) | Control::BluetoothThreshold,
+            Value::Threshold(a),
+            Value::Threshold(b),
+        ) if same_threshold(pid, b, a) => {
             return Ok(None);
         }
         (

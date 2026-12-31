@@ -7,9 +7,9 @@ kind = "Keyboard"
 [connections]
 cable = { id = "02D7", interface = 3, transaction_id = "1F" }
 receiver = { id = "02D5", interface = 2, transaction_id = "9F" }
-dock = { id = "02D5", through = ["00F1"], transaction_id = "9F" } # Mouse Dock V2 Pro
+dock = { id = "02D5", through = ["00B3", "00F1"], transaction_id = "9F" } # HyperPolling (keyboard firmware), Mouse Dock V2 Pro
 hyperflux = { id = "02D5", through = ["00CF"], transaction_id = "9F" }
-bluetooth = { id = "02D6" } # identified only, no controls
+bluetooth = { id = "02D6", gatt = { battery = "known", presets = "known" } }
 
 [features]
 game_mode = { status = "known" }
@@ -17,7 +17,7 @@ switch_optimization = { status = "known" }
 battery = { status = "known" }
 power_timers = { status = "known" }
 
-# Only a dock paired with nothing but this keyboard goes above 1000 Hz.
+# Above 1000 Hz the keyboard must be the only paired device.
 [features.polling]
 status = "known"
 protocol = "fast"

@@ -10,9 +10,15 @@ Keep UnSynapsed running. The program must have focus. On Windows, macOS and X11 
 
 Windows uses the existing local input player. On macOS the player needs the usual input and accessibility permissions. Linux needs local X11 or [Wayland input setup](guide.md#wayland-input-setup). This feature adds no USB access rules, device input modes, firmware macros or onboard storage operations.
 
+## Identifying older mouse revisions
+
+For a wired Orochi 2011 (`0013`), DeathAdder 3.5G (`0016`) or DeathAdder 3.5G Black (`0029`), run `UnSynapsed --inventory`. The interface lines include a filtered USB product label and the device revision (`bcdDevice`) when available. These are USB descriptors. The revision alone cannot tell you the installed firmware or DPI. The original Orochi’s Bluetooth connection (`0014`) has a different interface.
+
+These three wired models support local assignments. They stay outside the Synapse 4 dashboard totals. The [legacy mouse driver](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c) keeps DPI and polling values in memory. The DeathAdders send several settings together, and the Orochi packs polling and axis settings into [one report](https://github.com/openrazer/openrazer/blob/master/driver/razerchromacommon.c). UnSynapsed leaves these hardware settings alone because it cannot confirm the previous values from the mouse.
+
 ## Mice
 
-The base set is **right click, wheel click, scroll up and scroll down**. Left click is protected. Some mice also have **Back and Forward**. These mean the desktop events for buttons 4 and 5 even if the physical switches are numbered differently. Side grids, sensitivity controls and tilt are excluded here.
+The base set is **right click, wheel click, scroll up and scroll down**. Left click is protected. Some mice also have **Back and Forward**. These mean the desktop events for buttons 4 and 5 even if the physical switches are numbered differently. The table excludes side grids, sensitivity controls and tilt. Some [Naga and Mamba connections](#fixed-thumb-buttons-and-wireless-mice) have separate controls that require a specific USB input.
 
 | Desktop inputs | USB product IDs and references |
 | --- | --- |
@@ -29,6 +35,27 @@ The base set is **right click, wheel click, scroll up and scroll down**. Left cl
 | Base plus Back and Forward | `0044` [Mamba wired](https://dl.razerzone.com/master-guides/Mamba/MambaOMG-ENG.pdf), `0048` [Orochi wired](https://dl.razerzone.com/master-guides/Orochi2016/Orochi2016OMG-ENG.pdf#page=6), `004C` [Diamondback Chroma](https://dl.razerzone.com/master-guides/Diamondback/DiamondbackOMG-ENG.pdf), `005F` [DeathAdder 2000](https://dl.razerzone.com/master-guides/RazerSynapse/DeathAdder2000-00000095-en.pdf) |
 
 Some editions share an ID. The [CrossFire DeathAdder 3500](https://input.yesky.com/486/101200986all.shtml) omits the side buttons, so `0054` only offers the base set. `0041` has appeared as both Naga Hex and Naga Hex V2. Only the common wheel and click events are mapped. The Ouroboros guide numbers its physical side buttons differently from the standard browser events.
+
+## Naga Epic Chroma
+
+**Customize → 12 buttons** includes the thumb grid on the cable `003E` and dock `003F`. In their factory configuration the buttons send the top row from **1** through **0**, then **−** and **=**. The wireless mouse also has the base inputs plus Back and Forward. The [Naga Epic Chroma guide](https://dl.razerzone.com/master-guides/NagaEpicChroma/NagaEpicChromaOMG-ENG.pdf#page=6) identifies the two top buttons as 5 and 4, wheel tilt as repeated scrolling and the thumb keys on page 10. Tilt and ordinary vertical scrolling can therefore trigger the same action.
+
+Use [Buttons on this mouse](guide.md#naga-epic-chroma-buttons) for the thumb grid on either connection and for the wireless pointer buttons. A connected dock alone cannot confirm that its mouse is awake. The session requires the selected USB unit and its original connection, with the mouse interface `00` for pointer events and keyboard interface `01` for thumb presses. Interface `02` can also identify as a keyboard and stays out. The public [wired](https://us.forums.blizzard.com/en/wow/t/game-freeze-and-memory-leak/590123?page=2) and [dock](https://us.forums.blizzard.com/en/wow/t/patch-butchering-fps/124106) device listings show these USB interfaces. RazerHid's USB entries in Mac Synapse 2 version 1.87 distinguish the keyboard on `01` from the separate interface on `02` for both products.
+
+Windows keeps the original input and adds the chosen action. Wayland requires access to the matching event devices for replacement. On macOS and X11 these controls can be edited only. Existing wired pointer assignments still use the ordinary local profile. No mouse or dock settings are written by these assignments.
+
+## Fixed thumb buttons and wireless mice
+
+These connections also use [Buttons on this mouse](guide.md#naga-epic-chroma-buttons). Check the USB ID first. Where the mouse has a **123 / Num** switch underneath, set it to **123**. Only the factory number row is supported. The **Num** setting sends different keys. The Naga Hex has a ring of six buttons. The other fixed grids have twelve. The editor shows the front of the mouse at the top.
+
+| Connection and guide | Required input | Session |
+| --- | --- | --- |
+| `0015` [Naga](https://dl.razerzone.com/master-guides/Naga/NagaS2OMG-ENG.pdf#page=6), `001F` [Naga Epic cable](https://dl.razerzone.com/master-guides/Naga%20Epic%20OMG/NagaEpicOMG-ENG.pdf#page=11) | Keyboard `01`, **123** | Windows or Wayland |
+| `002E` [Naga 2012](https://dl.razerzone.com/master-guides/Naga2012/Naga2012OMG-ENG.pdf#page=7), `0036` [Naga Hex](https://dl.razerzone.com/master-guides/NagaHex/NagaHexOMG-ENG.pdf#page=7) | Keyboard `01`, collection `01`, **123** | Windows only |
+| `0040` [Naga 2014](https://dl.razerzone.com/master-guides/Naga2014/Naga2014OMG-ENG.pdf#page=6) | Keyboard `02` | Windows or Wayland |
+| `0025` [Mamba 2012 receiver](https://dl.razerzone.com/master-guides/Mamba2012/Mamba2012OMG-ENG.pdf#page=6), `0045` [Mamba RGB receiver](https://dl.razerzone.com/master-guides/Mamba/MambaOMG-ENG.pdf#page=6) | Mouse `00`, base plus Back and Forward | Windows or Wayland |
+
+Connection IDs follow the Windows Synapse 2 device list and the interface numbers in Mac Synapse 2 version 1.87's RazerHid entries. Public Windows listings also identify the [Naga](https://us.forums.blizzard.com/en/hearthstone/t/major-framerate-drops-on-pc-windows-10/7997), [Naga Epic](https://community.telltale.com/discussion/27314/jurassicpark100-exe-has-stopped-working), [Naga 2014](https://us.forums.blizzard.com/en/wow/t/outdated-driver/185429) and [Mamba RGB](https://us.forums.blizzard.com/en/wow/t/as-soon-as-i-log-immediate-black-screen/133586) interfaces. The [Naga 2012](https://forums.elderscrollsonline.com/en-gb/discussion/118351/new-performance-fps-issues-hotfix) and [Naga Hex](https://us.forums.blizzard.com/en/overwatch/t/crash-when-l-try-to-load-overwatch/120095) require the exact `MI_01&Col01` keyboard. The current Linux input path cannot verify that collection. Other editions and unconfirmed collections stay outside the session.
 
 ## Keyboards
 
@@ -64,6 +91,8 @@ The diagrams show the factory keyboard events you can use in a local profile. In
 
 Modifiers and lock keys are shown for orientation. On the keypads with arrow events, pressing two directions produces the pair of keys when the firmware sends both. These profiles cannot distinguish a diagonal as an extra independent button.
 
+**Customize → Keymap** groups up to eight maps, matching the limits in the [Nostromo](https://dl.razerzone.com/master-guides/Nostromo/NostromoOMG-ENG.pdf#page=9), [Orbweaver](https://dl.razerzone.com/master-guides/Orbweaver/OrbweaverOMG-ENG.pdf#page=13), [Orbweaver Chroma](https://dl.razerzone.com/master-guides/OrbweaverChroma/OrbweaverChromaOMG-ENG.pdf#page=13), [Tartarus](https://dl.razerzone.com/master-guides/Tartarus/TartarusOMG-ENG.pdf#page=11) and [Tartarus Chroma](https://dl.razerzone.com/master-guides/TartarusChroma/TartarusChromaOMG-ENG.pdf#page=11) guides. Assign **Switch Keymap** on Standard and [review the local profile](guide.md#keypad-keymaps) for the program where you want it to work. A held key releases the action it started, even if you change maps in between.
+
 ## Identifying a device
 
 Four older Bluetooth IDs are recognized when the OS exposes them through HID. These IDs identify the device without enabling the wired model’s assignments, lighting or profile writes. The Turret keyboard can still show the standard local Snap Tap panel.
@@ -76,6 +105,6 @@ Four older Bluetooth IDs are recognized when the OS exposes them through HID. Th
 
 The [USB ID list](https://github.com/usbids/usbids/blob/master/usb.ids) for vendor `1532` supplies historical product names. Where available, the catalog checks these against Razer’s `Synapse2Devices.xml` from Synapse Config 3.5.0930.091604, the USB entries in `RazerHid/Info.plist` from Mac Synapse 2 version 1.87 and [public USB descriptors](https://github.com/linuxhw/LsUSB). For example, `0119` is a DeathStalker Essential. The 2014 edition `011F` is called Essential Lite in the Windows list.
 
-The original Mamba `000F`, Naga Epic `0021`, The Old Republic `0031`, Ouroboros `0033` and Turret `004A` docks are identified only. A dock can be present while its mouse is absent. The Mamba 2012 `0025`, Naga Epic Chroma `003F` and Mamba RGB `0045` docks retain existing device controls without enabling these local inputs. The Reclusa's internal USB hub `0103` is excluded. Its keyboard is `0200`.
+The original Mamba `000F`, Naga Epic `0021`, The Old Republic `0031`, Ouroboros `0033` and Turret `004A` docks are identified only. A dock can be present while its mouse is absent. The Reclusa's internal USB hub `0103` is excluded. Its keyboard is `0200`.
 
 The DeathAdder TP `004B` and BlackWidow X Ultimate SE `0218` are identified, but their individual input layouts still need confirmation.

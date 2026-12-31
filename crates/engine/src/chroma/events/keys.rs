@@ -1,11 +1,11 @@
 //! Translate public hotkey names into the SDK's 6 x 22 key plane. These are
 //! colors only. Never inspect, synthesize or hook keyboard input.
-use super::{Library, Track, cooldown::Clock};
+use super::cooldown::Clock;
 use crate::chroma::frame::key_coordinate;
 use crate::studio::Rgb;
 use std::{sync::Arc, time::Instant};
 
-fn position(name: &str) -> Option<usize> {
+pub(super) fn position(name: &str) -> Option<usize> {
     let key = name.trim().to_ascii_uppercase();
     let name = key.as_str();
     let suffix = |prefix: &str| {
@@ -85,13 +85,15 @@ fn position(name: &str) -> Option<usize> {
     key_coordinate(scan).map(|(row, col)| row * 22 + col)
 }
 
+#[derive(Clone)]
 struct Highlight {
+    origin: Arc<str>,
     source: Arc<str>,
     color: Rgb,
     frames: Option<u32>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Hotkeys {
     keys: std::collections::BTreeMap<usize, Highlight>,
     clock: Option<Clock>,
@@ -119,38 +121,39 @@ impl Hotkeys {
         }
     }
 
-    pub(super) fn follow<'a>(
-        &mut self,
-        library: &Library,
-        shots: impl Iterator<Item = &'a Track>,
-        loops: impl Iterator<Item = &'a Track>,
-        now: Instant,
-    ) {
-        if self.keys.values().any(|key| key.frames.is_some()) {
-            self.clock = Clock::new(library, shots, loops, now);
-        }
+    pub(super) fn needs_clock(&self) -> bool {
+        self.keys.values().any(|key| key.frames.is_some())
     }
 
-    pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
-        self.keys.retain(|_, key| keep(&key.source));
+    pub(super) fn follow(&mut self, clock: Option<Clock>) {
+        self.clock = clock;
+    }
+
+    pub(super) fn retain(&mut self, keep: impl Fn(&str, &str) -> bool) {
+        self.keys.retain(|_, key| keep(&key.origin, &key.source));
     }
 
     pub(super) fn set(
         &mut self,
+        origin: &str,
         source: &str,
         names: &str,
         frames: i32,
         color: impl Fn(usize, usize) -> Rgb,
-    ) {
+    ) -> bool {
+        let mut recognized = false;
+        let origin = Arc::<str>::from(origin);
         let source = Arc::<str>::from(source);
         let expiry = (frames > 0).then_some(frames as u32);
         for i in names.split(',').filter_map(position) {
+            recognized = true;
             if frames == 0 {
                 self.keys.remove(&i);
             } else {
                 self.keys.insert(
                     i,
                     Highlight {
+                        origin: origin.clone(),
                         source: source.clone(),
                         color: color(i / 22, i % 22),
                         frames: expiry,
@@ -158,6 +161,7 @@ impl Hotkeys {
                 );
             }
         }
+        recognized
     }
     pub(super) fn sample(&self, now: Instant) -> Option<[Option<Rgb>; 132]> {
         if self.keys.is_empty() {

@@ -10,7 +10,9 @@ pub mod sources;
 mod store;
 use crate::model::folders::Folders;
 mod editor_rows;
+pub(crate) mod json;
 mod multimedia;
+mod prepared;
 mod value;
 mod vendors;
 mod xml;
@@ -19,21 +21,40 @@ use crate::{
     model::{Library, Model},
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use prepared::Prepared;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-pub use xml::export::write as export_xml;
+pub use xml::export::{standalone as standalone_xml, write as export_xml};
 const STORE_PATH: &str =
     "Razer/RazerAppEngine/User Data/Default/IndexedDB/https_apps.razer.com_0.indexeddb.leveldb";
+// AppEngine 4.4.25.194 uses a separate production origin on macOS.
+// Only the exact per-user store is eligible for automatic discovery.
+const MAC_STORE_PATH: &str = "Library/Application Support/Razer/RazerAppEngine/User Data/Default/IndexedDB/https_apps-mac.razer.com_0.indexeddb.leveldb";
+
+/// A display hint for the original or copied store. Never use it to
+/// authorize reads or decide whether a database is valid.
+pub fn app_engine_label(path: &Path) -> &'static str {
+    if path.file_name() == Path::new(MAC_STORE_PATH).file_name() {
+        "Synapse 4 · macOS"
+    } else if path.file_name() == Path::new(STORE_PATH).file_name() {
+        "Synapse 4 · Windows"
+    } else {
+        "Synapse 4"
+    }
+}
+
+fn installed_location(locate: fn(&Path, bool) -> Option<PathBuf>) -> Option<PathBuf> {
+    let mac = cfg!(target_os = "macos");
+    let root = std::env::var_os(if mac { "HOME" } else { "LOCALAPPDATA" })?;
+    locate(Path::new(&root), mac)
+}
 
 pub fn default_store() -> Result<PathBuf> {
-    Ok(PathBuf::from(
-        std::env::var_os("LOCALAPPDATA")
-            .context("Choose a macro file or a copied Synapse database directory")?,
-    )
-    .join(STORE_PATH))
+    installed_location(sources::app_engine)
+        .context("Choose a macro file or a copied Synapse database directory")
 }
 #[cfg(test)]
 pub fn read(paths: &[PathBuf]) -> Result<Vec<Sequence>> {
@@ -43,6 +64,8 @@ pub struct Group {
     pub drafts: Vec<Sequence>,
     folders: Folders,
     pub warnings: Vec<String>,
+    /// Excluded Synapse macros require an interactive review of the rest.
+    pub skipped: usize,
 }
 /// The macro JSON exporter and the workspace backup share the same draft
 /// and folder limits. Neither operation expands events or starts playback.
@@ -79,28 +102,30 @@ pub fn read_group(paths: &[PathBuf]) -> Result<Group> {
 }
 
 pub fn read_group_cancellable(paths: &[PathBuf], cancelled: impl Fn() -> bool) -> Result<Group> {
-    ensure!(!cancelled(), "Import cancelled");
+    Prepared::open(paths, &cancelled)?.read(cancelled)
+}
+
+fn read_prepared(mut selection: Prepared, cancelled: impl Fn() -> bool) -> Result<Group> {
     let mut warnings = vec![];
     let mut batch = batch::Batch::default();
     let mut xml = vec![];
     let mut engine = vec![];
-    let mut budget = 2 * store::LIMIT;
-    let paths = sources::expand(paths)?;
-    for path in &paths {
+    for (i, path) in selection.paths.iter().enumerate() {
         ensure!(!cancelled(), "Import cancelled");
-        ensure!(
-            paths.len() == 1 || !path.is_dir(),
-            "Import one Synapse database at a time"
-        );
         let mut folders = Folders::default();
-        let group = read_one(
-            path,
-            &mut xml,
-            &mut engine,
-            &mut folders,
-            &mut warnings,
-            &mut budget,
-        )
+        let group = if let Some(share) = selection.shares.remove(&i) {
+            share.read(&mut batch, &mut folders, &mut warnings)
+        } else {
+            read_one(
+                path,
+                &mut batch,
+                &mut xml,
+                &mut engine,
+                &mut folders,
+                &mut warnings,
+                &mut selection.budget,
+            )
+        }
         .with_context(|| {
             format!(
                 "Could not import {}",
@@ -110,36 +135,37 @@ pub fn read_group_cancellable(paths: &[PathBuf], cancelled: impl Fn() -> bool) -
         batch.add(group, folders, xml.len() + engine.len())?;
     }
     ensure!(!cancelled(), "Import cancelled");
-    let mut folders = Folders::default();
-    batch.add(
-        finish_xml(xml, &mut folders, &mut warnings)?,
-        folders,
-        engine.len(),
-    )?;
+    for records in xml::by_store(xml) {
+        ensure!(!cancelled(), "Import cancelled");
+        let mut folders = Folders::default();
+        let drafts = finish_xml(&mut batch, records, &mut folders, &mut warnings)?;
+        batch.add(drafts, folders, engine.len())?;
+    }
     let mut folders = Folders::default();
     ensure!(!cancelled(), "Import cancelled");
-    record_delays(&mut folders, &engine);
-    batch.add(convert(&engine)?, folders, 0)?;
+    let drafts = review_records(&mut batch, &engine, &mut folders, &mut warnings)?;
+    batch.add(drafts, folders, 0)?;
     batch.finish(warnings)
 }
 
 fn finish_xml(
+    batch: &mut batch::Batch,
     records: Vec<xml::Record>,
     folders: &mut Folders,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Sequence>> {
     xml::attach_folders(&records, folders);
     for record in records.iter().filter(|r| !r.is_folder) {
-        folders.set_delay_mode(&record.name, record.delay_mode);
         if record.uncertain_keys {
             warnings.push(format!("“{}” has versionless XML key codes that can mean different keys. These rows use virtual keys. Check them in the editor before assigning.", record.name));
         }
     }
-    xml::resolve(records)
+    batch.review(xml::candidates(&records), warnings)
 }
 
 fn read_one(
     path: &Path,
+    batch: &mut batch::Batch,
     xml: &mut Vec<xml::Record>,
     engine: &mut Vec<Value>,
     folders: &mut Folders,
@@ -148,14 +174,19 @@ fn read_one(
 ) -> Result<Vec<Sequence>> {
     if path.is_dir() {
         ensure!(
-            sources::directory(path) && vendors::regular(&path.join("CURRENT")),
+            sources::database_folder(path),
             "Choose a Synapse database or a regular macro folder"
         );
-        let records = store::read_store(path, "macros", warnings)?;
-        let drafts = convert(&records)?;
-        record_delays(folders, &records);
-        match store::read_store(path, "editorProfiles", warnings) {
-            Ok(rows) => folders.import(&folders::from_records(&rows, &records), &drafts, None),
+        let (records, groups, notes) = store::capture(path, |reader| {
+            let mut notes = vec![];
+            let records = reader.read("macros", &mut notes)?;
+            let groups = reader.read("editorProfiles", &mut notes);
+            Ok((records, groups, notes))
+        })?;
+        warnings.extend(notes);
+        let drafts = review_records(batch, &records, folders, warnings)?;
+        match groups.and_then(|rows| folders::from_records(&rows, &records)) {
+            Ok(source) => folders.import(&source, &drafts, None),
             Err(e) => warnings.push(format!("Could not load macro folders · {e:#}")),
         }
         return Ok(drafts);
@@ -171,18 +202,10 @@ fn read_one(
         return mac_store::read(path, warnings);
     }
     let bytes = vendors::read(path, budget)?;
-    if path
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("synapse4"))
-    {
-        let records = profiles::package::macro_records(&bytes, warnings)?;
-        record_delays(folders, &records);
-        return convert(&records);
-    }
     if bytes.starts_with(b"PK\x03\x04") {
         let mut entries = vec![];
         archive::read(path, &bytes, &mut entries, budget)?;
-        return finish_xml(entries, folders, warnings);
+        return finish_xml(batch, entries, folders, warnings);
     }
     if let Some(macros) = vendors::parse(path, &bytes, warnings, budget)? {
         return Ok(macros);
@@ -191,7 +214,16 @@ fn read_one(
         xml.extend(xml::parse_file(path, &bytes)?);
         return Ok(vec![]);
     }
-    let doc: Value = serde_json::from_slice(&bytes)?;
+    // A batch can retain loose records until every reference is resolved.
+    // Keep the selectors shallow enough for the enclosing library format.
+    if let Err(error) = batch.json.check(&bytes) {
+        ensure!(
+            !error.is::<json::TooLarge>(),
+            "Macro file or selection is too large"
+        );
+        return Err(error);
+    }
+    let mut doc: Value = serde_json::from_slice(&bytes)?;
     if doc.get("appEngine").is_some() || doc["macroEvents"].is_array() {
         engine.push(doc);
         return Ok(vec![]);
@@ -203,7 +235,22 @@ fn read_one(
     if records.first().is_some_and(|x| x.get("steps").is_some()) {
         // Local drafts may be unfinished, including temporarily unpaired keys.
         // Validate hardware constraints only when checking or writing to a mouse.
-        let drafts: Vec<Sequence> = serde_json::from_value(Value::Array(records.clone()))?;
+        ensure!(
+            records.len() <= sources::MAX_FILES,
+            "Too many macros in one import"
+        );
+        ensure!(
+            records
+                .iter()
+                .all(|m| m["steps"].as_array().is_none_or(|v| v.len() <= 100_000)),
+            "Too many rows in this draft"
+        );
+        let rows = if doc.is_array() {
+            doc.take()
+        } else {
+            doc["macros"].take()
+        };
+        let mut drafts: Vec<Sequence> = serde_json::from_value(rows)?;
         ensure!(
             drafts
                 .iter()
@@ -216,23 +263,53 @@ fn read_one(
                 .with_context(|| format!("Macro “{}”", draft.name))?;
         }
         Sequence::dependency_order(&drafts, &drafts)?;
-        if let Some(folder_data) = doc.get("folders") {
-            let source: Folders = serde_json::from_value(folder_data.clone())?;
+        if crate::bindings::switch::clear_local_approvals(&mut drafts) {
+            warnings.push(crate::bindings::switch::REVIEW_LOCAL.into());
+        }
+        if let Some(folder_data) = doc.get_mut("folders") {
+            let source: Folders = serde_json::from_value(folder_data.take())?;
             source.validate(&drafts)?;
             folders.import(&source, &drafts, None);
         }
         return Ok(drafts);
     }
-    record_delays(folders, records);
-    convert(records)
+    review_records(batch, records, folders, warnings)
 }
 
-fn record_delays(folders: &mut Folders, records: &[Value]) {
+fn review_records(
+    batch: &mut batch::Batch,
+    records: &[Value],
+    folders: &mut Folders,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Sequence>> {
+    ensure!(
+        records.len() <= sources::MAX_FILES,
+        "Too many macros in one import"
+    );
+    let mut count = 0;
     for record in records {
-        if let Some(name) = record["name"].as_str() {
+        let sizes = ["events", "pressEvents", "holdEvents", "releaseEvents"]
+            .map(|key| record["appEngine"][key].as_array().map_or(0, Vec::len));
+        let rows = record["macroEvents"].as_array().map_or(0, Vec::len);
+        ensure!(rows <= 100_000, "Too many editor rows");
+        ensure!(
+            sizes.iter().sum::<usize>() <= 100_000,
+            "Too many playback events"
+        );
+        count += rows.max(sizes.iter().sum());
+        ensure!(count <= 1_000_000, "Too many macro events in one import");
+    }
+    let names = MacroNames::records(records);
+    let drafts = batch.review(candidates(records, &names), warnings)?;
+    // Do not transfer recording settings from a rejected namesake.
+    for record in records {
+        if let Some(name) = record["name"].as_str()
+            && names.counts.get(name) == Some(&1)
+        {
             folders.set_delay_mode(name, delay_mode(record));
         }
     }
+    Ok(drafts)
 }
 
 fn delay_mode(record: &Value) -> u8 {
@@ -249,16 +326,24 @@ fn is_xml(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
 }
 
+fn candidates<'a>(
+    records: &'a [Value],
+    names: &MacroNames<'_>,
+) -> impl Iterator<Item = (&'a str, Result<Sequence>)> {
+    records.iter().map(move |m| {
+        let name = m["name"].as_str();
+        (
+            name.unwrap_or("?"),
+            name.context("Missing macro name")
+                .and_then(|name| decode_record(name, m, |id| names.resolve(id))),
+        )
+    })
+}
+
+#[cfg(test)]
 fn convert(records: &[Value]) -> Result<Vec<Sequence>> {
-    records
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let name = m["name"].as_str().context("Missing macro name")?;
-            let seq = from_engine(name, m, records)
-                .with_context(|| format!("Macro {} ({name})", i + 1))?;
-            Ok(seq)
-        })
+    candidates(records, &MacroNames::records(records))
+        .map(|(_, candidate)| candidate)
         .collect()
 }
 
@@ -277,6 +362,7 @@ pub fn merge_selected(
         drafts: seqs,
         folders,
         warnings,
+        ..
     } = group;
     let mut next = lib.clone();
     let n = seqs.len();
@@ -308,6 +394,11 @@ pub fn merge_selected(
 }
 
 pub fn merge(lib: &mut Library, model: &Model, seqs: Group) -> Result<String> {
+    ensure!(
+        seqs.skipped == 0,
+        "Some macros could not be imported. Review the remaining macros in UnSynapsed before saving. {}",
+        seqs.warnings.join("\n")
+    );
     let (next, report) = merge_preview(lib, seqs)?;
     if next != *lib {
         next.save(model, lib)?;
@@ -323,6 +414,14 @@ struct MacroNames<'a> {
     counts: BTreeMap<&'a str, usize>,
 }
 impl<'a> MacroNames<'a> {
+    fn records(records: &'a [Value]) -> Self {
+        Self::new(
+            records
+                .iter()
+                .map(|m| (m["guid"].as_str(), m["name"].as_str())),
+        )
+    }
+
     fn new(entries: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)>) -> Self {
         let mut ids = BTreeMap::new();
         let mut counts = BTreeMap::new();
@@ -408,15 +507,23 @@ fn uses_editor(m: &Value) -> bool {
                 .all(|&k| engine[k].is_null() || engine[k].as_array().is_some_and(Vec::is_empty)))
 }
 fn from_engine(name: &str, m: &Value, records: &[Value]) -> Result<Sequence> {
+    let names = std::cell::LazyCell::new(|| MacroNames::records(records));
+    decode_record(name, m, |id| names.resolve(id))
+}
+
+fn decode_record(
+    name: &str,
+    m: &Value,
+    resolve: impl Fn(&str) -> Result<Step>,
+) -> Result<Sequence> {
     let engine = &m["appEngine"];
     if uses_editor(m) {
-        return editor_rows::decode(name, m, records);
+        return editor_rows::decode(name, m, resolve);
     }
     let layout = record_layout(m)?;
     let mut steps = Vec::new();
     let mut mask = 0;
     let mut media = multimedia::Press::default();
-    let mut refs = None;
     for &(section, property) in engine_groups(layout) {
         let events = engine[property]
             .as_array()
@@ -481,14 +588,7 @@ fn from_engine(name: &str, m: &Value, records: &[Value]) -> Result<Sequence> {
                 "launch" => launch(e)?,
                 "macro" => {
                     ensure!(num("flag")? == 0, "Unsupported nested macro playback");
-                    refs.get_or_insert_with(|| {
-                        MacroNames::new(
-                            records
-                                .iter()
-                                .map(|record| (record["guid"].as_str(), record["name"].as_str())),
-                        )
-                    })
-                    .resolve(e["guid"].as_str().context("Missing nested macro GUID")?)?
+                    resolve(e["guid"].as_str().context("Missing nested macro GUID")?)?
                 }
                 "mouseMove" => {
                     let (x, y) = (num("x")?, num("y")?);
@@ -743,6 +843,48 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn selector_depth_is_checked_before_an_import_can_replace_the_current_library() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let model = crate::model::default_route().model;
+            let path = Library::path(model)?;
+            assert_eq!(path.parent(), Some(dir.path()));
+            let mut saved = Library::default();
+            saved.macros.push(Sequence {
+                name: "Existing".into(),
+                steps: vec![Step::Delay(20)],
+            });
+            saved.save(model, &Library::default())?;
+            let original = fs::read(&path)?;
+            let input = dir.path().join("macros.json");
+            let import = |depth| -> Result<Library> {
+                let data = (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]));
+                let selector = review_switch(false, json!({"selection":data}))?;
+                let single = Sequence {
+                    name: "Imported".into(),
+                    steps: vec![selector],
+                };
+                fs::write(&input, serde_json::to_vec(&[single])?)?;
+                let group = read_group(std::slice::from_ref(&input))?;
+                let (next, _) = merge_preview(&saved, group)?;
+                next.save(model, &saved)?;
+                Ok(next)
+            };
+            assert!(
+                import(64)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Could not import")
+            );
+            assert_eq!(fs::read(path)?, original);
+            let next = import(3)?;
+            assert_eq!(next.macros.len(), 2);
+            assert_eq!(Library::load(model)?, next);
+            Ok(())
+        })
+    }
 
     #[test]
     fn playback_axis_takes_precedence_over_legacy_editor_ids() -> Result<()> {

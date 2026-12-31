@@ -20,6 +20,8 @@ mod phases;
 mod properties;
 mod record_options;
 mod recording;
+mod routes;
+mod storage;
 mod switches;
 mod updates;
 use crate::bindings::parts::{self, Layout as MacroLayout};
@@ -142,7 +144,7 @@ pub(super) struct Editor {
     game_sources: crate::catalog::onboard::local::physical::record::Sources,
     pub(super) game_take: Option<crate::recorder::game::Take>,
     original: Sequence,
-    pub(super) playback_summary: Option<(Sequence, String, bool)>,
+    pub(super) playback_summary: Option<(Sequence, routes::Review)>,
     saved: Option<String>,
     pending: Option<Intent>,
     rename: Option<String>,
@@ -164,6 +166,8 @@ pub(super) struct Editor {
     files: file_browser::Browser,
     path: String,
     report: String,
+    xml_review: Option<Box<export::Review>>,
+    pub(super) storage: Option<storage::Request>,
     updates: updates::Changes,
     pub(super) onboard: Option<u16>,
     pub(super) loading: bool,
@@ -361,14 +365,31 @@ impl App {
             "Resolve the local library error before saving"
         );
         let model = route(self.pid).model;
+        lib.retire_switches();
         lib.folders.record_new(&self.library, &lib.macros);
+        crate::game_input::quick::Keyboard::initialize_devices(&self.library, &mut lib);
+        self.preserve_local_playback(&lib)?;
         lib.save(model, &self.library)?;
+        self.install_library_edit(lib);
+        Ok(())
+    }
+    pub(in crate::ui) fn install_library_edit(&mut self, lib: Library) {
         if self.library.macros != lib.macros {
             self.macro_library_changed();
         }
         self.library = lib;
+        self.recheck_game_returns();
         self.review_changed_links();
-        Ok(())
+    }
+    pub(in crate::ui) fn reload_renamed_switches(&mut self, before: &Library) {
+        if let Some(name) = &self.editor.saved
+            && !self.dirty()
+            && before.macros.contains(&self.seq)
+            && let Some(updated) = self.library.macros.iter().find(|m| &m.name == name)
+            && updated != &self.seq
+        {
+            self.open_sequence(updated.clone(), true);
+        }
     }
     fn staged_macro(&self) -> Result<Library> {
         if let Some(issue) = editing::name_issue(
@@ -817,6 +838,10 @@ impl App {
                 ui.set_width((ctx.content_rect().width() - 84.).clamp(270., 495.));
                 heading(ui, tr("Import & export macros"));
                 ScrollArea::vertical().max_height((ctx.content_rect().height() - 155.).max(145.)).auto_shrink([false, true]).show(ui, |ui| {
+                    if self.editor.xml_review.is_some() {
+                        self.xml_confirmation(ui);
+                        return;
+                    }
                     ui.label(tr("Review an installed macro library"));
                     if let Some(source) = self.editor.libraries.choose(ui, None) {
                         self.editor.files.close();
@@ -867,10 +892,12 @@ impl App {
             if !self.editor.import_open {
                 self.editor.files.close();
                 self.editor.libraries = Default::default();
+                self.editor.xml_review = None;
             }
         }
     }
     pub(super) fn open_files(&mut self) {
+        self.editor.xml_review = None;
         self.editor.import_open = true;
     }
     pub(super) fn macro_header(&mut self, ui: &mut Ui, o: Pos2) {
@@ -1001,7 +1028,13 @@ impl App {
             }
         }
         let right = ui.max_rect().right_top();
-        if self.online {
+        if self.online
+            || self
+                .hardware
+                .connected
+                .iter()
+                .any(|&pid| self.storage_request(pid).is_some())
+        {
             self.onboard_menu(ui, right);
         }
         self.artwork
@@ -1029,12 +1062,16 @@ impl App {
             .show(|ui| {
                 ui.set_width(320.);
                 overline(ui, tr("ONBOARD MEMORY"));
+                self.storage_controls(ui);
+                if !self.online {
+                    return;
+                }
                 if self.snap.ids.is_empty() {
                     caption(ui, tr("No readable macros on the connected mouse."));
                 }
                 let mut read = None;
                 let mut remove = None;
-                ScrollArea::vertical().max_height(380.).show(ui, |ui| {
+                ScrollArea::vertical().max_height(300.).show(ui, |ui| {
                     for &id in &self.snap.ids {
                         ui.horizontal_wrapped(|ui| {
                             if ui
@@ -1317,19 +1354,13 @@ impl App {
             let summary = match self.seq.steps.first() {
                 Some(Step::Part(MacroPart::Sequence)) => tr("Sequence Macro").to_string(),
                 Some(Step::Part(_)) => tr("Phased Macro").to_string(),
-                _ => {
-                    let (min, max) = self
-                        .seq
-                        .resolved(&self.library.macros)
-                        .as_deref()
-                        .unwrap_or(&self.seq)
-                        .duration_range_ms();
-                    if min == max {
-                        format!("{:.3}s", max as f64 / 1000.)
-                    } else {
+                _ => match self.draft_duration() {
+                    Some((min, max)) if min == max => format!("{:.3}s", max as f64 / 1000.),
+                    Some((min, max)) => {
                         format!("{:.3}s – {:.3}s", min as f64 / 1000., max as f64 / 1000.)
                     }
-                }
+                    None => tr("Unavailable").to_owned(),
+                },
             };
             let top = rect(o, 82., 10., record_left - 90., 34.);
             let mut title = child(ui, top, "duration");
@@ -1529,7 +1560,7 @@ impl App {
         let mut local_count = 0;
         for profile in &self.library.profiles {
             for (&key, binding) in &profile.maps {
-                if saved.is_some()
+                if let Some(name) = saved
                     && ((binding.kind.is_macro()
                         && profile.macro_names.get(&key).map(String::as_str) == saved
                         && self.editor.matches_slot(binding.value))
@@ -1548,22 +1579,22 @@ impl App {
                             } else {
                                 tr("Standard")
                             },
-                            editing::playback(binding)
+                            self.saved_playback(name, binding, key_binds::SavedInput::Dedicated)
                         ),
                     );
                 }
             }
         }
         for (model, profiles) in &self.library.products {
-            let Some(p) = crate::catalog::PRODUCTS.get(model) else {
+            let Some(p) = self.bind_product(*model) else {
                 continue;
             };
             for (profile, layers) in &profiles.entries {
                 for (index, layer) in layers.iter().enumerate() {
                     for (key, a) in layer {
-                        if saved.is_none()
-                            || a.name.as_deref() != saved
-                                && self.desktop_macro_name(&a.binding) != saved
+                        let Some(name) = saved else { continue };
+                        if self.desktop_macro_name(&a.binding) != saved
+                            && (!a.binding.kind.is_macro() || a.name.as_deref() != saved)
                         {
                             continue;
                         }
@@ -1573,29 +1604,54 @@ impl App {
                         } else {
                             "Hypershift"
                         };
-                        let label = p
-                            .layout()
-                            .buttons
-                            .iter()
-                            .find(|b| &b.id == key)
-                            .map_or_else(
-                                || key.clone(),
-                                |b| format!("{}  ·  {}", tr(&b.view), input_caption(&b.label)),
-                            );
-                        ui.label(format!("{profile}  ·  {}", p.name));
+                        let input = p.layout().buttons.iter().find(|b| &b.id == key);
+                        let label = input.map_or_else(|| key.clone(), |b| input_location(p, b));
+                        ui.label(format!("{profile}  ·  {}", profiles::editor_name(p.pid)));
                         caption(
                             ui,
                             format!(
                                 "{layer_name}  ·  {label}  ·  {}",
-                                editing::playback(&a.binding)
+                                self.saved_playback(
+                                    name,
+                                    &a.binding,
+                                    key_binds::SavedInput::Catalog(p, input, index == 1)
+                                )
                             ),
                         );
                     }
                 }
             }
         }
-        if saved.is_some() && local_count == 0 {
-            caption(ui, tr("No saved profile uses this name."));
+        if let Some(name) = saved {
+            for stand in self.stand_macro_links(name) {
+                local_count += 1;
+                ui.label(format!(
+                    "{}  ·  {}",
+                    stand.profile,
+                    crate::catalog::PRODUCTS[&stand.pid].name
+                ));
+                caption(
+                    ui,
+                    format!(
+                        "{}  ·  {}  ·  {}",
+                        stand.label,
+                        tr("Local playback"),
+                        tr("Play once")
+                    ),
+                );
+            }
+            if local_count == 0 {
+                caption(ui, tr("No saved profile uses this name."));
+            }
+            let mut links = self.macro_shortcut_labels(name).peekable();
+            if links.peek().is_some() {
+                ui.separator();
+                overline(ui, tr("App shortcuts"));
+                for (_, status) in links {
+                    caption(ui, status);
+                }
+                caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
+            }
         }
         if !self.online {
             return;
@@ -1673,7 +1729,7 @@ impl App {
             Err(e) => caption(ui, notice(e.to_string())),
             Ok((len, seq)) => {
                 if upload {
-                    self.confirmation = Some(Job::Upload(seq.into_owned(), None));
+                    self.confirm_macro_change(Job::Upload(seq.into_owned(), None));
                 }
                 if on_mouse {
                     caption(
@@ -1694,11 +1750,21 @@ impl App {
             }
         }
     }
-    pub(super) fn finish_recording(&mut self) {
+    pub(super) fn finish_recording(&mut self) -> bool {
+        let outcome = if let Some(mut recorder) = self.recorder.take() {
+            recorder.stop(&mut self.seq.steps);
+            recorder.outcome
+        } else {
+            Default::default()
+        };
+        self.editor.record_at = None;
         let start = self.editor.record_start.min(self.seq.steps.len());
         if start == self.seq.steps.len() {
-            self.msg = "Recording stopped. No new events.".into();
-            return;
+            self.msg = recording::status(&outcome, 0);
+            if !outcome.complete() {
+                self.info(self.msg.clone());
+            }
+            return false;
         }
         let mut take = self.seq.steps.split_off(start);
         crate::bindings::motion::collect(&mut take, 0, false);
@@ -1714,12 +1780,25 @@ impl App {
         }
         match self.editor.insert_take(&mut self.seq, take) {
             Ok(n) => {
-                self.msg = format!("Recorded {n} events · Save to keep this take locally");
+                self.msg = recording::status(&outcome, n);
+                if !outcome.complete() {
+                    self.info(self.msg.clone());
+                    return false;
+                }
                 if self.editor.record.bind_after_record && self.editor.pending.is_none() && n > 0 {
                     self.editor.pending = Some(Intent::AssignTake);
                 }
+                n > 0
             }
-            Err(e) => self.info(e.to_string()),
+            Err(e) => {
+                let mut error = notice(e.to_string());
+                if !outcome.complete() {
+                    error.push('\n');
+                    error.push_str(&recording::status(&outcome, 0));
+                }
+                self.info(error);
+                false
+            }
         }
     }
 }

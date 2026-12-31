@@ -4,6 +4,8 @@
 use super::*;
 
 const SCROLL_WARNING: &str = "The volume wheel may scroll while special keys use software mode. Stop playback to release these controls.";
+const MODIFIER_HINT: &str =
+    "Save an action on this profile’s Hypershift layer to enable the modifier.";
 
 fn automatic_rows(
     ui: &mut Ui,
@@ -33,6 +35,40 @@ fn automatic_rows(
 }
 
 impl App {
+    /// Follow an explicit profile selection without re-approving any keys.
+    /// A failed preferences write must not restart the old controls behind
+    /// an editor showing the new profile.
+    pub(in crate::ui) fn select_local_playback(&mut self, pid: u16, name: &str) -> bool {
+        let Some(mut plan) = self.local_approvals().get(&pid).cloned() else {
+            return true;
+        };
+        if plan.selection() == Some(name) {
+            return true;
+        }
+        if !self.stop_playback(pid) {
+            return false;
+        }
+        plan.select(name);
+        if !self.save_local_approval(pid, plan) {
+            self.playback_failed(
+                pid,
+                "The assignments changed. Save the controls you want to use again.".into(),
+            );
+            return false;
+        }
+        self.playback_errors.remove(&pid);
+        true
+    }
+
+    fn playback_name(&self, p: &Product) -> Option<&str> {
+        let set = self.library.products.get(&p.model)?;
+        Some(
+            self.local_approvals()
+                .get(&p.pid)
+                .map_or(&set.selected, |a| a.target(set)),
+        )
+    }
+
     pub(in crate::ui) fn saved_local_inputs(&mut self, p: &Product, ids: &[&str]) {
         self.saved_input_layer(p, ids, false);
     }
@@ -90,6 +126,14 @@ impl App {
             .products
             .get(&p.model)
             .is_some_and(|s| plan.requested_with(s, linked));
+        let needs_standard = shift && !preview && plan.awaits_standard(p, &self.library, ids);
+        let awaits_target = !preview
+            && approved
+            && self
+                .library
+                .products
+                .get(&p.model)
+                .is_some_and(|s| plan.awaits_target(p, s, linked));
         let dormant =
             !preview && !linked && plan.awaits_modifier(p, &self.library, self.local_stick_mode(p));
         if !self.stop_playback(p.pid) || !self.save_local_approval(p.pid, plan) {
@@ -97,10 +141,14 @@ impl App {
         }
         self.saved_locally(
             p.pid,
-            approved && !preview && !self.hardware.radios.contains_key(&p.pid),
+            approved && !preview && !awaits_target && !self.hardware.radios.contains_key(&p.pid),
         );
         self.hardware.message = if preview {
             "Preview saved. This edit is inactive."
+        } else if needs_standard {
+            "Save a supported Standard assignment first"
+        } else if awaits_target {
+            MODIFIER_HINT
         } else if dormant {
             self.keypad_shift_hint(p)
         } else if !approved {
@@ -118,16 +166,15 @@ impl App {
     }
 
     pub(in crate::ui) fn playback_failed(&mut self, pid: u16, reason: String) {
-        if let Some(set) = self.library.products.get(&PRODUCTS[&pid].model) {
-            self.playback_errors
-                .insert(pid, (set.selected.clone(), reason));
+        if let Some(name) = self.playback_name(&PRODUCTS[&pid]) {
+            self.playback_errors.insert(pid, (name.to_owned(), reason));
         }
     }
     pub(super) fn playback_error(&self, p: &Product) -> Option<&str> {
-        let set = self.library.products.get(&p.model)?;
+        let name = self.playback_name(p)?;
         self.playback_errors
             .get(&p.pid)
-            .filter(|(n, _)| n == &set.selected)
+            .filter(|(n, _)| n == name)
             .map(|(_, e)| e.as_str())
     }
     pub(super) fn restore_playback(&mut self, _ctx: &Context, errors: &mut Vec<String>) {
@@ -154,7 +201,7 @@ impl App {
                     || self.hardware.radios.contains_key(&pid)
                     || !local::supported(pid)
                     || self.foreground_inputs(pid)
-                    || self.catalog_inactive(pid, false)
+                    || self.local_playback_inactive(pid)
                     || self.product.opened(pid) && self.product.preview && self.product.edit_locally
                 {
                     return None;
@@ -163,8 +210,10 @@ impl App {
                 let set = self.library.products.get(&p.model)?;
                 let keys = self.shift_shortcuts(pid);
                 let mouse = self.mouse_hold(pid);
+                let linked = !keys.is_empty() || mouse.is_some();
                 (self.playback_error(p).is_none()
-                    && a.requested_with(set, !keys.is_empty() || mouse.is_some()))
+                    && a.requested_with(set, linked)
+                    && !a.awaits_target(p, set, linked))
                 .then_some((pid, keys, mouse))
             })
             .collect::<Vec<_>>();
@@ -178,15 +227,17 @@ impl App {
         for (pid, keys, mouse) in candidates {
             let p = &PRODUCTS[&pid];
             let eight =
-                inputs::stick_preference(p, &self.library.products[&p.model]).unwrap_or(false);
+                self.local_approvals()[&pid].stick_mode(p, &self.library.products[&p.model]);
             match local::Session::resume(
                 pid,
                 &self.library,
                 eight,
                 self.worker.input_mode(),
+                self.keypad_arrival(pid),
                 &self.local_approvals()[&pid].with_links(keys, mouse),
             ) {
                 Ok(Some(session)) => {
+                    self.worker.follow_keymap(&session);
                     self.playback.insert(pid, session);
                 }
                 Ok(None) => self.playback_failed(
@@ -206,6 +257,7 @@ impl App {
 
     pub(super) fn automatic_panel(&mut self, ui: &mut Ui, p: &Product) -> bool {
         if let Some(s) = self.playback.get(&p.pid).filter(|s| s.automatic()) {
+            caption(ui, trf!("Local key playback · {0}", s.profile()));
             if s.identifying() {
                 ui.label(tr("Turn the wheel once to identify its input. The first turn can still change volume or scroll."));
             } else if s.playing() {
@@ -277,6 +329,18 @@ impl App {
         }
         false
     }
+}
+
+#[test]
+fn a_waiting_modifier_has_a_translated_save_hint() {
+    for &language in Language::ALL {
+        language.activate();
+        assert_eq!(notice(MODIFIER_HINT), tr(MODIFIER_HINT));
+        if language != Language::English {
+            assert_ne!(tr(MODIFIER_HINT), MODIFIER_HINT);
+        }
+    }
+    Language::English.activate();
 }
 
 #[test]

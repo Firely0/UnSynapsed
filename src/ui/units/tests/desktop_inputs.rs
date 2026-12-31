@@ -34,7 +34,13 @@ fn review(app: &mut App, root: &tempfile::TempDir, pid: u16, remember: bool) -> 
         }),
         ..Game::new_link()
     };
-    let config = Config::linked(&PRODUCTS[&pid], set, &[], Default::default())?;
+    let mut config = Config::linked(&PRODUCTS[&pid], set, &[], Default::default())?;
+    let unit = *app
+        .hardware
+        .arrivals
+        .entry(pid)
+        .or_insert_with(|| Unit::new(pid, b"main", 1));
+    config.bind_input(pid, unit, None)?;
     assert!(config.needs_filter() && config.conflicts_with(4));
     let approval = config.approval(&game)?;
     assert!(app.save_game_links(BTreeMap::from([(APP.into(), game)])));
@@ -282,6 +288,59 @@ fn failed_automatic_release_requires_an_explicit_selection() -> Result<()> {
     window.main.desk.message = None;
     assert!(window.focus_workspace(Some(b)));
     assert!(owns(&window.peers[&b], BOARD));
+    Ok(())
+}
+
+#[test]
+fn an_unconfirmed_key_release_prevents_selecting_a_second_keyboard_owner() -> Result<()> {
+    let ctx = Context::default();
+    let mut window = Window::create(|| App::workspace(&ctx));
+    let first = tempfile::tempdir()?;
+    let unit = Unit::new(BOARD, b"left", 1);
+    add_peer(&mut window, &ctx, unit, &first, true)?;
+    window.main.simulate_failed_key_release();
+    for _ in 0..2 {
+        assert!(window.sync_desktop_access());
+        assert!(!window.focus_workspace(Some(unit)));
+        assert_eq!(window.active, None);
+        assert!(!owns(&window.peers[&unit], BOARD));
+        assert_eq!(window.main.desk.message.as_deref(), Some("Failed release"));
+        window.main.game_keys.acknowledge_release("Other message");
+        window.main.desk.message = None;
+    }
+    window.main.game_keys.acknowledge_release("Failed release");
+    assert!(window.focus_workspace(Some(unit)));
+    assert!(owns(&window.peers[&unit], BOARD));
+    assert!(window.focus_workspace(None));
+    assert!(!window.main.can_delegate_keys());
+    assert!(!window.main.stop_foreground_inputs_for_exit());
+    Ok(())
+}
+
+#[test]
+fn a_hidden_editors_release_warning_does_not_stall_the_main_window() -> Result<()> {
+    let ctx = Context::default();
+    let mut window = Window::create(|| App::workspace(&ctx));
+    let first = tempfile::tempdir()?;
+    let unit = Unit::new(BOARD, b"left", 1);
+    add_peer(&mut window, &ctx, unit, &first, true)?;
+    assert!(window.sync_desktop_access());
+    assert!(owns(&window.peers[&unit], BOARD));
+    window
+        .peers
+        .get_mut(&unit)
+        .unwrap()
+        .simulate_failed_key_release();
+    assert!(!window.sync_desktop_access());
+    assert!(!owns(&window.peers[&unit], BOARD));
+    for _ in 0..3 {
+        assert!(window.sync_desktop_access());
+        assert!(!owns(&window.peers[&unit], BOARD));
+    }
+    assert!(window.focus_workspace(Some(unit)));
+    assert!(!window.focus_workspace(None));
+    window.foreground(|app| app.game_keys.acknowledge_release("Failed release"));
+    assert!(window.focus_workspace(None));
     Ok(())
 }
 

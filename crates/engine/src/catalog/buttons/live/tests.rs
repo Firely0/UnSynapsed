@@ -427,6 +427,92 @@ fn live_bank_changes_even_disabled_keys_without_a_stored_write() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_game_return_requires_every_original_button_and_the_same_plate_and_slot() -> Result<()> {
+    use crate::simulation::with_control_links;
+    let routes = radio::Routes::new();
+    let slot = Slot::named(1, "Default");
+    let external = [1, 1, 105, 0, 0, 0, 0];
+    for edit in 0..=4 {
+        let (link, device) = mouse();
+        let pid = link.pid;
+        let mut active = BTreeMap::new();
+        let req = request()?;
+        let plan = req.plan.clone();
+        req.apply_on(link, &mut active)?;
+        let again = || Link {
+            pid,
+            io: Box::new(Mouse(device.clone(), [0; 90])),
+        };
+        let value = active.remove(&pid).unwrap();
+        if edit == 4 {
+            device.borrow_mut().values[0] = external;
+            with_control_links(vec![again()], || {
+                assert!(value.suspend(plan, &routes, &slot).is_err());
+            });
+            assert_eq!(device.borrow().writes.len(), 2);
+            continue;
+        }
+        with_control_links(vec![again(), again(), again()], || -> Result<()> {
+            let archived = value.suspend(plan, &routes, &slot)?;
+            value.release(pid, &routes, slot.id)?;
+            assert_eq!(device.borrow().values, [TWO, [0; 7]]);
+            match edit {
+                1 => device.borrow_mut().values[1] = external,
+                2 => device.borrow_mut().plate = 1,
+                3 => device.borrow_mut().slot = 2,
+                _ => {}
+            }
+            let result = archived.resume(&routes, &slot);
+            if edit == 0 {
+                result?;
+                assert_eq!(device.borrow().values, [FOUR; 2]);
+                assert_eq!(device.borrow().writes.len(), 6);
+            } else {
+                assert!(result.is_err(), "edit {edit}");
+                assert_eq!(device.borrow().writes.len(), 4);
+                if edit == 1 {
+                    assert_eq!(device.borrow().values, [TWO, external]);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+#[test]
+fn cancelling_a_partial_game_return_releases_only_restored_buttons() -> Result<()> {
+    use crate::simulation::with_control_links;
+    let routes = radio::Routes::new();
+    let slot = Slot::named(1, "Default");
+    let (link, device) = mouse();
+    let pid = link.pid;
+    let mut active = BTreeMap::new();
+    let req = request()?;
+    let plan = req.plan.clone();
+    req.apply_on(link, &mut active)?;
+    let again = || Link {
+        pid,
+        io: Box::new(Mouse(device.clone(), [0; 90])),
+    };
+    let value = active.remove(&pid).unwrap();
+    with_control_links(vec![again(), again(), again()], || -> Result<()> {
+        let archived = value.suspend(plan, &routes, &slot)?;
+        value.release(pid, &routes, slot.id)?;
+        assert_eq!(device.borrow().values, [TWO, [0; 7]]);
+        let result = archived.resume_while(&routes, &slot, || {
+            ensure!(device.borrow().writes.len() == 4, "Cancelled");
+            Ok(())
+        });
+        assert!(result.is_err());
+        let state = device.borrow();
+        assert_eq!(state.values, [TWO, [0; 7]]);
+        assert_eq!(state.writes.len(), 6);
+        assert_eq!(state.writes[4], state.writes[5]);
+        Ok(())
+    })
+}
+
+#[test]
 fn switching_local_profiles_restores_the_real_prior_value_and_preserves_an_outside_edit()
 -> Result<()> {
     let (link, device) = mouse();
@@ -746,7 +832,16 @@ fn v2_expired_game_lease_cannot_authorize_a_write_after_the_layer_check() -> Res
         app: "mock".into(),
         window: 0,
     };
-    let mut active = Active::overlay(link, Some(1), Some(6), Some((game, std::sync::Weak::new())))?;
+    let source = radio::InputSource {
+        arrival: crate::catalog::units::Unit::new(link.pid, b"mouse", 1),
+        child: None,
+    };
+    let mut active = Active::overlay(
+        link,
+        Some(1),
+        Some(6),
+        Some((game, std::sync::Weak::new(), source)),
+    )?;
     let mut keys = request()?.plan.keys;
     keys.retain(|k| k.id == 81);
     active.write(keys, &[])?;

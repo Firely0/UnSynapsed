@@ -144,6 +144,12 @@ fn apply(
     if target == old {
         return Ok(());
     }
+    // A player assigned to the live app mic cable would be audible to
+    // callers even though none of the system defaults changed. Keep the
+    // target reserved through both role writes, verification and rollback.
+    let _output = target
+        .map(|id| outputs::reservation::app_output(outputs::key(id)))
+        .transpose()?;
     let mut attempted = false;
     let outcome = (|| -> Result<()> {
         for role in ROLES {
@@ -211,6 +217,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_staged_player_route_cannot_write_to_a_newly_active_mic_cable() -> Result<()> {
+        use super::super::{Destination, OutputReserved};
+        let id = "staged-player-call-cable";
+        let key = outputs::key(id);
+        let staged = Destination::Output(key);
+        let policy = Fake::default();
+        assert!(staged.blocked().is_none());
+        let mic = outputs::reservation::capture(key)?;
+        assert_eq!(staged.blocked(), Some(outputs::reservation::BUSY));
+        let error = apply(&policy, 1, None, Some(id)).unwrap_err();
+        assert!(error.is::<OutputReserved>());
+        assert_eq!(error.to_string(), outputs::reservation::BUSY);
+        assert_eq!(policy.count.get(), 0);
+        assert_eq!(*policy.outputs.borrow(), [None, None]);
+
+        let other = "staged-player-headphones";
+        assert!(Destination::Output(outputs::key(other)).blocked().is_none());
+        assert!(Destination::Default.blocked().is_none());
+        apply(&policy, 1, None, Some(other))?;
+        apply(&policy, 1, Some(outputs::key(other)), None)?;
+        assert_eq!(policy.count.get(), 4);
+        drop(mic);
+        assert!(staged.blocked().is_none());
+        apply(&policy, 1, None, Some(id))?;
+        assert_eq!(*policy.outputs.borrow(), [Some(id.into()), Some(id.into())]);
+        Ok(())
+    }
     #[test]
     fn an_app_override_cannot_be_mistaken_for_the_global_default() {
         let p = Fake::default();

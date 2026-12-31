@@ -54,7 +54,11 @@ fn finish(ctx: &Context, app: &mut App) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while matches!(
         panel.phase,
-        Phase::Preparing(_) | Phase::Reading(_) | Phase::Writing(_)
+        Phase::Preparing(_)
+            | Phase::Reading(_)
+            | Phase::Merging(_)
+            | Phase::Writing(_)
+            | Phase::Creating(_)
     ) {
         assert!(
             Instant::now() < deadline,
@@ -176,9 +180,10 @@ fn review_export_then_preview_is_read_only_and_ignores_changes_after_the_snapsho
     assert!(matches!(app.desk.prefs.backup.phase, Phase::Choose));
     click(&ctx, &mut app, "Preview");
     finish(&ctx, &mut app);
-    let Phase::Preview(report) = &app.desk.prefs.backup.phase else {
+    let Phase::Preview(review) = &app.desk.prefs.backup.phase else {
         panic!("expected restore preview")
     };
+    let report = &review.report;
     assert_eq!(
         report
             .rows
@@ -237,6 +242,207 @@ fn labels_at_scale(ctx: &Context, app: &mut App, language: Language, scale: f32)
         }
     }
     labels
+}
+
+#[test]
+fn restore_uses_only_the_reviewed_data_in_a_new_local_folder() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = fixture(&ctx);
+    app.desk.prefs.test_file = Some(temp.path().join("desktop.json"));
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let prefs = app.desk.prefs.data.clone();
+    let library = app.library.clone();
+    let export = backup::prepare(
+        library.clone(),
+        prefs.scenes.clone(),
+        prefs.timelines.clone(),
+    )?;
+    let original = export.write(temp.path())?;
+    fs::write(temp.path().join("library.json"), "existing library")?;
+    fs::write(temp.path().join("desktop.json"), "existing settings")?;
+    for _ in 0..2 {
+        click(&ctx, &mut app, "Preview restore");
+        app.desk.prefs.backup.path = original.display().to_string();
+        click(&ctx, &mut app, "Preview");
+        finish(&ctx, &mut app);
+        click(&ctx, &mut app, "Restore to a new folder");
+        assert!(matches!(app.desk.prefs.backup.phase, Phase::Folder(_)));
+        let bytes = fs::read(&original)?;
+        fs::write(&original, "changed")?;
+        app.desk.prefs.backup.path = temp.path().display().to_string();
+        click(&ctx, &mut app, "Restore");
+        finish(&ctx, &mut app);
+        let Phase::Created(dir) = &app.desk.prefs.backup.phase else {
+            panic!("expected a new folder")
+        };
+        assert_eq!(dir.parent(), Some(temp.path()));
+        assert!(!dir.join("workspace.pending.json").exists());
+        let desktop = Preferences::read(&dir.join("desktop.json"))?;
+        let saved: Library = serde_json::from_slice(&fs::read(dir.join("library.json"))?)?;
+        let expected = Preferences {
+            scenes: prefs.scenes.clone(),
+            timelines: prefs.timelines.clone(),
+            ..Default::default()
+        };
+        assert!(desktop == expected);
+        assert_eq!(saved.macros, library.macros);
+        assert_eq!(saved.profiles[0].name, "Save");
+        assert!(!fs::read_to_string(dir.join("desktop.json"))?.contains("private-"));
+        assert_eq!(
+            fs::read_to_string(temp.path().join("library.json"))?,
+            "existing library"
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path().join("desktop.json"))?,
+            "existing settings"
+        );
+        assert_eq!(fs::read_to_string(&original)?, "changed");
+        assert_eq!(app.library, library);
+        assert!(app.desk.prefs.data == prefs);
+        assert!(script.next_request().is_none());
+        fs::write(&original, bytes)?;
+        click(&ctx, &mut app, "Close");
+    }
+    assert_eq!(fs::read_dir(temp.path())?.count(), 5);
+    Ok(())
+}
+
+#[test]
+fn reviewed_merge_is_additive_copies_the_originals_and_preserves_dormant_links() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut source = fixture(&ctx);
+    source.library.products.entry(0x258).or_default();
+    let source = backup::prepare(
+        source.library,
+        source.desk.prefs.data.scenes,
+        source.desk.prefs.data.timelines,
+    )?
+    .write(temp.path())?;
+    let mut app = App::workspace(&ctx);
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let prefs = temp.path().join("desktop.json");
+    let lib = temp.path().join("library.json");
+    app.desk.prefs.test_file = Some(prefs.clone());
+    let mut game = crate::games::Game::new_link();
+    game.scenes.insert(Output::Mouse, "Settings".into());
+    app.desk.prefs.data.games.insert("demo.exe".into(), game);
+    let scene = Timeline::default();
+    let content = Startup::fingerprint(
+        Output::Mouse,
+        &crate::studio::Program::Layers(scene.clone()),
+    )
+    .unwrap();
+    app.desk
+        .prefs
+        .data
+        .timelines
+        .insert("Earlier".into(), scene);
+    app.desk.prefs.data.startup_lighting.insert(
+        Output::Mouse,
+        Startup {
+            name: "Earlier".into(),
+            scope: StartupScope {
+                endpoint: "private-workstation".into(),
+                profile: Some("Save".into()),
+                local: true,
+                slot: None,
+            },
+            content,
+        },
+    );
+    app.desk.prefs.data.local_playback.insert(
+        0x258,
+        serde_json::from_value(serde_json::json!({
+            "buttons":{"Default":{"KEY_1":vec![7u8;32]}},"paused":true
+        }))?,
+    );
+    app.library.macros.push(Sequence {
+        name: "Older macro".into(),
+        steps: vec![Step::Macro("Play".into())],
+    });
+    let previous = app.desk.prefs.data.clone();
+    let original = app.library.clone();
+    let prefs_bytes = serde_json::to_vec(&previous)?;
+    assert!(Preferences::decode(Some(&prefs_bytes))? == previous);
+    let library_bytes = serde_json::to_vec(&original)?;
+    fs::write(&prefs, &prefs_bytes)?;
+    fs::write(&lib, &library_bytes)?;
+    let preview = |app: &mut App| {
+        click(&ctx, app, "Preview restore");
+        app.desk.prefs.backup.path = source.display().to_string();
+        click(&ctx, app, "Preview");
+        finish(&ctx, app);
+        click(&ctx, app, "Review merge");
+        finish(&ctx, app);
+        assert!(matches!(app.desk.prefs.backup.phase, Phase::Merge(_)));
+    };
+    preview(&mut app);
+    for &language in Language::ALL {
+        language.activate();
+        configure_fonts(&ctx);
+        for scale in [1., 1.5] {
+            let labels = labels_at_scale(&ctx, &mut app, language, scale);
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == tr("Add to this workspace"))
+            );
+            assert!(labels.iter().any(|label| label.contains("Play (2)")));
+        }
+    }
+    Language::English.activate();
+    click(&ctx, &mut app, "Close");
+    assert_eq!(fs::read_dir(temp.path())?.count(), 3);
+    preview(&mut app);
+    app.desk.prefs.data.start_in_tray = !previous.start_in_tray;
+    click(&ctx, &mut app, "Add to this workspace");
+    assert!(matches!(
+        app.desk.prefs.backup.phase,
+        Phase::Error(MERGE_ERROR)
+    ));
+    assert_eq!(fs::read(&prefs)?, prefs_bytes);
+    assert_eq!(fs::read(&lib)?, library_bytes);
+    app.desk.prefs.data = previous.clone();
+    click(&ctx, &mut app, "Close");
+    preview(&mut app);
+    click(&ctx, &mut app, "Add to this workspace");
+    assert!(app.writing_import());
+    assert!(app.complete_workspace_save()?.is_some());
+    let snapshot = fs::read_dir(temp.path())?
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("workspace-before-restore-")
+        })
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(snapshot.join("library.json"))?, library_bytes);
+    assert_eq!(fs::read(snapshot.join("desktop.json"))?, prefs_bytes);
+    assert!(app.library.macros.starts_with(&original.macros));
+    assert_eq!(app.library.macros.last().unwrap().name, "Play (2)");
+    assert_eq!(app.library.profiles.last().unwrap().name, "Save (2)");
+    assert_eq!(app.library.products[&0x258].selected, "Default (2)");
+    assert_eq!(app.desk.prefs.data.local_playback, previous.local_playback);
+    assert!(app.desk.prefs.data.startup_lighting == previous.startup_lighting);
+    assert!(app.desk.prefs.data.timelines.contains_key("Settings (2)"));
+    assert!(!app.desk.prefs.data.timelines.contains_key("Settings"));
+    assert!(Preferences::read(&prefs)? == app.desk.prefs.data);
+    let saved = fs::read(&lib)?;
+    assert_eq!(serde_json::from_slice::<Library>(&saved)?, app.library);
+    preview(&mut app);
+    assert!(matches!(&app.desk.prefs.backup.phase, Phase::Merge(plan) if plan.save.is_none()));
+    click(&ctx, &mut app, "Close");
+    assert_eq!(fs::read(&lib)?, saved);
+    assert!(script.next_request().is_none());
+    Ok(())
 }
 
 #[test]
@@ -323,7 +529,10 @@ fn long_restore_warnings_fit_on_narrow_pages_without_translating_names() {
     report.omitted.settings = 3;
     report.unknown_routes.insert(0xfffa);
     report.conflicting_keymaps.insert(2);
-    app.desk.prefs.backup.phase = Phase::Preview(report);
+    app.desk.prefs.backup.phase = Phase::Preview(Box::new(Restore {
+        report,
+        ..Default::default()
+    }));
     for &language in Language::ALL {
         language.activate();
         configure_fonts(&ctx);
@@ -377,11 +586,20 @@ fn a_stale_startup_link_reserves_only_the_scene_name() {
             .into(),
         ..Default::default()
     };
-    app.desk.prefs.backup.phase = Phase::Reading(Pending::spawn(move || Ok(report)).unwrap());
+    app.desk.prefs.backup.phase = Phase::Reading(
+        Pending::spawn(move || {
+            Ok(Box::new(Restore {
+                report,
+                ..Default::default()
+            }))
+        })
+        .unwrap(),
+    );
     finish(&ctx, &mut app);
-    let Phase::Preview(report) = &app.desk.prefs.backup.phase else {
+    let Phase::Preview(review) = &app.desk.prefs.backup.phase else {
         panic!("preview")
     };
+    let report = &review.report;
     assert_eq!(report.rows[0].status, Status::NameTaken);
     assert_eq!(report.rows[1].status, Status::Included);
 }
@@ -487,6 +705,47 @@ fn closing_off_the_settings_page_waits_for_the_accepted_backup() -> Result<()> {
     );
     assert_eq!(fs::read_dir(folder.path())?.count(), 1);
     Ok(())
+}
+
+#[test]
+fn a_backup_failure_on_the_quit_tick_cannot_keep_the_app_mic_open() {
+    use crate::catalog::levels::{
+        Flow::{Capture, Playback},
+        surround::Session,
+    };
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
+    app.app_audio
+        .insert(Capture, Session::simulated_app_mic(0x555).into());
+    app.app_audio.get_mut(&Capture).unwrap().keep_mic = true;
+    app.app_audio.insert(
+        Playback,
+        Session::simulated_monitor(0x555, Default::default()).into(),
+    );
+    app.desk.prefs.backup.phase =
+        Phase::Writing(Pending::completed(Err(anyhow::anyhow!("private path"))));
+    let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+    assert!(!app.app_audio[&Capture].opened());
+    assert!(app.app_audio[&Playback].opened());
+    assert!(!app.exit_after_io && !app.closing);
+    assert_eq!(app.desk.message.as_deref(), Some(WRITE_ERROR));
+}
+
+#[test]
+fn a_failed_backup_cannot_keep_stream_mixer_capturing_after_quit() {
+    use crate::catalog::levels::surround::broadcast::{MIC, Session};
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
+    app.mixer.session = Some(Session::simulated_stream_mic());
+    assert!(app.mixer.session.as_ref().unwrap().feed(MIC).is_some());
+    app.desk.prefs.backup.phase =
+        Phase::Writing(Pending::completed(Err(anyhow::anyhow!("private path"))));
+    let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+    assert!(!app.mixer.session.as_ref().unwrap().started());
+    assert!(!app.exit_after_io && !app.closing);
+    assert_eq!(app.desk.message.as_deref(), Some(WRITE_ERROR));
 }
 
 #[test]

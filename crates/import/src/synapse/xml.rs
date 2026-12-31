@@ -15,13 +15,63 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 /// Keep GUIDs private until the entire selection has been read.
 pub(super) struct Record {
     pub(super) name: String,
-    guid: Option<String>,
+    // Reserve a failed member's name and identifier until every call has
+    // been resolved. Dropping it here could turn a duplicate into a match.
+    error: Option<String>,
+    pub(super) guid: Option<String>,
     pub(super) is_folder: bool,
     parent: Option<String>,
     store: Option<Arc<Path>>,
     pub(super) delay_mode: u8,
     pub(super) uncertain_keys: bool,
     steps: Vec<Step>,
+}
+
+impl Record {
+    fn rejected(
+        root: Option<Node<'_, '_>>,
+        store: Option<Arc<Path>>,
+        path: &Path,
+        error: String,
+    ) -> Self {
+        let field = |key| root.and_then(|m| child(m, key)).and_then(|n| n.text());
+        Self {
+            name: field("Name").or_else(|| field("MacroName")).map_or_else(
+                || {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                },
+                str::to_owned,
+            ),
+            guid: field("Guid")
+                .or_else(|| field("guid"))
+                .map(|s| s.trim().to_owned()),
+            error: Some(error),
+            store,
+            parent: None,
+            is_folder: false,
+            delay_mode: 0,
+            uncertain_keys: false,
+            steps: vec![],
+        }
+    }
+}
+
+/// Loose XML exports can refer to each other. Installed accounts retain
+/// separate namespaces even if their names and GUIDs happen to match.
+pub(super) fn by_store(records: Vec<Record>) -> Vec<Vec<Record>> {
+    let mut index = BTreeMap::new();
+    let mut groups = Vec::new();
+    for record in records {
+        let at = index.entry(record.store.clone()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[*at].push(record);
+    }
+    groups
 }
 
 /// Synapse 3 stores folder records beside the macros. A missing parent is
@@ -42,8 +92,9 @@ pub(super) fn attach_folders(records: &[Record], folders: &mut Folders) {
     }
     for record in records
         .iter()
-        .filter(|r| !r.is_folder && counts[&r.name] == 1)
+        .filter(|r| !r.is_folder && r.error.is_none() && counts[&r.name] == 1)
     {
+        folders.set_delay_mode(&record.name, record.delay_mode);
         let mut path = Vec::new();
         let mut parent = record.parent.as_ref();
         while let Some(id) = parent {
@@ -65,6 +116,10 @@ pub(super) fn attach_folders(records: &[Record], folders: &mut Folders) {
 }
 
 pub(super) fn resolve(records: Vec<Record>) -> Result<Vec<Sequence>> {
+    candidates(&records).map(|(_, result)| result).collect()
+}
+
+pub(super) fn candidates(records: &[Record]) -> impl Iterator<Item = (&str, Result<Sequence>)> {
     let names = MacroNames::new(
         records
             .iter()
@@ -74,26 +129,29 @@ pub(super) fn resolve(records: Vec<Record>) -> Result<Vec<Sequence>> {
         .iter()
         .filter_map(|r| Some((r.guid.as_deref()?, r.store.as_deref())))
         .collect::<BTreeMap<_, _>>();
+    let decode = move |record: &Record| -> Result<Sequence> {
+        if let Some(reason) = &record.error {
+            bail!("{reason}");
+        }
+        let mut steps = record.steps.clone();
+        for step in &mut steps {
+            if let Step::Macro(id) = step {
+                ensure!(
+                    stores
+                        .get(id.as_str())
+                        .is_none_or(|s| *s == record.store.as_deref()),
+                    "A nested macro in {} belongs to a different Razer account",
+                    record.name
+                );
+                *step = names.resolve(id)?;
+            }
+        }
+        checked(&record.name, steps)
+    };
     records
         .iter()
         .filter(|r| !r.is_folder)
-        .map(|record| {
-            let mut steps = record.steps.clone();
-            for step in &mut steps {
-                if let Step::Macro(id) = step {
-                    ensure!(
-                        stores
-                            .get(id.as_str())
-                            .is_none_or(|s| *s == record.store.as_deref()),
-                        "A nested macro in {} belongs to a different Razer account",
-                        record.name
-                    );
-                    *step = names.resolve(id)?;
-                }
-            }
-            checked(&record.name, steps)
-        })
-        .collect()
+        .map(move |r| (r.name.as_str(), decode(r)))
 }
 
 #[cfg(test)]
@@ -114,22 +172,39 @@ pub(super) fn parse_file(path: &Path, bytes: &[u8]) -> Result<Vec<Record>> {
                 .and_then(Path::file_name)
                 .is_some_and(|s| s.eq_ignore_ascii_case("Emily3"))
     });
-    parse_with_store(bytes, Canvas::local, store.map(Arc::from), store.is_some())
+    parse_with_store(
+        bytes,
+        Canvas::local,
+        store.map(Arc::from),
+        store.is_some(),
+        Some(path),
+    )
 }
 
 /// Use the enclosing archive as the reference scope. The archive need not
 /// exist on disk and no path in a ZIP entry is opened.
-pub(super) fn parse_archive(name: &str, bytes: &[u8], synapse3: bool) -> Result<Vec<Record>> {
+pub(super) fn parse_member(
+    scope: &str,
+    file: &str,
+    bytes: &[u8],
+    synapse3: bool,
+) -> Result<Vec<Record>> {
     parse_with_store(
         bytes,
         Canvas::local,
-        Some(Arc::from(Path::new(name))),
+        Some(Arc::from(Path::new(scope))),
         synapse3,
+        Some(Path::new(file)),
     )
 }
 
+#[cfg(test)]
+fn parse_archive(name: &str, bytes: &[u8], synapse3: bool) -> Result<Vec<Record>> {
+    parse_member(name, "test.xml", bytes, synapse3)
+}
+
 fn parse_at(bytes: &[u8], canvas: impl FnOnce() -> Canvas) -> Result<Vec<Record>> {
-    parse_with_store(bytes, canvas, None, false)
+    parse_with_store(bytes, canvas, None, false, None)
 }
 
 fn parse_with_store(
@@ -137,6 +212,7 @@ fn parse_with_store(
     canvas: impl FnOnce() -> Canvas,
     store: Option<Arc<Path>>,
     legacy_store: bool,
+    source: Option<&Path>,
 ) -> Result<Vec<Record>> {
     let canvas = std::cell::LazyCell::new(canvas);
     let utf16;
@@ -152,207 +228,278 @@ fn parse_with_store(
     } else {
         std::str::from_utf8(bytes)?
     };
-    let doc = roxmltree::Document::parse_with_options(
+    let parsed = roxmltree::Document::parse_with_options(
         xml,
         roxmltree::ParsingOptions {
             nodes_limit: 300_000,
             ..Default::default()
         },
-    )?;
+    );
+    let doc = match parsed {
+        Ok(doc) => doc,
+        Err(error) => {
+            use roxmltree::Error::*;
+            if let Some(path) = source
+                && !matches!(
+                    error,
+                    NodesLimitReached
+                        | AttributesLimitReached
+                        | NamespacesLimitReached
+                        | DtdDetected
+                )
+            {
+                return Ok(vec![Record::rejected(
+                    None,
+                    store,
+                    path,
+                    "No XML macros".into(),
+                )]);
+            }
+            return Err(error.into());
+        }
+    };
     let mut out = vec![];
     let macros = doc.descendants().filter(|n| {
         n.has_tag_name("Macro") && !n.parent().is_some_and(|p| p.has_tag_name("MacroEvent"))
     });
     for m in macros {
-        if child(m, "EventList").is_some() || child(m, "MacroName").is_some() {
-            out.push(synapse2::record(m)?);
-            continue;
+        ensure!(
+            out.len() < super::sources::MAX_FILES,
+            "Too many macros in one import"
+        );
+        if let Some(list) = child(m, "MacroEvents").or_else(|| child(m, "EventList")) {
+            ensure!(
+                list.children().filter(|n| n.is_element()).count() <= 100_000,
+                "Too many editor rows"
+            );
         }
-        let guid = child(m, "Guid")
-            .or_else(|| child(m, "guid"))
-            .and_then(|n| n.text())
-            .map(|s| s.trim().to_owned());
-        let parent = child(m, "FolderGuid")
-            .and_then(|n| n.text())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "00000000-0000-0000-0000-000000000000")
-            .map(str::to_owned);
-        let version = child(m, "Version").and_then(|v| v.text()).map(str::trim);
-        let name = m
-            .children()
-            .find(|n| n.has_tag_name("Name"))
-            .and_then(|v| v.text())
-            .context("Missing XML name")?;
-        let list = child(m, "MacroEvents");
-        match child(m, "IsFolder").and_then(|n| n.text()).map(str::trim) {
-            Some("true" | "True" | "1") => {
-                ensure!(
-                    !list.is_some_and(|n| n.children().any(|c| c.is_element())),
-                    "XML folder {name} also contains actions"
-                );
-                out.push(Record {
-                    name: name.to_owned(),
-                    guid,
-                    is_folder: true,
-                    parent,
-                    store: store.clone(),
-                    delay_mode: 0,
-                    uncertain_keys: false,
-                    steps: Vec::new(),
-                });
-                continue;
-            }
-            None | Some("false" | "False" | "0") => (),
-            _ => bail!("Invalid XML folder flag in {name}"),
-        }
-        let list = list.context("No MacroEvents")?;
-        let format = inputs::Format::read(m, list, version, legacy_store)?;
-        let tracking = std::cell::LazyCell::new(|| movement::mode(m, list));
-        let mut mask = 0;
-        let mut media = super::multimedia::Press::default();
-        let mut steps = vec![];
-        for e in list.children().filter(|x| x.is_element()) {
-            ensure!(e.has_tag_name("MacroEvent"), "Unexpected element in {name}");
-            let tag = |key| text(e, key).with_context(|| format!("Missing {key} in {name}"));
-            // A loop end has its own nested <Type>, distinct from the event type.
-            let kind = child(e, "Type")
-                .and_then(|n| n.text())
-                .map(str::trim)
-                .context("Missing XML action type")?;
-            // Old movement buffers already account for every sample's delay.
-            let embedded_delay = matches!(kind, "0" | "actionBar")
-                || (kind == "3" && child(e, "MouseMovement").is_some());
-            if !embedded_delay && let Some(delay) = child(e, "Delay") {
-                // Some older exports attach milliseconds to the following action.
-                let ms = delay
-                    .text()
-                    .context("Missing event delay")?
-                    .trim()
-                    .parse()?;
-                steps.push(Step::Delay(ms));
-            }
-            if matches!(kind, "1" | "2") {
-                let state = text(e, "State");
-                if kind == "1" {
-                    let key = format.key(e)?;
-                    for &pressed in format.edges(kind, state)? {
-                        steps.push(key.step(pressed, &mut media)?);
-                    }
-                } else {
-                    let b = tag("MouseButton")?;
-                    let id = mouse_id(version, b)?;
-                    if id <= 5 {
-                        for &pressed in format.edges(kind, state)? {
-                            steps.push(mouse_row(&mut mask, id, pressed)?);
-                        }
-                    } else {
-                        steps.push(mouse_row(&mut mask, id, true)?);
-                    }
-                }
-                continue;
-            }
-            if kind == "9" {
-                media.idle()?;
-                super::multimedia::read(tag("MIndex")?.parse()?, &mut steps)?;
-                continue;
-            }
-            steps.push(match kind {
-                "actionBar" => continue,
-                "0" => delay(e)?,
-                "3" => {
-                    let mode = (*tracking).as_ref().map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-                    let begin = steps.len();
-                    movement::samples(e, *mode, *canvas, &mut steps)
-                        .with_context(|| format!("Invalid pointer movement in {name}"))?;
-                    crate::bindings::motion::collect(&mut steps, begin, true);
-                    continue;
-                }
-                "4" => Step::Text(content(e, "Text")?),
-                "5" => Step::RunCommand(if child(e, "TextCommand").is_some() {
-                    content(e, "TextCommand")?
-                } else {
-                    content(e, "Command")?
-                }),
-                "6" => {
-                    let (state, count) = if let Some(block) = child(e, "Loop") {
-                        (text(block, "Type").unwrap_or("0"), text(block, "Count").or(format.legacy.then_some("1")))
-                    } else {
-                        let block = child(e, "LoopEvent").context("Missing loop marker")?;
-                        (text(block, "State").context("Missing loop state")?, text(e, "Number"))
-                    };
-                    match state {
-                        "0" => Step::LoopStart(count.context("Missing loop count")?.parse()?),
-                        "1" => Step::LoopEnd,
-                        _ => bail!("Unknown loop state in {name}"),
-                    }
-                }
-                "7" => Step::Macro(
-                    text(e, "guid")
-                        .or_else(|| text(e, "Guid"))
-                        .context("Missing nested macro GUID")?
-                        .to_owned(),
-                ),
-                "8" | "11" => {
-                    let mut source = serde_json::json!({"Type":kind.parse::<u8>()?});
-                    for key in [
-                        "DPIndex",
-                        "RadioIndex",
-                        "LIndex",
-                        "PIndex",
-                        "EffectIndex",
-                        "Switch",
-                        "LId",
-                        "guid",
-                        "name",
-                    ] {
-                        if let Some(s) = text(e, key).filter(|s| !s.is_empty()) {
-                            source[key] = if key.ends_with("Index") {
-                                serde_json::Value::from(s.parse::<u32>()?)
-                            } else {
-                                serde_json::Value::from(s)
-                            };
-                        }
-                    }
-                    super::review_switch(kind == "11", source)?
-                }
-                "10" => {
-                    let launch = child(e, "Launch").unwrap_or(e);
-                    let website = match tag("RadioIndex")? {
-                        "0" => false,
-                        "1" => true,
-                        _ => bail!("Unknown launch type in {name}"),
-                    };
-                    Step::Launch {
-                        website,
-                        target: content(launch, if website { "Content1" } else { "Content0" })?,
-                    }
-                }
-                other => bail!(
-                    "Unsupported XML action {other} in {name}. Try the local Razer version 4 database"
-                ),
-            });
-        }
-        media.idle()?;
-        if format.sequence {
-            steps = crate::bindings::parts::commands(&steps)?;
-            ensure!(!steps.is_empty(), "Empty XML sequence in {name}");
-        }
-        out.push(Record {
-            name: name.to_owned(),
-            guid,
-            is_folder: false,
-            parent,
-            store: store.clone(),
-            uncertain_keys: format.uncertain_keys,
-            delay_mode: child(m, "DelaySetting")
-                .and_then(|v| v.text()?.trim().parse::<u8>().ok())
-                .filter(|n| *n <= 3)
-                .unwrap_or(0),
-            steps,
+        let result = record(m, || *canvas, store.clone(), legacy_store);
+        out.push(if let Some(path) = source {
+            result.unwrap_or_else(|err| {
+                Record::rejected(Some(m), store.clone(), path, format!("{err:#}"))
+            })
+        } else {
+            // Self-verification of an export is always strict.
+            result?
         });
+    }
+    if out.is_empty()
+        && let Some(path) = source
+    {
+        out.push(Record::rejected(None, store, path, "No XML macros".into()));
     }
     ensure!(!out.is_empty(), "No XML macros");
     Ok(out)
+}
+
+fn record(
+    m: Node<'_, '_>,
+    canvas: impl Fn() -> Canvas,
+    store: Option<Arc<Path>>,
+    legacy_store: bool,
+) -> Result<Record> {
+    if child(m, "EventList").is_some() || child(m, "MacroName").is_some() {
+        return synapse2::record(m);
+    }
+    let guid = child(m, "Guid")
+        .or_else(|| child(m, "guid"))
+        .and_then(|n| n.text())
+        .map(|s| s.trim().to_owned());
+    let parent = child(m, "FolderGuid")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "00000000-0000-0000-0000-000000000000")
+        .map(str::to_owned);
+    let version = child(m, "Version").and_then(|v| v.text()).map(str::trim);
+    let name = m
+        .children()
+        .find(|n| n.has_tag_name("Name"))
+        .and_then(|v| v.text())
+        .context("Missing XML name")?;
+    let list = child(m, "MacroEvents");
+    match child(m, "IsFolder").and_then(|n| n.text()).map(str::trim) {
+        Some("true" | "True" | "1") => {
+            ensure!(
+                !list.is_some_and(|n| n.children().any(|c| c.is_element())),
+                "XML folder {name} also contains actions"
+            );
+            return Ok(Record {
+                name: name.to_owned(),
+                error: None,
+                guid,
+                is_folder: true,
+                parent,
+                store,
+                delay_mode: 0,
+                uncertain_keys: false,
+                steps: Vec::new(),
+            });
+        }
+        None | Some("false" | "False" | "0") => (),
+        _ => bail!("Invalid XML folder flag in {name}"),
+    }
+    let list = list.context("No MacroEvents")?;
+    let format = inputs::Format::read(m, list, version, legacy_store)?;
+    let tracking = std::cell::LazyCell::new(|| movement::mode(m, list));
+    let mut mask = 0;
+    let mut media = super::multimedia::Press::default();
+    let mut steps = vec![];
+    for row in inputs::ordered(m, list, &format)? {
+        let e = match row {
+            inputs::Row::Part(phase) => {
+                media.idle()?;
+                steps.push(Step::Part(phase));
+                continue;
+            }
+            inputs::Row::Event(e) => e,
+        };
+        ensure!(e.has_tag_name("MacroEvent"), "Unexpected element in {name}");
+        let tag = |key| text(e, key).with_context(|| format!("Missing {key} in {name}"));
+        // A loop end has its own nested <Type>, distinct from the event type.
+        let kind = child(e, "Type")
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .context("Missing XML action type")?;
+        // Old movement buffers already account for every sample's delay.
+        let embedded_delay = matches!(kind, "0" | "actionBar")
+            || (kind == "3" && child(e, "MouseMovement").is_some());
+        if !embedded_delay && let Some(delay) = child(e, "Delay") {
+            // Some older exports attach milliseconds to the following action.
+            let ms = delay
+                .text()
+                .context("Missing event delay")?
+                .trim()
+                .parse()?;
+            steps.push(Step::Delay(ms));
+        }
+        if matches!(kind, "1" | "2") {
+            let state = text(e, "State");
+            if kind == "1" {
+                let key = format.key(e)?;
+                for &pressed in format.edges(kind, state)? {
+                    steps.push(key.step(pressed, &mut media)?);
+                }
+            } else {
+                let b = tag("MouseButton")?;
+                let id = mouse_id(version, b)?;
+                if id <= 5 {
+                    for &pressed in format.edges(kind, state)? {
+                        steps.push(mouse_row(&mut mask, id, pressed)?);
+                    }
+                } else {
+                    steps.push(mouse_row(&mut mask, id, true)?);
+                }
+            }
+            continue;
+        }
+        if kind == "9" {
+            media.idle()?;
+            super::multimedia::read(tag("MIndex")?.parse()?, &mut steps)?;
+            continue;
+        }
+        steps.push(match kind {
+            "actionBar" => continue,
+            "0" => delay(e)?,
+            "3" => {
+                let mode = (*tracking)
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+                let begin = steps.len();
+                movement::samples(e, *mode, canvas(), &mut steps)
+                    .with_context(|| format!("Invalid pointer movement in {name}"))?;
+                crate::bindings::motion::collect(&mut steps, begin, true);
+                continue;
+            }
+            "4" => Step::Text(content(e, "Text")?),
+            "5" => Step::RunCommand(if child(e, "TextCommand").is_some() {
+                content(e, "TextCommand")?
+            } else {
+                content(e, "Command")?
+            }),
+            "6" => {
+                let (state, count) = if let Some(block) = child(e, "Loop") {
+                    (
+                        text(block, "Type").unwrap_or("0"),
+                        text(block, "Count").or(format.legacy.then_some("1")),
+                    )
+                } else {
+                    let block = child(e, "LoopEvent").context("Missing loop marker")?;
+                    (
+                        text(block, "State").context("Missing loop state")?,
+                        text(e, "Number"),
+                    )
+                };
+                match state {
+                    "0" => Step::LoopStart(count.context("Missing loop count")?.parse()?),
+                    "1" => Step::LoopEnd,
+                    _ => bail!("Unknown loop state in {name}"),
+                }
+            }
+            "7" => Step::Macro(
+                text(e, "guid")
+                    .or_else(|| text(e, "Guid"))
+                    .context("Missing nested macro GUID")?
+                    .to_owned(),
+            ),
+            "8" | "11" => {
+                let mut source = serde_json::json!({"Type":kind.parse::<u8>()?});
+                for key in [
+                    "DPIndex",
+                    "RadioIndex",
+                    "LIndex",
+                    "PIndex",
+                    "EffectIndex",
+                    "Switch",
+                    "LId",
+                    "guid",
+                    "name",
+                ] {
+                    if let Some(s) = text(e, key).filter(|s| !s.is_empty()) {
+                        source[key] = if key.ends_with("Index") {
+                            serde_json::Value::from(s.parse::<u32>()?)
+                        } else {
+                            serde_json::Value::from(s)
+                        };
+                    }
+                }
+                super::review_switch(kind == "11", source)?
+            }
+            "10" => {
+                let launch = child(e, "Launch").unwrap_or(e);
+                let website = match tag("RadioIndex")? {
+                    "0" => false,
+                    "1" => true,
+                    _ => bail!("Unknown launch type in {name}"),
+                };
+                Step::Launch {
+                    website,
+                    target: content(launch, if website { "Content1" } else { "Content0" })?,
+                }
+            }
+            other => bail!(
+                "Unsupported XML action {other} in {name}. Try the local Razer version 4 database"
+            ),
+        });
+    }
+    media.idle()?;
+    if format.sequence {
+        steps = crate::bindings::parts::commands(&steps)?;
+        ensure!(!steps.is_empty(), "Empty XML sequence in {name}");
+    }
+    Ok(Record {
+        name: name.to_owned(),
+        error: None,
+        guid,
+        is_folder: false,
+        parent,
+        store,
+        uncertain_keys: format.uncertain_keys,
+        delay_mode: child(m, "DelaySetting")
+            .and_then(|v| v.text()?.trim().parse::<u8>().ok())
+            .filter(|n| *n <= 3)
+            .unwrap_or(0),
+        steps,
+    })
 }
 
 fn delay(event: Node<'_, '_>) -> Result<Step> {

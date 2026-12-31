@@ -31,6 +31,11 @@ pub fn software_media(p: &Product) -> bool {
     MODELS.contains(&p.pid)
 }
 fn software_layout(p: &Product) -> bool {
+    // Pro Type Ultra maps the primary row in the app. It doesn't register
+    // the hardware swap used by Pro Type Ergo, despite the similar name.
+    if p.model == 0x0277 {
+        return matches!(p.pid, 0x0277 | 0x027b) && !p.bluetooth && supported(p.model);
+    }
     p.family == "Laptop"
         && p.pid == p.model
         && !p.bluetooth
@@ -50,14 +55,42 @@ fn software_layout(p: &Product) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Media {
     Consumer(u16),
+    Desktop(DesktopKey),
     Project,
     Screen(bool),
     Keyboard(crate::catalog::backlight::Action),
 }
 
+// These are fixed primary-row keys, never general macro or import actions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DesktopKey {
+    Mail,
+    Refresh,
+    Calculator,
+    Computer,
+}
+
 pub fn media_shortcut(model: u16, usage: u8) -> Option<Media> {
     use crate::bindings::ActionKind::{Media as Consumer, NativeDefault, Shortcut};
     use crate::catalog::backlight::Action;
+    if model == 0x0277 {
+        use DesktopKey::*;
+        return Some(match usage {
+            58 => Media::Consumer(0xe2),
+            59 => Media::Consumer(0xea),
+            60 => Media::Consumer(0xe9),
+            61 => Media::Desktop(Mail),
+            62 => Media::Desktop(Refresh),
+            63 => Media::Consumer(0xb6),
+            64 => Media::Consumer(0xcd),
+            65 => Media::Consumer(0xb5),
+            66 => Media::Desktop(Calculator),
+            67 => Media::Desktop(Computer),
+            // F12 cannot be registered on Windows. Leave both brightness
+            // keys together on the keyboard instead of allowing only dim.
+            _ => return None,
+        });
+    }
     // Some catalog layouts reserve F1 for the system and omit its
     // editable entry. The Blade multimedia row always starts with Mute.
     if usage == 58 {
@@ -295,7 +328,10 @@ mod tests {
     fn legacy_blades_use_the_media_row_only_without_a_device_selector() {
         use crate::catalog::backlight::Action;
         let mut count = 0;
-        for p in PRODUCTS.values().filter(|p| software_media(p)) {
+        for p in PRODUCTS
+            .values()
+            .filter(|p| software_media(p) && p.family == "Laptop")
+        {
             count += 1;
             assert_eq!(p.family, "Laptop");
             assert!(
@@ -329,8 +365,45 @@ mod tests {
         for pid in [0x29f, 0x2b7] {
             assert!(software_media(&PRODUCTS[&pid]));
         }
-        for pid in [0x2c6, 0x2e0, 0x277, 0x228] {
+        for pid in [0x2c6, 0x2e0, 0x278, 0x228] {
             assert!(!software_media(&PRODUCTS[&pid]));
+        }
+    }
+
+    #[test]
+    fn pro_type_ultra_shortcuts_follow_its_own_row_and_leave_brightness_alone() {
+        use DesktopKey::*;
+        let mut ids: Vec<_> = PRODUCTS
+            .values()
+            .filter(|p| software_media(p) && p.family != "Laptop")
+            .map(|p| p.pid)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [0x0277, 0x027b]);
+        for pid in ids {
+            let p = &PRODUCTS[&pid];
+            assert!(
+                !p.controls
+                    .iter()
+                    .any(|c| matches!(c, Control::FunctionRow { .. }))
+            );
+            assert_eq!(
+                (0..=u8::MAX)
+                    .filter_map(|key| media_shortcut(p.model, key).map(|m| (key, m)))
+                    .collect::<Vec<_>>(),
+                [
+                    (58, Media::Consumer(0xe2)),
+                    (59, Media::Consumer(0xea)),
+                    (60, Media::Consumer(0xe9)),
+                    (61, Media::Desktop(Mail)),
+                    (62, Media::Desktop(Refresh)),
+                    (63, Media::Consumer(0xb6)),
+                    (64, Media::Consumer(0xcd)),
+                    (65, Media::Consumer(0xb5)),
+                    (66, Media::Desktop(Calculator)),
+                    (67, Media::Desktop(Computer)),
+                ]
+            );
         }
     }
 

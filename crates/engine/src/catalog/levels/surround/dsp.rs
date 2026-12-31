@@ -14,14 +14,15 @@ mod quality;
 mod resample;
 #[cfg(test)]
 mod startup;
+pub(super) mod visualizer;
 mod voice;
 type Pair = [f32; 2];
 #[derive(Default, Clone, Copy)]
 pub(super) struct Frame {
     pub(super) front: Pair,
     rear: Pair,
-    // Canonical order is FL, FR, FC, LFE, BL, BR, SL, SR.
-    surround: [f32; 8],
+    // Canonical order is system::CHANNELS. Missing lanes stay silent.
+    surround: [f32; 12],
 }
 pub(super) fn clean(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1., 1.) } else { 0. }
@@ -34,19 +35,24 @@ impl Frame {
         let rear = match n {
             4 => pair(2),
             6 => pair(4),
-            8 => [(s(4) + s(6)) * 0.5, (s(5) + s(7)) * 0.5],
+            8 | 12 => [(s(4) + s(6)) * 0.5, (s(5) + s(7)) * 0.5],
             _ => {
                 let side = (front[0] - front[1]) * 0.5;
                 [side, -side]
             }
         };
         let [l, r] = front;
-        let surround = match n {
-            4 => [l, r, 0., 0., s(2), s(3), 0., 0.],
-            6 => [l, r, s(2), s(3), s(4), s(5), 0., 0.],
-            8 => std::array::from_fn(s),
-            _ => [l, r, 0., 0., 0., 0., 0., 0.],
-        };
+        let mut surround = [0.; 12];
+        surround[..2].copy_from_slice(&[l, r]);
+        match n {
+            4 => surround[4..6].copy_from_slice(&rear),
+            6 | 8 | 12 => {
+                for (channel, sample) in surround.iter_mut().enumerate().take(n).skip(2) {
+                    *sample = s(channel);
+                }
+            }
+            _ => {}
+        }
         Self {
             front,
             rear,
@@ -68,15 +74,27 @@ pub(super) struct Tap {
     // overlapped, even with plenty of samples already queued.
     data: Arc<ArrayQueue<Frame>>,
     rate: u32,
+    visualizer: visualizer::Fork,
 }
 impl Tap {
+    pub(super) fn rate(&self) -> u32 {
+        self.rate
+    }
+
     pub fn new(rate: u32) -> Self {
         Self {
             rate,
             data: Arc::new(ArrayQueue::new((rate as usize / 4).max(2))),
+            visualizer: Default::default(),
         }
     }
     pub(super) fn latest(&self, buffer: &mut [Pair]) -> bool {
+        self.latest_count(buffer) > 0
+    }
+
+    /// A short snapshot occupies the suffix. Return its valid length so
+    /// the visualizer can distinguish padding from captured silence.
+    pub(super) fn latest_count(&self, buffer: &mut [Pair]) -> usize {
         // Read at most one snapshot, even if more samples keep arriving.
         let available = self.data.len();
         let count = buffer.len().min(available);
@@ -86,19 +104,23 @@ impl Tap {
         let start = buffer.len() - count;
         for out in &mut buffer[start..] {
             let Some(sample) = self.data.pop() else {
-                return false;
+                return 0;
             };
             *out = sample.front;
         }
-        count > 0
+        count
     }
     pub fn feed(&self, n: usize, channels: usize, read: impl Fn(usize) -> f32) {
         if channels == 0 {
             return;
         }
+        let observer = self.visualizer.writer();
         for offset in (0..n / channels).map(|j| j * channels) {
-            self.data
-                .force_push(Frame::from(channels, |c| read(offset + c)));
+            let frame = Frame::from(channels, |c| read(offset + c));
+            self.data.force_push(frame);
+            if let Some(send) = &observer {
+                send(frame.front);
+            }
         }
     }
 }
@@ -113,6 +135,7 @@ pub(super) struct Input {
     waited: usize,
     padding: usize,
     converter: Option<resample::Converter>,
+    sidetone: bool,
 }
 impl Input {
     const MAX_BUFFER: f64 = 0.080;
@@ -131,6 +154,7 @@ impl Input {
             waited: 0,
             padding: 0,
             converter: None,
+            sidetone: false,
         }
     }
     fn headphones(tap: Tap, rate: u32) -> Self {
@@ -141,7 +165,10 @@ impl Input {
         input
     }
     fn begin_render(&mut self, frames: usize, rate: u32) {
-        if self.converter.is_some() {
+        if self.sidetone {
+            // Aim for 8 ms, keeping at most a short callback in reserve.
+            self.reserve = (frames as f64 / f64::from(rate)).clamp(0.008, 0.024);
+        } else if self.converter.is_some() {
             // One output request can drain many 256-frame chunks. Allow
             // 5 ms of jitter, or a third of a large capture burst. Leave
             // room for one more burst before the stale-audio threshold.
@@ -157,12 +184,20 @@ impl Input {
         if rate == 0 || source == 0 || out.is_empty() {
             return;
         }
-        let mut target = f64::from(source) * 0.04;
+        let mut target = f64::from(source)
+            * if self.sidetone {
+                self.reserve.max(0.008)
+            } else {
+                0.04
+            };
         let mut queued = queue.len();
         // Two large callbacks can coincide. Only discard stale audio above
         // that combined backlog, still below the 250 ms queue capacity.
-        let stale =
-            (Self::MAX_BUFFER + self.burst + self.reserve).clamp(1. / 6., Self::MAX_BACKLOG);
+        let stale = if self.sidetone {
+            0.032 + self.reserve
+        } else {
+            (Self::MAX_BUFFER + self.burst + self.reserve).clamp(1. / 6., Self::MAX_BACKLOG)
+        };
         if queued > (f64::from(source) * stale) as usize {
             for _ in target as usize..queued {
                 queue.pop();
@@ -339,7 +374,9 @@ pub(super) struct Sink {
     rear: bool,
     input: Option<Input>,
     headphones: Option<Box<headphones::Renderer>>,
+    speaker_eq: Option<Box<headphones::Equalizer>>,
     mic: Option<Box<voice::Monitor>>,
+    feedback: Option<voice::Feedback>,
     frames: u64,
     delay: VecDeque<Pair>,
     mix: Mix,
@@ -355,7 +392,14 @@ impl Sink {
             .lock()
             .ok()
             .map(|m| *m)
-            .filter(Mix::valid)
+            .filter(|mix| {
+                mix.valid()
+                    && (mode != Mode::Sidetone
+                        || (shared.sidetone.is_some()
+                            && rear
+                            && tap.is_some()
+                            && mix.dry_sidetone()))
+            })
             .unwrap_or_else(|| {
                 shared.fail();
                 Mix {
@@ -365,9 +409,12 @@ impl Sink {
                 }
             });
         let mic = mix.mic.map(|p| Box::new(voice::Monitor::new(rate, p)));
-        let headphones = mix
-            .headphones
-            .map(|p| Box::new(headphones::Renderer::new(rate, p)));
+        let guarded = shared.sidetone.is_some() && mode.captures_mic();
+        let headphones = mix.headphones.map(|p| {
+            let mut renderer = Box::new(headphones::Renderer::new(rate, p));
+            renderer.preserve_stereo = mix.blade.is_some();
+            renderer
+        });
         Self {
             ambience: shared.meters.as_ref().map(|_| ambience::Field::new(rate)),
             mode,
@@ -383,11 +430,23 @@ impl Sink {
                 if headphones.is_some() {
                     Input::headphones(tap, rate)
                 } else {
-                    Input::new(tap)
+                    let mut input = Input::new(tap);
+                    input.sidetone = guarded;
+                    input
                 }
+            }),
+            speaker_eq: (mode == Mode::Live && headphones.is_none() && mic.is_none()).then(|| {
+                Box::new(headphones::Equalizer::new(
+                    rate,
+                    spatial::Plan {
+                        eq: mix.speaker_curve,
+                        ..Default::default()
+                    },
+                ))
             }),
             headphones,
             mic,
+            feedback: guarded.then(|| voice::Feedback::new(rate)),
         }
     }
     fn update(&mut self) {
@@ -403,6 +462,8 @@ impl Sink {
             return;
         }
         if !model.valid()
+            || (self.mode == Mode::Sidetone && !model.dry_sidetone())
+            || model.blade != self.mix.blade
             || model.mic.is_some() != self.mic.is_some()
             || model.headphones.is_some() != self.headphones.is_some()
         {
@@ -418,6 +479,17 @@ impl Sink {
         if self.mix.delay != model.delay || model.mute != self.mix.mute {
             self.delay.clear();
             self.gain = 0.;
+        }
+        if model.speaker_curve != self.mix.speaker_curve
+            && let Some(eq) = &mut self.speaker_eq
+        {
+            eq.set(
+                self.rate,
+                spatial::Plan {
+                    eq: model.speaker_curve,
+                    ..Default::default()
+                },
+            );
         }
         if model.headphones != self.mix.headphones
             && let (Some(p), Some(h)) = (model.headphones, &mut self.headphones)
@@ -500,7 +572,7 @@ impl Render for Sink {
                 / 10000.
         };
         let mut peak = 0_f32;
-        let mut peaks = [0f32; 8];
+        let mut peaks = [0f32; 12];
         let expand = self.mix.headphones.is_some_and(|p| p.enabled)
             && self
                 .shared
@@ -518,8 +590,14 @@ impl Render for Sink {
             }
             if let Some(field) = &mut self.ambience {
                 if self.mode == Mode::Test {
-                    let solo = self.shared.meters.as_ref().and_then(|m| m.solo);
-                    ambience::identify(&mut buf[..len], self.rate, self.frames, solo);
+                    let info = self.shared.meters.as_deref();
+                    ambience::identify(
+                        &mut buf[..len],
+                        self.rate,
+                        self.frames,
+                        info.and_then(|m| m.solo),
+                        info.is_some_and(|m| m.test_heights),
+                    );
                 }
                 field.process(&mut buf[..len], expand, &mut peaks);
             }
@@ -532,12 +610,31 @@ impl Render for Sink {
             for (j, sample) in buf[..len].iter().enumerate() {
                 let mut p = if let Some(mic) = &mut self.mic {
                     let v = mic.process(sample.front);
-                    peak = peak.max(v[0].abs()).max(v[1].abs());
-                    v
+                    let level = v[0].abs().max(v[1].abs());
+                    peak = peak.max(level);
+                    if let Some(guard) = &mut self.feedback {
+                        if guard.tripped(level) {
+                            if let Some(watch) = &self.shared.sidetone {
+                                watch.loud.store(true, Ordering::Release);
+                            }
+                            self.shared.stop();
+                        }
+                        if self.shared.stopped() {
+                            [0.; 2]
+                        } else {
+                            v.map(|x| x * 0.15)
+                        }
+                    } else {
+                        v
+                    }
                 } else if let Some(h) = &mut self.headphones {
                     h.stereo(*sample, self.frames, self.mode)
                 } else if self.input.is_some() {
-                    sample.channels(self.rear, self.mix.duplicate)
+                    let pair = sample.channels(self.rear, self.mix.duplicate);
+                    match &mut self.speaker_eq {
+                        Some(eq) => eq.apply(pair, 200. / self.rate as f32),
+                        None => pair,
+                    }
                 } else {
                     self.demo(self.frames)
                 };
@@ -580,6 +677,46 @@ impl Render for Sink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_title_curve_reaches_both_speaker_pairs_and_switches_back_to_flat() {
+        let base = Mix {
+            rear: 100,
+            ..Default::default()
+        };
+        let boosted = base
+            .speaker_title_pair([[0, 0, 0, 0, 0, 10, 0, 0, 0, 0], [0; 10]])
+            .unwrap()[0];
+        let bus = Shared::new(base);
+        bus.opened.store(true, Ordering::Release);
+        for rear in [false, true] {
+            let tap = Tap::new(48_000);
+            let mut sink = Sink::new(bus.clone(), Mode::Live, 48_000, rear, Some(tap.clone()));
+            let mut level = |mix: Mix| {
+                *bus.mix.lock().unwrap() = mix;
+                tap.feed(4096 * 6, 6, |i| {
+                    let lane = i % 6;
+                    if lane == if rear { 4 } else { 0 } {
+                        (TAU * (i / 6) as f32 / 48.).sin() * 0.03
+                    } else {
+                        0.
+                    }
+                });
+                let mut peak = 0f32;
+                sink.render(4096 * 2, 2, |i, v| {
+                    if i > 4096 {
+                        peak = peak.max(v.abs())
+                    }
+                });
+                peak
+            };
+            let flat = level(base);
+            assert!(flat > 0.025);
+            let curve = level(boosted);
+            assert!(curve > flat * 1.7, "rear={rear} {flat} {curve}");
+            assert!((level(base) - flat).abs() < 0.002);
+        }
+    }
 
     #[test]
     fn headphone_callbacks_keep_playing_across_packet_sizes_and_layouts() {

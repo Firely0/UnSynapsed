@@ -23,21 +23,8 @@ impl Device {
         let model = product.model;
         let layout = field(node, "Layout")?.unwrap_or(0);
         let edition = field(node, "Edition_ID")?.unwrap_or(0);
-        let supported =
-            if layout::design::find(model, layout).is_some_and(layout::Layout::preview_only) {
-                // Only editions with identical visual IDs, geometry and key maps.
-                matches!(
-                    (model, edition, layout),
-                    (_, 0, _)
-                        | (0x0221, 128 | 129, 1 | 3 | 4 | 6 | 7)
-                        | (0x0221, 129, 11 | 12)
-                        | (0x0c00, 1, 0)
-                )
-            } else {
-                crate::catalog::scenes::supports_edition(pid, model, layout, edition)
-            };
         ensure!(
-            supported,
+            editions::accepts(pid, model, layout, edition),
             "Studio cannot map a lighting region on {}.",
             product.name
         );
@@ -59,6 +46,8 @@ pub(super) struct Inventory {
     known: BTreeSet<Device>,
     ambiguous: BTreeSet<u16>,
     positions: BTreeMap<Device, [i32; 2]>,
+    sources: BTreeMap<Device, geometry::Source>,
+    room: geometry::Room,
 }
 
 impl Inventory {
@@ -101,15 +90,32 @@ impl Inventory {
                     continue;
                 }
                 let notes = review.outputs.entry(Output::model(d.model)).or_default();
-                let Ok((xy, rotated)) = position(item) else {
+                let Ok((xy, angle)) = position(item) else {
                     notes.insert("Invalid Studio device position".into());
                     continue;
                 };
-                if rotated {
-                    notes.insert("Review the direction on rotated devices.".into());
+                if let Some(map) = layout::design::find(d.model, d.layout) {
+                    let turn = geometry::turn(angle, notes);
+                    let source =
+                        geometry::Source::new(inventory.sources.len() as u16, Some(xy), map, turn);
+                    inventory.sources.insert(d, source);
+                    inventory.room.device(source);
                 }
                 if inventory.positions.insert(d, xy).is_some() {
                     inventory.ambiguous.insert(d.model);
+                }
+            }
+        }
+        // Include off-device centers before converting the first layer.
+        // A single scale preserves relative positions on every output.
+        if !inventory.sources.is_empty() {
+            for layer in list(one(root, "EffectLayers")?, "EffectLayer", 256)? {
+                if matches!(text(layer, "Effect"), Ok(Some("wheel" | "colorwheel")))
+                    && let Ok(regions) = one(layer, "Regions")
+                    && let Some(first) = regions.children().find(|n| n.has_tag_name("EffectRegion"))
+                    && let Some(point) = center(first)
+                {
+                    inventory.room.anchor(point);
                 }
             }
         }
@@ -117,6 +123,9 @@ impl Inventory {
     }
 
     pub(super) fn positions(&self, layers: &[Layer]) -> BTreeMap<Output, [i32; 2]> {
+        if self.room.active {
+            return BTreeMap::new();
+        }
         // A single output can have separately positioned halves (speakers).
         let mut bounds = BTreeMap::new();
         for (&device, &xy) in &self.positions {
@@ -136,7 +145,13 @@ impl Inventory {
             .collect()
     }
 
-    pub(super) fn assign(&self, layer: &mut Layer, item: Xml<'_>, notes: &mut Notes) -> Result<()> {
+    pub(super) fn assign(
+        &self,
+        layer: &mut Layer,
+        item: Xml<'_>,
+        point: Option<[i32; 2]>,
+        notes: &mut Notes,
+    ) -> Result<()> {
         let d = key(item)?;
         ensure!(
             !self.ambiguous.contains(&d.model),
@@ -192,7 +207,13 @@ impl Inventory {
                 "Reactive needs a compatible mouse or keyboard"
             );
         }
-        bind(layer, p, d.layout, map, cells, notes)
+        bind(layer, p, d.layout, map, cells, notes)?;
+        if let Some(&source) = self.sources.get(&d) {
+            self.room.assign(layer, source, point, notes);
+        } else if point.is_some() {
+            notes.insert(geometry::CENTER_NOTE.into());
+        }
+        Ok(())
     }
 
     fn keyed(&self, l: &Layer, target: Output) -> bool {
@@ -245,7 +266,7 @@ impl Inventory {
     }
 }
 
-fn position(item: Xml<'_>) -> Result<([i32; 2], bool)> {
+fn position(item: Xml<'_>) -> Result<([i32; 2], f64)> {
     let pos = one(one(item, "Value")?, "DevPos")?;
     let axis = |key| -> Result<i32> {
         // The Studio grid uses 40 canvas units per Synapse 3 coordinate.
@@ -255,7 +276,7 @@ fn position(item: Xml<'_>) -> Result<([i32; 2], bool)> {
     };
     let angle = field::<f64>(pos, "Angle")?.unwrap_or(0.);
     ensure!(angle.is_finite(), BAD_PROFILE);
-    Ok(([axis("X")?, axis("Y")?], angle != 0.))
+    Ok(([axis("X")?, axis("Y")?], angle))
 }
 
 // Separately positioned regions can reuse the same local rows and columns.

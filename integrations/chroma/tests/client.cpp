@@ -1,6 +1,7 @@
 // Runtime ABI tests. Load only the in-tree targets and use a private test
 // registration port. Production checks never call Init/InitSDK.
 #include "UnSynapsedChroma.h"
+#include "UnSynapsedChromaLoader.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -24,6 +25,11 @@ static_assert(sizeof(USC_AppInfo) == 3592 && offsetof(USC_AppInfo, supported) ==
 static_assert(sizeof(USC_Result) == 4 && sizeof(USC_Guid) == 16 && sizeof(USC_Char) == 2);
 static_assert(sizeof(USC_Bool) == 4 && sizeof(bool) == 1 && sizeof(float) == 4);
 static_assert(sizeof(USC_DeviceInfo) == 8 && sizeof(USC_MouseStatic) == 8);
+static_assert(sizeof(USC_Reactive) == 8 && sizeof(USC_MouseReactive) == 12);
+static_assert(sizeof(USC_GenericReactive) == (sizeof(void*) == 8 ? 24 : 16));
+static_assert(offsetof(USC_GenericReactive, duration) == sizeof(size_t) + 4);
+static_assert(USC_KEYBOARD_REACTIVE == 3 && USC_KEYPAD_REACTIVE == 3 &&
+              USC_MOUSE_REACTIVE == 4 && USC_GENERIC_REACTIVE == 5);
 static_assert(sizeof(USC_KeyboardKeys) == 1056 && sizeof(USC_KeyboardExtended) == 1296);
 static_assert(sizeof(USC_GenericStatic) == (sizeof(void*) == 8 ? 16 : 12));
 static_assert(sizeof(USC_GenericCustom) == (sizeof(void*) == 8 ? 3616 : 3608));
@@ -681,6 +687,102 @@ struct Api {
     }
 };
 
+// Caller-supplied bindings need only their own entry points. Check against
+// both the production module (no registration) and a private test listener.
+void subset(Module library, bool online) {
+    using namespace unsynapsed::chroma;
+    const auto all = Bindings::load([library](const char* name) {
+        return symbol(library, name);
+    });
+    for (auto profile : Bindings::profiles) {
+        const auto capability = all.check(profile);
+#ifndef _WIN32
+        if (profile == Profile::notifications) {
+            CHECK(capability.state == Availability::unsupported_platform);
+            CHECK(!capability && !capability.missing);
+            continue;
+        }
+#endif
+        CHECK(capability && !capability.missing);
+    }
+    // A game that only sends event names can initialize with three
+    // symbols. It must decline frames and never call a partial table.
+    const auto events = Bindings::load([library](const char* name) {
+        const std::string_view entry(name);
+        return entry == "PluginCoreInitSDK" || entry == "PluginCoreSetEventName"
+            || entry == "PluginCoreUnInit" ? symbol(library, name) : nullptr;
+    });
+    CHECK(events.check(Profile::plugin_events) && !events.check(Profile::events));
+    CHECK(!events.check(Profile::plugin_classes));
+    CHECK(std::string_view(events.check(Profile::plugin_classes).missing) == "PluginCoreCreateKeyboardEffect");
+    const auto no_bytes = Bindings::load([library](const char* name) {
+        return std::string_view(name) == "USC_OpenAnimationBytes" ? nullptr : symbol(library, name);
+    });
+    CHECK(no_bytes.check(Profile::files) && !no_bytes.check(Profile::bytes));
+    CHECK(std::string_view(no_bytes.check(Profile::bytes).missing) == "USC_OpenAnimationBytes");
+    const auto incomplete = Bindings::load([library](const char* name) {
+        return std::string_view(name) == "PluginCoreUnInit" ? nullptr : symbol(library, name);
+    });
+    CHECK(!incomplete.check(Profile::plugin_events) && incomplete.check(Profile::events));
+    EXPECT(events.PluginCoreSetEventName(USC_TEXT("@Idle_Red")), USC_NOT_VALID_STATE);
+    CHECK(all.PluginGetRGB(18, 52, 86) == 0x563412);
+    if (online) {
+        USC_AppInfo app{USC_TEXT("Cooperative subset"), {}, {}, USC_SUPPORT_KEYBOARD, USC_GAME};
+        OK(events.PluginCoreInitSDK(&app));
+        OK(events.PluginCoreSetEventName(USC_TEXT("@Idle_Red")));
+        OK(events.PluginCoreUnInit());
+    }
+}
+
+void labels(Module library) {
+    using namespace unsynapsed::chroma;
+    const auto api = Bindings::load([library](const char* name) { return symbol(library, name); });
+    LabelSession player(api);
+    USC_AppInfo app{USC_TEXT("Local labels"), {}, {}, USC_SUPPORT_ALL, USC_GAME};
+    EXPECT(player.play(USC_TEXT("private.chroma"), true).status, USC_NOT_VALID_STATE);
+    EXPECT(player.start(false, app), USC_SERVICE_NOT_ACTIVE);
+    EXPECT(player.start(true, app, {USC_TEXT("private.chroma")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT("private/file")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT("C:\\private")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT("")}), USC_INVALID_PARAMETER);
+    const USC_Char invalid[] = {static_cast<USC_Char>(0xd800), 0};
+    EXPECT(player.start(true, app, {invalid}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT("Turn;fallback=Other")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT("Turn=Other")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT(" Turn")}), USC_INVALID_PARAMETER);
+    EXPECT(player.start(true, app, {USC_TEXT("Turn\u3000")}), USC_INVALID_PARAMETER);
+    for (const auto c : {0x1f, 0x7f, 0x9f, 0x202a, 0x202e, 0x2066, 0x2069}) {
+        const USC_Char bad[] = {'A', static_cast<USC_Char>(c), 'B', 0};
+        EXPECT(player.start(true, app, {USC_TEXT("@Idle_Red"), bad}), USC_INVALID_PARAMETER);
+    }
+    const std::basic_string<USC_Char> too_long(129, 'x');
+    EXPECT(player.start(true, app, {too_long}), USC_INVALID_PARAMETER);
+    std::basic_string<USC_Char> limit;
+    for (int i = 0; i < 128; ++i) {
+        limit.push_back(static_cast<USC_Char>(0xd83c));
+        limit.push_back(static_cast<USC_Char>(0xdf08));
+    }
+    OK(player.start(true, app, {USC_TEXT("@Idle_Red"), limit}));
+    EXPECT(player.start(true, app), USC_ALREADY_INITIALIZED);
+    {
+        LabelSession second(api);
+        EXPECT(second.start(true, app), USC_ALREADY_INITIALIZED);
+    }
+    api.PluginUseForwardChromaEvents(true);
+    const auto hidden = player.play(USC_TEXT("Unapproved_Level"), false);
+    CHECK(!hidden.event_requested && hidden.clip < 0 && hidden.status == USC_NOT_FOUND);
+    const auto local = player.play(USC_TEXT("private.chroma"), true);
+    CHECK(!local.event_requested && local.clip >= 0 && local.status == USC_SUCCESS);
+    CHECK(api.PluginIsPlaying(local.clip));
+    const auto cue = player.play(USC_TEXT("@Idle_Red"), false);
+    CHECK(cue.event_requested && cue.clip < 0 && cue.status == USC_SUCCESS);
+    OK(player.close());
+    EXPECT(player.close(), USC_NOT_VALID_STATE);
+    OK(player.start(true, app));
+    EXPECT(player.play(USC_TEXT("@Idle_Red"), false).status, USC_NOT_FOUND);
+    // The scoped cleanup releases this second session.
+}
+
 // This also runs against an isolated instance of the Rust server. Keep
 // frames live until the harness has examined its snapshot and closed stdin.
 void exercise(Api& api, bool wait) {
@@ -893,6 +995,8 @@ void plugin(Api& api) {
     OK(api.PluginCoreSetEventName(USC_TEXT("@Idle_Green;hotkeys=W,A,S,D")));
     OK(api.PluginCoreSetEventName(USC_TEXT("@Idle_Red;hotkeys=Q;hotkey_cooldown=30")));
     OK(api.PluginCoreSetEventName(USC_TEXT("@ClearHotkeys")));
+    OK(api.PluginCoreSetEventName(USC_TEXT("")));
+    OK(api.SetEventName(USC_TEXT("")));
 
     int colors[703]{}, keys[132]{};
     for (int i = 0; i < 703; ++i) colors[i] = i + 1;
@@ -1482,7 +1586,23 @@ void clip_limits(Api& api, const USC_Char* file) {
     CHECK(api.USC_OpenAnimationBytes(tiny.data(), tiny.size(), nullptr) == -1);
     CHECK(api.PluginCloseAnimation(a) == a);
     const int short_clip = api.USC_OpenAnimationBytes(tiny.data(), tiny.size(), nullptr);
-    CHECK(short_clip > b && api.PluginGetFrameDuration(short_clip, 0) == 0.033f);
+    CHECK(short_clip > b && api.PluginGetFrameDuration(short_clip, 0) == 0.f);
+    api.PluginCloseAll();
+    for (float seconds : {0.010f, 0.125f}) {
+        const auto clip = clip_bytes(0, 0, 5, 1024, seconds);
+        const int id = api.USC_OpenAnimationBytes(clip.data(), clip.size(), nullptr);
+        CHECK(id > short_clip && api.PluginGetFrameDuration(id, 0) == seconds);
+        CHECK(api.PluginGetFrameDuration(id, 1023) == seconds);
+        CHECK(api.PluginCloseAnimation(id) == id);
+    }
+    const auto oversized = clip_bytes(0, 0, 5, 1025, 0.010f);
+    CHECK(api.USC_OpenAnimationBytes(oversized.data(), oversized.size(), nullptr) == -1);
+    // A shorter stored frame still consumes 33 ms of the playback budget.
+    auto over_hour = clip_bytes(0, 0, 5, 2, 0.010f);
+    const uint32_t first = std::bit_cast<uint32_t>(3599.98f);
+    for (unsigned i = 0; i < 4; ++i)
+        over_hour[10 + i] = static_cast<uint8_t>(first >> (8 * i));
+    CHECK(api.USC_OpenAnimationBytes(over_hour.data(), over_hour.size(), nullptr) == -1);
     api.PluginCloseAll();
 
     const std::basic_string<USC_Char> max_name(1023, 'X');
@@ -1769,6 +1889,119 @@ void composite(Api& api) {
     CHECK(fs::current_path() == cwd);
 }
 
+// Against the actual Rust host with a known synthetic inventory. A valid
+// HTTP response can still mean bad parameters, unavailable or unsupported.
+void revision_host(Api& api) {
+    USC_AppInfo info{USC_TEXT("Routes"), {}, {}, USC_SUPPORT_HEADSET | USC_SUPPORT_MOUSE, USC_GAME};
+    OK(api.InitSDK(&info));
+    USC_DeviceInfo selector{4, 55};
+    OK(api.IsConnected(&selector));
+    CHECK(selector.type == USC_DEVICE_MOUSEPAD && !selector.connected);
+    selector.type = USC_DEVICE_HEADSET;
+    OK(api.IsConnected(&selector));
+    CHECK(selector.connected == 1);
+    EXPECT(api.QueryDevice(huntsman, &selector), 87);
+    CHECK(selector.type == USC_DEVICE_HEADSET && selector.connected == 1);
+    selector.type = 9;
+    EXPECT(api.IsConnected(&selector), 50);
+    CHECK(selector.type == 9 && selector.connected == 1);
+
+    USC_Guid id = desktop;
+    const uint32_t base = 0x563412;
+    EXPECT(api.CreateKeyboardEffect(USC_KEYBOARD_STATIC, &base, &id), 87);
+    EXPECT(api.CreateMouseEffect(USC_MOUSE_REACTIVE, nullptr, &id), 87);
+    CHECK(id == desktop);
+    // Offering color and duration does not grant physical playback.
+    const USC_MouseReactive pulse{USC_MOUSE_ALL_LEDS, USC_DURATION_SHORT, 255};
+    EXPECT(api.CreateMouseEffect(USC_MOUSE_REACTIVE, &pulse, nullptr), 50);
+    OK(api.CreateMouseEffect(USC_MOUSE_REACTIVE, &pulse, &id));
+    EXPECT(api.SetEffect(id), 50);
+    OK(api.DeleteEffect(id));
+    EXPECT(api.SetEffect(id), 1168);
+    USC_MouseStatic wheel{USC_MOUSE_WHEEL, 0x778899};
+    EXPECT(api.CreateMouseEffect(USC_MOUSE_STATIC, &wheel, nullptr), 50);
+    OK(api.CreateMouseEffect(USC_MOUSE_STATIC, &wheel, &id));
+    EXPECT(api.SetEffect(id), 50);
+    OK(api.PluginCoreCreateMouseEffect(USC_MOUSE_STATIC2, &base, nullptr));
+    OK(api.PluginCoreSetEffect(id));
+    OK(api.PluginDeleteEffect(&id));
+    EXPECT(api.PluginSetEffect(&id), 1168);
+    OK(api.UnInit());
+}
+
+void mixed_playback(Api& api, bool legacy, bool mock) {
+    USC_AppInfo info{USC_TEXT("Mix"), {}, {}, USC_SUPPORT_KEYBOARD | USC_SUPPORT_LINK, USC_GAME};
+    OK(api.InitSDK(&info));
+    const auto clip = [&](int type, int device) {
+        const int id = api.PluginCreateAnimationInMemory(type, device);
+        CHECK(id >= 0 && api.PluginOverrideFrameDuration(id, 60) == id);
+        return id;
+    };
+    const int keys = clip(USC_2D, USC_2D_KEYBOARD);
+    const int wide = clip(USC_2D, USC_2D_KEYBOARD_EXTENDED);
+    const int link = clip(USC_1D, USC_1D_LINK);
+    api.PluginPlayAnimationLoop(link, true);
+    api.PluginPlayAnimationLoop(keys, true);
+    CHECK(api.PluginIsPlayingType(USC_2D, USC_2D_KEYBOARD_EXTENDED));
+    api.PluginStopAnimationType(USC_2D, USC_2D_KEYBOARD_EXTENDED);
+    CHECK(!api.PluginIsPlaying(keys) && api.PluginIsPlaying(link));
+    api.PluginPlayAnimationLoop(wide, true);
+    CHECK(api.PluginIsPlayingType(USC_2D, USC_2D_KEYBOARD));
+    CHECK(api.PluginIsPlayingTypeD(USC_2D, USC_2D_KEYBOARD) == 1.);
+    api.PluginStopAnimationType(USC_2D, USC_2D_KEYBOARD);
+    CHECK(!api.PluginIsPlaying(wide) && api.PluginIsPlaying(link));
+    api.PluginPlayAnimationLoop(keys, true);
+    const uint32_t color = 19;
+    USC_Guid id{};
+    OK(api.CreateKeyboardEffect(USC_KEYBOARD_STATIC, &color, &id));
+    CHECK(api.PluginIsPlaying(keys));
+    EXPECT(api.SetEffect(desktop), 1168);
+    CHECK(api.PluginGetPlayingAnimationCount() == 2);
+    OK(api.SetEffect(id));
+    CHECK(api.PluginIsPlaying(keys) == legacy && api.PluginIsPlaying(link));
+    api.PluginPlayAnimationLoop(wide, true);
+    OK(api.DeleteEffect(id));
+    EXPECT(api.SetEffect(id), 1168);
+    CHECK(api.PluginIsPlaying(wide) && api.PluginIsPlaying(link));
+
+    USC_GenericStatic model{sizeof(USC_GenericStatic), 0, color};
+    api.PluginSetIdleAnimation(keys);
+    api.PluginUseIdleAnimation(USC_IDLE_KEYBOARD, true);
+    OK(api.CreateEffect(huntsman, USC_GENERIC_STATIC, &model, nullptr));
+    CHECK(api.PluginIsPlaying(wide) == legacy);
+    if (!legacy) {
+        // Only explicit re-enabling can reveal the idle frame again.
+        api.PluginUseIdleAnimation(USC_IDLE_KEYBOARD_EXTENDED, true);
+        api.PluginPlayAnimationLoop(wide, true);
+        api.PluginPauseAnimation(wide);
+        OK(api.PluginCoreCreateEffect(huntsman, USC_GENERIC_STATIC, &model, &id));
+        CHECK(api.PluginIsAnimationPaused(wide));
+        OK(api.PluginSetEffect(&id));
+        CHECK(!api.PluginIsAnimationPaused(wide));
+        api.PluginResumeAnimation(wide, true);
+        CHECK(!api.PluginIsPlaying(wide) && !api.PluginIsPlaying(keys));
+        api.PluginPlayAnimationLoop(keys, true);
+        if (mock) {
+            for (int invalid : {1, 2, 3, 4}) {
+                EXPECT(api.PluginCreateEffect(huntsman, USC_GENERIC_STATIC, &invalid, 1, nullptr),
+                       invalid == 1 ? 4319 : 13);
+                CHECK(api.PluginGetPlayingAnimationCount() == 2);
+            }
+        }
+    }
+    CHECK(api.PluginIsPlaying(link));
+    OK(api.CreateKeyboardEffect(USC_KEYBOARD_STATIC, &color, nullptr));
+    CHECK(api.PluginGetPlayingAnimationCount() == 1 && api.PluginIsPlaying(link));
+    api.PluginPlayAnimationLoop(wide, true);
+    OK(api.CreateEffect(desktop, USC_GENERIC_STATIC, &color, &id));
+    CHECK(api.PluginGetPlayingAnimationCount() == 2);
+    OK(api.PluginCoreSetEffect(id));
+    CHECK(api.PluginGetPlayingAnimationCount() == (legacy ? 2 : 0));
+    OK(api.CreateEffect(desktop, USC_GENERIC_STATIC, &color, nullptr));
+    CHECK(api.PluginGetPlayingAnimationCount() == 0);
+    OK(api.UnInit());
+}
+
 void idle(Api& api) {
     api.PluginSetIdleAnimationName(set_link);
     api.PluginUseIdleAnimations(true);
@@ -2002,6 +2235,7 @@ int main(int argc, char** argv) {
     CHECK(argc >= 3);
     if (fs::path(argv[1]) == "--exports") {
         Api production{fs::absolute(argv[2])};
+        subset(production.library, false);
         return 0;
     }
     const int value = std::stoi(argv[1]);
@@ -2025,6 +2259,10 @@ int main(int argc, char** argv) {
     Api api(path, port);
     if (mode == "--demo" || mode == "--exercise") {
         exercise(api, mode == "--exercise");
+    } else if (mode == "--labels") {
+        labels(api.library);
+    } else if (mode == "--subset") {
+        subset(api.library, true);
     } else if (mode == "--contract") {
         contract(api);
     } else if (mode == "--limits") {
@@ -2045,6 +2283,10 @@ int main(int argc, char** argv) {
         premade(api);
     } else if (mode == "--composite") {
         composite(api);
+    } else if (mode == "--revision-host") {
+        revision_host(api);
+    } else if (mode == "--mixed" || mode == "--mixed-old" || mode == "--mixed-host") {
+        mixed_playback(api, mode == "--mixed-old", mode == "--mixed");
     } else if (mode == "--idle") {
         idle(api);
     } else if (mode == "--idle-cycle") {
@@ -2070,6 +2312,8 @@ int main(int argc, char** argv) {
         editing(api);
     } else if (mode == "--legacy-effects") {
         legacy_effects(api);
+    } else if (mode == "--reactive" || mode == "--reactive-old") {
+        reactive_effects(api, mode == "--reactive-old");
     } else if (mode == "--timeline") {
         timeline(api);
     } else if (mode == "--device-state") {

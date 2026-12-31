@@ -13,6 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use switching::{Origin, Selection};
+mod game_return;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Choice {
@@ -47,6 +48,39 @@ pub(super) fn stamp(data: &impl Serialize) -> Option<[u8; 32]> {
 }
 
 impl Choice {
+    fn references(&self, model: u16, name: &str) -> bool {
+        self.model == model && self.name == name
+    }
+    pub(super) fn references_profile(
+        &self,
+        unit: &str,
+        group: profiles::Group,
+        name: &str,
+    ) -> bool {
+        if !self.references(group.model(), name) {
+            return false;
+        }
+        // Mouse resume keys can use a cable, receiver or paired dock.
+        // Only the Bluetooth PID refers to the separate catalog editor.
+        let bluetooth = unit
+            .rsplit_once('-')
+            .is_some_and(|(_, pid)| u16::from_str_radix(pid, 16) == Ok(switching::NAGA_BLE));
+        self.model != WIRED || bluetooth == (group == profiles::Group::Catalog(WIRED))
+    }
+    pub(super) fn follow(
+        &mut self,
+        unit: &str,
+        group: profiles::Group,
+        old: &str,
+        new: Option<&str>,
+    ) -> bool {
+        if !self.references_profile(unit, group, old) {
+            return true;
+        }
+        let Some(name) = new else { return false };
+        name.clone_into(&mut self.name);
+        true
+    }
     fn mouse(ticket: &Local) -> Option<Self> {
         let p = &ticket.profile;
         // Ordinary live keys and DPI are independent of the underlying bank.
@@ -77,10 +111,17 @@ impl Choice {
     }
 }
 
+/// A deferred inspection must never look up a replacement approval using
+/// only a matching device folder. The arrival and the choice both matter.
+struct Pending {
+    unit: Unit,
+    choice: Option<Choice>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
-    due: BTreeMap<u16, Unit>,
-    inspect: Option<(RequestId, u16, Unit)>,
+    due: BTreeMap<u16, Pending>,
+    inspect: Option<(RequestId, u16, Pending)>,
     pub activating: Option<RequestId>,
     pub revision: Option<Revision>,
 }
@@ -95,40 +136,52 @@ impl State {
     pub fn waiting(&self, pid: u16) -> bool {
         self.due.contains_key(&pid)
             || self.activating.is_some()
-            || self.inspect.is_some_and(|(_, p, _)| p == pid)
+            || self.inspect.as_ref().is_some_and(|(_, p, _)| *p == pid)
     }
     pub fn disconnect(&mut self, pid: u16) {
         self.due.remove(&pid);
         if self.revision.as_ref().is_some_and(|r| r.plan.pid == pid) {
             self.revision = None;
         }
-        if self.inspect.is_some_and(|(_, p, _)| p == pid) {
+        if self.inspect.as_ref().is_some_and(|(_, p, _)| *p == pid) {
             self.inspect = None;
         }
     }
 }
 
 impl App {
-    pub(super) fn follow_active_profile(&mut self, model: u16, old: &str, new: Option<&str>) {
+    pub(super) fn follow_active_profile(
+        &mut self,
+        group: profiles::Group,
+        old: &str,
+        new: Option<&str>,
+    ) {
         if self
             .active_profiles()
-            .values()
-            .any(|c| c.model == model && c.name == old)
+            .iter()
+            .any(|(unit, c)| c.references_profile(unit, group, old))
         {
             self.save_active_profiles(|book| {
-                book.retain(|_, c| {
-                    if c.model != model || c.name != old {
-                        return true;
-                    }
-                    let Some(name) = new else { return false };
-                    name.clone_into(&mut c.name);
-                    true
-                })
+                book.retain(|unit, c| c.follow(unit, group, old, new))
             });
         }
     }
     fn remember_choice(&mut self, pid: u16, choice: Option<Choice>) {
         self.resume.disconnect(pid);
+        // Confirmed hardware changes can select local controls attached to
+        // that slot. A game switch or initial inventory is not a user choice.
+        if let Some(c) = &choice
+            && let Source::Stored(slot) = &c.source
+            && c.model != WIRED
+            && self
+                .library
+                .products
+                .get(&c.model)
+                .is_some_and(|set| set.onboard.get(&slot.id) == Some(&c.name))
+            && !self.select_local_playback(pid, &c.name)
+        {
+            return;
+        }
         let Some(unit) = self.hardware.arrival(pid) else {
             return;
         };
@@ -150,17 +203,17 @@ impl App {
     fn playback_choice(&self, p: &Product) -> Option<Choice> {
         let set = self.library.products.get(&p.model)?;
         let plan = self.local_approvals().get(&p.pid)?;
-        if plan.paused
-            || !plan.requested(set)
-            || self.hardware.radios.contains_key(&p.pid)
+        let target = plan.target(set);
+        if self.hardware.radios.contains_key(&p.pid)
             || !crate::catalog::onboard::local::supported(p.pid)
-            || set.onboard.values().any(|name| *name == set.selected)
+            || set.onboard.values().any(|name| name == target)
+            || !plan.can_resume(p, &self.library)
         {
             return None;
         }
         Some(Choice {
             model: p.model,
-            name: set.selected.clone(),
+            name: target.to_owned(),
             source: Source::Playback,
         })
     }
@@ -311,8 +364,12 @@ impl App {
     }
     pub(super) fn queue_mouse_resume(&mut self) {
         if let Some(unit) = self.hardware.arrival(self.pid) {
-            self.resume.due.insert(self.pid, unit);
+            self.queue_resume(self.pid, unit);
         }
+    }
+    fn queue_resume(&mut self, pid: u16, unit: Unit) {
+        let choice = self.active_profiles().get(&key(pid, unit)).cloned();
+        self.resume.due.insert(pid, Pending { unit, choice });
     }
     fn cancel_radio_resume(&mut self, pid: u16) {
         self.resume.disconnect(pid);
@@ -381,7 +438,7 @@ impl App {
                 })
                 && self.active_profiles().contains_key(&key(pid, unit))
             {
-                self.resume.due.insert(pid, unit);
+                self.queue_resume(pid, unit);
             }
         }
     }
@@ -408,17 +465,19 @@ impl App {
         }
         // Consume once, including errors. Never fight a foreground or a
         // physical switch, and never keep retrying an unanswered command.
-        let Some((pid, unit)) = self.resume.due.pop_first() else {
+        let Some((pid, Pending { unit, choice })) = self.resume.due.pop_first() else {
             return;
         };
-        if self.hardware.arrival(pid) != Some(unit) {
+        if self.hardware.arrival(pid) != Some(unit)
+            || self.active_profiles().get(&key(pid, unit)) != choice.as_ref()
+        {
             return;
         }
         if self.game_owns_profile(pid) {
             return;
         }
         let mouse = self.online && self.pid == pid;
-        if let Some(choice) = self.active_profiles().get(&key(pid, unit)).cloned()
+        if let Some(choice) = choice
             && self.resume_choice(pid, mouse, choice)
         {
             return;
@@ -444,11 +503,10 @@ impl App {
             || !PRODUCTS
                 .get(&pid)
                 .is_some_and(|p| !p.dedicated() && p.model == choice.model)
-            || !self
-                .library
-                .products
-                .get(&choice.model)
-                .is_some_and(|s| (!local || s.selected == *name) && s.entries.contains_key(name))
+            || !self.library.products.get(&choice.model).is_some_and(|s| {
+                (!local || choice.source == Source::Playback || s.selected == *name)
+                    && s.entries.contains_key(name)
+            })
             || self.product.opened(pid) && self.product.edit_locally
         {
             return false;
@@ -466,16 +524,19 @@ impl App {
                 self.switching.local.insert(pid, choice.name);
             }
             Source::Stored(key) => {
-                let selection = if mouse {
-                    self.library
-                        .profiles
-                        .iter()
-                        .position(|p| p.name == *name && p.target == Target::Mouse)
-                        .and_then(|i| self.mouse_selection(i))
-                } else {
-                    self.catalog_selection(&PRODUCTS[&pid], name)
+                let Some(unit) = self.hardware.arrival(pid) else {
+                    return false;
                 };
-                let Some(mut s) = selection.filter(|s| s.pid == pid && s.slot == *key) else {
+                // A profile may have two stored copies with different
+                // settings. A name lookup can prefer the other active slot.
+                let selection = if mouse {
+                    self.mouse_slot_selection(key.id)
+                } else {
+                    self.catalog_slot_selection(&PRODUCTS[&pid], key.id)
+                };
+                let Some(mut s) =
+                    selection.filter(|s| s.pid == pid && s.name == *name && s.slot == *key)
+                else {
                     return false;
                 };
                 if mouse
@@ -484,8 +545,15 @@ impl App {
                 {
                     return false;
                 }
-                s.slot = key.clone();
-                s.origin = Origin::Reopen;
+                if !mouse {
+                    s.from = self
+                        .switching
+                        .identities
+                        .get(&pid)
+                        .filter(|old| self.active_catalog_slot(pid) == Some(old.id))
+                        .cloned();
+                }
+                s.origin = Origin::Reopen(unit);
                 self.request_switch(s);
             }
             Source::Local(_) if mouse => {
@@ -509,10 +577,19 @@ impl App {
                     // Read the real slot before reconstructing a local plan.
                     // A failed inspection must not requeue another inspection.
                     self.send(Job::Inspect(pid));
-                    self.resume.inspect = self
-                        .pending
-                        .zip(self.hardware.arrival(pid))
-                        .map(|(id, unit)| (id, pid, unit));
+                    self.resume.inspect =
+                        self.pending
+                            .zip(self.hardware.arrival(pid))
+                            .map(|(id, unit)| {
+                                (
+                                    id,
+                                    pid,
+                                    Pending {
+                                        unit,
+                                        choice: Some(choice),
+                                    },
+                                )
+                            });
                     return true;
                 }
                 let Ok(Some(plan)) = self.manual_plan(p, name) else {
@@ -528,18 +605,50 @@ impl App {
     }
 
     pub(super) fn resume_inspected(&mut self, completed: RequestId, reply: &Reply) {
-        let Some((id, pid, unit)) = self.resume.inspect else {
+        let Some((_, pid, pending)) = self.resume.inspect.take_if(|(id, _, _)| *id == completed)
+        else {
             return;
         };
-        if completed != id {
-            return;
-        }
-        self.resume.inspect = None;
         if matches!(reply, Reply::Controls(p, Ok(_)) if *p == pid)
-            && self.hardware.arrival(pid) == Some(unit)
+            && self.hardware.arrival(pid) == Some(pending.unit)
+            && self.active_profiles().get(&key(pid, pending.unit)) == pending.choice.as_ref()
             && self.active_catalog_slot(pid).is_some()
         {
-            self.resume.due.insert(pid, unit);
+            self.resume.due.insert(pid, pending);
+        }
+    }
+
+    /// The switch queue can wait for a device operation after poll_resume.
+    /// A new selection, slot change or game during that wait takes priority.
+    pub(super) fn current_reopen(&self, s: &Selection) -> bool {
+        let Origin::Reopen(unit) = s.origin else {
+            return true;
+        };
+        if self.hardware.arrival(s.pid) != Some(unit)
+            || !self.reconnect.verified(s.pid, unit)
+            || self.game_owns_profile(s.pid)
+            || !self
+                .active_profiles()
+                .get(&key(s.pid, unit))
+                .is_some_and(|c| {
+                    c.references(s.model, &s.name)
+                        && matches!(&c.source, Source::Stored(slot) if slot == &s.slot)
+                })
+        {
+            return false;
+        }
+        if s.model == WIRED {
+            self.online
+                && self.pid == s.pid
+                && !self.preview_mouse
+                && self.current_mouse_slot() == s.from
+        } else {
+            self.hardware.connected.contains(&s.pid)
+                && !(self.product.opened(s.pid) && self.product.edit_locally)
+                && s.from.as_ref().is_none_or(|old| {
+                    self.switching.identities.get(&s.pid) == Some(old)
+                        && self.active_catalog_slot(s.pid) == Some(old.id)
+                })
         }
     }
 }

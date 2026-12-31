@@ -56,7 +56,7 @@ impl<'a> OutputWatch<'a> {
     }
 }
 
-fn prop<'a>(props: &'a p::Props, key: &CStr) -> Option<&'a str> {
+pub(super) fn prop<'a>(props: &'a p::Props, key: &CStr) -> Option<&'a str> {
     CStr::from_bytes_with_nul(props.get_bytes(key)?)
         .ok()?
         .to_str()
@@ -126,6 +126,54 @@ fn hardware(s: &p::SinkInfo) -> Option<Hardware> {
             .then_some(Hardware::Bluez(address));
     }
     None
+}
+
+fn blade_port(s: &p::SinkInfo, pci: impl FnOnce(u32) -> bool) -> Option<blade::Port> {
+    use p::port_info::{PortAvailable, PortType};
+    let Hardware::Alsa(card) = hardware(s)? else {
+        return None;
+    };
+    if !s.name.as_bytes().starts_with(b"alsa_output.pci-")
+        || !s.flags.contains(p::SinkFlags::HARDWARE)
+        || s.flags.contains(p::SinkFlags::NETWORK)
+        || !matches!(s.props.get_bytes(c"node.virtual"), None | Some(b"false\0"))
+        || !pci(card)
+    {
+        return None;
+    }
+    let port = s.ports.get(s.active_port)?;
+    // Pulse's decoder also reports index 0 for a missing active port.
+    // Accept that index only if all alternative ports are unavailable.
+    if port.available == PortAvailable::No
+        || (s.active_port == 0
+            && s.ports[1..]
+                .iter()
+                .any(|p| p.available != PortAvailable::No))
+    {
+        return None;
+    }
+    let name = port.name.as_bytes();
+    match port.port_type {
+        PortType::Speaker => Some(blade::Port::Speakers),
+        PortType::Headphones | PortType::Headset if port.available == PortAvailable::Yes => {
+            Some(blade::Port::Headphones)
+        }
+        _ => None,
+    }
+    .filter(|p| p.pulse_name(name))
+}
+
+pub(super) fn blade_ports(sinks: &[p::SinkInfo]) -> Vec<(Key, blade::Port)> {
+    let pci = |card| {
+        std::path::Path::new("/sys/class/sound")
+            .join(format!("card{card}/device/subsystem"))
+            .canonicalize()
+            .is_ok_and(|p| p == std::path::Path::new("/sys/bus/pci"))
+    };
+    sinks
+        .iter()
+        .filter_map(|s| Some((outputs::key(s.name.to_str().ok()?), blade_port(s, pci)?)))
+        .collect()
 }
 
 fn physical(s: &p::SinkInfo) -> bool {
@@ -451,7 +499,11 @@ pub(super) fn start(output: String, bus: Shared, take_default: Option<outputs::K
     if !OutputWatch::confirm(&ready, &bus)? {
         return Ok(());
     }
+    if let Some(meters) = &bus.meters {
+        let _ = meters.temporary_source.set(outputs::key(&name));
+    }
     let mut guard = DefaultGuard::new(&server, &sink);
+    tap.offer(&Source::Monitor(name), &bus);
     let result = guard.take(previous, &output, &bus).and_then(|()| {
         streams::while_playing(&server, &sink, &bus, || {
             let mut pcm = Pcm::<8>::new();

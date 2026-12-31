@@ -3,9 +3,29 @@
 //! another controller takes over or validation fails, don't keep retrying.
 use super::*;
 use crate::catalog::{PRODUCTS, kraken, nxp, onboard::Request as Memory};
+use crate::catalog::{scenes::classic, units::Unit};
 use crate::chroma::{Feed, Kind, Paint};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+mod classic_tests;
+mod dock;
+#[cfg(test)]
+mod reactive;
+
+fn target_owner(
+    live: &crate::live_effects::LiveEffects,
+    base: Option<&crate::device::DockGame>,
+    target: Target,
+) -> Option<u64> {
+    if target == Target::Dock
+        && let Some(base) = base
+    {
+        return Some(base.owner());
+    }
+    live.game_owner(target)
+}
 
 struct Claim {
     pid: u16,
@@ -13,6 +33,7 @@ struct Claim {
     underlay: Vec<u64>,
     paused: bool,
 }
+type Requests<'a> = BTreeMap<Output, (u16, Cow<'a, Paint>)>;
 
 impl Claim {
     fn dismiss(&self, out: Output, yielded: &mut BTreeSet<(Output, u16, u64)>) {
@@ -23,8 +44,13 @@ impl Claim {
 
 #[derive(Default)]
 pub(super) struct Games {
+    generation: Option<u64>,
+    checked: BTreeSet<Unit>,
+    pub(super) classic: BTreeMap<Unit, classic::Ready>,
     current: BTreeMap<Output, Claim>,
     yielded: BTreeSet<(Output, u16, u64)>,
+    base: Option<crate::device::DockGame>,
+    pub(super) reactive: Option<crate::chroma::reactive::Player>,
 }
 
 impl Games {
@@ -40,6 +66,9 @@ impl Games {
     }
 
     pub(super) fn owns_target(&self, target: Target) -> bool {
+        if target == Target::Dock && self.base.is_some() {
+            return false;
+        }
         self.current
             .keys()
             .any(|out| out.dedicated() == Some(target))
@@ -84,6 +113,9 @@ impl Games {
         }
     }
     pub fn stop_target(&mut self, t: Target) {
+        if t == Target::Dock && self.base.is_some() {
+            return;
+        }
         match t {
             Target::Mouse => self.stop(Output::Mouse),
             Target::Dock => self.stop(Output::Dock),
@@ -91,6 +123,9 @@ impl Games {
         }
     }
     pub(super) fn pause(&mut self, target: Target) {
+        if target == Target::Dock && self.base.is_some() {
+            return;
+        }
         // Dimming already restored the temporary colors. Keep the owner so
         // a manual edit while dimmed can still dismiss this game session.
         for (out, claim) in &mut self.current {
@@ -112,22 +147,42 @@ impl Games {
                 return true;
             }
             let owner = match out.dedicated() {
-                Some(target) => live.game_owner(target),
+                Some(target) => target_owner(live, self.base.as_ref(), target),
                 None => panels.game_owner(out),
             };
             if owner == Some(claim.owner) {
                 return true;
             }
+            self.classic.retain(|u, _| u.pid != claim.pid);
             claim.dismiss(out, &mut self.yielded);
             false
         });
     }
 
+    fn clear_mouse_link(&mut self) {
+        self.current.retain(|out, _| {
+            out.dedicated().is_none() || *out == Output::Dock && self.base.is_some()
+        });
+    }
     pub fn forget_dedicated(&mut self) {
-        self.current.retain(|out, _| out.dedicated().is_none());
-        self.yielded.retain(|(out, _, _)| out.dedicated().is_none());
+        self.clear_mouse_link();
+        // A base edit belongs to the physical dock. Switching mouse slots
+        // or opening the cable cannot give this game a second chance.
+        self.yielded.retain(|(out, _, _)| *out != Output::Mouse);
     }
     pub fn retain(&mut self, pids: &[u16]) {
+        self.checked.retain(|u| pids.contains(&u.pid));
+        self.classic.retain(|u, _| pids.contains(&u.pid));
+        if self
+            .reactive
+            .as_ref()
+            .is_some_and(|reader| !reader.valid(|u| pids.contains(&u.pid)))
+        {
+            self.reactive = None;
+        }
+        if !pids.contains(&DOCK) {
+            self.base = None;
+        }
         self.current.retain(|_, claim| pids.contains(&claim.pid));
         self.yielded.retain(|(_, pid, _)| pids.contains(pid));
     }
@@ -154,9 +209,7 @@ impl Session {
         let route = link.polling_route();
         if self.observed_slot == Some(snapshot.slot) {
             // restore() stopped the other layers, including the paired dock.
-            self.games
-                .current
-                .retain(|out, _| out.dedicated().is_none());
+            self.games.clear_mouse_link();
         } else {
             self.games.forget_dedicated();
         }
@@ -165,8 +218,21 @@ impl Session {
     }
 
     pub(super) fn pause_games(&mut self) -> Result<()> {
+        // A failed check of the shared receiver can drop both players before
+        // the worker dismisses their claims. Stopping in that interval must
+        // still report the lost connection. The dimmer already restored any
+        // deliberately paused players.
+        let lost = self.games.current.iter().any(|(&out, claim)| {
+            !claim.paused
+                && out.dedicated().is_some_and(|t| {
+                    target_owner(&self.live, self.games.base.as_ref(), t) != Some(claim.owner)
+                })
+        });
+        let ended = self.end_game_lights(&BTreeSet::new());
         self.games = Games::default();
-        self.end_game_lights(&BTreeSet::new())
+        ended?;
+        anyhow::ensure!(!lost, "Lighting connection changed");
+        Ok(())
     }
 
     // Drop the temporary layer only on the affected devices. Keep the claim
@@ -183,6 +249,7 @@ impl Session {
             .filter_map(|(&out, claim)| {
                 let pid = claim.pid;
                 let affected = match job {
+                    Job::Open(0 | DOCK) => out == Output::Dock && self.games.base.is_some(),
                     Job::Scene(g, _) => g.targets.contains_key(&out),
                     Job::StopScene(token, single) => {
                         single.is_none_or(|v| v == out)
@@ -230,33 +297,120 @@ impl Session {
     }
 
     fn end_game_lights(&mut self, keep: &BTreeSet<Output>) -> Result<()> {
+        let base = self.finish_base(keep);
         let legacy = self.legacy_headsets.end_games(keep);
-        let panels = self.panels.end_games(keep);
+        let panels = self.panels.finish_games(keep, |pid| {
+            self.games.classic.retain(|unit, _| unit.pid != pid);
+        });
         let headset = self.headset_lights.end_games(keep);
         if let Some(link) = self.link.as_mut() {
             self.live.end_games(link, keep)?;
         }
-        panels.and(headset).and(legacy)
+        panels.and(headset).and(legacy).and(base)
+    }
+
+    /// A service frame contains no button state. After normal arbitration
+    /// only the worker that owns both arrivals may render this response.
+    fn apply_reactive(&mut self, requested: &mut Requests<'_>) {
+        let mut player = self.games.reactive.take();
+        let mut encountered = false;
+        let mut displayed = false;
+        let allow =
+            |unit| self.button_source(unit) && !self.reset_lighting.contains(&(unit.pid, unit));
+        requested.retain(|_, (pid, paint)| {
+            if !paint.reactive() {
+                return true;
+            }
+            encountered = true;
+            let Some(player) = &mut player else {
+                return false;
+            };
+            displayed = player.render(*pid, paint.to_mut(), allow).is_ok();
+            displayed
+        });
+        if let Some(player) = player
+            && (displayed || !encountered && !player.started())
+            && player.valid(allow)
+        {
+            self.games.reactive = Some(player);
+        }
+    }
+
+    // Presence alone cannot establish that an older LED has a recoverable
+    // color. Probe once per direct arrival when game lighting is enabled.
+    fn check_classic(&mut self, feed: &Feed, blocked: &AtomicBool) {
+        let generation = feed.generation();
+        if self.games.generation != generation {
+            self.games.generation = generation;
+            self.games.checked.clear();
+            self.games.classic.clear();
+        }
+        if generation.is_none() {
+            return;
+        }
+        let mut candidates = BTreeSet::new();
+        for &pid in &self.usb {
+            if !classic::candidate(pid) || self.radios.contains_key(&pid) {
+                continue;
+            }
+            let Some(unit) = self.arrival(pid) else {
+                continue;
+            };
+            if self.reset_lighting.contains(&(pid, unit)) {
+                continue;
+            }
+            let Ok(scope) = self.catalog_lighting_scope(pid, Some(unit)) else {
+                continue;
+            };
+            candidates.insert(unit);
+            if !blocked.load(Ordering::Acquire)
+                && self.games.checked.insert(unit)
+                && let Ok(ready) = scope.run(|| classic::probe(pid, &self.radios))
+                && !blocked.load(Ordering::Acquire)
+                && generation == feed.generation()
+            {
+                self.games.classic.insert(unit, ready);
+            }
+        }
+        self.games.checked.retain(|unit| candidates.contains(unit));
+        self.games
+            .classic
+            .retain(|unit, _| candidates.contains(unit));
     }
 
     pub(super) fn game_lights(&mut self, feed: &Feed, blocked: &AtomicBool) -> Result<()> {
         if self.lighting_disabled {
             return Ok(());
         }
+        self.check_classic(feed, blocked);
         let frames = feed.snapshot();
-        if !frames.active() && !self.games.active() {
+        if !frames.active() && !self.games.active() && self.games.reactive.is_none() {
             return Ok(());
         }
         self.games
             .yielded
             .retain(|&(_, _, owner)| frames.connected(owner));
-        let mut requested: BTreeMap<Output, (u16, &Paint)> = BTreeMap::new();
+        let independent = self.independent_dock();
+        let lost_base = self
+            .games
+            .base
+            .as_ref()
+            .is_some_and(|d| independent.is_none_or(|(unit, slots)| !d.matches(unit, slots)));
+        if lost_base {
+            self.games.base = None;
+            self.games.stop(Output::Dock);
+        }
+        let mut requested = Requests::new();
         if frames.active() {
             let power = self.extra.power_status();
             let adaptive = self.adaptive.status();
             let mut ambiguous = BTreeSet::new();
             for &pid in self.usb.iter().chain(self.radios.keys()) {
                 if !scenes::game_candidate(pid)
+                    || (classic::candidate(pid)
+                        && self
+                            .arrival(pid)
+                            .is_none_or(|u| !self.games.classic.contains_key(&u)))
                     || !self.device_lighting_allowed(pid)
                     || self
                         .arrival(pid)
@@ -280,7 +434,7 @@ impl Session {
                 let Some(paint) = frames.product(p) else {
                     continue;
                 };
-                if let Some((other, _)) = requested.insert(out, (pid, paint))
+                if let Some((other, _)) = requested.insert(out, (pid, Cow::Borrowed(paint)))
                     && other != pid
                 {
                     ambiguous.insert(out);
@@ -288,6 +442,11 @@ impl Session {
             }
             for out in ambiguous {
                 requested.remove(&out);
+            }
+            if independent.is_some()
+                && let Some(paint) = frames.get(Kind::Link)
+            {
+                requested.insert(Output::Dock, (DOCK, Cow::Borrowed(paint)));
             }
             if let Some(link) = &self.link
                 && self.observed_slot.is_some()
@@ -297,7 +456,11 @@ impl Session {
                     (Output::Mouse, Target::Mouse, Kind::Mouse),
                     (Output::Dock, Target::Dock, Kind::Link),
                 ] {
-                    if !self.device_lighting_allowed(r.pid) {
+                    if !self.device_lighting_allowed(r.pid)
+                        || self
+                            .arrival(r.pid)
+                            .is_some_and(|u| self.reset_lighting.contains(&(r.pid, u)))
+                    {
                         continue;
                     }
                     if target == Target::Dock && r.paired().is_none() {
@@ -308,12 +471,17 @@ impl Session {
                         continue;
                     }
                     if let Some(paint) = frames.get(kind) {
-                        requested.insert(out, (r.pid, paint));
+                        requested.insert(out, (r.pid, Cow::Borrowed(paint)));
                     }
                 }
             }
         }
         requested.retain(|out, (pid, paint)| self.games.allows(*out, *pid, paint));
+        if blocked.load(Ordering::Acquire) {
+            self.manage_lighting(false);
+            return Ok(());
+        }
+        self.apply_reactive(&mut requested);
         let keep = requested.keys().copied().collect();
         self.games
             .current
@@ -322,14 +490,22 @@ impl Session {
             self.manage_lighting(false);
             return Ok(());
         }
-        let ended = self.end_game_lights(&keep);
+        let ended = self.end_game_lights(&keep).and_then(|()| {
+            anyhow::ensure!(!lost_base, "Lighting connection changed");
+            Ok(())
+        });
         for (out, (pid, paint)) in requested {
             if blocked.load(Ordering::Acquire) {
                 self.manage_lighting(false);
                 return ended;
             }
+            let paint = paint.as_ref();
             let begin = self.games.begin_frame(out, pid, paint);
-            let result = if let Some(target) = out.dedicated() {
+            let result = if out == Output::Dock
+                && let Some(base) = independent
+            {
+                self.paint_base(base, paint, begin)
+            } else if let Some(target) = out.dedicated() {
                 if self.lighting.overriding(target) {
                     self.games.pause(target);
                     continue;
@@ -337,10 +513,16 @@ impl Session {
                 let (Some(link), Some(slot)) = (&mut self.link, self.observed_slot) else {
                     continue;
                 };
-                self.live.game(link, target, slot, paint, begin)
+                let source = crate::live_effects::GameSource {
+                    slot,
+                    key: self.observed_key.as_ref(),
+                    pairing: self.receiver_slots.get(&link.pid),
+                };
+                self.live.game_at(link, target, source, paint, begin)
             } else {
                 self.catalog_lighting_scope(pid, None).and_then(|scope| {
                     scope.run(|| {
+                        self.pause_stripe(pid)?;
                         if nxp::known(pid) {
                             self.headset_lights.game(pid, paint, begin)
                         } else if kraken::game_candidate(pid) {
@@ -353,13 +535,20 @@ impl Session {
                 })
             };
             if let Err(e) = result {
+                if paint.reactive() {
+                    self.games.reactive = None;
+                }
                 self.games.stop(out);
+                self.games.classic.retain(|u, _| u.pid != pid);
                 feed.warn(paint.owner, format!("{} · {e:#}", out.name()));
             }
         }
         ended
     }
 }
+
+#[cfg(test)]
+mod sleep;
 
 #[cfg(test)]
 mod tests {
@@ -485,6 +674,113 @@ mod tests {
         Ok(())
     }
 
+    // One public address may cover several connections. In particular, the
+    // Naga Epic Chroma cable can pass a read check, but its dock cannot
+    // inherit that approval. Include a synthetic arrival for every PID, even
+    // for a BLE-only product erroneously included by an inventory source.
+    const UNVERIFIED_NAMED: [u16; 30] = [
+        0x003f, 0x0044, 0x0045, 0x0046, 0x0048, 0x004c, 0x0050, 0x0053, 0x0056, 0x0203, 0x0204,
+        0x0205, 0x0207, 0x0209, 0x020f, 0x0210, 0x0211, 0x0215, 0x0216, 0x021a, 0x0220, 0x0224,
+        0x0225, 0x022d, 0x022f, 0x0232, 0x0a02, 0x0c00, 0x0f00, 0x0f01,
+    ];
+
+    #[test]
+    fn named_legacy_frames_never_open_unverified_lighting_routes() {
+        let paths: BTreeSet<_> = UNVERIFIED_NAMED
+            .iter()
+            .map(|pid| {
+                let guid = crate::chroma::model_guid(PRODUCTS[pid].model).unwrap();
+                format!("devid={guid}")
+            })
+            .collect();
+        assert_eq!(paths.len(), 22);
+        verify_unroutable(&UNVERIFIED_NAMED, paths.iter().map(String::as_str));
+    }
+
+    #[test]
+    fn class_frames_cannot_claim_manual_preview_or_unverified_routes() {
+        let mut pids = UNVERIFIED_NAMED.to_vec();
+        pids.extend([
+            0x0221, 0x0239, 0x02e0, 0x02e1, 0x0309, 0x030a, 0x051a, 0x051c, 0x0530, 0x0533, 0x0534,
+            0x0537, 0x0549, 0x0554, 0x0562, 0x056b, 0x056c, 0x056d, 0x0574, 0x057e, 0x057f, 0x0587,
+            0x0588, 0x0589, 0x05ab, 0x0f36, 0x1012,
+        ]);
+        verify_unroutable(
+            &pids,
+            [
+                "keyboard",
+                "mouse",
+                "keypad",
+                "headset",
+                "mousepad",
+                "chromalink",
+            ],
+        );
+    }
+
+    fn verify_unroutable<'a>(pids: &[u16], paths: impl IntoIterator<Item = &'a str>) {
+        use crate::chroma::{
+            Inventory,
+            testing::{registration, send, with_server},
+        };
+        use serde_json::{Value, json};
+        let mut s = Session::default();
+        let mut inventory = Inventory::default();
+        for &pid in pids {
+            assert!(!scenes::game_candidate(pid), "{pid:04X}");
+            s.usb.push(pid);
+            s.arrivals.insert(pid, Unit::new(pid, b"unverified", 1));
+            inventory.add(&PRODUCTS[&pid]);
+            #[cfg(windows)]
+            s.owners
+                .insert(pid, crate::catalog::dynamic_lighting::Owner::App);
+        }
+        with_server(|feed, discovery| {
+            feed.configure(inventory, &Default::default());
+            let session = send(
+                discovery,
+                "POST",
+                "/razer/chromasdk",
+                &registration("Unverified devices", "game"),
+            );
+            let port = session["sessionid"].as_u64().unwrap() as u16;
+            let status = send(port, "GET", "/chromasdk/status", &Value::Null);
+            assert_eq!(status["connected_mask"], 0);
+            assert_eq!(status["access"], false);
+            let color = json!({"effect":"CHROMA_STATIC","param":0x010203});
+            for suffix in paths {
+                let path = format!("/chromasdk/{suffix}");
+                if suffix.starts_with("devid=") {
+                    assert_eq!(
+                        send(port, "GET", &path, &Value::Null)["connected"],
+                        0,
+                        "{path}"
+                    );
+                }
+                assert_eq!(send(port, "PUT", &path, &color)["result"], 0, "{path}");
+            }
+            let snapshot = feed.snapshot();
+            for pid in pids {
+                assert!(snapshot.product(&PRODUCTS[pid]).is_some(), "{pid:04X}");
+            }
+            crate::simulation::with_control_links(Vec::new(), || {
+                let blocked = AtomicBool::new(false);
+                for active in [true, false] {
+                    if !active {
+                        assert_eq!(
+                            send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                            0
+                        );
+                    }
+                    s.game_lights(feed, &blocked).unwrap();
+                    s.panels.tick().unwrap();
+                    assert!(!s.games.active() && s.games.checked.is_empty());
+                    assert!(s.panels.tokens().next().is_none());
+                }
+            });
+        });
+    }
+
     #[test]
     fn shared_game_outputs_open_the_receiver_and_keep_separate_children() -> Result<()> {
         let mut s = Session::default();
@@ -602,7 +898,10 @@ mod tests {
         let zone = route(link.pid).model.zones[0].0;
         let original = link.read_light_raw(zone, 0).unwrap();
         let saved = link.read_light_raw(zone, 1).unwrap();
+        let unit = Unit::new(DOCK, b"dock", 1);
         let mut s = Session {
+            usb: vec![DOCK],
+            arrivals: [(DOCK, unit)].into(),
             link: Some(link),
             observed_slot: Some(1),
             ..Default::default()
@@ -628,7 +927,7 @@ mod tests {
                 assert!(turns.push(backlight::Action::Up));
                 let report = s.global_brightness(Request {
                     targets: Targets {
-                        dedicated: Some((DOCK, 1)),
+                        dedicated: Some((DOCK, 1, unit)),
                         ..Default::default()
                     },
                     turns,

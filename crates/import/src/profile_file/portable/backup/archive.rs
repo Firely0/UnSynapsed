@@ -2,6 +2,7 @@
 //! extraction or fallback to the other importers. SHA-256 detects accidental
 //! damage only. Every field is still treated as untrusted after that check.
 use super::*;
+use crate::local::existing as local;
 use ring::digest::{SHA256, digest};
 use serde_json::value::RawValue;
 use std::io::{Seek, Write};
@@ -114,31 +115,6 @@ pub(super) fn decode_with(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<
     Ok(bundle)
 }
 
-fn local(path: &Path) -> bool {
-    if !unsynapsed_base::storage::local(path) {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        // Walk from the drive root to avoid following a junction before
-        // checking it. The native picker can also supply a pasted path.
-        let mut current = PathBuf::new();
-        for component in path.components() {
-            current.push(component);
-            if matches!(component, std::path::Component::Normal(_))
-                && !current
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 fn read(file: &fs::File) -> Result<Vec<u8>> {
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "Choose a regular backup");
@@ -158,6 +134,16 @@ pub fn preview_cancellable(
     existing: &Names,
     cancelled: impl Fn() -> bool,
 ) -> Result<Report> {
+    Ok(review_cancellable(path, existing, cancelled)?.report)
+}
+
+/// Retain the exact validated content shown in the review. Never reopen
+/// a source path on confirmation, even if a different file now lives there.
+pub fn review_cancellable(
+    path: &Path,
+    existing: &Names,
+    cancelled: impl Fn() -> bool,
+) -> Result<Restore> {
     checkpoint(&cancelled)?;
     ensure!(
         path.extension()
@@ -168,9 +154,24 @@ pub fn preview_cancellable(
     );
     let bytes = read(&fs::File::open(path)?)?;
     checkpoint(&cancelled)?;
-    Ok(decode_with(&bytes, &cancelled)?
-        .stage_on(existing, saved::accepts, &cancelled)?
-        .report)
+    decode_with(&bytes, &cancelled)?.stage_on(existing, saved::accepts, &cancelled)
+}
+
+/// Only the user's local destination is consulted. No archive field can
+/// supply a path, and the chosen folder's existing files are never used.
+pub fn restore_folder(folder: &Path) -> Result<tempfile::TempDir> {
+    ensure!(
+        local(folder) && folder.symlink_metadata()?.is_dir(),
+        "Choose a local folder."
+    );
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("UnSynapsed Restore-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir_in(folder)?)
 }
 
 impl Export {

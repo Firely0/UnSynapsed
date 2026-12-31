@@ -189,6 +189,9 @@ impl Editor {
                 );
                 return;
             }
+            if kind == Feature::Dual && table::active_table_only(p.pid) {
+                super::live_only_hint(ui);
+            }
             let keys: BTreeMap<_, _> = p
                 .layout()
                 .buttons

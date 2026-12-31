@@ -121,13 +121,16 @@ pub(super) fn activate_rate(
     let rule = &incoming.profile;
     let focus = if rule.smart {
         foreground.or_else(|| {
-            (rule.eco && !snap.charging && snap.battery.is_some_and(|n| n <= rule.low))
-                .then(|| (false, String::new()))
+            (rule.eco
+                && snap.charging.active() == Some(false)
+                && snap.battery.is_some_and(|n| n <= rule.low))
+            .then(|| (false, String::new()))
         })
     } else {
         Some((false, String::new()))
     };
-    let target = focus.map(|(full, app)| rule.desired(snap.battery, snap.charging, full, &app));
+    let target =
+        focus.and_then(|(full, app)| rule.desired(snap.battery, snap.charging, full, &app));
     link.verify()?;
     incoming.verify(link)?;
     let current = Polling::from_snapshot(link.polling_route(), snap)

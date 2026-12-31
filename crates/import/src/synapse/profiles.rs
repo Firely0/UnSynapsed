@@ -9,15 +9,27 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 mod actions;
 mod effects;
+mod fields;
+mod installed;
 mod keymaps;
+mod links;
+pub mod migration;
 pub mod package;
 mod records;
 mod settings;
+mod stages;
+mod stand;
 mod welcome;
 use actions::{assignment, resolve_macro};
+pub use fields::{FieldReview, ProfileReview};
+pub use installed::{Installed, ProfileChoice};
 pub use welcome::welcome;
 
 /// Keep only the stores that the initial import actually read. Changing a
@@ -25,11 +37,24 @@ pub use welcome::welcome;
 #[derive(Default)]
 pub struct Snapshot {
     stores: BTreeMap<String, Store>,
+    pub installed: Installed,
+    pub fields: FieldReview,
 }
 
 struct Store {
     rows: Result<Vec<Value>, String>,
     warnings: Vec<String>,
+}
+
+impl Store {
+    fn read(reader: Option<&mut store::Reader<'_>>, name: &str) -> Self {
+        let mut warnings = vec![];
+        let rows = reader
+            .context("Store was not in the original preview")
+            .and_then(|r| r.read(name, &mut warnings))
+            .map_err(|e| format!("{e:#}"));
+        Self { rows, warnings }
+    }
 }
 
 impl Snapshot {
@@ -42,26 +67,113 @@ impl Snapshot {
         macros: bool,
         choices: &reuse::Choices,
     ) -> Result<(Library, String)> {
+        if self.stores.is_empty()
+            && let Some(dir) = dir
+        {
+            // Retry into a new candidate. Never keep checkboxes, warnings
+            // or profile assignments from an interrupted source generation.
+            let (snapshot, result) = store::capture(dir, |reader| {
+                let mut snapshot = Self::default();
+                let result =
+                    snapshot.evaluate(Some(reader), lib, product, profiles, macros, choices);
+                Ok((snapshot, result))
+            })?;
+            *self = snapshot;
+            result
+        } else {
+            self.evaluate(None, lib, product, profiles, macros, choices)
+        }
+    }
+
+    fn evaluate(
+        &mut self,
+        mut reader: Option<&mut store::Reader<'_>>,
+        lib: &Library,
+        product: Option<u16>,
+        profiles: bool,
+        macros: bool,
+        choices: &reuse::Choices,
+    ) -> Result<(Library, String)> {
+        let scopes = self.installed.scopes();
+        let mut unavailable = None;
         let read = |name: &str, notes: &mut Vec<String>| {
-            let store = self.stores.entry(name.into()).or_insert_with(|| {
-                let mut warnings = vec![];
-                let rows = dir
-                    .context("Store was not in the original preview")
-                    .and_then(|path| store::read_store(path, name, &mut warnings))
-                    .map_err(|e| format!("{e:#}"));
-                Store { rows, warnings }
-            });
+            let store = self
+                .stores
+                .entry(name.into())
+                .or_insert_with(|| Store::read(reader.as_deref_mut(), name));
             notes.extend(store.warnings.iter().cloned());
-            store.rows.clone().map_err(anyhow::Error::msg)
+            let mut rows = match &store.rows {
+                Ok(rows) => rows.clone(),
+                // The device picker and profiles-only review must first
+                // discover every assignment, including unavailable ones.
+                Err(error) if name == "macros" && (product.is_some() || profiles && !macros) => {
+                    let message = format!("Could not read macros · {error}");
+                    notes.push(message.clone());
+                    unavailable = Some(message);
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(anyhow::Error::msg(error.clone())),
+            };
+            if let Some(scopes) = &scopes {
+                rows.retain(|row| {
+                    let Some(path) = row["path"].as_str() else {
+                        return true;
+                    };
+                    let root = match name {
+                        "nodes" => path.rsplit_once("/devices/"),
+                        "editorProfiles" => path
+                            .rsplit_once("/macro/editorProfiles")
+                            .filter(|(root, _)| !root.is_empty()),
+                        _ => None,
+                    };
+                    root.is_none_or(|(root, _)| scopes.contains(root))
+                });
+            }
+            Ok(rows)
         };
-        if let Some(pid) = product {
+        self.fields = FieldReview::default();
+        let review = (&mut self.installed, &mut self.fields);
+        let result = if let Some(pid) = product {
             let p = crate::catalog::PRODUCTS
                 .get(&pid)
                 .context("Unknown device")?;
-            selected_buttons(p, lib, choices, read)
+            selected_buttons(p, lib, choices, Some(review), read)
         } else {
-            welcome::stage_selected(lib, profiles, macros, choices, read)
+            welcome::stage_selected(
+                lib,
+                profiles,
+                macros,
+                choices,
+                profiles.then_some(review),
+                read,
+            )
+        };
+        if let Some(message) = unavailable
+            && self.installed.needs_macros()
+        {
+            // Never commit a partial catalog draft. Keep the picker and the
+            // original snapshot so the user can explicitly omit its references.
+            result?;
+            ensure!(!self.installed.is_empty(), "{message}");
+            self.fields = FieldReview::default();
+            return Ok((lib.clone(), message));
         }
+        // An initially rejected strict profile can become valid after
+        // omitting just one assignment. Its remaining macros still need
+        // folder metadata from the same read, never a later database.
+        if result.is_ok()
+            && reader.is_some()
+            && !self.installed.is_empty()
+            && self
+                .stores
+                .get("macros")
+                .is_some_and(|s| s.rows.as_ref().is_ok_and(|r| !r.is_empty()))
+        {
+            self.stores
+                .entry("editorProfiles".into())
+                .or_insert_with(|| Store::read(reader, "editorProfiles"));
+        }
+        result
     }
 }
 
@@ -74,14 +186,20 @@ pub fn import(dir: &Path, lib: &Library) -> Result<(Library, String)> {
 /// Only offer profile migration for a registered editor or a captured
 /// settings schema. An empty Synapse profile stub is not a device editor.
 pub fn can_import(p: &Product) -> bool {
-    !p.dedicated() && (p.can_assign() || settings::supported(p))
+    !p.dedicated()
+        && !p.controller_mode_only()
+        && Product::catalog_editor(p.model).is_some()
+        && (p.can_assign() || settings::supported(p))
 }
 
 /// Import assignments and recognized settings into the local library. Transport
 /// aliases share the primary PID, even when their HID capabilities differ.
 pub fn import_buttons(dir: &Path, p: &Product, lib: &Library) -> Result<(Library, String)> {
-    selected_buttons(p, lib, &Default::default(), |key, notes| {
-        store::read_store(dir, key, notes)
+    ensure!(can_import(p), "No supported profile fields for this device");
+    store::capture(dir, |reader| {
+        selected_buttons(p, lib, &Default::default(), None, |key, notes| {
+            reader.read(key, notes)
+        })
     })
 }
 
@@ -89,26 +207,33 @@ fn selected_buttons(
     p: &Product,
     lib: &Library,
     choices: &reuse::Choices,
+    review: Option<(&mut Installed, &mut FieldReview)>,
     mut read: impl FnMut(&str, &mut Vec<String>) -> Result<Vec<Value>>,
 ) -> Result<(Library, String)> {
     ensure!(can_import(p), "No supported profile fields for this device");
     let mut warnings = Vec::new();
     let docs = read("nodes", &mut warnings)?;
-    let target = format!("/devices/{}/profiles/", p.model);
-    let needs_macros = docs.iter().any(|doc| {
-        doc["path"]
-            .as_str()
-            .is_some_and(|path| path.contains(&target))
-            && doc["common"]["body"]
+    let editor = crate::profile_file::backup::catalog_pid(p.model);
+    let target = format!("/devices/{}/profiles/", records::source(&docs, editor));
+    let needs_macros = p.model != stand::MODEL
+        && review.as_ref().is_none_or(|(list, _)| list.needs_macros())
+        && docs.iter().any(|doc| {
+            doc["path"]
                 .as_str()
-                .is_some_and(|s| s.contains("macroGroup"))
-    });
+                .is_some_and(|path| path.contains(&target))
+                && doc["common"]["body"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("macroGroup"))
+        });
     let macros = if needs_macros {
         read("macros", &mut warnings)?
     } else {
         vec![]
     };
-    stage_buttons(p, lib, &docs, &macros, warnings, choices, |notes| {
+    let mut batch = Batch::new(lib, choices);
+    batch.warnings = warnings;
+    (batch.installed, batch.fields) = review.unzip();
+    stage_buttons(p, lib, &docs, &macros, batch, |notes| {
         read("editorProfiles", notes)
     })
 }
@@ -214,22 +339,53 @@ fn input_for<'a>(p: &'a Product, row: &Value, panel: Option<&str>) -> Option<(us
 }
 
 // One staged library and one GUID cache per import, even across models.
-struct Batch {
+struct Batch<'a> {
     out: Library,
+    profile_scopes: BTreeSet<Arc<str>>,
+    intake: records::Intake,
+    links: links::Index,
     session: reuse::Session,
     names: BTreeMap<String, String>,
     accepted: usize,
     added: usize,
     warnings: Vec<String>,
     renamed: Vec<String>,
+    installed: Option<&'a mut Installed>,
+    fields: Option<&'a mut FieldReview>,
 }
 
-impl Batch {
+impl Batch<'_> {
+    fn links_done(&mut self) -> Result<()> {
+        std::mem::take(&mut self.links).finish(&mut self.out, &mut self.warnings)
+    }
+
+    fn records(
+        &mut self,
+        editor: u16,
+        docs: &[Value],
+        macros: &[Value],
+    ) -> Result<Vec<records::Record>> {
+        let mut records = records::read(
+            docs,
+            records::source(docs, editor),
+            &mut self.warnings,
+            &mut self.intake,
+        )?;
+        self.links.register(editor, &records);
+        if let Some(installed) = &mut self.installed {
+            installed.filter(editor, &mut records, macros);
+        }
+        self.profile_scopes
+            .extend(records.iter().map(|r| r.scope.clone()));
+        Ok(records)
+    }
+
     // Profiles can import their own macro dependencies before the user imports
     // the rest of the library. Copy folder metadata on that first import only.
     fn place_new_macros(
         &mut self,
         lib: &Library,
+        all_named: bool,
         read: impl FnOnce(&mut Vec<String>) -> Result<Vec<Value>>,
     ) {
         let new = &self.out.macros[lib.macros.len()..];
@@ -249,11 +405,23 @@ impl Batch {
         if ids.is_empty() {
             return;
         }
-        match read(&mut self.warnings) {
-            Ok(rows) => {
-                let folders = super::folders::collect(&rows, &ids);
-                self.out.folders.import(&folders, new, None);
+        match read(&mut self.warnings).and_then(|mut rows| {
+            if !all_named {
+                // The first preview has no account choices yet. Only copy
+                // metadata from the selected profile roots or the shared
+                // legacy tree, even when another account uses the same GUID.
+                rows.retain(|row| {
+                    row["path"]
+                        .as_str()
+                        .and_then(|p| p.rsplit_once("/macro/editorProfiles"))
+                        .is_some_and(|(root, _)| {
+                            root.is_empty() || self.profile_scopes.contains(root)
+                        })
+                });
             }
+            super::folders::collect(&rows, &ids)
+        }) {
+            Ok(folders) => self.out.folders.import(&folders, new, None),
             Err(e) => self
                 .warnings
                 .push(format!("Could not load macro folders · {e:#}")),
@@ -263,12 +431,17 @@ impl Batch {
     fn new(lib: &Library, choices: &reuse::Choices) -> Self {
         Self {
             out: lib.clone(),
+            profile_scopes: BTreeSet::new(),
+            intake: records::Intake::default(),
+            links: links::Index::new(lib),
             session: reuse::Session::new(choices, lib.macros.len()),
             names: BTreeMap::new(),
             accepted: 0,
             added: 0,
             warnings: Vec::new(),
             renamed: Vec::new(),
+            installed: None,
+            fields: None,
         }
     }
 }
@@ -296,8 +469,7 @@ fn convert_buttons(
         lib,
         docs,
         macros,
-        Vec::new(),
-        &Default::default(),
+        Batch::new(lib, &Default::default()),
         |_| Ok(Vec::new()),
     )
 }
@@ -307,12 +479,9 @@ fn stage_buttons(
     lib: &Library,
     docs: &[Value],
     macros: &[Value],
-    warnings: Vec<String>,
-    choices: &reuse::Choices,
+    mut batch: Batch,
     folders: impl FnOnce(&mut Vec<String>) -> Result<Vec<Value>>,
 ) -> Result<(Library, String)> {
-    let mut batch = Batch::new(lib, choices);
-    batch.warnings = warnings;
     let CatalogSummary {
         found,
         added,
@@ -322,6 +491,7 @@ fn stage_buttons(
         preferences_added,
         omitted,
     } = merge_buttons(p, docs, macros, &mut batch)?;
+    batch.links_done()?;
     batch.session.verify()?;
     ensure!(
         found > 0,
@@ -329,7 +499,7 @@ fn stage_buttons(
         p.name,
         batch.warnings.join("\n")
     );
-    batch.place_new_macros(lib, folders);
+    batch.place_new_macros(lib, false, folders);
     let new_macros = batch.out.macros.len() - lib.macros.len();
     let notes = records::summary(&batch.warnings);
     Ok((
@@ -346,9 +516,8 @@ fn merge_buttons(
     macros: &[Value],
     batch: &mut Batch,
 ) -> Result<CatalogSummary> {
-    let mut warnings = Vec::new();
-    let records = records::read(docs, p.model, &mut warnings);
-    batch.warnings.extend(warnings);
+    let editor = crate::profile_file::backup::catalog_pid(p.model);
+    let records = batch.records(editor, docs, macros)?;
     merge_catalog(p, &records, macros, batch)
 }
 
@@ -392,20 +561,131 @@ fn protected_click(
     "Primary click is protected"
 }
 
+// Reserve the incoming labels before assigning any numbered copies. Even
+// identical settings can represent independent switch or game targets.
+// Same-named records can still reuse an equivalent destination.
+#[derive(Default)]
+struct Names(BTreeMap<String, String>);
+
+impl Names {
+    fn claim(&mut self, source: &str, destination: &str) {
+        self.0.insert(destination.to_owned(), source.to_owned());
+    }
+
+    fn available(&self, source: &str, destination: &str) -> bool {
+        self.0.get(destination).is_none_or(|owner| owner == source)
+    }
+
+    fn candidates<'a>(
+        &'a self,
+        source: &'a str,
+        base: &'a str,
+    ) -> impl Iterator<Item = String> + 'a {
+        // A generated keypad label can contain both the profile and the
+        // map name. Every resulting name must fit a later portable export.
+        std::iter::once(base[..base.floor_char_boundary(512)].to_owned())
+            .chain((2..).map(move |n| crate::profile_file::numbered(base, n)))
+            .filter(move |name| self.available(source, name))
+    }
+}
+
 fn merge_catalog(
     p: &Product,
     records: &[records::Record],
     macros: &[Value],
     batch: &mut Batch,
 ) -> Result<CatalogSummary> {
-    let out = &mut batch.out;
-    let first_import = !out.products.contains_key(&p.model);
+    let first_import = !batch.out.products.contains_key(&p.model);
+    // Keep the shared storage key out of switch and suggestion identities.
+    let editor = Product::catalog_editor(p.model)
+        .context("No supported profile fields for this device")?
+        .pid;
     let mut totals = CatalogSummary::default();
     let mut warnings = Vec::new();
-    let mut views = Vec::new();
+    let mut names = Names::default();
+    let mut groups = Vec::new();
     for record in records {
+        let mut views = Vec::new();
         keymaps::collect(p, record, &mut views, &mut warnings);
+        for view in &views {
+            names.claim(&view.name, &view.name);
+        }
+        groups.push(views);
     }
+    for views in groups {
+        let mut ready =
+            prepare_record(p, editor, views, macros, batch, &mut totals, &mut warnings)?;
+        if ready.is_empty() {
+            continue;
+        }
+        let profiles = batch.out.products.entry(p.model).or_default();
+        keymaps::resolve(
+            profiles,
+            &mut ready,
+            &mut totals,
+            &mut warnings,
+            batch.fields.as_deref_mut(),
+            |name, row| {
+                names.available(&row.view.name, name)
+                    && batch.links.compatible(editor, name, &row.switches)
+            },
+        )?;
+        for keymaps::Prepared {
+            view,
+            settings,
+            layers,
+            switches,
+            reuse,
+            review,
+            ..
+        } in ready
+        {
+            let name = view.name.as_str();
+            let (candidate, new, hardware, local) = if let Some(existing) = reuse {
+                (existing, false, 0, 0)
+            } else {
+                settings.merge_with(profiles, name, layers, &names, |candidate| {
+                    batch.links.compatible(editor, candidate, &switches)
+                })
+            };
+            names.claim(name, &candidate);
+            batch
+                .links
+                .accept(view.record, editor, &candidate, view.primary, switches);
+            if let (Some(i), Some(fields)) = (review, batch.fields.as_deref_mut()) {
+                fields.profiles[i].destination = Some(candidate.clone());
+            }
+            batch.accepted += 1;
+            if candidate != name {
+                batch
+                    .renamed
+                    .push(format!("{} profile · {name} → {candidate}", p.name));
+            }
+            if view.primary && view.record.active && first_import {
+                profiles.selected = candidate;
+            }
+            totals.added += usize::from(new);
+            totals.settings_added += hardware;
+            totals.preferences_added += local;
+            ensure!(profiles.validate(), "Invalid imported button profile");
+        }
+    }
+    batch.added += totals.added;
+    batch.warnings.extend(warnings);
+    Ok(totals)
+}
+
+fn prepare_record<'a>(
+    p: &Product,
+    editor: u16,
+    views: Vec<keymaps::View<'a>>,
+    macros: &[Value],
+    batch: &mut Batch,
+    totals: &mut CatalogSummary,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<keymaps::Prepared<'a>>> {
+    let out = &mut batch.out;
+    let mut ready = Vec::new();
     for view in views {
         let data = &view.record.data;
         let name = view.name.as_str();
@@ -434,32 +714,38 @@ fn merge_catalog(
             }
         }
         let mut layers = Layers::default();
+        let mut switches = links::Draft::new(data);
         let before = totals.skipped;
+        let imported = totals.imported;
         let mut mapped = false;
-        let mut settings = settings::Settings::read(p, data);
-        use crate::product::boss;
-        let boss_action = (p.model == boss::MODEL)
-            .then(|| boss::Action::from_id(data["bossKey"].as_u64().unwrap_or(0)))
-            .flatten();
-        if let Some(act) = boss_action
-            && data.get("bossKey").is_some()
-        {
-            settings.local.insert(
-                boss::Action::key(),
-                crate::product::Preference::Choice(act.label().into()),
-            );
+        let (mut settings, boss_action, custom) = settings::Settings::draft(p, data, view.map);
+        if p.model == stand::MODEL && view.primary {
+            let (notes, omitted) = stand::preview(data, name, &mut settings);
+            warnings.extend(notes);
+            totals.omitted += omitted;
         }
-        let switches = settings.switches(p, data, view.map);
+        settings.fan_notes(name, warnings);
+        if let Some(note) = settings.polling_note(data) {
+            warnings.push(format!("{name} · {note}"));
+        }
+        use crate::product::boss;
         let mut strokes = crate::game_keys::depth::Mappings::default();
-        let member = view.membership(p);
-        let customized = (p.family == "Keypad" && settings.keypad(data, view.map))
-            || switches
-            || member.is_some();
+        let member = view.membership();
+        let customized = custom || member.is_some();
         for (panel, rows, from_map) in groups {
             if !from_map && !view.primary && !mapped && !customized {
                 break;
             }
             for row in rows {
+                if p.model == stand::MODEL
+                    && panel.is_none()
+                    && !from_map
+                    && stand::side(row).is_some()
+                {
+                    // Handled alongside the root automation list. Stand
+                    // sensors are never ordinary keyboard/macro buttons.
+                    continue;
+                }
                 if panel.is_none() && settings::audio_mapping(p, row).is_some() {
                     // These configure the headset itself. Import their
                     // device-specific settings once below.
@@ -475,6 +761,13 @@ fn merge_catalog(
                         &mut batch.session,
                     );
                     warnings.push(format!("{name} · {note}"));
+                    totals.skipped += 1;
+                    continue;
+                }
+                if let Some((layer, key)) = input_for(p, row, panel)
+                    && switches.has(key, layer)
+                {
+                    warnings.push(format!("{name} · skipped repeated button {key}"));
                     totals.skipped += 1;
                     continue;
                 }
@@ -566,10 +859,12 @@ fn merge_catalog(
                     continue;
                 }
                 if let Some((0, id)) = input_for(p, row, panel)
-                    && let Some(a) = action_row
                     && !layers[0].contains_key(id)
                     && !strokes.0.contains_key(id)
-                    && let Some(d) = depth_action(p, id, a, &strokes)
+                    && let Some(d) = match action_row {
+                        Some(a) => depth_action(p, id, a, &strokes),
+                        None => stages::import(p, id, row, &strokes),
+                    }
                 {
                     strokes.0.insert(id.to_owned(), d);
                     mapped |= from_map;
@@ -580,7 +875,16 @@ fn merge_catalog(
                     && (layer != 0 || !strokes.0.contains_key(key))
                     && let Some(action_row) = action_row
                     && !layers[layer].contains_key(key)
-                    && let Ok(action) = assignment(
+                {
+                    if let Some(reference) = links::reference(editor, action_row) {
+                        switches
+                            .buttons
+                            .insert(links::Draft::catalog(key, layer), reference);
+                        mapped |= from_map;
+                        continue;
+                    }
+                    let action = assignment(
+                        p,
                         action_row,
                         |binding| {
                             crate::product::defaults::allows_extra(p, key, layer == 1, binding)
@@ -589,11 +893,27 @@ fn merge_catalog(
                         &mut batch.names,
                         out,
                         &mut batch.session,
-                    )
-                {
-                    layers[layer].insert(key.into(), action);
-                    mapped |= from_map;
-                    totals.imported += 1;
+                    );
+                    match action {
+                        Ok(action) => {
+                            let id = row["inputID"].as_str().unwrap_or(key);
+                            if let Some(note) =
+                                actions::default_notice(action_row, &action.binding, id)
+                            {
+                                warnings.push(format!("{name} · {note}"));
+                            }
+                            layers[layer].insert(key.into(), action);
+                            mapped |= from_map;
+                            totals.imported += 1;
+                        }
+                        Err(error) => {
+                            warnings.push(format!(
+                                "{name} · skipped button {} · {error:#}",
+                                row["inputID"]
+                            ));
+                            totals.skipped += 1;
+                        }
+                    }
                 } else {
                     warnings.push(format!("{name} · skipped button {}", row["inputID"]));
                     totals.skipped += 1;
@@ -606,9 +926,22 @@ fn merge_catalog(
             continue;
         }
         totals.omitted += settings.skipped;
+        if settings.empty_headset_gestures {
+            warnings.push(format!("{name} · empty headset button list. Review all three disabled presses before applying."));
+        }
         if settings.skipped > 0 {
             warnings.push(format!("{name} · skipped {} settings", settings.skipped));
         }
+        let review = batch.fields.as_deref_mut().and_then(|fields| {
+            let index = fields.profiles.len();
+            fields.catalog(
+                p,
+                &view,
+                totals.imported - imported,
+                totals.skipped - before,
+            )?;
+            Some(index)
+        });
         if !p.can_assign() && settings.is_empty() {
             warnings.push(format!("Skipped {name} · no recognized profile settings"));
             continue;
@@ -616,65 +949,33 @@ fn merge_catalog(
         if (totals.skipped != before || settings.skipped > 0)
             && layers.iter().all(BTreeMap::is_empty)
             && settings.is_empty()
+            && switches.buttons.is_empty()
         {
             continue;
         }
-        let profiles = out.products.entry(p.model).or_default();
-        let (candidate, new, hardware, local) = settings.merge(profiles, name, layers);
-        if let Some(m) = member {
-            use crate::product::keymaps;
-            if keymaps::member(profiles, &candidate).is_none() {
-                if keymaps::attach(profiles, &candidate, Some(m)).is_ok() {
-                    totals.preferences_added += 1;
-                } else {
-                    warnings.push(format!(
-                        "{candidate} · map number already used. Kept as a separate profile."
-                    ));
-                }
-            }
-        }
-        batch.accepted += 1;
-        if candidate != name {
-            batch
-                .renamed
-                .push(format!("{} profile · {name} → {candidate}", p.name));
-        }
-        if view.primary && view.record.active && first_import {
-            profiles.selected = candidate;
-        }
-        totals.added += usize::from(new);
-        totals.settings_added += hardware;
-        totals.preferences_added += local;
-        ensure!(profiles.validate(), "Invalid imported button profile");
+        ready.push(keymaps::Prepared {
+            view,
+            settings,
+            layers,
+            switches,
+            member,
+            reuse: None,
+            review,
+        });
     }
-    batch.added += totals.added;
-    batch.warnings.extend(warnings);
-    Ok(totals)
+    Ok(ready)
 }
 
-fn body(node: &Value) -> Result<Value> {
-    let envelope: Value = serde_json::from_str(
-        node["common"]["body"]
-            .as_str()
-            .context("Missing profile body")?,
-    )?;
-    Ok(serde_json::from_str(
-        envelope["payload"]
-            .as_str()
-            .context("Missing profile payload")?,
-    )?)
-}
-
-fn merge_dedicated(docs: &[Value], macros: &[Value], batch: &mut Batch) -> (usize, usize) {
+fn merge_dedicated(docs: &[Value], macros: &[Value], batch: &mut Batch) -> Result<(usize, usize)> {
     let mut devices = 0;
     let mut bindings = 0;
     for (pid, target) in [(WIRED, Target::Mouse), (DOCK, Target::Dock)] {
-        let records = records::read(docs, pid, &mut batch.warnings);
+        let records = batch.records(pid, docs, macros)?;
         let before = batch.accepted;
         bindings += merge_target(pid, target, &records, macros, batch);
         devices += usize::from(batch.accepted > before);
     }
-    (devices, bindings)
+    Ok((devices, bindings))
 }
 fn merge_target(
     pid: u16,
@@ -688,6 +989,12 @@ fn merge_target(
     let first_import = !out.profiles.iter().any(|old| old.target == target);
     let mut bindings = 0;
     let mut warnings = Vec::new();
+    let mut names = Names::default();
+    for record in records {
+        if let Some(name) = record.data["name"].as_str() {
+            names.claim(name, name);
+        }
+    }
     for record in records {
         // Reject a bad profile as a unit. Never overwrite an unresolved
         // macro key with a default digit, or leave orphan macros behind.
@@ -696,8 +1003,9 @@ fn merge_target(
         let mut resolved = BTreeMap::new();
         let mut notes = Vec::new();
         let mut primary = None;
+        let mut switches = links::Draft::new(&record.data);
         let parsed = (|| -> Result<Profile> {
-            let mut p = parse_record(&record.data, target, &mut notes)?;
+            let mut p = parse_with_switches(&record.data, target, &mut notes, &mut switches)?;
             for value in p.macro_names.values_mut() {
                 *value = match batch.names.get(value) {
                     Some(name) => name.clone(),
@@ -746,6 +1054,9 @@ fn merge_target(
                     out.folders.delay_modes.remove(&m.name);
                 }
                 batch.session.rollback(checkpoint);
+                if let Some(review) = batch.fields.as_deref_mut() {
+                    review.dedicated(pid, target, &record.data, None);
+                }
                 warnings.push(format!("Skipped {} · {e:#}", record.data["name"]));
                 continue;
             }
@@ -763,17 +1074,24 @@ fn merge_target(
         bindings += p.macro_names.len();
         let source = p.name.clone();
         p.disambiguate_import();
-        let base = p.name.clone();
-        let mut n = 2;
-        while let Some(other) = out
-            .profiles
-            .iter()
-            .find(|other| other.target == target && other.name == p.name)
-        {
-            if other == &p {
+        let base = std::mem::take(&mut p.name);
+        for candidate in names.candidates(&source, &base) {
+            p.name = candidate;
+            let Some(other) = out
+                .profiles
+                .iter()
+                .find(|other| other.target == target && other.name == p.name)
+            else {
+                break;
+            };
+            let compatible = batch.links.compatible(pid, &p.name, &switches);
+            if other == &p && compatible {
                 break;
             }
-            if !p.has_tracking && record.data["calibration"].get("smartTracking").is_none() {
+            if compatible
+                && !p.has_tracking
+                && record.data["calibration"].get("smartTracking").is_none()
+            {
                 // Smart Tracking can live in the device's shared settings
                 // and be absent from a profile exported by Synapse.
                 let mut inherited = p.clone();
@@ -786,9 +1104,8 @@ fn merge_target(
                     break;
                 }
             }
-            p.name = format!("{base} ({n})");
-            n += 1;
         }
+        names.claim(&source, &p.name);
         if source != p.name {
             batch
                 .renamed
@@ -797,6 +1114,10 @@ fn merge_target(
         if record.active && first_import {
             out.selected.entry(target).or_insert_with(|| p.name.clone());
         }
+        if let Some(review) = batch.fields.as_deref_mut() {
+            review.dedicated(pid, target, &record.data, Some(&p));
+        }
+        batch.links.accept(record, pid, &p.name, true, switches);
         if !out.profiles.contains(&p) {
             out.profiles.push(p);
         }
@@ -826,7 +1147,17 @@ fn parse(data: &Value, target: Target) -> Result<Profile> {
     parse_record(data, target, &mut Vec::new())
 }
 
+#[cfg(test)]
 fn parse_record(data: &Value, target: Target, notes: &mut Vec<String>) -> Result<Profile> {
+    parse_with_switches(data, target, notes, &mut links::Draft::new(data))
+}
+
+fn parse_with_switches(
+    data: &Value,
+    target: Target,
+    notes: &mut Vec<String>,
+    switches: &mut links::Draft,
+) -> Result<Profile> {
     let name = data["name"].as_str().context("Unnamed profile")?;
     ensure!(
         !name.trim().is_empty() && name.len() <= 512,
@@ -898,7 +1229,19 @@ fn parse_record(data: &Value, target: Target, notes: &mut Vec<String>) -> Result
     p.hz = num(data
         .get("pollingRateWireless")
         .unwrap_or(&data["pollingRate"]))?;
-    p.smart = data["inGamePollingRate"]["state"] == 1;
+    match settings::polling_state(data) {
+        Ok(Some(on)) => {
+            p.smart = on;
+            if on {
+                notes.push(settings::POLLING_ON.into());
+            }
+        }
+        Ok(None) => p.smart = false,
+        Err(e) => {
+            p.smart = false;
+            notes.push(e.to_string());
+        }
+    }
     p.game_hz = data["inGamePollingRate"]
         .get("wireless")
         .map(num::<u16>)
@@ -975,11 +1318,11 @@ fn parse_record(data: &Value, target: Target, notes: &mut Vec<String>) -> Result
         p.speed = num(&w["accelerationLevel"])?;
     }
     if let Some(rows) = data.get("mappings").filter(|v| !v.is_null()) {
-        actions::map_rows(&mut p, None, rows)?;
+        actions::map_rows(&mut p, None, rows, notes, switches)?;
     }
     if let Some(groups) = data.get("sidePanelMappings").filter(|v| !v.is_null()) {
         for (panel, rows) in groups.as_object().context("Invalid plates")? {
-            actions::map_rows(&mut p, Some(panel), rows)?;
+            actions::map_rows(&mut p, Some(panel), rows, notes, switches)?;
         }
     }
     // A profile specifies overrides only. Include standard keys explicitly so
@@ -1015,11 +1358,26 @@ fn depth_action(
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 #[cfg(test)]
+mod turbo;
+#[cfg(test)]
 mod tests {
     pub(super) use super::fixtures::example;
-    use super::fixtures::{convert, doc, mouse_records};
+    use super::fixtures::{convert, doc, envelope, mouse_records};
     use super::*;
     use serde_json::json;
+    #[test]
+    fn controller_modes_do_not_offer_the_pc_profile_editor() {
+        for p in crate::catalog::PRODUCTS
+            .values()
+            .filter(|p| p.controller_mode_only())
+        {
+            assert!(!can_import(p));
+        }
+        for pid in [0xa4c, 0xa78, 0x1025, 0x1032] {
+            assert!(can_import(&crate::catalog::PRODUCTS[&pid]));
+        }
+    }
+
     #[test]
     fn legacy_mouse_pad_ids_are_scoped_to_their_model_and_usage() {
         for (id, prefix, n) in [(0x50, "HPAD", 7), (0x53, "SPAD", 12)] {
@@ -1227,14 +1585,195 @@ mod tests {
         Ok(())
     }
 
-    fn envelope(name: &str, data: Value) -> Result<Value> {
-        use base64::prelude::*;
-        let body = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&data)?);
-        let hash = format!(
-            "{:x}",
-            md5::compute(serde_json_canonicalizer::to_vec(&data)?)
+    #[test]
+    fn package_review_reports_only_selected_fields_without_rereading_or_changing_the_file()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("mouse.synapse4");
+        let package = json!({"productId":0xcc,"profiles":[
+            envelope("Review",json!({"guid":"one","pollingRate":500,
+                "pollingRateWireless":125,"ledPowerSettings":{"idleValue":3}}))?,
+            envelope("Omit",json!({"guid":"two","pollingRate":1000}))?
+        ]});
+        let bytes = serde_json::to_vec(&package)?;
+        std::fs::write(&path, &bytes)?;
+        let mut file = crate::profile_file::File::open(&path, None)?;
+        let mut fields = FieldReview::default();
+        let lib = Library::default();
+        let model = route(DOCK).model;
+        let choices = reuse::Choices::default();
+        let (reviewed, _) = file.merge_reviewed(&lib, model, &choices, Some(&mut fields))?;
+        let (plain, _) = file.merge_selected(&lib, model, &choices)?;
+        assert_eq!(plain.products, reviewed.products);
+        assert_eq!(std::fs::read(&path)?, bytes);
+        assert_eq!(fields.profiles.len(), 2);
+        std::fs::write(&path, b"changed after opening")?;
+        file.options.rows[1].enabled = false;
+        file.merge_reviewed(&lib, model, &choices, Some(&mut fields))?;
+        assert_eq!(fields.profiles.len(), 1);
+        assert_eq!(
+            fields.profiles[0].converted,
+            ["pollingRate", "pollingRateWireless"]
         );
-        Ok(json!({"name":name,"payload":body,"hash":hash}))
+        assert_eq!(fields.profiles[0].unsupported, ["ledPowerSettings"]);
+        Ok(())
+    }
+
+    #[test]
+    fn share_files_keep_independent_editor_choices_and_review_the_exact_bytes() -> Result<()> {
+        use crate::bindings::Step::*;
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("one.synapse4");
+        let second = dir.path().join("two.SYNAPSE4");
+        for (path, name) in [(&first, "One"), (&second, "Two")] {
+            let record = envelope(
+                name,
+                json!({
+                    "guid":"m", "playbackTiming":true, "legacyWheel":true,
+                    "macroEvents":[
+                        {"Type":4,"Text":"Hello"},
+                        {"Type":1,"KeyEvent":{"Makecode":13}},
+                        {"Type":"2","MouseEvent":{"MouseButton":"7"}},
+                        {"Type":2,"MouseEvent":{"MouseButton":6,"State":0}}
+                    ]
+                }),
+            )?;
+            std::fs::write(path, serde_json::to_vec(&json!({"macros":[record]}))?)?;
+        }
+        let mut staged = crate::synapse::Prepared::open(&[first.clone(), second], || false)?;
+        assert_eq!(staged.shares().len(), 2);
+        for (path, options) in staged.shares() {
+            assert!(!options.timing && !options.legacy && options.wheel);
+            if path == first {
+                options.timing = true;
+                options.legacy = true;
+            }
+        }
+        std::fs::write(first, "changed after review")?;
+        let group = staged.read(|| false)?;
+        assert_eq!(
+            group.drafts[0].steps,
+            [
+                Text("Hello".into()),
+                Delay(500),
+                Down(40),
+                Up(40),
+                Wheel(false),
+                HorizontalWheel(false),
+                Delay(20),
+            ]
+        );
+        assert_eq!(
+            group.drafts[1].steps,
+            [
+                Text("Hello".into()),
+                Down(40),
+                Up(40),
+                HorizontalWheel(true),
+                HorizontalWheel(false),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn source_monitor_origin_and_scale_affect_only_their_own_spaces() -> Result<()> {
+        use crate::bindings::{Step::*, motion::Space};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gesture.synapse4");
+        let mut gestures = Vec::new();
+        for (n, (name, x, y)) in [
+            ("Screen", -1920, -1080),
+            ("Window", 0, 0),
+            ("Start", -24, 12),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            gestures.push(envelope(
+                name,
+                json!({
+                    "guid":name, "sourceOrigin":[500,500], "sourceScale":4.0,
+                    "macroEvents":[
+                        {"Type":"actionBar","recordProfile":{"mmtSetting":n+1}},
+                        {"Type":3,"MouseEvent":{"Buffer":[
+                            {"x":x,"y":y,"time":12},{"x":x+960,"y":y+540,"time":9}
+                        ]}}
+                    ]
+                }),
+            )?);
+        }
+        std::fs::write(&path, serde_json::to_vec(&json!({"macros":gestures}))?)?;
+        let read = |origin, scale| -> Result<Vec<crate::bindings::Sequence>> {
+            let mut prepared =
+                crate::synapse::Prepared::open(std::slice::from_ref(&path), || false)?;
+            let (_, options) = prepared.shares().next().unwrap();
+            assert_eq!(options.spaces, [Space::Screen, Space::Window, Space::Start]);
+            assert_eq!(options.source_origin, [0, 0]);
+            options.source_origin = origin;
+            options.screen = [1920, 1080];
+            options.scale = scale;
+            Ok(prepared.read(|| false)?.drafts)
+        };
+        let normal = read([-1920, -1080], 1.0)?;
+        let zoomed = read([-1920, -1080], 1.5)?;
+        assert_eq!(normal[..2], zoomed[..2]);
+        let events = |i: usize, group: &[crate::bindings::Sequence]| {
+            let [Path(stroke)] = group[i].steps.as_slice() else {
+                panic!()
+            };
+            stroke.events().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            events(0, &normal),
+            [Cursor(0, 0), Delay(12), Cursor(32768, 32768), Delay(9)]
+        );
+        assert_eq!(
+            events(1, &normal),
+            [
+                Foreground(0, 0),
+                Delay(12),
+                Foreground(32768, 32768),
+                Delay(9)
+            ]
+        );
+        assert_eq!(
+            events(2, &normal),
+            [Offset(-24, 12), Delay(12), Offset(936, 552), Delay(9)]
+        );
+        assert_eq!(
+            events(2, &zoomed),
+            [Offset(-16, 8), Delay(12), Offset(624, 368), Delay(9)]
+        );
+        assert!(read([0, 0], 1.0)?.iter().all(|seq| seq.name != "Screen"));
+        assert!(read([i32::MIN, 0], 1.0).is_err());
+        assert!(read([0, 0], f64::NAN).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn share_macro_review_counts_broken_envelopes_missing_rows_and_failed_callers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("selection.synapse4");
+        let mut broken = envelope("Broken", json!({"guid":"other","macroEvents":[]}))?;
+        broken["hash"] = json!("invalid");
+        let doc = json!({"macros":[
+            broken,
+            envelope("Missing", json!({"guid":"bad"}))?,
+            envelope("Caller", json!({"guid":"parent","macroEvents":[{"Type":7,"guid":"bad"}]}))?,
+            envelope("Independent", json!({"guid":"good","macroEvents":[{"Type":0,"Number":0.1}]}))?,
+            envelope("Duplicate", json!({"guid":"good","macroEvents":[{"Type":999}]}))?,
+            envelope("Ambiguous", json!({"guid":"a","macroEvents":[{"Type":7,"guid":"good"}]}))?
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let group = crate::synapse::read_group(&[path])?;
+        assert_eq!(group.skipped, 5);
+        assert_eq!(group.drafts.len(), 1);
+        assert_eq!(group.drafts[0].name, "Independent");
+        for name in ["Broken", "Missing", "Caller", "Duplicate", "Ambiguous"] {
+            assert!(group.warnings.iter().any(|s| s.contains(name)));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1290,6 +1829,156 @@ mod tests {
     }
 
     #[test]
+    fn profile_display_requirements_follow_only_selected_macros_and_nested_calls() -> Result<()> {
+        use crate::{bindings::motion::Space, profile_file::Options};
+        let plain = envelope("Settings", json!({"guid":"a","pollingRate":500}))?;
+        let screen = envelope(
+            "Screen",
+            json!({"guid":"s","macroEvents":[
+                {"Type":3,"MouseEvent":{"Buffer":[{"x":40,"y":40,"time":5}]}},
+                {"Type":2,"MouseEvent":{"MouseButton":6}}
+            ]}),
+        )?;
+        let open = |doc: Value| -> Result<_> {
+            let mut options = Options::default();
+            let package = package::Package::open(&serde_json::to_vec(&doc)?, &mut options)?;
+            // Simulate a platform where no display size was available at review.
+            options.target_screen = None;
+            options.screen = [0, 0];
+            options.scale = 1.;
+            Ok((package, options))
+        };
+        let load = |package: &package::Package, options: &Options| {
+            package
+                .clone()
+                .merge(options, &Library::default(), &Default::default())
+        };
+        let (plain_package, plain_options) = open(json!({
+            "productId":0xcc,"profiles":[plain],"macros":[screen]
+        }))?;
+        assert!(plain_options.valid_geometry());
+        assert!(!plain_options.movement && !plain_options.wheel);
+        assert!(load(&plain_package, &plain_options)?.0.macros.is_empty());
+
+        let action = |id: &str| {
+            json!({"inputID":"KEY_A","outputType":"macroGroup",
+            "macroGroup":{"guid":id,"macroPlaybackOption":"Once"}})
+        };
+        let (package, mut options) = open(json!({"productId":719,
+            "profiles":[
+                envelope("Pointer",json!({"guid":"p","mappings":[action("call")]}))?,
+                envelope("Cursor",json!({"guid":"q","mappings":[action("offset")]}))?
+            ],
+            "macros":[
+                envelope("Call",json!({"guid":"call","macroEvents":[{"Type":"7","guid":"s"}]}))?,
+                screen,
+                envelope("Offset",json!({"guid":"offset","macroEvents":[
+                    {"Type":"actionBar","recordProfile":{"mmtSetting":3}},
+                    {"Type":3,"MouseEvent":{"Buffer":[{"x":-20,"y":30,"time":5}]}}
+                ]}))?
+            ]
+        }))?;
+        assert!(!options.valid_geometry());
+        assert!(options.selected_macro_hints().wheel);
+        assert!(options.selected_macro_hints().assume_screen);
+        assert!(load(&package, &options).is_err());
+        options.rows[0].assignments[0].enabled = false;
+        assert!(options.valid_geometry());
+        let hints = options.selected_macro_hints();
+        assert_eq!(hints.spaces, [Space::Start]);
+        assert!(!hints.assume_screen && !hints.wheel);
+        let (subset, _) = load(&package, &options)?;
+        assert_eq!(subset.macros.len(), 1);
+        assert_eq!(subset.macros[0].name, "Offset");
+        options.rows[0].select(true);
+        assert!(!options.valid_geometry());
+        options.rows[0].select(false);
+        assert!(options.valid_geometry());
+        options.rows[0].select(true);
+        options.screen = [1920, 1080];
+        assert!(options.valid_geometry());
+        assert_eq!(
+            options.selected_macro_hints().spaces,
+            [Space::Screen, Space::Start]
+        );
+        assert_eq!(load(&package, &options)?.0.macros.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_calls_follow_editor_row_numbers_and_keep_an_unrelated_local_macro() -> Result<()> {
+        use crate::{
+            bindings::{Sequence, Step},
+            profile_file::Options,
+        };
+        let mut before = Library::default();
+        before.macros.push(Sequence {
+            name: "Child".into(),
+            steps: vec![Step::Delay(77)],
+        });
+        for kind in [json!(7), json!("7"), json!(7.0)] {
+            let doc = json!({"productId": WIRED, "profiles": [envelope("First", example())?],
+                "macros": [
+                    envelope("Parent", json!({"guid":"g", "macroEvents":[{"Type":kind,"guid":"child"}]}))?,
+                    envelope("Child", json!({"guid":"child", "macroEvents":[{"Type":0,"Number":0.125}]}))?
+                ]
+            });
+            let mut options = Options::default();
+            let package = package::Package::open(&serde_json::to_vec(&doc)?, &mut options)?;
+            let (saved, _) = package
+                .clone()
+                .merge(&options, &before, &Default::default())?;
+            assert_eq!(saved.macros.len(), 3, "Type {kind}");
+            assert_eq!(saved.macros[0], before.macros[0]);
+            let parent = &saved.profiles[0].macro_names[&65];
+            let parent = saved.macros.iter().find(|m| m.name == *parent).unwrap();
+            let [Step::Macro(child)] = parent.steps.as_slice() else {
+                panic!()
+            };
+            assert_ne!(child, "Child");
+            let child = saved.macros.iter().find(|m| m.name == *child).unwrap();
+            assert_eq!(child.steps, [Step::Delay(125)]);
+            assert_eq!(
+                package.merge(&options, &saved, &Default::default())?.0,
+                saved
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_share_records_agree_in_both_pickers_and_allow_the_receiver_alias() -> Result<()> {
+        use crate::{bindings::Step, model::DONGLE, profile_file::File};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("selection.synapse4");
+        let mut doc = json!({
+            "productId": DONGLE,
+            "profiles": [envelope("First", example())?],
+            "macros": [envelope("Jump", json!({
+                "guid":"g", "macroEvents":vec![json!({"Type":1,"KeyEvent":{"Makecode":65}});2048]
+            }))?]
+        });
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let profile = File::open(&path, Some(WIRED))?;
+        let (lib, _) = profile.merge(&Library::default(), route(WIRED).model)?;
+        let macros = crate::synapse::read_group(std::slice::from_ref(&path))?;
+        assert_eq!(lib.macros, macros.drafts);
+        assert_eq!(lib.macros[0].steps.len(), 4096);
+        assert!(
+            lib.macros[0]
+                .steps
+                .chunks_exact(2)
+                .all(|pair| pair == [Step::Down(4), Step::Up(4)])
+        );
+        doc.as_object_mut().unwrap().remove("macros");
+        std::fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let profile = File::open(&path, Some(WIRED))?;
+        assert_eq!(profile.options.rows.len(), 1);
+        assert!(!profile.options.warnings.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn profile_file_preserves_shared_calibration_and_checks_each_envelope() -> Result<()> {
         use crate::profile_file::File;
         let dir = tempfile::tempdir()?;
@@ -1305,6 +1994,7 @@ mod tests {
         };
         let mut file = load(&doc)?;
         assert!(file.options.wheel);
+        assert!(!file.options.timing);
         // Opening the same share file in Macro is independent of the device
         // catalog and never requires importing its profiles.
         let mut macro_doc = doc.clone();
@@ -1314,11 +2004,16 @@ mod tests {
         let just_macros = crate::synapse::read_group(std::slice::from_ref(&path))?;
         assert_eq!(just_macros.drafts.len(), 1);
         assert_eq!(just_macros.drafts[0].name, "Jump");
+        assert_eq!(
+            just_macros.drafts[0].steps,
+            [Down(4), Up(4), HorizontalWheel(false)]
+        );
         assert!(just_macros.warnings.iter().any(|s| s.contains("wheel")));
         macro_doc["macros"][0]["hash"] = json!("invalid");
         std::fs::write(&path, serde_json::to_vec(&macro_doc)?)?;
         assert!(crate::synapse::read_group(std::slice::from_ref(&path)).is_err());
         file.options.legacy = true;
+        file.options.timing = true;
         let model = route(DOCK).model;
         let (mut lib, _) = file.merge(&Library::default(), model)?;
         use crate::bindings::Step::*;
@@ -1333,6 +2028,7 @@ mod tests {
         let choices = reuse::Choices([("Jump".into(), "Saved".into())].into());
         let mut package = load(&doc)?;
         package.options.legacy = true;
+        package.options.timing = true;
         let (reused, _) = package.merge_selected(&alias, model, &choices)?;
         assert_eq!(reused.macros, alias.macros);
         assert_eq!(reused.profiles[0].macro_names[&65], "Saved");
@@ -1342,6 +2038,7 @@ mod tests {
         lib.profiles[0].tracking_standard = Some(100);
         let mut again = load(&doc)?;
         again.options.legacy = true;
+        again.options.timing = true;
         assert_eq!(again.merge(&lib, model)?.0, lib);
         doc["macros"][0]["hash"] = json!("invalid");
         let missing = load(&doc)?;
@@ -1615,6 +2312,7 @@ mod tests {
             json!({"name":"Shared","guid":"ok","delaySetting":2,"appEngine":{"events":[{"type":"delay","ms":8}]}}),
         ];
         let rows = [records::Record {
+            scope: Default::default(),
             active: false,
             data: json!({"guid":"test","name":"Keys","mappings":[
                 {"inputID":"KEY_A","outputType":"macroGroup","macroGroup":{"guid":"bad","macroPlaybackOption":"Phased"}},
@@ -1741,6 +2439,7 @@ mod tests {
         good["name"] = json!("Second");
         good["sidePanelMappings"]["12ButtonSide"][0]["macroGroup"]["guid"] = json!("valid");
         let records = [bad, good].map(|data| records::Record {
+            scope: Default::default(),
             data,
             active: false,
         });
@@ -1841,6 +2540,53 @@ mod tests {
         docs[1] = doc("/account/devices/231/profiles/id", data);
         assert_eq!(convert(&Library::default(), &docs, &ms)?.0, partial);
         assert!(convert(&Library::default(), &docs, &ms[1..]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn separate_assignments_keep_identical_actions_distinct_even_with_a_literal_alias() -> Result<()>
+    {
+        use crate::bindings::{Sequence, Step};
+        let (mut docs, _) = mouse_records();
+        let mut data = example();
+        let assignment = |key, id| {
+            json!({"inputID":key,"outputType":"macroGroup",
+            "macroGroup":{"guid":id,"macroPlaybackOption":"Once"}})
+        };
+        data["sidePanelMappings"] = json!({"12ButtonSide":[
+            assignment("KEY_1","a"), assignment("KEY_2","b")
+        ]});
+        docs[1] = doc("/account/devices/231/profiles/id", data);
+        let macros = [("a", "Tap"), ("b", "Tap (2)")].map(|(guid, name)|
+            json!({"guid":guid,"name":name,"appEngine":{"events":[{"type":"delay","ms":20}]}}));
+        let mut saved = Library::default();
+        for (name, delay) in [("Tap", 10), ("Saved", 20)] {
+            saved.macros.push(Sequence {
+                name: name.into(),
+                steps: vec![Step::Delay(delay)],
+            });
+        }
+        for all in [false, true] {
+            for explicit in [false, true] {
+                let mut choices = reuse::Choices::default();
+                if explicit {
+                    choices.0.insert("Tap (2)".into(), "Saved".into());
+                }
+                let read = |lib| {
+                    fixtures::installed(docs.clone(), macros.to_vec(), Vec::new())
+                        .preview(None, lib, None, true, all, &choices)
+                        .map(|(lib, _)| lib)
+                };
+                let imported = read(&saved)?;
+                let profile = &imported.profiles[0];
+                assert_eq!(
+                    profile.macro_names[&64],
+                    if explicit { "Saved" } else { "Tap (2)" }
+                );
+                assert_eq!(profile.macro_names[&65], "Tap (2) (2)");
+                assert_eq!(read(&imported)?, imported);
+            }
+        }
         Ok(())
     }
 

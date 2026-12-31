@@ -160,6 +160,94 @@ fn automatic_playback_covers_each_assignable_local_control() -> Result<()> {
 }
 
 #[test]
+fn stand_lighting_button_has_one_remap_and_no_implicit_default_action() -> Result<()> {
+    for pid in [0x0f59, 0x0f5c] {
+        let p = &PRODUCTS[&pid];
+        assert!(p.tabs().contains(&"Customize"));
+        let buttons = &p.layout().buttons;
+        let [tap, hold] = buttons.as_slice() else {
+            panic!("Unexpected stand controls")
+        };
+        assert!(tap.assignment_allowed(p));
+        assert_eq!(inputs::route(p, tap), Some(Route::Special(0x5c)));
+        assert_eq!(reports::code(p.model, &tap.id), Some(0x5c));
+        assert!(!hold.assignment_allowed(p));
+        assert_eq!(inputs::route(p, hold), None);
+        assert_eq!(reports::code(p.model, &hold.id), None);
+
+        // Neither an untouched profile nor an imported assignment can arm
+        // the listener. The two middleware defaults share this single input.
+        let mut lib = Library::default();
+        lib.products.entry(p.model).or_default();
+        assert!(rules(p, &lib, false).0.is_empty());
+        let mut plan = Automatic::default();
+        for button in buttons {
+            lib.products
+                .get_mut(&p.model)
+                .unwrap()
+                .entries
+                .get_mut("Default")
+                .unwrap()[0]
+                .insert(
+                    button.id.clone(),
+                    Assignment {
+                        binding: Binding {
+                            value: 104,
+                            ..Default::default()
+                        },
+                        name: None,
+                    },
+                );
+        }
+        assert!(selected_rules(p, &lib, false, Some(&plan)).0.is_empty());
+        plan.record(p, &lib, false, &[&tap.id])?;
+        let (rules, _, _) = selected_rules(p, &lib, false, Some(&plan));
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].trigger, Trigger::Special(0x5c));
+        for len in [16, 22, 48] {
+            let state = Control::automatic(1);
+            state.select_auto(0, None);
+            state.isolated.store(true, Ordering::Release);
+            state.activate_auto();
+            let mut gates = [Gate::default()];
+            let log = Log::default();
+            {
+                let mut player = Player::new(&log, 1);
+                let start = Instant::now();
+                // Tap, hold with repeated snapshots across the middleware
+                // threshold, then disconnect while pressed a third time.
+                for (ms, down) in [
+                    (0, true),
+                    (60, false),
+                    (110, true),
+                    (3109, true),
+                    (3110, true),
+                    (3510, true),
+                    (4010, false),
+                    (4100, true),
+                ] {
+                    let mut report = [0; 48];
+                    report[0] = 4;
+                    report[len - 1] = if down { 0x5c } else { 0 };
+                    dispatch(
+                        &rules,
+                        &mut gates,
+                        &state,
+                        Some(&mut player),
+                        Signal::Special,
+                        Sample::Keys(reports::decode(&report[..len]).unwrap()),
+                    )?;
+                    player.tick(0, &rules[0].program, start + Duration::from_millis(ms))?;
+                }
+                assert_eq!(log.0.borrow().len(), 5);
+            }
+            assert_eq!(*log.0.borrow(), [(104, true), (104, false)].repeat(3));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn legacy_mouse_dpi_buttons_have_distinct_local_press_and_release_events() -> Result<()> {
     for pid in [0x005c, 0x0046] {
         let p = &PRODUCTS[&pid];
@@ -391,8 +479,13 @@ fn automatic_playback_rechecks_each_action_and_never_enables_an_import_as_a_grou
     let count = |lib: &Library, plan: &Automatic| selected_rules(p, lib, false, Some(plan)).0.len();
     assert_eq!(count(&lib, &plan), 2);
     lib.products.get_mut(&p.model).unwrap().selected = "Other".into();
+    // An editor selection is not an activation. Explicitly selecting the
+    // other profile cannot grant its copied actions any permissions.
+    assert_eq!(count(&lib, &plan), 2);
+    plan.select("Other");
     assert_eq!(count(&lib, &plan), 0);
     lib.products.get_mut(&p.model).unwrap().selected = "Default".into();
+    plan.select("Default");
     lib.macros[0].steps = vec![Step::Down(5), Step::Up(5)];
     assert_eq!(count(&lib, &plan), 1);
     plan.record(p, &lib, false, &["KEY_1"])?;
@@ -408,6 +501,72 @@ fn automatic_playback_rechecks_each_action_and_never_enables_an_import_as_a_grou
         .remove("KEY_1");
     plan.record(p, &lib, false, &["KEY_1"])?;
     assert!(plan.empty());
+    Ok(())
+}
+
+#[test]
+fn automatic_keypad_uses_the_last_explicit_selection_after_a_preview_and_reload() -> Result<()> {
+    let p = &PRODUCTS[&0x022b];
+    let mut lib = Library::default();
+    let mut plan = Automatic::default();
+    for (name, key) in [("Review", 5), ("Default", 4)] {
+        let set = lib.products.entry(p.model).or_default();
+        set.selected = name.into();
+        set.entries.entry(name.into()).or_default()[0].insert(
+            "KEY_1".into(),
+            Assignment {
+                binding: Binding {
+                    value: key,
+                    ..Default::default()
+                },
+                name: None,
+            },
+        );
+        plan.record(p, &lib, false, &["KEY_1"])?;
+    }
+    lib.products.get_mut(&p.model).unwrap().selected = "Review".into();
+    let mut lib: Library = serde_json::from_slice(&serde_json::to_vec(&lib)?)?;
+    let mut plan: Automatic = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    let check = |lib: &Library, plan: &Automatic, expected: Option<u8>| {
+        let (rules, warnings, defaults) = selected_rules(p, lib, false, Some(plan));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(defaults, 0);
+        assert_eq!(rules.len(), usize::from(expected.is_some()));
+        if let Some(key) = expected {
+            assert_eq!(rules[0].trigger, Trigger::Keypad(0));
+            assert_eq!(rules[0].program.standard(), &Program::Chord(vec![key]));
+        }
+    };
+    check(&lib, &plan, Some(4));
+    assert_eq!(
+        playback_rules(p, &lib, false).0[0].program.standard(),
+        &Program::Chord(vec![5])
+    );
+    plan.paused = true;
+    plan.select("Review");
+    check(&lib, &plan, None);
+    plan.paused = false;
+    check(&lib, &plan, Some(5));
+    plan.select("Default");
+    let original = plan.clone();
+    lib.products
+        .get_mut(&p.model)
+        .unwrap()
+        .entries
+        .get_mut("Default")
+        .unwrap()[0]
+        .get_mut("KEY_1")
+        .unwrap()
+        .binding
+        .value = 6;
+    check(&lib, &plan, None);
+    plan.forget("Default", &["KEY_1"]);
+    assert!(!original.same_approval(&plan));
+    assert!(!plan.requested(&lib.products[&p.model]));
+    check(&lib, &plan, None);
+    plan.select("Review");
+    plan.follow("Review", None);
+    check(&lib, &plan, None);
     Ok(())
 }
 
@@ -449,6 +608,7 @@ fn enabling_is_limited_to_tested_keys_and_expires_on_profile_edits() {
     let model = 0x28d;
     let set = lib.products.entry(model).or_default();
     let mut session = Session {
+        approval: None,
         model,
         name: set.selected.clone(),
         assignments: Default::default(),
@@ -458,6 +618,7 @@ fn enabling_is_limited_to_tested_keys_and_expires_on_profile_edits() {
         rules: vec![],
         eight: false,
         checked: 3,
+        travel: 0,
         defaults: 0,
         keep_native: true,
         checked_native: false,
@@ -616,6 +777,7 @@ fn test_mode_requires_a_release_and_never_generates_output() -> Result<()> {
 
 fn wheel_session(rules: Vec<Rule>) -> Session {
     let mut s = Session {
+        approval: None,
         model: 0,
         name: String::new(),
         assignments: Default::default(),
@@ -625,6 +787,7 @@ fn wheel_session(rules: Vec<Rule>) -> Session {
         rules,
         eight: false,
         checked: 0,
+        travel: 0,
         defaults: 0,
         keep_native: false,
         checked_native: false,
@@ -673,13 +836,14 @@ fn special_indicator_requires_the_current_armed_control_and_a_running_player() {
             Ok(())
         }));
         s.state.armed.store(1, Ordering::Release);
-        assert!(!s.playing_special(&lib, ids[0]));
+        assert!(!s.playing_special(&lib, ids[0], false));
         s.state.playing.store(true, Ordering::Release);
-        assert!(s.playing_special(&lib, ids[0]));
-        assert!(!s.playing_special(&lib, ids[1]));
+        assert!(s.playing_special(&lib, ids[0], false));
+        assert!(!s.playing_special(&lib, ids[0], true));
+        assert!(!s.playing_special(&lib, ids[1], false));
         s.state.armed.store(2, Ordering::Release);
-        assert!(s.playing_special(&lib, ids[1]));
-        assert!(!s.playing_special(&lib, ids[0]));
+        assert!(s.playing_special(&lib, ids[1], false));
+        assert!(!s.playing_special(&lib, ids[0], false));
         let before = lib.clone();
         lib.products
             .get_mut(&model)
@@ -688,9 +852,9 @@ fn special_indicator_requires_the_current_armed_control_and_a_running_player() {
             .get_mut(&s.name)
             .unwrap()[0]
             .remove(ids[1]);
-        assert!(!s.playing_special(&lib, ids[1]));
+        assert!(!s.playing_special(&lib, ids[1], false));
         s.stop().unwrap();
-        assert!(!s.playing_special(&before, ids[1]));
+        assert!(!s.playing_special(&before, ids[1], false));
     }
 }
 
@@ -908,7 +1072,7 @@ fn manual_special_key_and_stick_tests_require_a_complete_vendor_cycle() -> Resul
             let mut packet = [0u8; 22];
             packet[0] = 4;
             let (eight, mode, signal, press, release) = match inputs::route(p, b) {
-                Some(Route::Special) => {
+                Some(Route::Special(_)) => {
                     keys += 1;
                     packet[1] = reports::code(p.model, &b.id).unwrap();
                     (
@@ -1014,7 +1178,10 @@ fn keyboard_wheel_preflight_is_independent_of_approved_keys_across_the_catalog()
             p.layout()
                 .buttons
                 .iter()
-                .filter(|b| b.assignment_allowed(p) && inputs::route(p, b) == Some(Route::Special))
+                .filter(|b| {
+                    b.assignment_allowed(p)
+                        && matches!(inputs::route(p, b), Some(Route::Special(_)))
+                })
                 .map(|b| b.id.as_str()),
         );
         for &id in &ids {
@@ -1345,6 +1512,56 @@ fn all_legacy_pad_controls_fit_including_eight_directions() -> Result<()> {
 }
 
 #[test]
+fn only_explicit_pod_source_mappings_emit_a_chord_and_click_counts_stay_independent() {
+    let p = &PRODUCTS[&pod::PID];
+    let mut lib = Library::default();
+    assert!(playback_rules(p, &lib, false).0.is_empty());
+    for (id, gesture, key) in [
+        ("ControlPodSourceClick", pod::Gesture::Source, 104),
+        (
+            "ControlPodSourceDoubleClick",
+            pod::Gesture::SourceDouble,
+            105,
+        ),
+    ] {
+        let set = lib.products.entry(p.model).or_default();
+        set.entries.get_mut(&set.selected).unwrap()[0].insert(
+            id.into(),
+            Assignment {
+                binding: Binding {
+                    value: key,
+                    ..Default::default()
+                },
+                name: None,
+            },
+        );
+        let (rules, warnings, defaults) = playback_rules(p, &lib, false);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (i, r) = rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.trigger == Trigger::Pod(gesture))
+            .unwrap();
+        assert_eq!(defaults & (1 << i), 0);
+        assert_eq!(r.program, Program::Chord(vec![key as u8]));
+        if gesture == pod::Gesture::Source {
+            assert!(
+                !rules
+                    .iter()
+                    .any(|r| r.trigger == Trigger::Pod(pod::Gesture::SourceDouble))
+            );
+        } else {
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r.trigger == Trigger::Pod(pod::Gesture::Source)
+                        && r.program == Program::Chord(vec![104]))
+            );
+        }
+    }
+}
+
+#[test]
 fn pod_gestures_preserve_the_other_media_defaults_and_block_double_actions() -> Result<()> {
     let p = &PRODUCTS[&pod::PID];
     let mut lib = Library::default();
@@ -1354,6 +1571,10 @@ fn pod_gestures_preserve_the_other_media_defaults_and_block_double_actions() -> 
     let (mut rules, errors, defaults) = playback_rules(p, &lib, false);
     assert!(errors.is_empty());
     assert_eq!(rules.len(), 5);
+    assert!(rules.iter().all(|r| !matches!(
+        r.trigger,
+        Trigger::Pod(pod::Gesture::Source | pod::Gesture::SourceDouble)
+    )));
     assert_eq!(defaults, 0b11110);
     assert_eq!(rules[0].trigger, Trigger::Pod(pod::Gesture::Clockwise));
     rules[0].program = Program::Chord(vec![4]);

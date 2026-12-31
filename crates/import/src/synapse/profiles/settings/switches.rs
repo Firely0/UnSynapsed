@@ -17,10 +17,19 @@ fn depth(p: &Product, data: &Value) -> Result<(u8, Option<u16>)> {
     let make = item(0)?;
     let release = item(1)?;
     let old = switches::legacy(p.pid);
-    let n = if (0.1..=4.).contains(&make) && (make * 10. - (make * 10.).round()).abs() < 0.00001 {
+    let n = if old && !((1.5..=3.6).contains(&make) && release <= make) {
+        // Analog V1 profiles store travel above a 1.5 mm offset as a
+        // byte, even for shallow presses (including default 4 / 12).
+        ensure!(
+            make <= 255. && make.fract() == 0. && release.fract() == 0. && release <= make.max(12.),
+            "Out-of-range press depth"
+        );
+        return Ok((
+            crate::game_keys::depth::stages::tenths(p.model, make as u16),
+            None,
+        ));
+    } else if (0.1..=4.).contains(&make) && (make * 10. - (make * 10.).round()).abs() < 0.00001 {
         make * 10.
-    } else if old && (105.0..=255.0).contains(&make) {
-        make * 36. / 255.
     } else if !old && (f64::from(TENTH)..=65535.).contains(&make) {
         make / f64::from(TENTH)
     } else {
@@ -167,12 +176,17 @@ fn interruption(p: &Product, data: &Value) -> Result<switches::behavior::Interru
     let enabled = data["isEnabled"]
         .as_bool()
         .context("Missing interruption flag")?;
-    let names = data["interrupts"]
-        .as_array()
-        .context("Missing interruption keys")?;
+    let names: Vec<&Value> = match &data["interrupts"] {
+        Value::Array(a) => a.iter().collect(),
+        Value::Object(o) => o.values().collect(),
+        Value::Null if data["interruptionKey"] == "any" || !enabled => Vec::new(),
+        _ => bail!("Missing interruption keys"),
+    };
     let any = names.len() == 1 && names[0] == "KEY_ANY";
     let dedicated = match data.get("interruptionKey").map(Value::as_str) {
-        Some(Some("any")) if any || names.is_empty() => false,
+        // The reference editor keeps the previous dedicated list when
+        // switching to Any. The active choice takes precedence.
+        Some(Some("any")) => false,
         Some(Some("dedicated")) if !any => true,
         None => !any,
         _ => bail!("Unknown interruption mode"),
@@ -188,14 +202,18 @@ fn interruption(p: &Product, data: &Value) -> Result<switches::behavior::Interru
         dedicated,
         keys,
     };
-    result.validate(
-        p.pid,
-        &p.layout()
-            .buttons
-            .iter()
-            .filter_map(|b| Some((switches::address(p, b)?, b.id.as_str())))
-            .collect(),
-    )?;
+    if crate::game_keys::interrupt::supported(p.pid) {
+        crate::game_keys::interrupt::validate(p, &result)?;
+    } else {
+        result.validate(
+            p.pid,
+            &p.layout()
+                .buttons
+                .iter()
+                .filter_map(|b| Some((switches::address(p, b)?, b.id.as_str())))
+                .collect(),
+        )?;
+    }
     Ok(result)
 }
 fn trigger(row: &Value) -> Result<Rapid> {
@@ -241,22 +259,22 @@ impl Settings {
         if switches::modtap::available(p.pid) {
             desired.modtap = d["modTap"].as_bool();
         }
+        let g = &d["gamingMode"];
         if switches::gaming::available(p.pid) {
-            let g = &d["gamingMode"];
             desired.gaming.tab = g["isAltTabDisabled"].as_bool();
             desired.gaming.f4 = g["isAltF4Disabled"].as_bool();
             desired.gaming.space = g["isAltSpaceDisabled"]
                 .as_bool()
                 .filter(|_| switches::gaming::space(p.pid));
-            if switches::gaming::custom(p.pid)
-                && let Some(rows) = g
-                    .pointer("/customGameMode/payload/combos")
-                    .or_else(|| g.pointer("/customGameMode/combos"))
-            {
-                match custom_game(p, rows) {
-                    Ok(choices) => desired.gaming.combos = Some(choices),
-                    Err(_) => self.skipped += 1,
-                }
+        }
+        if switches::gaming::custom(p.pid)
+            && let Some(rows) = g
+                .pointer("/customGameMode/payload/combos")
+                .or_else(|| g.pointer("/customGameMode/combos"))
+        {
+            match custom_game(p, rows) {
+                Ok(choices) => desired.gaming.combos = Some(choices),
+                Err(_) => self.skipped += 1,
             }
         }
         if switches::behavior::zones(p.pid)
@@ -266,6 +284,14 @@ impl Settings {
             if desired.dead_zone.is_none() {
                 self.skipped += 1;
             }
+        }
+        if crate::game_keys::interrupt::supported(p.pid)
+            && let Some(data) = d.get("interruptKey")
+            && interruption(p, data)
+                .and_then(|rule| crate::game_keys::interrupt::save(p, &mut self.local, rule))
+                .is_err()
+        {
+            self.skipped += 1;
         }
         if switches::behavior::interrupts(p.pid)
             && let Some(data) = d.get("interruptKey")
@@ -325,6 +351,12 @@ impl Settings {
             }
             let mut overrides = BTreeMap::new();
             for item in source["mappings"].as_array().into_iter().flatten() {
+                // An independent pair belongs to the local stage reader. Do
+                // not also turn its first point into a single firmware edit,
+                // even when an unsupported output made import skip the pair.
+                if item["inputType"] == "AnalogInput" && catalog_action(item).is_none() {
+                    continue;
+                }
                 let row = item["mapping"].get(0).unwrap_or(item);
                 if row.get("actuationPoint").is_none() && row.get("rapidTrigger").is_none() {
                     continue;

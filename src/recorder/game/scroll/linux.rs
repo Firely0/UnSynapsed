@@ -29,7 +29,7 @@ impl Wheel {
             window: window.clone(),
         })
     }
-    pub fn take(&mut self) -> Result<Vec<Step>> {
+    pub fn take(&mut self) -> Result<Vec<Pulse>> {
         let mut turns = Turns::default();
         ensure!(self.window.focused(), "The game window changed.");
         for _ in 0..1024 {
@@ -38,14 +38,14 @@ impl Wheel {
             };
             if let Event::XinputRawButtonPress(button) = event {
                 match button.detail {
-                    4 => turns.add(false, 1, 1),
-                    5 => turns.add(false, -1, 1),
-                    6 => turns.add(true, -1, 1),
-                    7 => turns.add(true, 1, 1),
+                    4 => turns.add(false, 1, 1, button.time),
+                    5 => turns.add(false, -1, 1, button.time),
+                    6 => turns.add(true, -1, 1, button.time),
+                    7 => turns.add(true, 1, 1, button.time),
                     _ => {}
                 }
             }
         }
-        turns.take()
+        turns.take(None)
     }
 }

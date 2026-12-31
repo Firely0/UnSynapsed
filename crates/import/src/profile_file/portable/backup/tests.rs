@@ -9,6 +9,7 @@ use crate::{
 use unsynapsed_engine::studio::Output;
 
 mod matrix;
+mod merge;
 mod validation;
 
 const KEYBOARD: u16 = 0x258;
@@ -129,6 +130,45 @@ fn sample() -> Result<Library> {
 
 fn example() -> Result<Export> {
     prepare(sample()?, BTreeMap::new(), BTreeMap::new())
+}
+
+#[test]
+fn dual_steps_round_trip_in_the_portable_archive_without_enabling_playback() -> Result<()> {
+    use crate::game_keys::{
+        depth::{
+            Action, Mappings,
+            stages::{Output as Button, Pair},
+        },
+        pad::{Control, Destination},
+    };
+    let mut source = Library::default();
+    for id in [0x244, 0x266, 0x2cf, 0x2eb] {
+        let mut pair = Pair::new(id, 27);
+        pair.stages[1].output = Button::Button(Destination::Controller(Control::Y));
+        if id == 0x2cf {
+            pair.stages[0].press = 19659;
+            pair.stages[0].release = 256;
+        }
+        let p = &PRODUCTS[&id];
+        let mut rules = Mappings::default();
+        let key = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| pair.available(p, b))
+            .unwrap();
+        rules.0.insert(key.id.clone(), Action::Stages(pair));
+        rules.validate(p)?;
+        let set = source.products.entry(id).or_default();
+        rules.save(set.preferences.entry(set.selected.clone()).or_default());
+    }
+    let export = prepare(source.clone(), BTreeMap::new(), BTreeMap::new())?;
+    assert_eq!(export.report.omitted, Omissions::default());
+    let restored = archive::decode(&export.bytes)?
+        .stage(&Names::default())?
+        .library;
+    assert_eq!(source.products, restored.products);
+    Ok(())
 }
 
 #[test]

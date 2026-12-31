@@ -157,6 +157,7 @@ fn idle_and_global_brightness_respect_the_two_distinct_levels() -> Result<()> {
         pid: PID,
         slot: None,
         turns: &turns,
+        origin: Default::default(),
     };
     let mut memory = Memory::default();
     assert_eq!(levels.adjust(&mut memory, scope)?, 26);

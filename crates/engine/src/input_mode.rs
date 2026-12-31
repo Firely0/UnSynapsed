@@ -199,6 +199,14 @@ impl Host {
         }))?;
         Ok(rx)
     }
+    pub(crate) fn enter_travel(&self, unit: Unit, selection: travel::Selection) -> Result<Guard> {
+        ensure!(
+            !unit.bluetooth && unit.pid == 0x0244,
+            "Wrong physical interface"
+        );
+        self.enter_inner(unit.pid, Mode::Travel(selection), Some(unit), None)
+    }
+
     pub fn enter(&self, pid: u16, mode: Mode) -> Result<Guard> {
         ensure!(
             !matches!(mode, Mode::Hybrid { .. }),
@@ -467,7 +475,7 @@ impl Driver {
                     "Unknown input control"
                 );
                 ensure!(
-                    !special || routes.clone().any(|r| r == Route::Special),
+                    !special || routes.clone().any(|r| matches!(r, Route::Special(_))),
                     "No supported special key"
                 );
                 ensure!(

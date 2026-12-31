@@ -46,17 +46,26 @@ impl Order {
 }
 impl State {
     fn tiles(&self, games: &crate::games::Games, extra: &str, filter: &str) -> Vec<String> {
+        self.tiles_in(self.view, games, extra, filter)
+    }
+    pub(super) fn tiles_in(
+        &self,
+        view: View,
+        games: &crate::games::Games,
+        extra: &str,
+        filter: &str,
+    ) -> Vec<String> {
         let filter = filter.trim().to_lowercase();
         let mut names = games
             .iter()
             .filter(|(n, g)| {
-                self.view.matches(g)
+                view.matches(g)
                     && (n.to_lowercase().contains(&filter)
                         || g.title.to_lowercase().contains(&filter))
             })
             .map(|(n, _)| n.clone())
             .collect::<Vec<_>>();
-        if self.view == View::All {
+        if view == View::All {
             for name in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 if name.to_lowercase().contains(&filter)
                     && !games
@@ -127,8 +136,8 @@ impl App {
                         .selectable_label(label == v.label(), tr(v.label()))
                         .clicked()
                     {
-                        self.games.view = v;
                         self.go(Screen::Games);
+                        self.games.view = v;
                     }
                 }
                 if ui
@@ -161,6 +170,7 @@ impl App {
     pub(in crate::ui) fn games(&mut self, ui: &mut Ui) {
         self.game_key_status(ui);
         self.linked_key_panel(ui);
+        self.imported_game_choices(ui);
         let names = self
             .games
             .tiles(self.game_links(), &self.p.games, &self.desk.game_filter);

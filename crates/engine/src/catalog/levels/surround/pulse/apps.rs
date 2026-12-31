@@ -15,15 +15,7 @@ pub(super) const TOOL: &str = "/usr/bin/pw-cat";
 
 impl Session {
     pub fn start_processed(route: Route, profile: String, mix: Mix) -> Result<Self> {
-        let mode = match (mix.mic, mix.headphones, route.source, route.rear) {
-            (Some(_), None, Some(_), None) if voice::supported(route.pid) => Mode::Mic,
-            (None, Some(_), None, Some(_)) => Mode::Live,
-            _ => bail!("Choose a connected headset input or output."),
-        };
-        ensure!(
-            route.front.is_none() && mix.valid() && !mix.mute && mix.delay == 0,
-            "Check the selected audio device and levels."
-        );
+        let mode = route.processed_mode(mix)?;
         Self::spawn(route, profile, mix, mode, move |bus| {
             let endpoint = if mode == Mode::Mic {
                 Endpoint::Mic(voice::resolve(route)?)
@@ -45,6 +37,9 @@ enum Endpoint {
 }
 
 fn output_name(r: Route, endpoints: &outputs::Endpoints) -> Result<String> {
+    if r.blade.is_some() {
+        return blade::app_output(r, endpoints);
+    }
     let list = outputs::describe(endpoints)?;
     ensure!(
         list.available
@@ -263,11 +258,7 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
         .enable_time()
         .build()?;
     let mic = matches!(endpoint, Endpoint::Mic(_));
-    let name = format!(
-        "unsynapsed.{}.{}",
-        if mic { "input" } else { "output" },
-        std::process::id()
-    );
+    let name = super::super::clients::node_name(mic);
     let mut node = Node::start(if mic { Device::Mic } else { Device::Stereo }, &name)?;
     let mut buffer = [0u8; 2048];
     let tap = Tap::new(RATE);
@@ -321,6 +312,9 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
                     microphone = Some(sink);
                 }
                 Endpoint::Output(id) => {
+                    if let Some(guard) = bus.blade {
+                        guard.check(&scan_ports(&client).await?)?;
+                    }
                     streams
                         .outputs
                         .push(output(&client, &id, streams.ready.clone(), sink).await?);
@@ -334,10 +328,22 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
     if bus.stopped() {
         return Ok(());
     }
+    let check_port = || -> Result<()> {
+        if let Some(guard) = bus.blade {
+            guard.check(&runtime.block_on(scan_ports(&client))?)?;
+        }
+        Ok(())
+    };
+    check_port()?;
+    let mut port_check = Instant::now();
     bus.opened.store(true, Ordering::Release);
     let mut check = Instant::now();
     let mut pcm = Pcm::<2>::new();
     while !bus.stopped() {
+        if bus.blade.is_some() && port_check.elapsed() >= blade::CHECK_INTERVAL {
+            check_port()?;
+            port_check = Instant::now();
+        }
         if check.elapsed() >= Duration::from_secs(1) {
             node.check()?;
             runtime.block_on(audio_request(TIMEOUT, streams.check()))?;

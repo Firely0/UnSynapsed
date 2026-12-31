@@ -34,7 +34,7 @@ fn ambiguous_or_released_radio_cancels_only_its_pending_reconnect() -> Result<()
             name: "Work".into(),
             slot: owner.slot.clone().unwrap(),
             from: None,
-            origin: Origin::Reopen,
+            origin: Origin::Reopen(unit),
         });
         app.remembered.due.push_back((owner, Section::Lights));
         app.queue_mouse_resume();
@@ -90,6 +90,10 @@ fn one_restart_restores_all_confirmed_areas_exactly_once() -> Result<()> {
     let mut app = workspace(2, link.snapshot(false)?);
     app.test_desktop(&dir);
     app.queue_settings(Target::Mouse);
+    assert_eq!(app.remembered.due.len(), 4);
+    let (values, buttons) = app.mouse_restore_review(Target::Mouse);
+    assert_eq!((values.len(), buttons), (4, 0));
+    assert!(values.contains(&Value::Rate(rate)));
     assert_eq!(app.remembered.due.len(), 4);
     let mut applied = 0;
     while let Some((owner, area)) = app.remembered.due.pop_front() {

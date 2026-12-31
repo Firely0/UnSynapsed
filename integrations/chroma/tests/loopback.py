@@ -165,7 +165,13 @@ class Scenario:
                 uri = f"http://localhost:{self.port}{PREFIX}"
             if self.scenario == "wrong-path":
                 uri += "?next=elsewhere"
-            return {"sessionid": self.port, "uri": uri}
+            response = {"sessionid": self.port, "uri": uri}
+            if self.scenario == "--reactive":
+                response["unsynapsed_reactive"] = 1
+            if self.scenario == "--plugin":
+                assert data["unsynapsed_haptics"] == 1
+                response["unsynapsed_haptics"] = 1
+            return response
 
         if path == PREFIX + "/heartbeat":
             self.beats.append(time.monotonic())
@@ -217,15 +223,28 @@ class Scenario:
                 return {"result": 1168}
             if data["name"] == "@Idle_Red;hotkeys=" or "\\" in data["name"]:
                 return {"result": 87}
+        if self.scenario == "--mixed" and method == "PUT":
+            if path == PREFIX + "/" + MODEL:
+                return {
+                    1: {"result": 4319},
+                    2: {"result": 0, "published_mask": 2},  # Outside registration.
+                    3: {"result": 0, "published_mask": 33},  # Not a single model.
+                    4: {"result": 0, "published_mask": True},
+                }.get(data["param"]["color"], {"result": 0, "published_mask": 1})
+            if path == PREFIX + "/" + DESKTOP:
+                return {"result": 0, "published_mask": 33}
         if path == PREFIX + "/effect":
             if not self.saved or data != {"id": EFFECT_ID}:
                 return {"result": 1168}
             if method == "DELETE":
                 self.saved = False
+            elif self.scenario == "--mixed":
+                return {"result": 0, "published_mask": self.saved_mask}
         elif self.scenario == "--lost":
             return {"result": "0"}
         elif method == "POST" and path != PREFIX + "/event":
             self.saved = True
+            self.saved_mask = 33 if path == PREFIX + "/" + DESKTOP else 1
             return {"result": 0, "id": "z" * 36 if self.scenario == "--bad-id" else EFFECT_ID}
         return {"result": 0}
 
@@ -260,6 +279,12 @@ def exercise(root, instance, scenario, error=None, cwd=None, extra=(), editor_sc
 
     assert case.calls[1][0:2] == ("POST", ROOT)
     assert case.calls[1][2]["unsynapsed_editor"] == 1
+    for method, path, info in case.calls:
+        if method == "POST" and path == ROOT:
+            if {"keyboard", "keypad", "mouse"}.intersection(info["device_supported"]):
+                assert info["unsynapsed_reactive"] == 1
+            else:
+                assert "unsynapsed_reactive" not in info
     assert case.beats
     if scenario == "--lost":
         assert len(case.calls) == 4
@@ -280,7 +305,7 @@ def direct_frames(case):
 def frames(case):
     assert case.calls[1][2] == {
         "title": 'Tests "雪" \\ 🎨', "category": "application", "device_supported": CLASSES,
-        "unsynapsed_editor": 1,
+        "unsynapsed_editor": 1, "unsynapsed_routing": 1, "unsynapsed_reactive": 1,
     }
     assert ("POST", PREFIX + "/event", {"name": 'Test "雪" 🎨'}) in case.calls
     assert ("POST", PREFIX + "/keyboard", {"effect": "CHROMA_STATIC", "param": {"color": 0x12345}}) in case.calls
@@ -337,12 +362,14 @@ def layers(root, instance):
 def plugin(case):
     assert case.calls[1][2] == {
         "title": "Plugin runtime", "category": "game", "device_supported": CLASSES,
-        "unsynapsed_editor": 1,
+        "unsynapsed_editor": 1, "unsynapsed_routing": 1, "unsynapsed_haptics": 1, "unsynapsed_reactive": 1,
     }
     assert [body for method, path, body in case.calls if method == "POST" and path == PREFIX + "/event"] == [
         {"name": "@Idle_Green;hotkeys=W,A,S,D"},
         {"name": "@Idle_Red;hotkeys=Q;hotkey_cooldown=30"},
         {"name": "@ClearHotkeys"},
+        {"name": ""},
+        {"name": ""},
     ]
     stored = [body for method, path, body in case.calls if method == "POST" and path == PREFIX + "/" + DESKTOP]
     assert len(stored) == 2 and stored[0]["param"][18][36] == 703
@@ -411,7 +438,9 @@ def exports(root, instance):
         expected["blank.chroma"] = struct.pack("<IBBIf5I", 1, 0, 0, 1, .1, 0, 0, 0, 0, 0)
         expected["owner.chroma"] = expected["original.chroma"] = expected["blank.chroma"]
         expected["before.chroma"], expected["copy.chroma"] = clip(0), clip(2)
-        shorter = struct.pack("<IBBIf5I", 1, 0, 0, 1, .033, *([0x030201] * 5))
+        timing = struct.pack("<IBBIf5I", 1, 0, 0, 2, .010, *([0x030201] * 5))
+        expected["timing.chroma"] = expected["roundtrip.chroma"] = timing + struct.pack("<f5I", .125, 11, 12, 13, 14, 15)
+        shorter = struct.pack("<IBBIf5I", 1, 0, 0, 1, .001, *([0x030201] * 5))
         saved = (path / "\u96ea.chroma").read_bytes()
         assert saved in (shorter, clip(1))
         expected["\u96ea.chroma"] = saved
@@ -564,7 +593,8 @@ def editor_dialog(root, instance):
             case = exercise(root, instance, mode, cwd=temp, editor_script=script)
             classes = ["keyboard", "chromalink"] if mode == "--editor-files" else ["keyboard"]
             assert case.calls[1][2] == {"title": "Editor test", "device_supported": classes,
-                                        "category": "game", "unsynapsed_editor": 1}
+                                        "category": "game", "unsynapsed_editor": 1, "unsynapsed_routing": 1,
+                                        "unsynapsed_haptics": 1, "unsynapsed_reactive": 1}
 
         run("--editor-dialog", [closed] * 3 + [grant, *transfer(keyboard, True)] +
             [opened] * 3 + [closed] * 3)
@@ -611,6 +641,30 @@ def device_state(root, instance):
         strip("headset", [12] * 5),
         ("keyboard", {"effect": "CHROMA_CUSTOM2", "param": blank}),
         strip("chromalink", [0] * 5),
+    ]
+
+
+def reactive_effects(root, instance):
+    admin = {("GET", ROOT), ("POST", ROOT), ("DELETE", PREFIX), ("PUT", PREFIX + "/heartbeat")}
+    old = exercise(root, instance, "--reactive-old")
+    assert not [call for call in old.calls if call[:2] not in admin]
+    case = exercise(root, instance, "--reactive")
+
+    def pulse(duration, color):
+        return {"effect": "CHROMA_REACTIVE", "param": {"duration": duration, "color": color}}
+
+    def mouse(led):
+        return {"effect": "USC_MOUSE_LED", "param": {"led": led, "value": pulse(3, 0x8001)}}
+
+    assert [call for call in case.calls if call[:2] not in admin] == [
+        ("PUT", PREFIX + "/keyboard", pulse(1, 255)),
+        ("PUT", PREFIX + "/keypad", pulse(2, 0xff0000)),
+        ("PUT", PREFIX + "/mouse", pulse(3, 0x8001)),
+        ("PUT", PREFIX + "/mouse", mouse(1)),
+        ("POST", PREFIX + "/mouse", mouse(17)),
+        ("PUT", PREFIX + "/effect", {"id": EFFECT_ID}),
+        ("DELETE", PREFIX + "/effect", {"id": EFFECT_ID}),
+        ("PUT", PREFIX + "/" + MODEL, pulse(1, 0xfedcba)),
     ]
 
 
@@ -767,6 +821,21 @@ def playback(root, instance):
         ]
         assert draws("--playback-error") == [full[0], full[1], full[1], full[1]]
 
+    keys, wide = grid("keyboard", 6, 22, 0), grid("keyboard", 8, 24, 0)
+    start = [strip("chromalink", *([0] * 5)), keys, wide, keys, wide]
+
+    def paint(path, color=19):
+        return path, {"effect": "CHROMA_STATIC", "param": {"color": color}}
+
+    end = [paint("keyboard"), wide, paint(DESKTOP)]
+    for old in [True, False]:
+        case = exercise(root, instance, "--mixed-old" if old else "--mixed")
+        assert case.calls[1][2]["unsynapsed_routing"] == 1
+        # Idle resumes exactly once after explicit re-enable. A rejected
+        # paint or unknown mask cannot terminate or restart a clip.
+        extra = [] if old else [keys, wide, keys, *(paint(MODEL, c) for c in range(1, 5))]
+        assert direct_frames(case) == [*start, paint(MODEL), *extra, *end]
+
     cycle = exercise(root, instance, "--idle-cycle")
     assert len(cycle.link_frames) >= 3
     assert cycle.link_frames[-1] - cycle.link_frames[0] >= 0.045 * (len(cycle.link_frames) - 1)
@@ -799,6 +868,24 @@ def notifications(root, instance):
 
 subprocess.run([CLIENT, "--exports", PRODUCTION], check=True, timeout=5)
 with serve() as root, serve() as instance:
+    with tempfile.TemporaryDirectory() as folder:
+        data = struct.pack("<IBBIf5I", 1, 0, 0, 1, 60, 1, 2, 3, 4, 5)
+        (Path(folder) / "private.chroma").write_bytes(data)
+        labels = exercise(root, instance, "--labels", cwd=folder)
+    assert [call for call in labels.calls if call[1] == PREFIX + "/event"] == [
+        ("POST", PREFIX + "/event", {"name": "@Idle_Red"})
+    ]
+    assert direct_frames(labels) == [
+        ("chromalink", {"effect": "CHROMA_CUSTOM", "param": [1, 2, 3, 4, 5]})
+    ]
+    assert labels.calls.count(("DELETE", PREFIX, None)) == 2
+    assert "private" not in str(labels.calls) and "Unapproved" not in str(labels.calls)
+    subset = exercise(root, instance, "--subset")
+    assert subset.calls[1][2]["title"] == "Cooperative subset"
+    assert [call for call in subset.calls if call[1] == PREFIX + "/event"] == [
+        ("POST", PREFIX + "/event", {"name": "@Idle_Red"})
+    ]
+    assert subset.calls.count(("DELETE", PREFIX, None)) == 1
     frames(exercise(root, instance, "--contract"))
     demo = exercise(root, instance, "--demo")
     assert ("GET", PREFIX + "/" + MODEL, None) in demo.calls
@@ -818,6 +905,7 @@ with serve() as root, serve() as instance:
     premade(root, instance)
     playback(root, instance)
     legacy_effects(root, instance)
+    reactive_effects(root, instance)
     timeline(root, instance)
     device_state(root, instance)
     if os.name == "nt":
@@ -839,7 +927,7 @@ with serve() as root, serve() as instance:
     limits = exercise(root, instance, "--limits")
     assert limits.calls[1][2] == {
         "title": "x" * 63 + "🎨", "category": "application", "device_supported": ["keyboard", "chromalink"],
-        "unsynapsed_editor": 1,
+        "unsynapsed_editor": 1, "unsynapsed_routing": 1, "unsynapsed_reactive": 1,
     }
     assert ("POST", PREFIX + "/event", {"name": "a" * 128}) in limits.calls
     assert not any(path == PREFIX + "/mouse" for _, path, _ in limits.calls)

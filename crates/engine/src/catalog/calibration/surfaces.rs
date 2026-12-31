@@ -1,7 +1,8 @@
 //! Legacy surface profiles. The same ten-step control addresses different
 //! registers on different sensors. Names stay in the library because several
 //! mats can legitimately produce exactly the same register values.
-use super::super::PRODUCTS;
+use super::super::{Control, PRODUCTS, Value};
+use super::{Distances, focus};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -17,6 +18,8 @@ enum Engine {
     Height,
     Philips,
     Smart,
+    Focus,
+    FocusHeight,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +51,16 @@ static DB: LazyLock<Database> = LazyLock::new(|| {
 pub fn spec(model: u16) -> Option<&'static Spec> {
     DB.models.get(&model)
 }
+
+// Keep the setting key and wire-independent value used by existing profiles.
+// The Basilisk V3 X uses the same single-byte lift setting as the Cobra.
+pub fn control(model: u16) -> Control {
+    match model {
+        0xb9 => Control::SurfaceTracking,
+        _ if spec(model).is_some_and(Spec::focus) => Control::Tracking,
+        _ => Control::Surface,
+    }
+}
 pub fn art(key: &str) -> Option<u16> {
     DB.art.iter().position(|s| s == key).map(|n| 1 + n as u16)
 }
@@ -58,6 +71,7 @@ pub fn name(key: &str) -> &str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Setting {
     Automatic,
+    Focus(focus::Profile),
     Optical([u8; 8]),
     Laser {
         coefficients: [u32; 12],
@@ -68,6 +82,32 @@ impl Setting {
     fn height(n: u8) -> Self {
         Self::Optical([n, 0, 0, 0, 0, 0, 0, 0])
     }
+    pub(crate) fn from_lift(level: Option<u8>) -> Self {
+        level.map_or(Self::Automatic, Self::height)
+    }
+    pub fn profile_value(self, model: u16) -> Option<Value> {
+        let s = spec(model)?;
+        if !s.valid(self) {
+            return None;
+        }
+        Some(match control(model) {
+            Control::SurfaceTracking => Value::SurfaceTracking(s.lift_level(self)),
+            Control::Tracking => match self {
+                Self::Focus(v) => Value::Tracking(Distances::Surface(v)),
+                _ => return None,
+            },
+            _ => Value::Mat(self),
+        })
+    }
+    pub fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::Mat(v) => Some(v),
+            Value::SurfaceTracking(level) => Some(Self::from_lift(level)),
+            Value::Tracking(Distances::Surface(v)) => Some(Self::Focus(v)),
+            Value::Tracking(_) => Some(Self::Automatic),
+            _ => None,
+        }
+    }
     pub fn accepts(self, pid: u16) -> bool {
         PRODUCTS
             .get(&pid)
@@ -77,12 +117,13 @@ impl Setting {
     pub fn description(self) -> &'static str {
         match self {
             Self::Automatic => "No Calibration",
-            Self::Optical(_) | Self::Laser { .. } => "Calibrated surface",
+            Self::Optical(_) | Self::Laser { .. } | Self::Focus(_) => "Calibrated surface",
         }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sample {
+    Focus([u8; 2]),
     Optical {
         shutter: [u8; 2],
         quality: u8,
@@ -98,6 +139,8 @@ pub struct Mat {
     pub key: String,
     pub level: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<Sample>,
 }
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +151,9 @@ pub struct Bank {
     /// Neither a selection nor a manual level means Default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual: Option<u8>,
+    /// Last universal distance, kept when a mat temporarily takes its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<Distances>,
 }
 impl Bank {
     pub fn current(&self) -> Option<&Mat> {
@@ -136,6 +182,14 @@ impl Bank {
     }
     pub fn validate(&self, model: u16) -> Result<Setting> {
         let s = spec(model).context("No mat sensor on this model")?;
+        if let Some(d) = self.tracking {
+            ensure!(
+                s.focus()
+                    && !matches!(d, Distances::Surface(_))
+                    && super::Family::model(model).is_some_and(|f| f.supports(d)),
+                "Unsupported tracking distance for this mouse"
+            );
+        }
         ensure!(self.mats.len() <= 64, "Too many saved surfaces");
         for mat in &self.mats {
             s.setting(mat)?;
@@ -144,6 +198,12 @@ impl Bank {
     }
 }
 impl Spec {
+    pub fn focus(&self) -> bool {
+        matches!(self.engine, Engine::Focus | Engine::FocusHeight)
+    }
+    pub fn separate_landing(&self) -> bool {
+        self.engine == Engine::Focus
+    }
     // The 3349 engine sends only liftOff in parameter 0. On the Viper Mini
     // the preset and level select a threshold in parameter 7 instead.
     pub fn direct_lift(&self) -> bool {
@@ -162,6 +222,9 @@ impl Spec {
         self.engine == Engine::Philips
     }
     fn valid(&self, setting: Setting) -> bool {
+        if let Setting::Focus(v) = setting {
+            return self.focus() && v.fits(self.custom, self.separate_landing()) && v.valid();
+        }
         let Setting::Optical(v) = setting else {
             return setting == Setting::Automatic
                 || (self.laser()
@@ -174,7 +237,7 @@ impl Spec {
                     ));
         };
         match self.engine {
-            Engine::Philips => false,
+            Engine::Philips | Engine::Focus | Engine::FocusHeight => false,
             Engine::Smart => DB.smart.contains(&v),
             Engine::Height => self.lift_level(setting).is_some(),
             Engine::Pixart => {
@@ -193,7 +256,16 @@ impl Spec {
         }
     }
     pub fn setting(&self, mat: &Mat) -> Result<Setting> {
-        let Mat { key, level, sample } = mat;
+        let Mat {
+            key,
+            level,
+            sample,
+            landing,
+        } = mat;
+        ensure!(
+            landing.is_none() || self.separate_landing(),
+            "Unsupported distance configuration"
+        );
         ensure!(
             (1..=10).contains(level),
             "Choose a lift-off value from 1 to 10"
@@ -215,6 +287,16 @@ impl Spec {
             "Calibrate the mouse on this surface first"
         );
         let value = match (self.engine, *sample) {
+            (Engine::Focus | Engine::FocusHeight, None) => {
+                return Ok(Setting::Focus(focus::Profile::new(*level, *landing, None)?));
+            }
+            (Engine::Focus, Some(Sample::Focus(ab))) if self.custom => {
+                return Ok(Setting::Focus(focus::Profile::new(
+                    *level,
+                    *landing,
+                    Some(ab),
+                )?));
+            }
             (Engine::Smart, None) => DB.smart[row],
             (Engine::Height, None) => return Ok(Setting::height(*level)),
             (Engine::Pixart, None) => {

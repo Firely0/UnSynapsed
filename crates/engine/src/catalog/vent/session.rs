@@ -25,7 +25,10 @@ impl Request {
         for (&port, p) in &s.channels {
             let what = match p.mode {
                 Mode::Fixed if self.pid == PWM => format!("{}% duty", p.levels[0]),
-                Mode::Fixed => format!("{} RPM", p.levels[p.fixed as usize]),
+                Mode::Fixed => p.fixed_speed().map_or_else(
+                    || "Missing fixed fan speed".into(),
+                    |speed| format!("{speed} RPM"),
+                ),
                 Mode::Auto if self.pid == CORE => "Automatic chassis control".into(),
                 Mode::Auto => p.preset(self.pid).into(),
                 Mode::Curve => format!("{} temperature curve", p.source.name()),

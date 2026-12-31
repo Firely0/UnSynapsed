@@ -13,14 +13,30 @@ use std::{
 };
 use ureq::Agent;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Minimum {
+    /// A compatibility flag in the specific Synapse module. This is
+    /// neither the listed release nor an installer prerequisite.
+    SynapseSupport(Version),
+    Unconfirmed,
+}
+
 #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publication {
     pub device: Option<Version>,
     pub receiver: Option<Version>,
+    // Retain the difference between no listing and an unrecognized value.
+    // Never retain or display arbitrary strings from the remote manifest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported_device: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported_receiver: bool,
     // Only the pinned manifest parser can supply an external link.
     #[serde(skip)]
     pub guide: Option<String>,
+    #[serde(skip)]
+    pub minimum: Option<Minimum>,
     pub requires: Vec<u16>,
 }
 
@@ -181,6 +197,8 @@ struct Listing {
     version_dongle: Option<String>,
     guide: String,
     required_connected_devices: Vec<u16>,
+    min_required_version: Option<serde_json::Value>,
+    firmware_minimum_required: Option<de::IgnoredAny>,
 }
 
 // Missing fields and explicit nulls are different. A malformed component
@@ -253,10 +271,9 @@ fn parse(model: u16, source: impl Read) -> Result<Publication> {
         "Could not confirm the model in Razer's response"
     );
     let Some(listing) = manifest.latest_firmware_info else {
-        return Ok(Publication {
-            guide: support_guide(model),
-            ..Default::default()
-        });
+        // Static support links are independent of the online listing.
+        // Never use them to authorize a comparison.
+        return Ok(Publication::default());
     };
     let requires = listing.required_connected_devices;
     ensure!(
@@ -265,20 +282,42 @@ fn parse(model: u16, source: impl Read) -> Result<Publication> {
     );
     // Ignore top-level middleware versions, updater package revisions and
     // nested BIOS, EC or VBIOS metadata. Never infer a missing component.
-    let device = match (&listing.version_device, &listing.version_dongle) {
-        (None, None) => version(&listing.version),
-        (value, _) => value.as_deref().and_then(version),
+    let device_text = match (&listing.version_device, &listing.version_dongle) {
+        (None, None) => Some(listing.version.as_str()),
+        (value, _) => value.as_deref(),
     };
-    let receiver = listing.version_dongle.as_deref().and_then(version);
+    let receiver_text = listing.version_dongle.as_deref();
+    let device = device_text.and_then(version);
+    let receiver = receiver_text.and_then(version);
     let guide = if device.is_some() || receiver.is_some() {
         guide(model, &listing.guide)
     } else {
         None
     };
+    // Product 4115, main.81ed5dc91a596f97101f.js, compares the device
+    // version to minRequiredVersion to set isFirmwareSupported. Blade's
+    // firmwareMinimumRequired is a different field and can be SKU-specific.
+    let minimum = if listing.firmware_minimum_required.is_some() {
+        Some(Minimum::Unconfirmed)
+    } else {
+        listing
+            .min_required_version
+            .map(|value| match value.as_str().and_then(version) {
+                Some(v @ Version([3, 0, 0, 0]))
+                    if model == 0x1013 && guide.is_some() && device.is_some_and(|d| d >= v) =>
+                {
+                    Minimum::SynapseSupport(v)
+                }
+                _ => Minimum::Unconfirmed,
+            })
+    };
     Ok(Publication {
         device,
         receiver,
+        unsupported_device: device.is_none() && device_text.is_some_and(|v| !v.is_empty()),
+        unsupported_receiver: receiver.is_none() && receiver_text.is_some_and(|v| !v.is_empty()),
         guide,
+        minimum,
         requires,
     })
 }
@@ -294,19 +333,6 @@ fn version(value: &str) -> Option<Version> {
         *part = n.parse().ok()?;
     }
     (numbers.next().is_none() && parts != [0; 4] && parts != [255; 4]).then_some(Version(parts))
-}
-
-// Razer Support has model-specific guides for some devices with no
-// Synapse listing. Their updater revision is not a device version.
-fn support_guide(model: u16) -> Option<String> {
-    let article = match model {
-        0x0085 => 4554,  // Basilisk V2, RZ01-0316
-        0x0091 => 4540,  // Viper 8KHz, RZ01-03580
-        0x028d => 13898, // BlackWidow V4 Pro, RZ03-0468x
-        0x051c => 1640,  // Nari, RZ04-02680
-        _ => return None,
-    };
-    Some(format!("{ARTICLE}{article}"))
 }
 
 // Positive pins from the public product manifests and Razer's article
@@ -526,21 +552,48 @@ mod tests {
         ] {
             assert!(guide(0xa4, url).is_none());
         }
-        for (model, token) in [
-            (0xf1, "XNt1KV"),
-            (0x1025, "oscsn9"),
-            (0x1030, "oscsn9"),
-            (0xa5a, "9TVnVI"),
-            (0x532, "imLZBc"),
-            (0x55a, "imLZBc"),
-            (0x5a3, "imLZBc"),
-            (0x2e1, "c0q4iz"),
-            (0xdd, "dy0u26"),
-            (0xb00a, "k522ox"),
-            (0xde, "I5GeXB"),
+    }
+
+    #[test]
+    fn unconfirmed_listings_keep_the_device_version_and_never_pin_a_redirect() -> Result<()> {
+        // See docs/firmware-listings.md for submodels and review date.
+        for (model, token, article, listed) in [
+            (0x00dd, "dy0u26", 15091, "1.0.0.0"),
+            (0x00de, "I5GeXB", 14169, "1.0.0.0"),
+            (0x00f1, "XNt1KV", 6387, "1.0.6.0"),
+            (0x02e1, "c0q4iz", 19866, "0.0.1.0"),
+            (0x0532, "imLZBc", 13176, "1.6.1.0"),
+            (0x055a, "imLZBc", 13176, "1.6.1.0"),
+            (0x05a3, "imLZBc", 13176, "0.3.0.0"),
+            (0x0a5a, "9TVnVI", 13705, "1.0.9.0"),
+            (0x1025, "oscsn9", 15029, "1.0.0.0"),
+            (0x1030, "oscsn9", 15029, "1.0.0.0"),
+            (0xb00a, "k522ox", 15091, "1.0.3.0"),
         ] {
-            assert!(guide(model, &format!("https://rzr.to/{token}")).is_none());
+            let required = if model == 0xb00a { vec![0xcf] } else { vec![] };
+            for url in [
+                format!("https://rzr.to/{token}"),
+                format!("{ARTICLE}{article}"),
+            ] {
+                let mut listing = json!({
+                    "version":listed, "guide":url, "requiredConnectedDevices":required
+                });
+                if matches!(model, 0x0532 | 0x055a | 0x05a3) {
+                    listing["version"] = json!(if model == 0x05a3 {
+                        "v0.3.0.0"
+                    } else {
+                        "v1.6.1_r1"
+                    });
+                    listing["versionDevice"] = json!(listed);
+                }
+                let item = read(model, &fixture(model, listing))?;
+                assert_eq!(item.device, version(listed));
+                assert!(item.device.is_some() && item.receiver.is_none());
+                assert_eq!(item.requires, required);
+                assert!(item.guide.is_none(), "{model:04X}");
+            }
         }
+        Ok(())
     }
 
     #[test]
@@ -577,20 +630,94 @@ mod tests {
     }
 
     #[test]
-    fn support_only_guides_do_not_supply_a_version() -> Result<()> {
-        for (pid, article) in [(0x85, 4554), (0x91, 4540), (0x28d, 13898), (0x51c, 1640)] {
-            let mut source = fixture(pid, Value::Null);
-            source.as_object_mut().unwrap().remove("latestFirmwareInfo");
+    fn a_missing_value_and_an_unsupported_format_are_independent_for_each_component() -> Result<()>
+    {
+        let item = |listing| read(1392, &fixture(1392, listing));
+        let partial = item(json!({
+            "version":"9.8.7.6",
+            "versionDevice":"2.3.4",
+            "versionDongle":"1.0.0.3"
+        }))?;
+        assert!(partial.unsupported_device && !partial.unsupported_receiver);
+        assert_eq!(partial.device, None);
+        assert_eq!(partial.receiver, Some(Version([1, 0, 0, 3])));
+        let receiver = item(json!({"version":"9.8.7.6", "versionDongle":"untrusted"}))?;
+        assert!(receiver.unsupported_receiver && !receiver.unsupported_device);
+        assert!(receiver.device.is_none() && receiver.receiver.is_none());
+        let saved = serde_json::to_string(&receiver)?;
+        assert!(!saved.contains("untrusted"));
+        assert_eq!(serde_json::from_str::<Publication>(&saved)?, receiver);
+        let old = r#"{"device":null,"receiver":null,"requires":[]}"#;
+        assert_eq!(
+            serde_json::from_str::<Publication>(old)?,
+            Publication::default()
+        );
+        assert_eq!(item(json!({"version":""}))?, Publication::default());
+        assert!(item(json!({"version":"1.2.3"}))?.unsupported_device);
+        Ok(())
+    }
+
+    #[test]
+    fn kitsune_support_floor_never_becomes_a_release_or_an_unrelated_sku_rule() -> Result<()> {
+        let listed = json!({
+            "version": "3.2.3.0", "guide": "https://rzr.to/af09n1", "minRequiredVersion": "3.0.0.0"
+        });
+        let kitsune = read(0x1013, &fixture(0x1013, listed.clone()))?;
+        assert_eq!(kitsune.device, Some(Version([3, 2, 3, 0])));
+        assert_eq!(
+            kitsune.minimum,
+            Some(Minimum::SynapseSupport(Version([3, 0, 0, 0])))
+        );
+        let saved: Publication = serde_json::from_str(&serde_json::to_string(&kitsune)?)?;
+        assert_eq!(saved.minimum, None);
+        for (pid, extra) in [
+            (0x1013, json!({"minRequiredVersion":"9.8.7.6"})),
+            (0x1013, json!({"minRequiredVersion":"untrusted"})),
+            (0x1013, json!({"guide":"https://example.invalid"})),
+            (0x1013, json!({"version":"2.0.0.0"})),
+            (0x0a45, json!({})),
+            (0x02c6, json!({"firmwareMinimumRequired": "1.8.0.0"})),
+        ] {
+            let mut data = listed.clone();
+            data.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
             assert_eq!(
-                read(pid, &source)?,
-                Publication {
-                    guide: Some(format!("{ARTICLE}{article}")),
-                    ..Default::default()
-                }
+                read(pid, &fixture(pid, data))?.minimum,
+                Some(Minimum::Unconfirmed)
             );
         }
-        assert!(support_guide(0x2b3).is_none());
-        assert!(support_guide(0x51a).is_none());
+        let blade = read(
+            0x02c6,
+            &fixture(
+                0x02c6,
+                json!({
+                    "version":"1.8.0.0", "firmwareMinimumRequired":"1.8.0.0",
+                    "additional": [{"type":"vbios", "model":"RTX 5090", "version":"98.3.5c.40.15"}]
+                }),
+            ),
+        )?;
+        assert_eq!(blade.minimum, Some(Minimum::Unconfirmed));
+        assert_eq!(blade.device, Some(Version([1, 8, 0, 0])));
+        Ok(())
+    }
+
+    #[test]
+    fn support_only_guides_do_not_supply_a_version_or_pin_a_manifest() -> Result<()> {
+        for (pid, article) in [
+            (0x85, 4554),
+            (0x91, 4540),
+            (0x28d, 13898),
+            (0x51c, 1640),
+            (0xc01, 1637),
+        ] {
+            let mut source = fixture(pid, Value::Null);
+            source.as_object_mut().unwrap().remove("latestFirmwareInfo");
+            assert_eq!(read(pid, &source)?, Publication::default());
+            let data = json!({"version":"1.2.3.4", "guide":format!("{ARTICLE}{article}")});
+            let item = read(pid, &fixture(pid, data))?;
+            assert!(item.device.is_some() && item.guide.is_none());
+        }
         Ok(())
     }
 }

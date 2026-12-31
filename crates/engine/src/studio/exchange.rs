@@ -9,6 +9,7 @@ use std::{
 };
 pub mod animation;
 mod chroma;
+pub use chroma::legacy::legacy_profile;
 const LIMIT: u64 = 16 * 1024 * 1024;
 const PREVIEW: &str = " supports offline preview only in Studio.";
 const SPLIT: &str = "This scene is split into separate timelines of up to 32 layers.";
@@ -28,7 +29,7 @@ pub struct Backup {
 }
 impl Backup {
     pub fn supports_version(version: u64) -> bool {
-        matches!(version, 1..=4)
+        matches!(version, 1..=6)
     }
     fn has_extra_gain(timelines: &BTreeMap<String, Timeline>) -> bool {
         timelines
@@ -51,7 +52,11 @@ impl Backup {
         }
         // Older readers ignore unknown timeline fields. Only require the new
         // format when importing as v1 would silently lose part of the scene.
-        let version = if Self::has_extra_gain(&timelines) {
+        let version = if timelines.values().any(Timeline::has_extended_playback) {
+            6
+        } else if timelines.values().any(Timeline::has_orientation) {
+            5
+        } else if Self::has_extra_gain(&timelines) {
             4
         } else if Self::has_key_toggles(&timelines) {
             3
@@ -66,6 +71,9 @@ impl Backup {
     pub fn into_timelines(self) -> Result<BTreeMap<String, Timeline>> {
         ensure!(
             Self::supports_version(self.version.into())
+                && (self.version >= 6
+                    || !self.timelines.values().any(Timeline::has_extended_playback))
+                && (self.version >= 5 || !self.timelines.values().any(Timeline::has_orientation))
                 && (self.version >= 4 || !Self::has_extra_gain(&self.timelines))
                 && (self.version >= 3 || !Self::has_key_toggles(&self.timelines)),
             "Unsupported lighting backup version."
@@ -128,17 +136,30 @@ impl Entry {
             Ok(t)
         }) {
             Ok(t) => {
-                // Native backups can target an offline-only model even when
-                // "All zones" was saved without a set of individual pixels.
+                if t.button_triggered() {
+                    self.notes.insert(trigger::INPUT_REVIEW.into());
+                }
                 for layer in &t.layers {
                     if let Some(out @ Output::Product(id)) = layer.target
-                        && layout::design::preview_only(id)
+                        && layer.preview_only()
                     {
-                        self.notes.insert(format!("{}{PREVIEW}", out.name()));
+                        let name = crate::catalog::PRODUCTS
+                            .get(&id)
+                            .filter(|p| p.model == id)
+                            .map_or_else(|| String::from(out), |p| p.name.to_owned());
+                        // A single regional drawing can be offline even
+                        // when the same model has other playable layouts.
+                        let name = match &layer.pixels {
+                            Some(p) if !layout::design::preview_only(id) => {
+                                format!("{name} ({})", p.layout)
+                            }
+                            _ => name,
+                        };
+                        self.notes.insert(format!("{name}{PREVIEW}"));
                     }
                     if layer.enabled() && layer.kind == Kind::Audio && !crate::meter::AVAILABLE {
                         self.notes
-                            .insert("Audio Meter requires Windows audio output metering".into());
+                            .insert("Audio Meter needs a compatible system audio meter.".into());
                     }
                 }
                 self.data = Some(t);
@@ -273,6 +294,99 @@ pub fn export(folder: &Path, scenes: BTreeMap<String, Timeline>) -> Result<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_periods_and_late_layers_require_an_extended_backup() -> Result<()> {
+        let mut scene = Timeline {
+            length: MAX_LENGTH,
+            ..Default::default()
+        };
+        let mut late = Layer::new(Kind::Static, MAX_LENGTH);
+        late.start = MAX_LENGTH - 100;
+        late.stops = [(0, [1, 2, 3]), (1000, [1, 2, 3])].into();
+        scene.layers.insert(0, late);
+        assert_eq!(scene.sample(MAX_LENGTH - 101, 0, 0, None, 0.)?, [0; 3]);
+        assert_eq!(scene.sample(MAX_LENGTH - 100, 0, 0, None, 0.)?, [1, 2, 3]);
+        assert_eq!(
+            scene.sample(MAX_LENGTH, 0, 0, None, 0.)?,
+            scene.sample(0, 0, 0, None, 0.)?
+        );
+        let verify = |t: &Timeline| -> Result<()> {
+            let mut backup = Backup::new([("Long".into(), t.clone())].into())?;
+            assert_eq!(backup.version, 6);
+            let copy: Backup = serde_json::from_slice(&serde_json::to_vec(&backup)?)?;
+            assert_eq!(copy.into_timelines()?["Long"], *t);
+            backup.version = 5;
+            assert!(backup.into_timelines().is_err());
+            Ok(())
+        };
+        verify(&scene)?;
+        scene.length += 1;
+        assert!(scene.validate().is_err());
+        let mut short = Timeline::default();
+        short.layers[0].motion.period = Some(MAX_LENGTH);
+        verify(&short)?;
+        short.layers[0].motion.period = Some(MAX_LENGTH + 1);
+        assert!(short.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_review_checks_each_output_even_without_a_drawing() -> Result<()> {
+        use crate::catalog::{PRODUCTS, scenes};
+        let live = |id| {
+            PRODUCTS.values().any(|p| {
+                p.model == id && !p.dedicated() && p.variant != "Shared" && scenes::candidate(p.pid)
+            })
+        };
+        let layer = |id| {
+            let mut l = Layer::new(Kind::Static, 4000);
+            l.target = Some(Output::Product(id));
+            l
+        };
+        let mut undrawn = 0;
+        let mut available = 0;
+        for model in PRODUCTS
+            .values()
+            .map(|p| p.model)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .chain([0xffff])
+        {
+            let t = Timeline {
+                layers: vec![layer(model)],
+                ..Default::default()
+            };
+            let backup = Backup::new([("Review".to_owned(), t.clone())].into())?;
+            let entries = parse(&serde_json::to_vec(&backup)?, true, &mut 0)?;
+            let item = &entries[0];
+            assert_eq!(item.data.as_ref(), Some(&t), "{model:04X}");
+            assert_eq!(item.selected, live(model), "{model:04X}");
+            assert_eq!(
+                item.review_notes().any(|s| s.ends_with(PREVIEW)),
+                !live(model)
+            );
+            if live(model) {
+                available += 1;
+            } else if layout::design::variants(model).next().is_none() {
+                undrawn += 1;
+            }
+        }
+        assert!(available > 0 && undrawn > 0);
+        let mixed = Timeline {
+            layers: vec![layer(0x021e), layer(0xffff)],
+            ..Default::default()
+        };
+        let mut entry = Entry::new("Mixed");
+        entry.finish(Ok(mixed.clone()));
+        assert!(!entry.selected);
+        assert_eq!(entry.data, Some(mixed));
+        assert_eq!(
+            entry.review_notes().collect::<Vec<_>>(),
+            [format!("Product-FFFF{PREVIEW}")]
+        );
+        Ok(())
+    }
+
     #[test]
     fn files_share_the_review_limits_and_cannot_disguise_following_rows() -> Result<()> {
         let dir = tempfile::tempdir()?;

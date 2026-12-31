@@ -12,12 +12,16 @@ mod audio;
 pub mod audio_presence;
 pub mod backlight;
 pub mod bands;
-mod battery;
+pub(crate) mod battery;
+pub use battery::{Battery, Charge};
 pub mod ble;
+pub mod board_ports;
 pub mod buttons;
 pub mod calibration;
 pub mod camera;
 pub mod components;
+mod connection;
+pub use connection::AssignmentSupport;
 #[cfg(test)]
 mod device_files;
 #[cfg(windows)]
@@ -42,6 +46,7 @@ pub mod levels;
 pub mod listening;
 pub mod microphone;
 pub mod mixer;
+pub(crate) mod mode_slider;
 pub mod noise;
 pub mod nxp;
 pub mod oled;
@@ -55,6 +60,7 @@ pub mod presets;
 pub mod prompts;
 pub mod quick_lighting;
 mod readback;
+mod receiver_leds;
 pub use readback::{Readback, WriteEvidence};
 pub mod restore;
 pub mod room_lights;
@@ -74,6 +80,8 @@ pub mod switchblade;
 pub mod system;
 pub mod timers;
 pub mod turn;
+#[cfg(test)]
+mod turret_tests;
 pub mod units;
 #[cfg(windows)]
 mod usb_windows;
@@ -81,7 +89,7 @@ pub mod valkyrie;
 pub mod vent;
 pub mod vibration;
 #[cfg(windows)]
-mod winrt;
+pub(crate) mod winrt;
 pub use power::{sleep_seconds, threshold_percent, threshold_raw};
 mod stages;
 
@@ -125,8 +133,19 @@ pub enum Control {
     Seiren(seiren::Field),
     Pad(pad::Field),
     PodBattery,
+    BluetoothBattery,
+    BluetoothMouseSleep,
+    BluetoothThreshold,
+    BluetoothStages {
+        editable: bool,
+    },
     BluetoothLight,
+    BluetoothEffect {
+        zone: u8,
+        mask: u16,
+    },
     BluetoothSleep,
+    BluetoothEq(ble::equalizer::Side),
     MicrophoneMute,
     MicrophoneVolume,
     Haptics,
@@ -184,6 +203,7 @@ pub enum Control {
     FluxColor,
     HeadsetIndicator(u8),
     ReceiverLeds,
+    ReceiverQuality,
     ProfileLed {
         number: u8,
         led: u8,
@@ -194,6 +214,7 @@ pub enum Control {
     Surface,
     SurfaceTracking,
     SwitchOptimization,
+    KeyboardMode,
     BladeBrightness,
     BladeLogo {
         inverted: bool,
@@ -229,10 +250,13 @@ pub enum Value {
     },
     SpeakerEq(speakers::Curve),
     NommoEq(speakers::v2::Equalizer),
+    SoundbarEq(speakers::leviathan::Equalizer),
     AudioEnhancement(speakers::nommo::Equalizer),
     HeadphoneEq(valkyrie::Bank),
     BandEq(bands::Bank),
     MicEq(bands::mic::Bank),
+    #[serde(skip)]
+    BluetoothEq(ble::equalizer::Curve),
     StoredEq(bands::order::Board),
     StoreEq(bands::order::Edit),
     Oled(oled::Setting, u8),
@@ -296,6 +320,7 @@ pub enum Value {
     Chemistry(power::Chemistry),
     Indicator(u8),
     ReceiverLeds([u8; 3]),
+    ReceiverQuality(u8),
     Dynamic(advanced::Dynamic),
     Rotation(bool, i8),
     #[serde(alias = "V2Tracking")]
@@ -308,13 +333,14 @@ pub enum Value {
     WheelLevel(u8),
     SwitchOptimization(bool),
     Polling(u16),
-    Battery(u8, bool),
+    Battery(u8, Charge),
     Brightness(u8),
     Effect(u8, [u8; 3]),
     Preset(presets::Preset),
     /// Legacy local fullscreen policy; never sent to the device.
     FullscreenOnly,
     EarbudLevels([Option<u8>; 2]),
+    WindowsMode(bool),
 }
 impl Value {
     pub fn earbud_display(
@@ -371,7 +397,7 @@ impl Value {
                 }
             }
             Self::MicrophoneVolume(n) | Self::Monitor(n) => format!("{n}%"),
-            Self::BoardLeds([a, b]) => format!("ARGB 1 · {a} LEDs   ARGB 2 · {b} LEDs"),
+            Self::BoardLeds(counts) => board_ports::description(counts),
             Self::BoardColor([r, g, b]) => format!("#{r:02X}{g:02X}{b:02X}"),
             Self::StreamLevel(None) => "Brightness unavailable for readback".into(),
             Self::StreamLevel(Some(n)) => format!("{n}/10"),
@@ -424,10 +450,12 @@ impl Value {
             Self::Trigger(value) => value.describe(),
             Self::SpeakerEq(c) => c.describe(),
             Self::NommoEq(eq) => eq.describe(),
+            Self::SoundbarEq(eq) => eq.describe(),
             Self::AudioEnhancement(c) => c.describe(),
             Self::HeadphoneEq(c) => c.describe(),
             Self::BandEq(c) => c.display(),
             Self::MicEq(c) => c.display(),
+            Self::BluetoothEq(c) => c.display(),
             Self::StoredEq(b) => {
                 let status = match b.processing {
                     Some(true) => " · Onboard EQ on",
@@ -471,7 +499,9 @@ impl Value {
             Self::WheelModes(v) => v.label(),
             Self::WheelLevel(v) => format!("{}/5", v.saturating_add(1)),
             Self::SwitchOptimization(gaming) => if gaming { "Gaming" } else { "Typing" }.into(),
+            Self::WindowsMode(windows) => if windows { "Windows" } else { "Mac" }.into(),
             Self::ReceiverLeds(modes) => modes.map(Self::receiver_label).join(" · "),
+            Self::ReceiverQuality(q) => format!("{q}/4"),
             Self::Sleep(0) => "Off".into(),
             Self::Sleep(seconds) => format!("{} min {} sec", seconds / 60, seconds % 60),
             Self::Threshold(level) => format!("{}% battery", threshold_percent(level)),
@@ -484,9 +514,10 @@ impl Value {
             }
             .into(),
             Self::Polling(rate) => format!("{rate} Hz"),
-            Self::Battery(level, charging) => {
-                format!("{level}%{}", if charging { " • charging" } else { "" })
-            }
+            Self::Battery(level, charge) => charge.label().map_or_else(
+                || format!("{level}%"),
+                |label| format!("{level}% • {label}"),
+            ),
             Self::EarbudLevels(levels) => {
                 Self::earbud_display(levels, ["Left", "Right", "Unavailable"])
             }
@@ -541,6 +572,16 @@ impl Product {
         {
             return Some(label());
         }
+        if let Control::BluetoothEffect { zone, mask } = control {
+            return self
+                .controls
+                .iter()
+                .any(|candidate| {
+                    matches!(*candidate, Control::BluetoothEffect { zone: z, mask: all }
+                    if zone == z && mask != 0 && mask & !all == 0)
+                })
+                .then(label);
+        }
         let (Control::Zone { tx, zone } | Control::Effect { tx, zone, .. }) = control else {
             return None;
         };
@@ -589,9 +630,7 @@ impl Product {
         Ok(Link { pid: self.pid, io })
     }
     pub fn battery_control(&self) -> Option<&Control> {
-        self.controls
-            .iter()
-            .find(|c| matches!(c, Control::Battery(_)))
+        self.controls.iter().find(|c| c.is_battery())
     }
     pub fn dedicated(&self) -> bool {
         ROUTES.iter().any(|r| r.pid == self.pid)
@@ -616,6 +655,11 @@ impl Product {
                         | 0xb007
                 ))
     }
+    /// A Bluetooth address label does not imply a usable BLE transport.
+    /// 0A65 belongs to both Hammerhead V3 X variants. Never open it as either.
+    pub fn bluetooth_address(&self) -> bool {
+        self.bluetooth || self.pid == 0x0a65
+    }
     // The dashboard also assigns catalog IDs to devices without a
     // corresponding Razer USB endpoint.
     pub fn connection_id(&self) -> String {
@@ -626,7 +670,7 @@ impl Product {
             0x30a => "USB 26CE:01A2".into(),
             0x301 => "Hue Bridge · Local network".into(),
             id if room_lights::supported(id) => format!("Wi-Fi {id:04X}"),
-            id if self.bluetooth => format!("Bluetooth {id:04X}"),
+            id if self.bluetooth_address() => format!("Bluetooth {id:04X}"),
             id if display::supported(id) => {
                 format!("Display · DDC/CI and USB lighting: 1532:{id:04X}")
             }
@@ -648,6 +692,40 @@ impl Product {
             || (self.variant == "Other"
                 && crate::game_keys::assignments::supported(self)
                 && self.can_assign())
+    }
+
+    /// These console and Bluetooth IDs name a PC model for identification
+    /// only. Its PC layout, editable profiles and inputs do not transfer.
+    pub fn controller_mode_only(&self) -> bool {
+        matches!(self.family, "Gamepad" | "Arcade controller")
+            && matches!(self.variant, "Xbox" | "PS" | "BLE")
+            && self.interface.is_none()
+            && self.controls.is_empty()
+    }
+
+    /// The GATT preset mask bounds what a fresh lighting query may enable.
+    pub fn bluetooth_presets(&self) -> Option<u16> {
+        self.controls.iter().find_map(|c| match *c {
+            Control::BluetoothEffect { mask, .. } => Some(mask),
+            _ => None,
+        })
+    }
+    /// Captured cards describe a product. A connection can rule out a
+    /// particular editor even when it shares the model's other local fields.
+    /// A shared registry can describe controls absent from this connection.
+    pub fn panel_unavailable(&self, title: &str) -> bool {
+        self.controller_mode_only()
+            || self.family == "Gamepad"
+                && self.variant == "Receiver"
+                && matches!(title, "Wireless Power Saving" | "Controller Modes")
+            || self.bluetooth
+                && (title == "Wired Polling Rate"
+                    || title == "Sensitivity"
+                        && self
+                            .controls
+                            .contains(&Control::BluetoothStages { editable: true })
+                    || matches!(title, "Brightness" | "Switch Off Lighting" | "ARGB Port")
+                        && self.bluetooth_presets().is_some())
     }
 
     /// Older controllers offer an optional driver readout, never a
@@ -678,6 +756,15 @@ impl Product {
             &["Show key icons", "Show trackpad image"]
         } else if speakers::v2::lighting(self.pid) {
             &["Stream left and right speaker lighting (no color readback)"]
+        } else if self.pid == gamepad::lighting::PID {
+            &[
+                "Switch to Xbox mode (wired)",
+                "Active profile lighting",
+                #[cfg(any(windows, target_os = "linux"))]
+                "Audio-reactive pulses (wired)",
+            ]
+        } else if gamepad::xbox::route(self.pid).is_some_and(|pair| pair.pc == self.pid) {
+            &["Switch to Xbox mode (wired)"]
         } else if freyja::supported(self.pid) {
             &["Test haptic zones", "Audio-reactive pulses"]
         } else if self.controls.contains(&Control::PodBattery) {
@@ -695,37 +782,36 @@ impl Product {
     }
 
     pub fn support(&self) -> String {
+        self.support_labels().join(" · ")
+    }
+
+    /// Keep each feature intact for translation. Some control names themselves contain " · ".
+    pub fn support_labels(&self) -> Vec<String> {
         if self.pid == emote::PID {
-            return "Microphone display".into();
+            return vec!["Microphone display".into()];
         }
         if switchblade::supported(self.pid) {
-            return "10 dynamic keys · Local assignments and macros · Key icons (115×115) · Trackpad LCD (800×480)".into();
+            return vec!["10 dynamic keys · Local assignments and macros · Key icons (115×115) · Trackpad LCD (800×480)".into()];
         }
         if self.controls.contains(&Control::PodBattery) {
-            return "Bluetooth · Battery · Command mode · Audio mode · Pairing".into();
+            return vec!["Bluetooth · Battery · Command mode · Audio mode · Pairing".into()];
         }
         if self.pid == vent::PWM && self.controls.contains(&Control::Vent(1)) {
-            return "Fan speed and duty · Manual control · Temperature curves".into();
-        }
-        if onboard::bluetooth(self.pid) {
-            return if onboard::MODELS[&self.model].slots > 1 {
-                "Bluetooth · Profile switching"
-            } else {
-                "Bluetooth · Profile inventory"
-            }
-            .into();
+            return vec!["Fan speed and duty · Manual control · Temperature curves".into()];
         }
         if self.controls.is_empty() && onboard::spec(self.pid).is_some() {
-            return "Onboard profiles".into();
+            return vec!["Onboard profiles".into()];
         }
         if self.pid == 0x301 {
-            return "Hue Bridge · Local network".into();
+            return vec!["Hue Bridge · Local network".into()];
         }
         if room_lights::supported(self.pid) {
-            return "Wi-Fi lighting".into();
+            return vec!["Wi-Fi lighting".into()];
         }
         if crate::pairing::RECEIVERS.iter().any(|r| r.0 == self.pid) {
-            let mut labels = if self.keyboard_pairing() {
+            let mut labels = if self.pid == crate::pairing::HYPERPOLLING {
+                vec!["Mouse or keyboard pairing (firmware dependent)"]
+            } else if self.keyboard_pairing() {
                 vec!["Multi-Device Pairing", "Keyboard + mouse"]
             } else {
                 vec!["Mouse pairing"]
@@ -734,23 +820,32 @@ impl Product {
                 labels.push("Dedicated editor");
             }
             labels.extend(self.controls.iter().map(|c| c.label()));
-            return labels.join(" · ");
+            return labels.into_iter().map(str::to_owned).collect();
         }
         if self.dedicated() {
-            return "Dedicated editor".into();
+            return vec!["Dedicated editor".into()];
         }
         if self.controls.is_empty() && levels::standalone(self.pid) {
-            return levels::SYSTEM_AUDIO.into();
+            return vec![levels::SYSTEM_AUDIO.into()];
         }
-        if self.controls.is_empty() {
-            return if self.controller_test_only() {
-                "USB ID · Optional input test"
-            } else if self.layout().buttons.is_empty() {
-                "Identification only"
-            } else {
-                "Local assignments only"
-            }
-            .into();
+        if self.controls.is_empty() && !onboard::bluetooth(self.pid) {
+            let inputs = self.assignment_support();
+            return vec![
+                if self.controller_test_only()
+                    || self.controller_mode_only() && gamepad::input::supported(self.pid)
+                {
+                    "USB ID · Optional input test"
+                } else if inputs.local > 0 {
+                    "Local assignments only"
+                } else if inputs.linked > 0 {
+                    "Linked Games"
+                } else if inputs.offline > 0 {
+                    "Edit assignments offline"
+                } else {
+                    "Identification only"
+                }
+                .into(),
+            ];
         }
         let mut labels = self
             .controls
@@ -763,6 +858,18 @@ impl Product {
                 }
             })
             .collect::<Vec<_>>();
+        if onboard::bluetooth(self.pid) {
+            labels.insert(0, "Bluetooth".into());
+            labels.insert(
+                1,
+                if onboard::MODELS[&self.model].slots > 1 {
+                    "Profile switching"
+                } else {
+                    "Profile inventory"
+                }
+                .to_owned(),
+            );
+        }
         if levels::standalone(self.pid) {
             labels.push(levels::SYSTEM_AUDIO.into());
         }
@@ -777,7 +884,7 @@ impl Product {
             labels.push("Local button playback".into());
             labels.push("Local macros".into());
         }
-        labels.join(" · ")
+        labels
     }
 }
 
@@ -987,12 +1094,38 @@ fn table() -> Result<BTreeMap<u16, Product>> {
                         Control::BluetoothLight
                     });
                 }
+                "ble-battery" if variant == "BLE" && matches!(family, "Mouse" | "Keyboard") => {
+                    controls.push(Control::BluetoothBattery);
+                }
+                "ble-sleep" if variant == "BLE" && family == "Mouse" => {
+                    controls.push(Control::BluetoothMouseSleep);
+                }
+                "ble-threshold" if variant == "BLE" && family == "Mouse" => {
+                    controls.push(Control::BluetoothThreshold);
+                }
+                "ble-stages" if variant == "BLE" && family == "Mouse" => {
+                    controls.push(Control::BluetoothStages { editable: true });
+                }
+                "ble-presets"
+                    if variant == "BLE" && matches!(family, "Keyboard" | "Argb controller") =>
+                {
+                    ble::lighting::register(pid, model, &mut controls)?;
+                }
+                "kitty-v3-ble"
+                    if (pid, model, family, variant) == (ble::KITTY_V3, 0x05a4, "Audio", "BLE") =>
+                {
+                    controls.push(Control::BluetoothBattery);
+                }
                 "kitty-ble"
                     if family == "Audio"
                         && variant == "Main"
                         && matches!(pid, 0x309 | 0x530 | 0x534 | 0x562 | 0x57e | 0x57f) =>
                 {
                     controls.extend([Control::BluetoothLight, Control::BluetoothSleep]);
+                    if pid == model && ble::equalizer::supported(pid) {
+                        controls
+                            .extend(ble::equalizer::Side::ALL.map(ble::equalizer::Side::control));
+                    }
                 }
                 "mixer" if pid == 0x53e && family == "Mixer" && interface == Some(6) => {
                     controls.extend(mixer::controls())
@@ -1114,7 +1247,9 @@ fn table() -> Result<BTreeMap<u16, Product>> {
                 "indicator" if matches!(pid, 0x9f | 0xb3 | 0xc1 | 0xc3) => {
                     controls.push(Control::Indicator(tx(arg)?))
                 }
-                "receiver-leds" if pid == 0xbf => controls.push(Control::ReceiverLeds),
+                "receiver-leds" if receiver_leds::supported(pid) => {
+                    controls.extend([Control::ReceiverLeds, Control::ReceiverQuality]);
+                }
                 "switches" if keyswitch::Timings::for_pid(pid).is_some() => {
                     controls.push(Control::SwitchOptimization)
                 }
@@ -1187,15 +1322,14 @@ fn table() -> Result<BTreeMap<u16, Product>> {
             );
             controls.push(Control::Tracking);
         }
-        if calibration::surfaces::spec(model).is_some() && matches!(variant, "Main" | "Receiver") {
+        if calibration::surfaces::spec(model).is_some_and(|s| !s.focus())
+            && matches!(variant, "Main" | "Receiver")
+        {
             ensure!(
                 family == "Mouse" && controls.iter().any(|c| matches!(c, Control::Dpi { .. })),
                 "Invalid mat sensor route {pid:04X}"
             );
-            controls.push(Control::Surface);
-        }
-        if pid == 0xb9 {
-            controls.push(Control::SurfaceTracking);
+            controls.push(calibration::surfaces::control(model));
         }
         if advanced::supported(pid) {
             ensure!(
@@ -1289,7 +1423,10 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         if pid == speakers::nommo::PID {
             controls.extend([Control::BassBoost, Control::AudioEnhancement]);
         }
-        if bands::v4::supports(pid) || speakers::v2::supported(pid) {
+        if bands::v4::supports(pid)
+            || speakers::v2::supported(pid)
+            || speakers::leviathan::supported(pid)
+        {
             controls.push(Control::PlaybackEq);
         }
         controls.extend(valkyrie::controls(pid));
@@ -1305,7 +1442,7 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         if family == "Laptop" && variant == "Main" {
             use system::panel::Field::*;
             controls.extend(
-                [Gpu, Resolution, Trackpad]
+                [Gpu, Resolution, LocalDimming, Trackpad, Startup]
                     .into_iter()
                     .filter(|s| s.available(pid))
                     .map(Control::Laptop),
@@ -1327,6 +1464,9 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         }
         if noise::modern(pid) {
             controls.push(Control::Cancellation);
+        }
+        if pid == mode_slider::PID {
+            controls.insert(0, Control::KeyboardMode);
         }
         let p = Product {
             pid,
@@ -1354,7 +1494,16 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         let custom_endpoint = match options {
             "asrock" => !cfg!(target_os = "macos"),
             "stream" => stream::known(pid),
-            "kitty-ble" | "ble-accessory" => true,
+            "kitty-ble"
+            | "kitty-v3-ble"
+            | "ble-accessory"
+            | "ble-battery"
+            | "ble-presets"
+            | "ble-battery,ble-sleep"
+            | "ble-battery,ble-sleep,ble-threshold"
+            | "ble-battery,ble-sleep,ble-stages"
+            | "ble-battery,ble-sleep,ble-threshold,ble-stages"
+            | "ble-battery,ble-presets" => true,
             "microphone" => microphone::supported(pid),
             "nxp" => nxp::known(pid),
             "camera" => camera::supported(pid),
@@ -1411,6 +1560,11 @@ pub fn can_resize_stages(pid: u16) -> bool {
     stages::can_resize(pid)
 }
 
+enum EditReview {
+    Dimming(smart_dimming::Review),
+    Backlight(backlight::Bank),
+}
+
 impl Control {
     pub fn live_only_for(self, pid: u16) -> bool {
         self.live_only()
@@ -1424,6 +1578,8 @@ impl Control {
             || matches!(
                 self,
                 Self::PerformanceMode
+                    | Self::BluetoothStages { .. }
+                    | Self::BluetoothEq(_)
                     | Self::Listening(
                         listening::Field::Source
                             | listening::Field::NommoSource
@@ -1434,9 +1590,19 @@ impl Control {
                     | Self::Laptop(_)
             )
     }
+    pub fn is_battery(self) -> bool {
+        matches!(self, Self::Battery(_) | Self::BluetoothBattery)
+    }
+
     pub fn read_only(self) -> bool {
         match self {
             Self::Battery(_)
+            | Self::BluetoothBattery
+            | Self::ReceiverQuality
+            | Self::BluetoothStages { editable: false }
+            | Self::KeyboardMode
+            // A failed Chroma effect list has no writable capabilities.
+            | Self::Effect { mask: 0, .. }
             | Self::StreamFirmware
             | Self::Fan(_)
             | Self::Vent(_)
@@ -1489,12 +1655,15 @@ impl Control {
             Self::BoardColor(_) => "Lighting",
             Self::StreamFirmware | Self::StreamBrightness => "Home",
             Self::PodBattery | Self::EarbudLevels => "Power",
-            Self::BluetoothLight => "Lighting",
+            Self::BluetoothLight | Self::BluetoothEffect { .. } => "Lighting",
             Self::BluetoothSleep => "Power",
+            Self::BluetoothEq(side) => side.tab(),
             Self::Mixer(_) | Self::Pad(_) => "Lighting",
             Self::MixerEffect(mixer::Effect::Gate | mixer::Effect::Compressor) => "Mic",
             Self::MixerEffect(_) => "Effects",
-            Self::Haptics | Self::HapticZone(_) | Self::SwitchOptimization => "Customize",
+            Self::Haptics | Self::HapticZone(_) | Self::SwitchOptimization | Self::KeyboardMode => {
+                "Customize"
+            }
             Self::HapticProfile | Self::HapticGain => "Haptics",
             Self::MicMute | Self::MicrophoneMute | Self::MicrophoneVolume => "Mic",
             Self::Gamepad(s) => s.tab(),
@@ -1521,14 +1690,18 @@ impl Control {
             Self::Display(s) => s.tab(display::STANDARD),
             Self::Dpi { .. }
             | Self::Stages { .. }
+            | Self::BluetoothStages { .. }
             | Self::Polling(_)
             | Self::ProfilePolling(_)
             | Self::FastPolling { .. } => "Performance",
             Self::SmartDimming | Self::Timer(timers::Field::GlobalDim, _) => "Lighting",
             Self::Battery(_)
+            | Self::BluetoothBattery
             | Self::Timer(..)
             | Self::Sleep(_)
+            | Self::BluetoothMouseSleep
             | Self::Threshold(_)
+            | Self::BluetoothThreshold
             | Self::DischargeCurve => "Power",
             Self::Dynamic | Self::Rotation => "Advanced",
             Self::Tracking | Self::SurfaceTracking | Self::Surface => "Calibration",
@@ -1553,6 +1726,7 @@ impl Control {
             | Self::FluxIndicator(_)
             | Self::FluxColor
             | Self::ReceiverLeds
+            | Self::ReceiverQuality
             | Self::ProfileLed { .. }
             | Self::BladeBrightness
             | Self::BladeLogo { .. } => "Lighting",
@@ -1578,7 +1752,10 @@ impl Control {
             return "Customize";
         }
         if self == Self::PlaybackEq
-            && (matches!(pid, 0x574 | 0x5ab | 0x5ad | 0x5b9) || speakers::v2::supported(pid))
+            && (matches!(
+                pid,
+                speakers::leviathan::PRO | 0x574 | 0x5ab | 0x5ad | 0x5b9
+            ) || speakers::v2::supported(pid))
         {
             return "EQ";
         }
@@ -1611,7 +1788,9 @@ impl Control {
                 .any(|g| g.title == "Wired Polling Rate")
         }) {
             "Customize"
-        } else if matches!(self, Self::Sleep(_)) && power::short_timeouts(pid) {
+        } else if matches!(self, Self::Sleep(_) | Self::BluetoothMouseSleep)
+            && power::short_timeouts(pid)
+        {
             "Performance"
         } else {
             self.tab()
@@ -1688,6 +1867,7 @@ impl Control {
             Self::PodBattery | Self::EarbudLevels => "Battery level",
             Self::BluetoothLight => "Brightness",
             Self::BluetoothSleep => "Turn off after inactivity",
+            Self::BluetoothEq(side) => side.label(),
             Self::Mixer(zone) => mixer::label(zone),
             Self::Pad(f) => f.label(),
             Self::Seiren(s) => s.label(),
@@ -1746,6 +1926,7 @@ impl Control {
             .unwrap_or("Fan"),
             Self::Dpi { .. } => "DPI",
             Self::Stages { .. } => "DPI stages",
+            Self::BluetoothStages { .. } => "Bluetooth DPI · Profile 1",
             Self::Polling(_) | Self::ProfilePolling(_) | Self::FastPolling { .. } => "Polling",
             Self::Handedness(_) => "Mouse Use",
             Self::FunctionRow { .. } => "Function Key Primary",
@@ -1758,11 +1939,11 @@ impl Control {
             Self::Acceleration => "Scroll acceleration",
             Self::SmartReel => "Smart-Reel",
             Self::Timer(which, _) => which.label(),
-            Self::Sleep(_) => "Sleep after inactivity",
+            Self::Sleep(_) | Self::BluetoothMouseSleep => "Sleep after inactivity",
             Self::SilenceDetection => "Power saving after silence",
             Self::SilenceTimeout => "Silence timeout",
             Self::DoNotDisturb => "Do Not Disturb",
-            Self::Threshold(_) => "Low battery threshold",
+            Self::Threshold(_) | Self::BluetoothThreshold => "Low battery threshold",
             Self::DischargeCurve => "Battery Selection",
             Self::FluxIndicator(23) => "Show Mouse Indicator",
             Self::FluxIndicator(_) => "Show Mouse Mat Indicator",
@@ -1770,17 +1951,19 @@ impl Control {
             Self::Indicator(_) => "Receiver indicator",
             Self::HeadsetIndicator(_) => "Indicator LED",
             Self::ReceiverLeds => "Receiver indicators",
+            Self::ReceiverQuality => "Connection quality",
             Self::Dynamic => "Dynamic Sensitivity",
             Self::Rotation => "Rotation",
             Self::Tracking => "Smart Tracking",
             Self::Surface | Self::SurfaceTracking => "Mouse Mat Surface Calibration",
             Self::SwitchOptimization => "Keyswitch optimization",
+            Self::KeyboardMode => "Windows / Mac switch",
             Self::ProfileLed { number: 1, .. } => "Profile LED 1",
             Self::ProfileLed { number: 2, .. } => "Profile LED 2",
             Self::ProfileLed { .. } => "Profile LED 3",
             Self::BladeBrightness => "Keyboard brightness",
             Self::BladeLogo { .. } => "Lid logo",
-            Self::Battery(_) => "Battery",
+            Self::Battery(_) | Self::BluetoothBattery => "Battery",
             Self::Brightness { zone, .. } => match zone {
                 1 => "Wheel brightness",
                 4 => "Logo brightness",
@@ -1799,7 +1982,8 @@ impl Control {
             Self::Chroma(_) => "Chroma zones",
             Self::Kraken { rgb: true } => "Headset effect",
             Self::Kraken { rgb: false } => "Headset logo",
-            Self::Effect { zone, .. } => match zone {
+            Self::BluetoothEffect { zone: 0, .. } => "Backlight effect",
+            Self::Effect { zone, .. } | Self::BluetoothEffect { zone, .. } => match zone {
                 1 => "Wheel effect",
                 4 => "Logo effect",
                 5 => "Backlight effect",
@@ -1840,6 +2024,9 @@ impl Control {
         self.read_checked(l, None)
     }
     fn read_checked(self, l: &mut Link, reviewed: Option<u8>) -> Result<Value> {
+        if self.original_receiver_only() {
+            receiver_leds::check(l, self)?;
+        }
         if audio::headset_receiver(l.pid) {
             ensure!(
                 l.request(0x1f, 0, 0xb8, 1, &[])?.as_slice() == [1],
@@ -1852,7 +2039,15 @@ impl Control {
             Self::StreamFirmware | Self::StreamBrightness => {
                 bail!("Use the controller USB serial interface")
             }
-            Self::PodBattery | Self::BluetoothLight | Self::BluetoothSleep => {
+            Self::PodBattery
+            | Self::BluetoothBattery
+            | Self::BluetoothLight
+            | Self::BluetoothEffect { .. }
+            | Self::BluetoothMouseSleep
+            | Self::BluetoothStages { .. }
+            | Self::BluetoothThreshold
+            | Self::BluetoothEq(_)
+            | Self::BluetoothSleep => {
                 bail!("Read via Bluetooth")
             }
             Self::Mixer(zone) => mixer::read(l, zone)?,
@@ -1873,6 +2068,9 @@ impl Control {
             Self::PlaybackEq if valkyrie::supports(l.pid) => Value::HeadphoneEq(valkyrie::read(l)?),
             Self::PlaybackEq if speakers::v2::supported(l.pid) => {
                 Value::NommoEq(speakers::v2::read(l)?)
+            }
+            Self::PlaybackEq if speakers::leviathan::supported(l.pid) => {
+                Value::SoundbarEq(speakers::leviathan::read(l)?)
             }
             Self::PlaybackEq => Value::SpeakerEq(speakers::curve(l)?),
             Self::Valkyrie(s) => s.read(l)?,
@@ -1909,7 +2107,12 @@ impl Control {
             Self::Dynamic | Self::Rotation => advanced::read(l, self)?,
             Self::Tracking => Value::Tracking(calibration::read(l)?),
             Self::Surface => Value::Mat(calibration::surfaces::read(l)?),
-            Self::SurfaceTracking => Value::SurfaceTracking(calibration::mat::read(l)?),
+            Self::SurfaceTracking => {
+                ensure!(l.pid == 0xb9, "Unsupported surface sensor");
+                calibration::surfaces::read(l)?
+                    .profile_value(l.pid)
+                    .context("Invalid surface setting")?
+            }
             Self::SmartDimming => smart_dimming::read(l)?,
             Self::Stages { .. }
             | Self::Brightness { extended: true, .. }
@@ -2006,12 +2209,10 @@ impl Control {
                     _ => bail!("Unsupported indicator mode"),
                 }
             }
-            Self::ReceiverLeds => {
-                let modes: [u8; 3] = l.request(0x1f, 7, 0x95, 3, &[])?.as_slice().try_into()?;
-                ensure!(modes.iter().all(|&m| m <= 4), "Unknown receiver indicator");
-                Value::ReceiverLeds(modes)
-            }
+            Self::ReceiverLeds => Value::ReceiverLeds(receiver_leds::read(l)?),
+            Self::ReceiverQuality => Value::ReceiverQuality(receiver_leds::quality(l)?),
             Self::SwitchOptimization => keyswitch::read(l)?,
+            Self::KeyboardMode => Value::WindowsMode(mode_slider::windows(l)?),
             Self::BladeBrightness if system::dual_power(l.pid) => {
                 Value::Brightness(system::level(l, 1)?)
             }
@@ -2061,38 +2262,9 @@ impl Control {
                 let &[0, level @ 0..=100] = l.request(tx, 7, 0x80, 2, &[0])?.as_slice() else {
                     bail!("Invalid headset battery percentage");
                 };
-                // The percentage and charging indicator are independent.
-                // Show a bolt only for a confirmed charging state. A failed
-                // second GET must not discard the valid level we just read.
-                let charging = matches!(
-                    l.request(tx, 7, 0x84, 2, &[0]).as_deref(),
-                    Ok([0, 1 | 4 | 5])
-                );
-                Value::Battery(level, charging)
+                Value::Battery(level, battery::headset_charge(l, tx))
             }
-            Self::Battery(tx) => {
-                let level = l.request(tx, 7, 0x80, 2, &[])?;
-                ensure!(level.len() == 2, "Invalid battery level");
-                // These models expose charge_level only. OpenRazer's
-                // razermouse_driver also skips the is_charging query here.
-                let charging = match l.pid {
-                    0x570 | 0x5a2 => {
-                        ensure!(level[0] == 0, "Invalid Clio battery selector");
-                        match l.request(tx, 7, 0x84, 2, &[0])?.as_slice() {
-                            [0, 0] => false,
-                            [0, 1 | 4 | 5] => true,
-                            _ => bail!("Unknown Clio charging status"),
-                        }
-                    }
-                    0x62 | 0x83 | 0x94 | 0x9c | 0xb4 | 0xb8 | 0xb9 | 0xd3 | 0xd4 | 0xe0 => false,
-                    _ => {
-                        let b = l.request(tx, 7, 0x84, 2, &[])?;
-                        ensure!(b.len() == 2 && b[1] <= 1, "Invalid charging status");
-                        b[1] == 1
-                    }
-                };
-                Value::Battery(((u16::from(level[1]) * 100 + 127) / 255) as u8, charging)
-            }
+            Self::Battery(tx) => battery::conventional(l, tx)?,
             Self::Kraken { .. } => bail!("Expected the headset interface"),
             Self::Cooler(_) | Self::Radiator | Self::Pump | Self::CoolingLights => {
                 bail!("Read the Hanbo controller directly")
@@ -2129,7 +2301,7 @@ impl Control {
         old: Value,
         new: Value,
         reviewed: Option<u8>,
-        review: Option<smart_dimming::Review>,
+        review: Option<EditReview>,
         evidence: &mut Option<WriteEvidence>,
     ) -> Result<()> {
         // One field per confirmation. Never retry an ambiguous write.
@@ -2144,8 +2316,9 @@ impl Control {
             // The editor supplies the original GET. A direct one-shot
             // operation captures and verifies its own current bank.
             let review = match review {
-                Some(review) => review,
+                Some(EditReview::Dimming(review)) => review,
                 None => smart_dimming::Review::read(l)?.0,
+                Some(EditReview::Backlight(_)) => bail!("Read controls first"),
             };
             return review.change(l, old, new);
         }
@@ -2172,6 +2345,12 @@ impl Control {
                 bail!("Expected an onboard playback edit")
             };
             return bands::order::change(l, b, cmd, evidence);
+        }
+        if self == Self::PlaybackEq && speakers::leviathan::supported(l.pid) {
+            let (Value::SoundbarEq(a), Value::SoundbarEq(b)) = (old, new) else {
+                bail!("Expected speaker equalizer")
+            };
+            return speakers::leviathan::change(l, a, b, evidence);
         }
         if self == Self::PlaybackEq && speakers::v2::supported(l.pid) {
             let (Value::NommoEq(a), Value::NommoEq(b)) = (old, new) else {
@@ -2237,10 +2416,16 @@ impl Control {
             return calibration::surfaces::change(l, before, after);
         }
         if self == Self::SurfaceTracking {
+            ensure!(l.pid == 0xb9, "Unsupported surface sensor");
             let (Value::SurfaceTracking(before), Value::SurfaceTracking(after)) = (old, new) else {
                 bail!("Expected surface calibration settings")
             };
-            return calibration::mat::change(l, before, after);
+            use calibration::surfaces::Setting;
+            return calibration::surfaces::change(
+                l,
+                Setting::from_lift(before),
+                Setting::from_lift(after),
+            );
         }
         if self == Self::Tracking {
             let (Value::Tracking(before), Value::Tracking(after)) = (old, new) else {
@@ -2276,6 +2461,20 @@ impl Control {
                 "Device setting changed. Read controls again"
             );
             *evidence = None;
+        }
+        if self.original_receiver_only() {
+            receiver_leds::check(l, self)?;
+        }
+        let bank = match review {
+            Some(EditReview::Backlight(bank)) => Some(bank),
+            _ => None,
+        };
+        // Check the shortcut's bank after the last level read. A reported
+        // zone also has a geometry GET inside write_at, so check it there.
+        if let Some(bank) = bank
+            && !matches!(self, Self::Zone { .. })
+        {
+            bank.check(l)?;
         }
         match (self, new) {
             (Self::Sound(sound::Setting::Cosplay), v) if l.pid == 0x5b6 => {
@@ -2424,7 +2623,9 @@ impl Control {
                     self.set_fast(l, selector, hz)?;
                 }
             }
-            (Self::Effect { .. } | Self::Zone { .. }, _) => self.write_at(l, 0, old, new)?,
+            (Self::Effect { .. } | Self::Zone { .. }, _) => {
+                self.write_at_reviewed(l, 0, old, new, bank)?
+            }
             (
                 Self::Brightness {
                     tx,
@@ -2452,6 +2653,7 @@ impl Control {
             Self::Polling(_)
             | Self::ProfilePolling(_)
             | Self::FastPolling { .. }
+            | Self::ReceiverLeds
             | Self::Sleep(_)
             | Self::Brightness { extended: true, .. }
             | Self::Zone { .. } => settled_value(old, || self.read_checked(l, Some(slot))),
@@ -2511,6 +2713,17 @@ impl ReadFailure {
 
     fn message(&mut self, control: Control, error: &anyhow::Error) -> String {
         format!("{:#}", self.capture(control, error))
+    }
+
+    fn chroma(&mut self, control: Control, phase: &str, error: &anyhow::Error) -> String {
+        let message = self.message(control, error);
+        if message.contains("0F/") {
+            message
+        } else {
+            // Preserve the stage on parser failures in --read-controls.
+            // Transport failures already include the rejected command.
+            format!("{phase}: {message}")
+        }
     }
 
     /// Overlays may have removed the unavailable control. Only attach its
@@ -2852,6 +3065,16 @@ pub fn read_paired_mouse(pid: u16, receiver: u16) -> Result<(Readings, String)> 
     Ok((rows, format!("{info}\n{summary}")))
 }
 
+pub fn read_fixed_child(pid: u16, receiver: u16) -> Result<(Readings, String)> {
+    ensure!(
+        crate::pairing::fixed_children(receiver).is_some_and(|ids| ids.contains(&pid)),
+        "No fixed device route for {pid:04X} via {receiver:04X}"
+    );
+    let (mut link, info) = crate::pairing::radio::diagnostic(pid, receiver)?;
+    let (_, rows, _) = verified_controls(&PRODUCTS[&pid], &mut link)?;
+    Ok((rows, info))
+}
+
 pub(crate) fn paired_readings(
     p: &Product,
     receiver: u16,
@@ -2917,6 +3140,9 @@ fn read_controls_observed(
     let mut readings = vec![];
     let mut deferred_master = None;
     for &c in &p.controls {
+        if c.original_receiver_only() && link.io.paired_receiver().is_some() {
+            continue;
+        }
         let c = polling::for_link(link, c);
         if matches!(c, Control::Display(_)) {
             continue;
@@ -2937,12 +3163,20 @@ fn read_controls_observed(
                     for zone in zones {
                         readings
                             .push((zone, zone.read(link).map_err(|e| failure.message(zone, &e))));
-                        // Only enable effects when this zone advertises the
-                        // command and its active effect can be represented.
-                        if let Control::Zone { tx, zone } = zone
-                            && let Ok(c) = effect_control(link, tx, zone)
-                        {
-                            readings.push((c, c.read(link).map_err(|e| failure.message(c, &e))));
+                        if let Control::Zone { tx, zone } = zone {
+                            // Keep a failed list visible to diagnostics and
+                            // retry. A zero mask is never returned by
+                            // effect_control and never enters the allowlist.
+                            match effect_control(link, tx, zone) {
+                                Ok(c) => readings.push((
+                                    c,
+                                    c.read(link).map_err(|e| failure.chroma(c, "0F/82", &e)),
+                                )),
+                                Err(e) => {
+                                    let c = Control::Effect { tx, zone, mask: 0 };
+                                    readings.push((c, Err(failure.chroma(c, "0F/81", &e))));
+                                }
+                            }
                         }
                     }
                 }
@@ -3033,13 +3267,9 @@ impl Session {
     }
     /// Status reads must not replace the handle or values used to validate
     /// an edit. Reuse the open device when it is already being configured.
-    pub fn battery(
-        &mut self,
-        pid: u16,
-        routes: &crate::pairing::radio::Routes,
-    ) -> Result<(u8, bool)> {
+    pub fn battery(&mut self, pid: u16, routes: &crate::pairing::radio::Routes) -> Result<Battery> {
         if nxp::known(pid) {
-            return nxp::battery(pid);
+            return nxp::battery(pid).map(|(n, c)| (n, Charge::Known(c)));
         }
         if sound::has_battery(pid) {
             return sound::battery(
@@ -3048,10 +3278,18 @@ impl Session {
                     Some(SpecialSession::Sound(session)) => Some(session),
                     _ => None,
                 },
-            );
+            )
+            .map(|(n, c)| (n, Charge::Known(c)));
         }
         let model = PRODUCTS.get(&pid).context("Unregistered battery")?;
         let control = model.battery_control().context("No battery control")?;
+        if *control == Control::BluetoothBattery {
+            ensure!(
+                model.bluetooth && !routes.contains_key(&pid),
+                "Invalid Bluetooth battery route"
+            );
+            return ble::battery(pid);
+        }
         let mut temporary;
         let link = match &mut self.0 {
             Some((l, _)) if l.pid == pid => l,
@@ -3138,8 +3376,11 @@ impl Session {
             return Ok(rows);
         }
         if ble::known(pid) {
+            ensure!(!routes.contains_key(&pid), "Invalid Bluetooth route");
             let (session, values) = ble::open(p)?;
-            self.1 = Some(SpecialSession::Bluetooth(session));
+            if p.controls != [Control::BluetoothBattery] {
+                self.1 = Some(SpecialSession::Bluetooth(session));
+            }
             return Ok(values);
         }
         if microphone::supported(pid) {
@@ -3209,7 +3450,21 @@ impl Session {
         c: Change,
         evidence: &mut Option<WriteEvidence>,
     ) -> Result<()> {
+        self.apply_checked(c, evidence, None)
+    }
+    fn apply_checked(
+        &mut self,
+        c: Change,
+        evidence: &mut Option<WriteEvidence>,
+        slot: Option<&crate::model::Slot>,
+    ) -> Result<()> {
         *evidence = None;
+        if let Some(key) = slot {
+            ensure!(
+                self.observed_key().as_ref() == Some(key),
+                "Profile changed before restoring settings"
+            );
+        }
         let _lighting = if c.control.device_lighting() {
             scenes::require_device_management(c.pid)?;
             Some(scenes::device_target(c.pid))
@@ -3235,7 +3490,7 @@ impl Session {
                 #[cfg(not(target_os = "macos"))]
                 SpecialSession::Asrock(s) => s.apply(c),
                 SpecialSession::Stream(s) => s.apply(c),
-                SpecialSession::Bluetooth(s) => s.apply(c),
+                SpecialSession::Bluetooth(s) => s.apply(c, evidence, slot.map(|key| key.id)),
                 SpecialSession::Microphone(s) => s.apply(c),
                 SpecialSession::Sound(s) => s.apply(c),
                 SpecialSession::Nxp(s) => s.apply(c),
@@ -3286,8 +3541,14 @@ impl Session {
             );
         }
         *evidence = None;
-        c.control
-            .change_from(&mut l, c.previous, c.next, slot, review, evidence)
+        c.control.change_from(
+            &mut l,
+            c.previous,
+            c.next,
+            slot,
+            review.map(EditReview::Dimming),
+            evidence,
+        )
     }
 }
 
@@ -3516,6 +3777,7 @@ mod tests {
                             (7, 0x14, 0) => vec![0],
                             (15, 4, 22 | 23) if b[8] == 1 => vec![1, b[9], 0],
                             (7, 0x15, 0) => vec![1, 2, 3],
+                            (7, 0x16, 0) => vec![4],
                             (14, 4, 0) => vec![1, 127],
                             (0, 0x35, 0) if b[8] == 3 => {
                                 let n = b[9];
@@ -3536,6 +3798,7 @@ mod tests {
                             (15, 2, _) => vec![b[8], b[9], 1, 0, 0, 1, 0, 255, 0],
                             (15, 0x10, 0) if b[5] == 1 => vec![0],
                             (3, 3, _) | (15, 4, _) => vec![b[8], b[9], 127],
+                            (2, 0x2b, 0) if b[5] == 1 => vec![0],
                             _ => panic!("Unknown simulated read {key:?}"),
                         });
                 b[5] = v.len() as u8;
@@ -3893,6 +4156,50 @@ mod tests {
             };
             assert!(c.read(&mut l).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn charge_advisory_needs_an_exact_controller_and_a_recognized_sku_byte() -> Result<()> {
+        let c = Control::System(system::Field::Charge);
+        let mut warnings = 0;
+        for p in PRODUCTS.values().filter(|p| p.controls.contains(&c)) {
+            for sku in (0..=u8::MAX)
+                .map(|byte| vec![byte])
+                .chain([vec![], vec![4, 0]])
+            {
+                let expected = matches!(p.pid, 671 | 672 | 694..=696 | 709..=711 | 736 | 737)
+                    && matches!(sku.as_slice(), [4..=7]);
+                let mut sim = Simulated::default();
+                let writes = sim.writes.clone();
+                sim.values.insert((13, 15, 0, 0), sku);
+                sim.values.insert((7, 18, 0, 0), vec![0xc1]);
+                sim.values.insert((7, 15, 0, 0), vec![4]);
+                let mut l = Link {
+                    pid: p.pid,
+                    io: Box::new(sim),
+                };
+                let old = c.read(&mut l)?;
+                let Value::Optimizer(mut rule) = old else {
+                    unreachable!()
+                };
+                assert_eq!(rule.battery_warning, expected);
+                assert_eq!(rule.limit, 65);
+                assert_eq!(rule.full, system::one_full_charge(p.pid).then_some(true));
+                assert!(!serde_json::to_string(&rule)?.contains("warning"));
+                warnings += usize::from(rule.battery_warning);
+                rule.battery_warning = !expected;
+                assert!(c.change(&mut l, old, Value::Optimizer(rule)).is_err());
+                assert!(writes.borrow().is_empty());
+                if expected {
+                    rule.battery_warning = true;
+                    rule.limit = 70;
+                    c.change(&mut l, old, Value::Optimizer(rule))?;
+                    assert_eq!(*writes.borrow(), [vec![31, 7, 18, 0xc6]]);
+                }
+            }
+        }
+        assert_eq!(warnings, 40);
         Ok(())
     }
 
@@ -4965,6 +5272,12 @@ mod tests {
             || matches!(pid, 0x548 | 0x54a | 0x55a | 0x55c | 0x55e | 0x5ab | 0x5ad)
         {
             let mut sim = headset();
+            if speakers::leviathan::supported(pid) {
+                let x = pid == speakers::leviathan::X;
+                let mut bands = vec![if x { 5 } else { 50 }; 11];
+                bands[0] = u8::from(x);
+                sim.values.insert((8, 4, 0, 0), bands);
+            }
             if speakers::v2::supported(pid) {
                 let mut bands = vec![12; 11];
                 bands[0] = 0;
@@ -4985,6 +5298,7 @@ mod tests {
         } else if let Some(s) = PRODUCTS
             .get(&pid)
             .and_then(|p| calibration::surfaces::spec(p.model))
+            .filter(|s| !s.focus())
         {
             // An unused surface register is empty. The generic proximity
             // fixture contains an active Orca asymmetric configuration.
@@ -5020,6 +5334,10 @@ mod tests {
             // fixed-color editions cannot display or replace safely.
             sim.values
                 .insert((15, 2, 0, 4), vec![0, 4, 1, 0, 0, 1, 0, 255, 0]);
+        }
+        if system::panel::Field::Startup.available(pid) {
+            sim.values.insert((0, 7, 0, 0), vec![1, 8, 0, 0]);
+            sim.values.insert((15, 24, 0, 0), vec![0]);
         }
         if let Some(spec) = legacy_matrix::find(pid) {
             let (rows, cols) = spec.size;
@@ -5069,7 +5387,7 @@ mod tests {
             let mut l = fake(pid);
             assert_eq!(
                 Control::Battery(31).read(&mut l).unwrap(),
-                Value::Battery(63, true)
+                Value::Battery(63, crate::catalog::Charge::Known(true))
             );
             Control::SilenceTimeout
                 .change(&mut l, Value::Sleep(900), Value::Sleep(1800))
@@ -5109,7 +5427,10 @@ mod tests {
                 Control::PlaybackEq,
                 Ok(Value::SpeakerEq(speakers::Curve::Game))
             )));
-            assert!(rows.contains(&(Control::Battery(31), Ok(Value::Battery(100, true)))));
+            assert!(rows.contains(&(
+                Control::Battery(31),
+                Ok(Value::Battery(100, crate::catalog::Charge::Known(true)))
+            )));
             assert!(rows.contains(&(Control::SilenceDetection, Ok(Value::Toggle(true)))));
             assert!(rows.contains(&(Control::SilenceTimeout, Ok(Value::Sleep(1200)))));
             assert!(writes.borrow().is_empty());
@@ -5167,7 +5488,10 @@ mod tests {
             let rows = read_controls(p, &mut link);
             assert_eq!(rows.len(), 8);
             assert!(rows.iter().all(|(_, r)| r.is_ok()), "{rows:?}");
-            assert!(rows.contains(&(Control::Battery(31), Ok(Value::Battery(63, true)))));
+            assert!(rows.contains(&(
+                Control::Battery(31),
+                Ok(Value::Battery(63, crate::catalog::Charge::Known(true)))
+            )));
             assert!(log.borrow().is_empty());
             for (c, old, new) in [
                 (
@@ -5447,6 +5771,181 @@ mod tests {
     }
 
     #[test]
+    fn chroma_list_rejections_keep_their_typed_status_and_skip_the_active_read() {
+        struct Denied(Simulated);
+        impl crate::link::Transport for Denied {
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                assert_eq!(b[6], 15);
+                assert!(matches!(b[7], 0x80 | 0x81 | 0x84));
+                self.0.send(b)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                let mut b = self.0.recv()?;
+                if b[7] == 0x81 {
+                    b[0] = 5;
+                }
+                Ok(b)
+            }
+        }
+        let mut connections = 0;
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.family == "Keyboard" && legacy_matrix::find(p.pid).is_none())
+        {
+            let Some(tx) = p.controls.iter().find_map(|c| match c {
+                Control::Chroma(tx) => Some(*tx),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let [h, w] = keyboard_backlight(p.pid).map_or([6, 22], |(_, size)| size);
+            let mut sim = Simulated::default();
+            sim.values.insert((15, 0, 0, 0), vec![5, 1, 3, h, w]);
+            let mut link = Link {
+                pid: p.pid,
+                io: Box::new(Denied(sim)),
+            };
+            let mut first = ReadFailure::default();
+            // Restrict this probe to the Chroma endpoint.
+            let keyboard = Product {
+                pid: p.pid,
+                model: p.model,
+                variant: p.variant,
+                family: p.family,
+                name: p.name,
+                bluetooth: p.bluetooth,
+                interface: p.interface,
+                controls: vec![Control::Chroma(tx)],
+            };
+            let rows = read_controls_observed(&keyboard, &mut link, &mut first, Control::read);
+            let effect = Control::Effect {
+                tx,
+                zone: 5,
+                mask: 0,
+            };
+            assert!(
+                rows.contains(&(effect, Err("0F/81 unsupported".to_owned()))),
+                "{:04X}",
+                p.pid
+            );
+            assert_eq!(first.status(&rows).and_then(|s| s.code_for(p.pid)), Some(5));
+            assert_eq!(p.diagnostic_label(effect), Some("Backlight effect"));
+            connections += 1;
+        }
+        assert!(connections > 40);
+    }
+
+    #[test]
+    fn tkl_effect_discovery_retains_the_failed_stage_without_authorizing_a_color() -> Result<()> {
+        // Simulated negative cases, not reports from this keyboard. Keep
+        // the cable and its own receiver separate even on the same model.
+        for (pid, tx) in [
+            (0x02d7, 0x1f),
+            (0x02d5, 0x9f),
+            (0x02d4, 0x1f),
+            (0x02d2, 0x9f),
+        ] {
+            let p = &PRODUCTS[&pid];
+            assert!(p.controls.contains(&Control::Chroma(tx)));
+            let level = Control::Zone { tx, zone: 5 };
+            for (list, effect, phase) in [
+                (vec![5], None, "0F/81"),
+                (vec![5, 8], None, "0F/81"),
+                (vec![4, 1], None, "0F/81"),
+                (vec![5, 1], Some(vec![0, 5, 3, 0, 0, 0]), "0F/82"),
+                (vec![5, 1], Some(vec![1, 5, 1, 0, 0, 1, 7, 1, 9]), "0F/82"),
+                (vec![5, 1], Some(vec![0, 5, 1, 0, 0, 1]), "0F/82"),
+                (
+                    vec![5, 1, 3],
+                    Some(vec![0, 5, 3, 0, 0, 1, 7, 1, 9]),
+                    "0F/82",
+                ),
+            ] {
+                let mut sim = Simulated::default();
+                let writes = sim.writes.clone();
+                sim.values.insert((15, 0, 0, 0), vec![5, 1, 3, 6, 22]);
+                sim.values.insert((15, 4, 0, 5), vec![0, 5, 102]);
+                sim.values.insert((15, 1, 0, 0), list);
+                if let Some(bytes) = effect {
+                    sim.values.insert((15, 2, 0, 5), bytes);
+                }
+                let mut link = Link {
+                    pid,
+                    io: Box::new(sim),
+                };
+                let (slot, rows, _) = verified_controls(p, &mut link)?;
+                assert!(rows.contains(&(level, Ok(Value::Brightness(102)))));
+                let (unread, error) = rows
+                    .iter()
+                    .find(|(c, _)| matches!(*c, Control::Effect { tx: t, zone: 5, .. } if t == tx))
+                    .unwrap();
+                assert_eq!(unread.read_only(), phase == "0F/81");
+                let reason = error.as_ref().unwrap_err();
+                assert!(reason.contains(phase), "{pid:04X} {reason}");
+                let allowed: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(c, v)| v.as_ref().ok().map(|&v| (*c, v)))
+                    .collect();
+                let next = Value::Effect(1, [9, 4, 3]);
+                assert!(quick_lighting::Plan::build(pid, &allowed, None, Some(next)).is_err());
+                assert!(quick_lighting::Plan::build(pid, &allowed, Some(50), None).is_ok());
+                let mut session = Session::from_controls(link, allowed, slot);
+                assert!(
+                    session
+                        .apply(Change {
+                            pid,
+                            control: *unread,
+                            previous: Value::Effect(3, [0; 3]),
+                            next,
+                        })
+                        .is_err()
+                );
+                assert!(writes.borrow().is_empty());
+            }
+        }
+        for pid in [0x02d6, 0x02d3] {
+            assert!(PRODUCTS[&pid].bluetooth && !scenes::candidate(pid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tkl_static_reread_permits_only_the_verified_live_effect() -> Result<()> {
+        for (pid, tx) in [
+            (0x02d7, 0x1f),
+            (0x02d5, 0x9f),
+            (0x02d4, 0x1f),
+            (0x02d2, 0x9f),
+        ] {
+            let mut sim = Simulated::default();
+            let writes = sim.writes.clone();
+            sim.values.insert((15, 0, 0, 0), vec![5, 1, 3, 6, 22]);
+            sim.values.insert((15, 4, 0, 5), vec![0, 5, 102]);
+            sim.values
+                .insert((15, 2, 0, 5), vec![0, 5, 1, 0, 0, 1, 16, 8, 2]);
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let (slot, rows, _) = verified_controls(&PRODUCTS[&pid], &mut link)?;
+            let allowed: Vec<_> = rows
+                .into_iter()
+                .filter_map(|(c, v)| v.ok().map(|v| (c, v)))
+                .collect();
+            let color = Value::Effect(1, [9, 4, 3]);
+            let plan = quick_lighting::Plan::build(pid, &allowed, None, Some(color))?;
+            assert!(writes.borrow().is_empty());
+            let mut session = Session::from_controls(link, allowed, slot);
+            session.apply_quick_lighting(plan)?;
+            assert_eq!(
+                *writes.borrow(),
+                [vec![tx, 15, 2, 0, 5, 1, 0, 0, 1, 9, 4, 3]]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn keyboard_spectrum_ignores_only_the_unused_live_backlight_palette() -> Result<()> {
         let effect = |tx, mask| Control::Effect { tx, zone: 5, mask };
         let spectrum = effect(0x1f, 1 << 3);
@@ -5693,6 +6192,15 @@ mod tests {
                 }),
             }
         };
+        let charging = [
+            Charge::Known(false),
+            Charge::Known(true),
+            Charge::Failed,
+            Charge::ForeignObject,
+            Charge::Fast,
+            Charge::FullCurrent,
+            Charge::Limited,
+        ];
         for (pid, interface, tx) in [
             (0x75, 0, 0),
             (0xa22, 0, 0),
@@ -5711,21 +6219,28 @@ mod tests {
             let mut session = Session::from_controls(link, vec![], None);
             assert_eq!(
                 session.battery(pid, &Default::default()).unwrap(),
-                (49, true)
+                (49, Charge::Known(true))
             );
             assert!(Control::Battery(tx ^ 0x80).read(&mut fake(pid)).is_err());
+            for (status, charge) in charging.into_iter().enumerate() {
+                let mut link = meter(pid, tx, None, None, vec![0, status as u8], vec![0, 127]);
+                assert_eq!(control.read(&mut link).unwrap(), Value::Battery(49, charge));
+            }
         }
         for pid in [0x904, 0xa21, 0x2ca, 0x2ce] {
-            assert!(PRODUCTS[&pid].battery_control().is_none());
+            assert_eq!(
+                PRODUCTS[&pid].battery_control().copied(),
+                matches!(pid, 0x2ca | 0x2ce).then_some(Control::BluetoothBattery)
+            );
             assert!(Control::Battery(0).read(&mut fake(pid)).is_err());
         }
         let via = Some((crate::model::DOCK, true));
         let control = Control::Battery(0x80);
-        for (status, charging) in [(0, false), (4, true), (5, true), (6, false)] {
-            let mut valid = meter(0x2da, 0x80, via, None, vec![0, status], vec![0, 255]);
+        for (status, charge) in charging.into_iter().enumerate() {
+            let mut valid = meter(0x2da, 0x80, via, None, vec![0, status as u8], vec![0, 255]);
             assert_eq!(
                 control.read(&mut valid).unwrap(),
-                Value::Battery(100, charging)
+                Value::Battery(100, charge)
             );
         }
         for (pid, tx, route) in [
@@ -5735,12 +6250,16 @@ mod tests {
             let mut invalid = meter(pid, tx, route, None, vec![0, 0], vec![0, 255]);
             assert!(Control::Battery(tx).read(&mut invalid).is_err());
         }
+        // Link rejects mismatched selectors before decoding. The level
+        // still needs its own complete, correctly addressed reply.
+        for status in [vec![1, 0], vec![1, 2], vec![1, 3], vec![0, 7], vec![0]] {
+            let mut partial = meter(0x2c9, 0x80, via, None, status, vec![0, 80]);
+            assert_eq!(
+                control.read(&mut partial).unwrap(),
+                Value::Battery(31, Charge::Unavailable)
+            );
+        }
         for (status, level, moved) in [
-            (vec![1, 0], vec![0, 80], None),
-            (vec![0, 2], vec![0, 80], None),
-            (vec![0, 3], vec![0, 80], None),
-            (vec![0, 7], vec![0, 80], None),
-            (vec![0], vec![0, 80], None),
             (vec![0, 1], vec![1, 80], None),
             (vec![0, 1], vec![0], None),
             (vec![0, 1], vec![0, 80], Some(1)),
@@ -5778,7 +6297,10 @@ mod tests {
                     device: Simulated::default(),
                 }),
             };
-            assert_eq!(c.read(&mut link).unwrap(), Value::Battery(100, false));
+            assert_eq!(
+                c.read(&mut link).unwrap(),
+                Value::Battery(100, Charge::LevelOnly)
+            );
         }
     }
 
@@ -6063,6 +6585,103 @@ mod tests {
             };
             assert!(c.change(&mut l, state(None), state(Some(1))).is_err());
             assert!(log.borrow().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn receiver_indicators_and_link_quality_belong_to_the_original_radio() -> Result<()> {
+        use Control::{ReceiverLeds as Leds, ReceiverQuality as Quality};
+        for (&pid, product) in &*PRODUCTS {
+            let triple = matches!(pid, 0xbf | 0xe6 | 0xf0 | 0xb005);
+            assert_eq!(product.controls.contains(&Leds), triple);
+            assert_eq!(product.controls.contains(&Quality), triple);
+            for &c in product
+                .controls
+                .iter()
+                .filter(|c| c.original_receiver_only())
+            {
+                let sim = Simulated {
+                    receiver: Some((crate::model::DOCK, false)),
+                    ..Default::default()
+                };
+                let writes = sim.writes.clone();
+                let mut l = Link {
+                    pid,
+                    io: Box::new(sim),
+                };
+                let _ = read_controls_with(product, &mut l, |field, _| {
+                    assert!(!field.original_receiver_only());
+                    bail!("skip unrelated control")
+                });
+                assert!(c.read(&mut l).is_err());
+                assert!(
+                    c.change(
+                        &mut l,
+                        Value::ReceiverLeds([1, 2, 3]),
+                        Value::ReceiverLeds([0, 2, 3])
+                    )
+                    .is_err()
+                );
+                assert!(writes.borrow().is_empty());
+            }
+            if !triple {
+                continue;
+            }
+            let sim = Simulated::default();
+            let writes = sim.writes.clone();
+            let mut l = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let mut modes = [1, 2, 3];
+            for i in 0..3 {
+                let old = Value::ReceiverLeds(modes);
+                assert_eq!(Leds.read(&mut l)?, old);
+                modes[i] = [2, 0, 4][i];
+                Leds.change(&mut l, old, Value::ReceiverLeds(modes))?;
+                assert_eq!(
+                    writes.borrow()[i],
+                    [0x1f, 7, 0x15, modes[0], modes[1], modes[2]]
+                );
+            }
+            assert!(
+                Leds.change(
+                    &mut l,
+                    Value::ReceiverLeds([1, 2, 3]),
+                    Value::ReceiverLeds([0; 3])
+                )
+                .is_err()
+            );
+            assert_eq!(Quality.read(&mut l)?, Value::ReceiverQuality(4));
+            assert!(Quality.read_only());
+            assert!(
+                Quality
+                    .change(&mut l, Value::ReceiverQuality(4), Value::ReceiverQuality(2))
+                    .is_err()
+            );
+            assert_eq!(writes.borrow().len(), 3);
+        }
+        for q in [0, 1, 2, 3, 4, 5, 255] {
+            let mut sim = Simulated::default();
+            sim.values.insert((7, 0x16, 0, 0), vec![q]);
+            let mut session = Session(
+                Some((
+                    Link {
+                        pid: 0xe6,
+                        io: Box::new(sim),
+                    },
+                    vec![],
+                )),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(session.receiver_quality(0xf0), None);
+            assert_eq!(
+                session.receiver_quality(0xe6),
+                (1..=4).contains(&q).then_some(q)
+            );
         }
         Ok(())
     }
@@ -6553,8 +7172,10 @@ mod tests {
             pid: 0x91,
             io: Box::new(sim),
         };
+        l.pid = 0xbf;
+        assert!(Control::ReceiverLeds.read(&mut l).is_err());
+        l.pid = 0x91;
         for control in [
-            Control::ReceiverLeds,
             Control::SwitchOptimization,
             Control::Threshold(0xff),
             Control::Sleep(0x1f),
@@ -6574,13 +7195,18 @@ mod tests {
         for (control, invalid) in [
             (Control::Sleep(0x1f), Value::Sleep(901)),
             (Control::Threshold(0xff), Value::Threshold(11)),
-            (Control::Indicator(0xff), Value::Indicator(0)),
             (fast, Value::Polling(250)),
         ] {
             let old = control.read(&mut l).unwrap();
             assert!(control.change(&mut l, old, invalid).is_err());
         }
+        let single = Control::Indicator(0xff);
+        assert!(single.read(&mut l).is_err());
+        l.pid = 0xb3;
+        let old = single.read(&mut l).unwrap();
+        assert!(single.change(&mut l, old, Value::Indicator(0)).is_err());
         assert!(writes.borrow().is_empty());
+        l.pid = 0x91;
         assert!(
             fast.change(&mut l, Value::Polling(1000), Value::Polling(8000))
                 .is_err()
@@ -6756,7 +7382,7 @@ mod tests {
             c.change(&mut l, old, Value::Subwoofer(7))?;
             assert_eq!(
                 Control::PlaybackEq.read(&mut l).is_ok(),
-                matches!(pid, 0x55a | 0x55c)
+                matches!(pid, 0x548 | 0x55a | 0x55c)
             );
         }
         Ok(())
@@ -7106,6 +7732,7 @@ mod tests {
                 pid,
                 action: Action::Toggle,
                 expected: Some(reviewed),
+                identity: None,
             };
             let unit = units::Unit::new(pid, b"keyboard", 1);
             let outcome = units::Scope::Device(unit).run(|| {
@@ -7442,6 +8069,12 @@ mod tests {
             for (c, old) in rows {
                 let old = old.unwrap();
                 let new = match old {
+                    Value::WindowsMode(_) => unreachable!("Physical selector is read only"),
+                    Value::ReceiverQuality(level) => {
+                        assert_eq!(level, 4);
+                        assert!(c.read_only());
+                        continue;
+                    }
                     Value::Seiren(..) => {
                         unreachable!("Broadcaster controls tested on their own route")
                     }
@@ -7451,6 +8084,7 @@ mod tests {
                     Value::HeadphoneEq(_)
                     | Value::BandEq(_)
                     | Value::MicEq(_)
+                    | Value::BluetoothEq(_)
                     | Value::StoredEq(_)
                     | Value::StoreEq(_)
                     | Value::Cancellation { .. }
@@ -7461,6 +8095,7 @@ mod tests {
                     | Value::Processor(_)
                     | Value::SpeakerEq(_)
                     | Value::NommoEq(_)
+                    | Value::SoundbarEq(_)
                     | Value::AudioEnhancement(_)
                     | Value::Subwoofer(_)
                     | Value::Headset(..) => {
@@ -7536,6 +8171,7 @@ mod tests {
                         let s = spec(p.model).unwrap();
                         Value::Mat(
                             s.setting(&Mat {
+                                landing: None,
                                 key: s.mats[0].clone(),
                                 level: 3,
                                 sample: None,
@@ -7560,7 +8196,7 @@ mod tests {
                     }
                     Value::Polling(_) => Value::Polling(125),
                     Value::Battery(level, charging) => {
-                        assert_eq!((level, charging), (100, true));
+                        assert_eq!((level, charging), (100, Charge::Known(true)));
                         continue;
                     }
                     Value::EarbudLevels(_)
@@ -7827,8 +8463,47 @@ mod tests {
         );
         for p in PRODUCTS.values() {
             assert!(PRODUCTS.contains_key(&p.model), "{:04X}", p.pid);
-            if p.dedicated() || p.variant == "BLE" || p.variant == "Shared" {
+            if p.dedicated() || p.variant == "Shared" {
                 assert!(p.controls.is_empty())
+            }
+            if p.variant == "BLE" {
+                assert!(p.bluetooth && p.interface.is_none());
+                if p.pid == ble::KITTY_V3
+                    || matches!(p.family, "Mouse" | "Keyboard")
+                        && !matches!(p.pid, 0x0049 | 0x0056 | 0x0206)
+                {
+                    assert_eq!(p.controls.first(), Some(&Control::BluetoothBattery));
+                    if p.family == "Keyboard" && p.pid != 0x0278 {
+                        assert!(matches!(
+                            p.controls.as_slice(),
+                            [
+                                Control::BluetoothBattery,
+                                Control::BluetoothEffect { zone: 0, .. }
+                            ]
+                        ));
+                    } else if p.family == "Mouse" {
+                        assert_eq!(
+                            p.controls.last(),
+                            Some(&Control::BluetoothStages { editable: true })
+                        );
+                        assert!(matches!(
+                            p.controls[1..p.controls.len() - 1],
+                            [Control::BluetoothMouseSleep]
+                                | [Control::BluetoothMouseSleep, Control::BluetoothThreshold]
+                        ));
+                    } else {
+                        assert_eq!(p.controls.len(), 1);
+                    }
+                } else if p.pid == ble::lighting::STRIPS {
+                    assert_eq!(p.controls.len(), 3);
+                    assert!(
+                        p.controls
+                            .iter()
+                            .all(|c| matches!(c, Control::BluetoothEffect { zone: 26..=28, .. }))
+                    );
+                } else {
+                    assert!(p.controls.is_empty());
+                }
             }
         }
         assert_eq!(PRODUCTS[&0xa8].model, 0xa7);

@@ -79,7 +79,7 @@ pub(in crate::catalog) fn earbuds(pid: u16) -> bool {
 // other protocolAudio headsets below use FF14:1 for report 02.
 // USB descriptors in openrazer/openrazer#2960, #2961, #2298, #2974,
 // #2699, #2567, #2733 and #2953.
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(test, not(target_os = "macos")))]
 pub(super) fn output_usage(pid: u16) -> Option<(u16, u16)> {
     use Kind::*;
     match model(pid)?.kind {
@@ -1198,14 +1198,11 @@ impl Model {
         firmware_reply(p, &wire[9..13])
     }
 
-    // Synapse AudioBillieT1 and AudioValkyrie read the local endpoint
-    // only. A receiver reports itself, even when a headset is attached.
+    // Synapse AudioBillieT1, AudioBillieT2 and AudioValkyrie read the
+    // local endpoint. Never label a receiver version as a headset version.
     pub(super) fn firmware_command(self) -> Option<u8> {
-        matches!(self.kind, Kind::BilliePro | Kind::Valkyrie).then_some(if self.receiver {
-            0x93
-        } else {
-            0x87
-        })
+        matches!(self.kind, Kind::BilliePro | Kind::Billie | Kind::Valkyrie)
+            .then_some(if self.receiver { 0x93 } else { 0x87 })
     }
 
     fn local_firmware(
@@ -1217,7 +1214,9 @@ impl Model {
             .firmware_command()
             .context("No local firmware command")?;
         ensure!(
-            p[..8] == [0, 31, 0, 0, 0, 4, 0, op] && p[8..88].iter().all(|&b| b == 0),
+            p[..8] == [0, 31, 0, 0, 0, 4, 0, op]
+                && p[8..88].iter().all(|&b| b == 0)
+                && p[88..] == [4 ^ op, 0],
             "Invalid local firmware query"
         );
         // protocolAudio GET [2, 0, 0], with the radio forwarding bit clear.
@@ -1229,6 +1228,12 @@ impl Model {
         sent[62] = xor(&sent[..62]);
         let wire = transfer(&sent)?;
         self.audio_reply(&sent, &wire, 24)?;
+        if self.kind == Kind::Billie {
+            // Product 1387, chunks 7930/9656 and 555. USB 056B and
+            // local receiver 056C both return the first four bytes.
+            // Never switch modes or fall back to a forwarded version.
+            return firmware_reply(p, &wire[13..17]);
+        }
         // Synapse findMaxVersion compares each component's four numeric
         // parts in order. Never substitute a default for an empty list.
         let version = wire[13..37].chunks_exact(4).max().unwrap();
@@ -1346,6 +1351,9 @@ impl Model {
 impl Transport for Headset {
     fn send(&mut self, p: &[u8; 90]) -> Result<()> {
         ensure!(self.reply.is_none(), "Pending audio response");
+        if crate::catalog::scenes::wired::allowed(self.model.pid, p) {
+            return self.wired_lighting(p);
+        }
         if p[6..8] == [15, 3] {
             return self.send_row(p);
         }

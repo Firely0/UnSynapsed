@@ -13,6 +13,23 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::brightness::step as step_brightness;
 
+/// Current timing only. An indicator session never reads color profiles
+/// or opens a rate preview to watch for desktop refresh changes.
+pub(super) fn observed_rate(pid: u16) -> Option<u32> {
+    #[cfg(windows)]
+    return windows::observed_rate(pid);
+    #[cfg(target_os = "linux")]
+    return linux::observed_rate(pid).ok();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+mod color;
+pub use color::{Profiles, Signal};
+mod rates;
 pub mod report;
 pub const MONITOR_RATE: &str = "Refresh Rate";
 pub const DISPLAY: &str = "Laptop Display";
@@ -55,17 +72,16 @@ pub fn supported(pid: u16) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Profiles {
-    pub names: Vec<String>,
-    pub current: String,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Panel {
     key: String,
     pub size: (u32, u32),
     pub rates: Vec<u32>, // milliHz
     pub rate: u32,
     pub colors: Result<Profiles, String>,
+    pub signal: Option<Signal>,
+    // Only an observation about this active panel. It cannot authorize a
+    // profile change, identify its firmware or change its rate menu.
+    boe: bool,
 }
 impl Panel {
     pub fn battery(&self) -> Option<u32> {
@@ -90,13 +106,8 @@ impl Panel {
         self.rates.push(self.rate);
         self.rates.sort_unstable();
         self.rates.dedup();
-        if let Ok(c) = &mut self.colors {
-            c.names.sort();
-            c.names.dedup();
-            if c.names.is_empty() || c.current.is_empty() || !c.names.contains(&c.current) {
-                self.colors =
-                    Err("No selectable color profiles are associated with this panel.".into());
-            }
+        if let Ok(c) = self.colors {
+            self.colors = c.normalize();
         }
         Ok(self)
     }
@@ -112,9 +123,27 @@ pub fn friendly(name: &str) -> &str {
 pub struct View {
     pub pid: u16,
     pub panel: Panel,
+    policy: rates::Policy,
     pub battery: bool,
     pub testing: Option<Instant>,
 }
+// EDID encodes the manufacturer as three five-bit letters, B, O and E.
+#[cfg(any(windows, target_os = "linux"))]
+const BOE: u16 = (2 << 10) | (15 << 5) | 5;
+
+fn panel_notice(pid: u16) -> bool {
+    matches!(pid, 0x02b7 | 0x02c5..=0x02c7 | 0x02e0 | 0x02e1)
+}
+
+impl View {
+    /// A manufacturer match alone cannot confirm an update. The vendor's
+    /// notice also uses unit ranges and a separate tool's completion marker.
+    /// Never substitute the BIOS, EC or controller version for panel firmware.
+    pub fn check_panel_separately(&self) -> bool {
+        self.panel.boe && panel_notice(self.pid) && matches!(self.policy, rates::Policy::Limit(_))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Try(u32),
@@ -133,7 +162,7 @@ impl Request {
         match self.action {
             Action::Battery(true) => format!(
                 "Use {} on battery while UnSynapsed runs? The current {} refresh rate returns on AC power. The rule stops if the panel or its settings change elsewhere.",
-                hz(self.before.panel.battery().unwrap_or(60_000)),
+                hz(self.before.battery_rate().unwrap_or(60_000)),
                 hz(self.before.panel.rate)
             ),
             Action::Profile(i) => format!(
@@ -153,6 +182,9 @@ impl Request {
 }
 
 trait Host {
+    fn policy(&self, pid: u16) -> rates::Policy {
+        rates::Policy::detect(pid)
+    }
     fn panel(&self) -> Result<Panel>;
     fn set_rate(&self, current: &Panel, rate: u32) -> Result<()>;
     fn set_profile(&self, current: &Panel, profile: &str) -> Result<()>;
@@ -185,6 +217,7 @@ struct Revert {
 #[derive(Default)]
 pub struct Service {
     recovery: Option<Revert>,
+    color_rollback: Option<color::Rollback>,
     panel: Option<View>,
     restore: Option<u32>,
     power: Option<Source>,
@@ -204,12 +237,16 @@ impl Service {
         .map_err(|e| format!("{e:#}"))
     }
     pub fn running(&self) -> Option<u16> {
-        self.recovery.as_ref().map(|r| r.view.pid).or_else(|| {
-            self.panel
-                .as_ref()
-                .filter(|_| self.restore.is_some())
-                .map(|v| v.pid)
-        })
+        self.color_rollback
+            .as_ref()
+            .map(|r| r.pid)
+            .or_else(|| self.recovery.as_ref().map(|r| r.view.pid))
+            .or_else(|| {
+                self.panel
+                    .as_ref()
+                    .filter(|_| self.restore.is_some())
+                    .map(|v| v.pid)
+            })
     }
     pub fn tick(&mut self) -> Option<(u16, Update)> {
         let pid = self.running()?;
@@ -222,6 +259,10 @@ impl Service {
         if only.is_some_and(|id| id != pid) {
             return None;
         }
+        let color = self.finish_color(&Desktop(pid));
+        if self.restore.is_none() && self.recovery.is_none() {
+            return color.map(|r| (pid, r.map_err(|e| format!("{e:#}"))));
+        }
         let mut result = self.restore(&Desktop(pid));
         // On shutdown there may be no next tick. Give a transient
         // disconnect a short grace period without retrying writes.
@@ -231,6 +272,9 @@ impl Service {
             }
             std::thread::sleep(Duration::from_millis(100));
             result = self.restore(&Desktop(pid));
+        }
+        if let Some(Err(e)) = color {
+            result = Err(e);
         }
         Some((pid, result.map_err(|e| format!("{e:#}"))))
     }
@@ -250,23 +294,25 @@ impl Service {
     }
     fn read(&mut self, pid: u16, h: &impl Host) -> Result<View> {
         ensure!(supported(pid), "No display controls for this device");
+        ensure!(self.color_rollback.is_none(), color::PENDING);
         ensure!(
             self.recovery.is_none(),
             "Waiting for the original panel to restore the refresh rate."
         );
         let panel = h.panel()?.normalize()?;
+        let policy = h.policy(pid);
         ensure!(
             self.restore.is_none()
-                || self
-                    .panel
-                    .as_ref()
-                    .is_some_and(|v| v.pid == pid && v.panel.same_screen(&panel)),
+                || self.panel.as_ref().is_some_and(|v| v.pid == pid
+                    && v.panel.same_screen(&panel)
+                    && v.policy == policy),
             "Restore the previous screen before selecting a different display."
         );
         let previous = self.panel.take();
         let mut view = View {
             pid,
             panel,
+            policy,
             battery: false,
             testing: None,
         };
@@ -297,7 +343,9 @@ impl Service {
     }
     fn rate(&mut self, h: &impl Host, mut v: View, target: u32) -> Result<View> {
         ensure!(
-            v.panel.rates.contains(&target),
+            v.panel.rates.contains(&target)
+                && (self.restore == Some(target)
+                    || (v.policy == h.policy(v.pid) && v.rate_allowed(target))),
             "Unsupported refresh rate at the current resolution"
         );
         if v.panel.rate != target {
@@ -370,6 +418,7 @@ impl Service {
             );
             if current.rate == r.original {
                 r.view.panel = current;
+                r.view.policy = h.policy(r.view.pid);
                 self.panel = Some(r.view.clone());
                 return Ok(r.view);
             }
@@ -389,6 +438,7 @@ impl Service {
         now: Instant,
         source: Option<Source>,
     ) -> Result<View> {
+        ensure!(self.color_rollback.is_none(), color::PENDING);
         ensure!(
             self.panel.as_ref() == Some(&r.before),
             "The display changed. Read controls again."
@@ -416,6 +466,10 @@ impl Service {
                     view.testing.is_some_and(|until| now < until),
                     "Refresh rate preview expired"
                 );
+                ensure!(
+                    view.policy == h.policy(pid) && view.rate_allowed(view.panel.rate),
+                    "Display settings changed. Read controls again."
+                );
                 self.restore = None;
                 view.testing = None;
                 self.panel = Some(view.clone());
@@ -429,12 +483,12 @@ impl Service {
                     "Finish the current display change first"
                 );
                 let battery = view
-                    .panel
-                    .battery()
+                    .battery_rate()
                     .context("No 60 Hz mode at this resolution")?;
                 let before = view.panel.rate;
                 ensure!(
-                    before > battery && matches!(source, Some(Source::Battery | Source::Plugged)),
+                    view.battery_ready()
+                        && matches!(source, Some(Source::Battery | Source::Plugged)),
                     "Choose a higher desktop rate and check laptop power"
                 );
                 view.battery = true;
@@ -457,26 +511,7 @@ impl Service {
                     view.testing.is_none() && view.panel.colors == r.before.panel.colors,
                     "Read the latest profile list first"
                 );
-                let p = view
-                    .panel
-                    .colors
-                    .as_ref()
-                    .ok()
-                    .context("No color profiles")?;
-                let name = p.names.get(i).context("Unknown profile")?;
-                ensure!(name != &p.current, "This profile is already active");
-                h.set_profile(&view.panel, name)?;
-                let result = self.fresh(h)?;
-                ensure!(
-                    result
-                        .panel
-                        .colors
-                        .as_ref()
-                        .is_ok_and(|c| c.current == *name),
-                    "The system did not confirm the default profile"
-                );
-                self.panel = Some(result.clone());
-                Ok(result)
+                self.set_color(h, view, i)
             }
             _ => bail!("This display change is no longer active"),
         }
@@ -487,6 +522,13 @@ impl Service {
         now: Instant,
         source: Option<Source>,
     ) -> Option<Result<View>> {
+        if let Some(undo) = &self.color_rollback {
+            if now < undo.next {
+                return None;
+            }
+            let result = self.undo_color(h);
+            return self.color_rollback.is_none().then_some(result);
+        }
         if let Some(r) = &self.recovery {
             if now < r.next {
                 return None;
@@ -503,7 +545,7 @@ impl Service {
             && self.power != source
         {
             let target = if source == Some(Source::Battery) {
-                v.panel.battery()?
+                v.battery_rate()?
             } else {
                 self.restore?
             };

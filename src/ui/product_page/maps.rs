@@ -1,4 +1,4 @@
-//! The two software keypads switch only inside an explicitly enabled session.
+//! Local keypads switch only inside an explicitly enabled session.
 //! Reuse named local profiles so import, rename, deletion and undo share the
 //! same assignment data as the rest of Customize.
 use super::*;
@@ -18,7 +18,7 @@ enum Change {
 fn free(names: &BTreeMap<u8, String>) -> Option<u8> {
     (1..=8).find(|id| !names.contains_key(id))
 }
-fn update(p: &mut Profiles, op: Change) -> Result<()> {
+fn update(model: u16, p: &mut Profiles, op: Change) -> Result<()> {
     let previous = p.selected.clone();
     let bank = maps::member(p, &previous).map(|m| m.bank.clone());
     match op {
@@ -68,6 +68,7 @@ fn update(p: &mut Profiles, op: Change) -> Result<()> {
                 p.copy_active(name.clone(), false)
             } else {
                 p.entries.insert(name.clone(), Default::default());
+                crate::game_input::quick::Keyboard::initialize(model, p, &name);
                 p.selected = name.clone();
             }
             maps::attach(p, &name, Some(Member { bank: tag, id }))?;
@@ -231,7 +232,13 @@ impl App {
                     });
                 });
             });
-            if let Some(id) = playing.and_then(|s| s.keymap())
+            if let Some(id) = playing
+                .filter(|s| {
+                    maps::member(set, s.profile())
+                        .zip(active)
+                        .is_some_and(|(a, b)| a.bank == b.bank)
+                })
+                .and_then(|s| s.keymap())
                 && let Some(name) = names.get(&id)
             {
                 ui.colored_label(GREEN, trf!("Active · {0} · {1}", id, name));
@@ -240,10 +247,20 @@ impl App {
             }
         });
         if let Some(change) = op {
+            let select = matches!(change, Change::Select(_))
+                && maps::isolated(p.model)
+                && !self.catalog_preview(p.pid)
+                && self.hardware.connected.contains(&p.pid);
             let mut next = self.library.clone();
-            if let Err(e) = update(next.products.entry(p.model).or_default(), change) {
+            if let Err(e) = update(p.model, next.products.entry(p.model).or_default(), change) {
                 self.info(format!("{e:#}"));
             } else if self.update_library(next) {
+                if select {
+                    let name = self.library.products[&p.model].selected.clone();
+                    if self.select_local_playback(p.pid, &name) {
+                        self.remember_playback(p);
+                    }
+                }
                 self.product.keymap_name.clear();
                 self.product.profile_selected();
             }
@@ -255,10 +272,119 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_keypads_can_select_copy_and_leave_eight_maps_without_a_slot() -> Result<()> {
+        for pid in [0x0111, 0x0113, 0x0201, 0x0207, 0x0208] {
+            assert!(maps::desktop(pid) && !maps::isolated(pid));
+            let mut set = Profiles::default();
+            for id in 2..=8 {
+                let name = format!("Page {id}");
+                update(pid, &mut set, Change::Create(name.clone(), id == 3))?;
+                assert_eq!(maps::member(&set, &name).unwrap().id, id);
+            }
+            assert!(update(pid, &mut set, Change::Create("Ninth".into(), false)).is_err());
+            update(pid, &mut set, Change::Select("Page 4".into()))?;
+            update(pid, &mut set, Change::Leave)?;
+            assert_eq!(maps::member(&set, "Page 5").unwrap().id, 5);
+            assert!(set.entries.contains_key("Page 4"));
+            update(pid, &mut set, Change::Select("Page 2".into()))?;
+            update(pid, &mut set, Change::Create("Replacement".into(), true))?;
+            assert_eq!(maps::member(&set, "Replacement").unwrap().id, 4);
+            assert!(set.keymaps.is_empty() && set.onboard.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn older_keypad_customize_page_opens_the_local_map_editor() -> Result<()> {
+        let ctx = Context::default();
+        configure(&ctx);
+        for (pid, language) in [
+            (0x207, Language::English),
+            (0x113, Language::German),
+            (0x208, Language::Japanese),
+            (0x201, Language::English),
+            (0x111, Language::English),
+        ] {
+            language.activate();
+            let p = &PRODUCTS[&pid];
+            let mut app = App::workspace(&ctx);
+            app.page = Screen::Product;
+            app.product.select(p);
+            app.hardware.select(pid);
+            let set = app.library.products.entry(pid).or_default();
+            update(pid, set, Change::Create("Build".into(), false))?;
+            let frame = |width| RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1180.))),
+                ..Default::default()
+            };
+            let layout = crate::ui::offscreen_frame(&ctx, frame(710.), |ui| {
+                app.input_layout(ui, p);
+            });
+            let labels: Vec<_> = layout
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                labels.iter().any(|l| l == tr("Keymap")),
+                "{pid:04X} {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|l| l == "2 · Build"),
+                "{pid:04X} {labels:?}"
+            );
+            let (i, b) = p
+                .layout()
+                .buttons
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.id == "KEY_Q")
+                .unwrap();
+            assert!(inputs::route(p, b).is_none());
+            assert!(App::assignment_kinds(p, b, None).contains(&ActionKind::LocalKeymap));
+            app.edit_product_button(i);
+            assert_eq!(app.product.editing, Some(i));
+            app.product.draft.binding = Action::Hold(1).binding();
+            let mut labels = Vec::new();
+            for _ in 0..3 {
+                labels =
+                    crate::ui::offscreen_frame(&ctx, frame(1010.), |_| app.edit_input(&ctx, p, b))
+                        .shapes
+                        .into_iter()
+                        .filter_map(|s| match s.shape {
+                            Shape::Text(t) => Some(t.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+            }
+            assert!(
+                labels.iter().any(|l| l == tr("Switch back on release")),
+                "{pid:04X} {labels:?}"
+            );
+            assert!(
+                !labels
+                    .iter()
+                    .any(|l| l == tr("Check the local action above."))
+            );
+            assert!(app.pending.is_none() && app.playback.is_empty());
+        }
+        Language::English.activate();
+        Ok(())
+    }
+
     #[test]
     fn linked_maps_survive_rename_and_occupied_numbers_are_guarded() -> Result<()> {
         let mut p = Profiles::default();
-        update(&mut p, Change::Create("New".into(), false))?;
+        let model = 0x02eb;
+        use crate::game_input::quick::Keyboard;
+        update(model, &mut p, Change::Create("New".into(), false))?;
+        assert!(!Keyboard::get(&p).override_mapped);
+        Keyboard::default().save(&mut p);
         p.entries.get_mut("Default").unwrap()[0].insert(
             "KEY_1".into(),
             Assignment {
@@ -268,14 +394,15 @@ mod tests {
         );
         p.copy_active("Renamed".into(), true);
         assert_eq!(maps::member(&p, "Renamed").unwrap().id, 2);
-        assert!(update(&mut p, Change::Leave).is_err());
+        assert!(update(model, &mut p, Change::Leave).is_err());
         assert!(maps::in_use(&p, "Renamed").unwrap().contains("KEY_1"));
         p.copy_active("Other".into(), false);
         assert!(maps::member(&p, "Other").is_none());
-        update(&mut p, Change::Select("Renamed".into()))?;
-        update(&mut p, Change::Create("More".into(), true))?;
+        update(model, &mut p, Change::Select("Renamed".into()))?;
+        update(model, &mut p, Change::Create("More".into(), true))?;
+        assert!(Keyboard::get(&p).override_mapped);
         assert_eq!(maps::member(&p, "More").unwrap().id, 3);
-        update(&mut p, Change::Leave)?;
+        update(model, &mut p, Change::Leave)?;
         assert!(p.entries.contains_key("More"));
         assert!(maps::member(&p, "More").is_none());
         Ok(())

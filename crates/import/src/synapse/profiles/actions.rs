@@ -49,7 +49,38 @@ pub(super) fn shortcut(keyboard: &Value) -> Result<Binding> {
     })
 }
 
-fn turbo(mut binding: Binding, group: &Value) -> Result<Binding> {
+fn explicit_rate(value: &Value) -> Result<u8> {
+    let rate = match value {
+        Value::String(text) if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
+            text.parse::<u8>().ok()
+        }
+        Value::Number(n) if n.is_i64() || n.is_u64() => {
+            n.as_u64().and_then(|n| u8::try_from(n).ok())
+        }
+        _ => bail!("Invalid turbo rate"),
+    };
+    rate.filter(|&n| n != 0).context("Turbo rate out of range")
+}
+
+// The mouse and gamepad firmware converter falls back to 1000 / 7 ms
+// only on a missing keysPerSecond in this nested, boolean schema. A null,
+// malformed value, flat legacy flag or combined software action differs.
+fn keyboard_default(group: &Value) -> bool {
+    let mode = &group["turboMode"];
+    mode["isTurbo"] == true
+        && mode.get("keysPerSecond").is_none()
+        && mode.get("isTurboEnabled").is_none()
+        && ["keysPerSecond", "isTurbo", "isTurboEnabled"]
+            .iter()
+            .all(|k| group.get(*k).is_none())
+}
+
+pub(super) fn default_notice(row: &Value, binding: &Binding, id: &str) -> Option<String> {
+    (binding.kind == ActionKind::TurboKey && keyboard_default(&row["keyboardGroup"]))
+        .then(|| format!("Button {id} · Keyboard Turbo rate missing. Using 7 per second."))
+}
+
+fn turbo(mut binding: Binding, group: &Value, device_keys: bool) -> Result<Binding> {
     let turbo = group.get("turboMode").unwrap_or(group);
     if ["isTurbo", "isTurboEnabled"]
         .iter()
@@ -61,9 +92,9 @@ fn turbo(mut binding: Binding, group: &Value) -> Result<Binding> {
             _ => bail!("Unsupported turbo assignment"),
         };
         binding.count = match turbo.get("keysPerSecond") {
-            Some(Value::String(rate)) => rate.parse::<u8>().context("Invalid turbo rate")?,
-            Some(rate) => num(rate)?,
-            None if binding.kind == ActionKind::TurboMouse => 7,
+            Some(rate) => explicit_rate(rate)?,
+            None if binding.kind == ActionKind::TurboMouse => Binding::REPEAT_RATE,
+            None if device_keys && keyboard_default(group) => Binding::REPEAT_RATE,
             None => bail!("Missing turbo rate"),
         };
     }
@@ -78,15 +109,17 @@ pub(super) fn combined(row: &Value) -> Option<crate::bindings::combined::Combine
     if k["mouseGroup"].is_null() {
         return None;
     }
-    let keyboard = turbo(shortcut(k).ok()?, k).ok()?;
-    let mouse =
-        action(&serde_json::json!({"outputType":"mouseGroup","mouseGroup":k["mouseGroup"]}))
-            .ok()?
-            .binding;
+    let keyboard = turbo(shortcut(k).ok()?, k, false).ok()?;
+    let mouse = action(
+        &serde_json::json!({"outputType":"mouseGroup","mouseGroup":k["mouseGroup"]}),
+        false,
+    )
+    .ok()?
+    .binding;
     let c = crate::bindings::combined::Combined { keyboard, mouse };
     c.valid().then_some(c)
 }
-fn action(row: &Value) -> Result<Assignment> {
+pub(super) fn action(row: &Value, device_keys: bool) -> Result<Assignment> {
     let simple = |kind, value| Binding {
         kind,
         value,
@@ -99,7 +132,7 @@ fn action(row: &Value) -> Result<Assignment> {
                 k["mouseGroup"].is_null(),
                 "This action combines a keyboard and a mouse command."
             );
-            turbo(shortcut(k)?, k)?
+            turbo(shortcut(k)?, k, device_keys)?
         }
         Some("macroGroup") => {
             let m = &row["macroGroup"];
@@ -173,7 +206,7 @@ fn action(row: &Value) -> Result<Assignment> {
                     key @ ("RepeatScrollUp" | "RepeatScrollDown" | "RepeatScrollLeft"
                     | "RepeatScrollRight"),
                 ) => Binding {
-                    count: 7,
+                    count: Binding::REPEAT_RATE,
                     ..simple(
                         ActionKind::TurboMouse,
                         match key {
@@ -191,7 +224,7 @@ fn action(row: &Value) -> Result<Assignment> {
             if button.kind == ActionKind::TurboMouse {
                 button
             } else {
-                turbo(button, m)?
+                turbo(button, m, false)?
             }
         }
         Some("multimediaGroup") => simple(
@@ -317,7 +350,9 @@ pub(super) fn import_macro(
         for &(_, key) in groups {
             for event in source[key].as_array().context("Missing events")? {
                 if if raw {
-                    event["Type"] == 7
+                    // Use the editor decoder's number rules so "7" and 7.0
+                    // bring the same child into the reviewed import as 7.
+                    crate::synapse::editor_rows::natural(&event["Type"]).ok() == Some(7)
                 } else {
                     event["type"] == "macro"
                 } {
@@ -380,6 +415,7 @@ fn check_layout(expected: Layout, m: &Sequence) -> Result<()> {
 }
 
 pub(super) fn assignment(
+    p: &Product,
     row: &Value,
     allowed: impl FnOnce(&Binding) -> bool,
     macros: &[Value],
@@ -387,7 +423,7 @@ pub(super) fn assignment(
     out: &mut Library,
     session: &mut reuse::Session,
 ) -> Result<Assignment> {
-    let mut item = action(row)?;
+    let mut item = action(row, matches!(p.family, "Mouse" | "Gamepad"))?;
     ensure!(allowed(&item.binding), "Unsupported assignment");
     if let Some(guid) = item.name.as_mut() {
         *guid = resolve_macro(
@@ -470,7 +506,13 @@ fn physical(panel: Option<&str>, id: &str) -> Result<u16> {
     }
 }
 
-pub(super) fn map_rows(p: &mut Profile, panel: Option<&str>, rows: &Value) -> Result<()> {
+pub(super) fn map_rows(
+    p: &mut Profile,
+    panel: Option<&str>,
+    rows: &Value,
+    notes: &mut Vec<String>,
+    switches: &mut links::Draft,
+) -> Result<()> {
     for row in rows.as_array().context("Invalid button assignments")? {
         let (id, panel) = input_identity(WIRED, row, panel).context("Unknown button or plate")?;
         let shift = match row.get("isHyperShift") {
@@ -484,8 +526,17 @@ pub(super) fn map_rows(p: &mut Profile, panel: Option<&str>, rows: &Value) -> Re
         if key == 1 {
             continue;
         }
-        ensure!(!p.maps.contains_key(&key), "Duplicate button");
-        let assignment = action(row).with_context(|| format!("Button {id}"))?;
+        let address = switches::Button::Mouse(key);
+        ensure!(
+            !p.maps.contains_key(&key) && !switches.buttons.contains_key(&address),
+            "Duplicate button"
+        );
+        if let Some(reference) = links::reference(WIRED, row) {
+            switches.buttons.insert(address, reference);
+            continue;
+        }
+        let assignment =
+            action(row, p.target == Target::Mouse).with_context(|| format!("Button {id}"))?;
         ensure!(
             !matches!(
                 assignment.binding.kind,
@@ -496,6 +547,7 @@ pub(super) fn map_rows(p: &mut Profile, panel: Option<&str>, rows: &Value) -> Re
         if let Some(guid) = assignment.name {
             p.macro_names.insert(key, guid);
         }
+        notes.extend(default_notice(row, &assignment.binding, id));
         p.maps.insert(key, assignment.binding);
     }
     Ok(())
@@ -506,6 +558,20 @@ mod action_tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn missing_turbo_rate_is_not_inferred_for_other_device_schemas_or_combined_actions() {
+        let mut row = json!({"outputType":"keyboardGroup","keyboardGroup":{
+            "key":"KEY_A","turboMode":{"isTurbo":true}
+        }});
+        assert_eq!(
+            action(&row, false).unwrap_err().to_string(),
+            "Missing turbo rate"
+        );
+        assert_eq!(action(&row, true).unwrap().binding.count, 7);
+        row["keyboardGroup"]["mouseGroup"] = json!({"mouseAssignment":"RightClick"});
+        assert!(combined(&row).is_none());
+    }
+
+    #[test]
     fn controller_assignment_aliases_and_analog_exclusion() {
         for (id, key) in [
             (32, "A_BUTTON"),
@@ -515,10 +581,10 @@ mod action_tests {
             (135, "RIGHT_JS_RIGHT"),
         ] {
             let mut row = json!({"outputType":"controllerGroup","controllerGroup":{"controllerAssignment":key}});
-            let binding = action(&row).unwrap().binding;
+            let binding = action(&row, true).unwrap().binding;
             assert_eq!(binding.encode().unwrap(), [16, 1, id, 0, 0, 0, 0]);
             row["controllerGroup"]["controllerMode"] = json!({"isAnalog":true});
-            assert!(action(&row).is_err());
+            assert!(action(&row, true).is_err());
         }
     }
     #[test]
@@ -557,7 +623,7 @@ mod action_tests {
         ] {
             let mut row = json!({"outputType":group});
             row[group] = entry;
-            let b = action(&row).unwrap().binding;
+            let b = action(&row, true).unwrap().binding;
             assert_eq!(b.encode().unwrap(), command);
             assert_eq!(Binding::from_report(&command), Some(b));
         }

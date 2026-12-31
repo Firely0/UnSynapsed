@@ -10,19 +10,6 @@ use std::collections::BTreeMap;
 pub(in crate::ui) mod colors;
 pub(super) use colors::static_color;
 
-const NAMES: &[(u16, &str)] = &[
-    (0, "None"),
-    (1, "Static"),
-    (2, "Breathing"),
-    (3, "Spectrum Cycling"),
-    (4, "Wave"),
-    (5, "Reactive"),
-    (6, "Ripple"),
-    (7, "Starlight"),
-    (9, "Fire"),
-    (12, "Wheel"),
-];
-
 // Shared effect selector, using the native card style on every lighting page.
 pub(super) fn effect_combo(
     ui: &mut Ui,
@@ -390,13 +377,18 @@ impl Editor {
             .filter(|_| !zone)
             .map_or(&[][..], |f| f.options.as_slice());
         let dirs = field
-            .filter(|f| !f.directions.is_empty() && (!zone || f.directions.len() == 2))
+            .filter(|f| !f.directions.is_empty())
             .map_or(&[1, 2][..], |f| f.directions.as_slice());
+        let dirs = if zone {
+            presets::direct_wave_directions(dirs)
+        } else {
+            dirs
+        };
         let prior = self.clone();
         let mut options = choices.iter().map(String::as_str).collect::<Vec<_>>();
         if let Some(mask) = mask {
-            for &(id, name) in NAMES {
-                if mask & (1 << id) != 0 && !options.contains(&name) {
+            for name in presets::names(mask) {
+                if !options.contains(&name) {
                     options.push(name);
                 }
             }
@@ -506,34 +498,26 @@ impl Editor {
                 ui.vertical(|ui| self.color(ui, "Second Color", [0, 0, 255], fill));
             });
         } else if name == "Audio Meter" {
+            caption(ui, tr("Choose a playback output in Settings > Lighting."));
             self.color(ui, "Color", [0, 255, 0], fill);
         }
         // Initialize a newly chosen direction even if the settings card is closed.
         let choices = dirs
             .iter()
-            .map(|&code| {
-                (
-                    i32::from(code),
-                    match code {
-                        1 => "Left",
-                        2 => "Right",
-                        3 => "Up",
-                        4 => "Down",
-                        5 => "Outward",
-                        6 => "Inward",
-                        8 | 11 => "Clockwise",
-                        7 | 12 => "Counterclockwise",
-                        _ => "Device",
-                    },
-                )
-            })
+            .map(|&code| (i32::from(code), direction_name(code)))
             .collect::<Vec<_>>();
-        let default = if dirs.contains(&2) { 2 } else { choices[0].0 };
+        let default = if dirs.contains(&2) {
+            2
+        } else {
+            choices.first().map_or(2, |q| q.0)
+        };
         let mut direction = match self.0.get("Wave Direction") {
             Some(Preference::Number(code)) => presets::wave_option(*code, dirs),
             _ => default,
         };
-        if name == "Wave" && picked.is_some() {
+        if name == "Wave" && dirs.is_empty() {
+            caption(ui, tr("This preset lets you change Wave speed only."));
+        } else if name == "Wave" && picked.is_some() {
             if !choices.iter().any(|(code, _)| *code == direction) {
                 direction = default;
             }
@@ -603,7 +587,9 @@ impl Editor {
                         }
                     }
                     "Wave" => {
-                        self.direction(ui, "Wave Direction", direction, &choices);
+                        if !choices.is_empty() {
+                            self.direction(ui, "Wave Direction", direction, &choices);
+                        }
                         if argb_fps
                             || !fast
                             || self.0.get("Wave Rate") != Some(&Preference::Number(16))
@@ -707,6 +693,20 @@ impl Editor {
     }
 }
 
+pub(super) fn direction_name(code: u8) -> &'static str {
+    match code {
+        1 => "Left",
+        2 => "Right",
+        3 => "Up",
+        4 => "Down",
+        5 => "Outward",
+        6 => "Inward",
+        8 | 11 => "Clockwise",
+        7 | 12 => "Counterclockwise",
+        _ => "Device",
+    }
+}
+
 pub(super) fn zone(ui: &mut Ui, pid: u16, mask: u16, value: &mut Value) {
     effect_editor(ui, pid, mask, value, false);
 }
@@ -716,6 +716,7 @@ pub(super) fn effect_editor(ui: &mut Ui, pid: u16, mask: u16, value: &mut Value,
     presets::show_effect(*value, &[], |k, v| {
         edit.0.insert(k, v);
     });
+    let rejected = ui.make_persistent_id(("rejected-effect", pid, mask));
     if edit.edit(
         ui,
         field,
@@ -728,10 +729,21 @@ pub(super) fn effect_editor(ui: &mut Ui, pid: u16, mask: u16, value: &mut Value,
         None,
         None,
         false,
-    ) && let Ok(Some(new)) = presets::from_preferences(|key| edit.0.get(key))
-        && presets::supported_on(pid, mask, new, Some(*value))
-    {
-        *value = new;
+    ) {
+        if let Ok(Some(new)) = presets::from_preferences(|key| edit.0.get(key))
+            && presets::supported_on(pid, mask, new, Some(*value))
+        {
+            *value = new;
+            ui.data_mut(|d| d.remove::<Value>(rejected));
+        } else {
+            ui.data_mut(|d| d.insert_temp(rejected, *value));
+        }
+    }
+    if ui.data(|d| d.get_temp::<Value>(rejected)) == Some(*value) {
+        caption(
+            ui,
+            tr("This light does not offer the selected effect or speed"),
+        );
     }
 }
 
@@ -824,4 +836,94 @@ pub(super) fn dock_color(ui: &mut Ui, label: &str, rgb: &mut [u8; 3]) {
             palette_button(ui, label, rgb);
         });
     });
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+    use presets::Preset;
+
+    // Both Wi-Fi editors use the same picker, reconstructed from the last
+    // reading each frame. Exercise that path including its popup and rate card.
+    fn click(ctx: &Context, pid: u16, value: &mut Value, label: &str) -> FullOutput {
+        let mut frame = |events| {
+            offscreen_frame(
+                ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| zone(ui, pid, (1 << 3) | (1 << 4), value),
+            )
+        };
+        frame(vec![]);
+        let out = frame(vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == tr(label) => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label} on {pid:04X}"));
+        frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        frame(vec![])
+    }
+
+    #[test]
+    fn wifi_wave_picker_commits_new_effect_and_preserves_a_reported_direction() {
+        for (pid, direction) in [(0x30c, 1), (0x30d, 1), (0x310, 1), (0x316, 1), (0x317, 2)] {
+            let ctx = Context::default();
+            let mut value = Value::Effect(3, [0; 3]);
+            click(&ctx, pid, &mut value, "Spectrum Cycling");
+            let out = click(&ctx, pid, &mut value, "Wave");
+            assert_eq!(
+                value,
+                Value::Preset(Preset::Wave {
+                    direction,
+                    rate: 33
+                })
+            );
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == tr("This preset lets you change Wave speed only."))),
+                matches!(pid, 0x30c | 0x30d));
+            let direction = 3 - direction;
+            value = Value::Preset(Preset::Wave {
+                direction,
+                rate: 40,
+            });
+            let settings = click(&ctx, pid, &mut value, "Additional effect settings");
+            let has = |s: &str| {
+                settings
+                    .shapes
+                    .iter()
+                    .any(|sh| matches!(&sh.shape, Shape::Text(t) if t.galley.text() == s))
+            };
+            assert_eq!(has("←"), matches!(pid, 0x310 | 0x316));
+            assert_eq!(has("↑"), pid == 0x317);
+            assert!(!has("↻"));
+            click(&ctx, pid, &mut value, "2");
+            assert_eq!(
+                value,
+                Value::Preset(Preset::Wave {
+                    direction,
+                    rate: 55
+                })
+            );
+        }
+    }
 }

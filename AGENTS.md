@@ -44,6 +44,7 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 | Protocol data | Treat changes to `devices/onboard.tsv`, `devices/cooling.tsv` and `devices/leds.tsv` as protocol changes. Rebuild after editing compiled data. |
 | Hardware | `crates/engine/src/catalog.rs` and `crates/engine/src/catalog/` implement shared controls. `crates/engine/src/routes.rs` and `crates/engine/src/device.rs` handle dedicated routes. `crates/engine/src/link.rs` handles USB reports. |
 | Device identity | `crates/engine/src/catalog/units.rs` and `src/ui/units.rs` scope each unit's editor and worker. See `crates/engine/src/pairing/radio.rs` for shared receivers. |
+| Bluetooth | Start with `crates/engine/src/catalog/ble.rs` and `ble/numbered.rs`. Scan paired devices on request. A numbered editor owns its notification stream. Dashboard refreshes can check its identity without opening a second subscription. |
 | Desktop | Follow an action from `src/ui/` through `Job` and `Reply` in `crates/runtime/src/worker.rs` and back to `src/ui.rs`. Check `src/ui/automatic.rs` for edit-triggered writes. |
 | Profiles | `crates/engine/src/model.rs` and `crates/engine/src/product.rs` hold saved data. `src/ui/switching.rs` and `crates/runtime/src/worker/profiles.rs` handle selection and activation. `crates/engine/src/catalog/onboard.rs` handles catalog storage. |
 | Assignments | `crates/engine/src/bindings.rs` and `crates/engine/src/bindings/` encode actions and macros. See `crates/engine/src/game_keys/` for foreground mappings and `crates/engine/src/catalog/onboard/local.rs` for local playback. |
@@ -63,6 +64,7 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 - **Check every affected model and transport.** Share fixes by capability. Derive device and profile names from the catalog and library. Keep general settings device-neutral.
 - Keep matching [device file fixtures](docs/device-files.md) in sync with the compiled catalog. The app and site still use the catalog. The [public site](.github/workflows/pages.yml) follows the latest stable release, which can lag behind `main`.
 - **Trace inputs and outputs separately.** The live mouse path maps left tilt to switch 52 in `crates/engine/src/catalog/buttons.rs`. Scroll left is output 104 in `crates/engine/src/bindings.rs`. Never derive either from the diagram order.
+- For [desktop mappings](docs/legacy-usb.md), verify the factory event and whether the original action still reaches the application. If a binding follows a specific device, check its USB interface and HID collection. Test another keyboard, an identical mouse, a reconnect and an older saved link.
 - Keep blocking I/O off the UI thread. Recheck the target, slot, layer and old values before writing. Discard stale replies after reconnects, profile changes or plate swaps.
 - Validate lengths, echoed fields and firmware limits. Preserve unrelated register bits. Explain errors with `anyhow`, `ensure!` and `.context()`. Show failed reads as unknown and never write a fallback value.
 
@@ -78,6 +80,7 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 - Slot IDs and names can be reused. Verify macro metadata and events. Keep dedicated recovery in `crates/engine/src/device/flash.rs` separate from `crates/engine/src/catalog/onboard/macros.rs`. After [interrupted uploads](docs/guide.md#interrupted-onboard-writes), leave uncertain slots intact and report their IDs.
 - `product::preference_key` uses section, title and label text. Preserve storage keys and serialized IDs across renames or migrate them and test older files. Use `storage::persist_checked` under the file lock to catch concurrent edits.
 - Discover [installed macro libraries](docs/guide.md#supported-macro-sources) by path. Read contents only after selection. Treat files as untrusted data. Never launch a program, arm playback or write to hardware during import. Test installed libraries and exports for names, event order, delays, loops, profile references and repeated imports.
+- Read profiles, macros and linked files from one consistent snapshot. Rebuild selected names and dependencies from that snapshot. Never transfer activation permissions with an imported profile.
 
 ### Local integrations
 

@@ -67,6 +67,7 @@ pub(super) fn record(root: Node<'_, '_>) -> Result<Record> {
     // resolve an unrelated Synapse 3 or 4 caller in a mixed selection.
     Ok(Record {
         name: name.to_owned(),
+        error: None,
         guid: None,
         is_folder: false,
         parent: None,

@@ -2,13 +2,21 @@
 //! and 3942 (chunks 2812/1133) share region IDs. Soma has its own
 //! 51-byte previews. A preview ends by itself and never changes gain.
 use super::{Link, PRODUCTS, Value, accessory, levels::surround::spectrum::Meter};
+mod games;
+mod impact;
+mod ownership;
+#[cfg(test)]
+mod seat;
 use anyhow::{Result, ensure};
+pub use impact::ImpactTarget;
+use ownership::{Owner, Purpose};
 use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
 pub const PID: u16 = 0x0f45;
+pub const IMPACT_ENABLED: &str = "Impact pulses enabled.";
 const SOMA: u16 = 0x0f6d;
 const PRO: u16 = 0x0f66;
 pub fn supported(pid: u16) -> bool {
@@ -21,7 +29,8 @@ pub(crate) fn transaction(pid: u16) -> Result<u8> {
 const SAMPLE: Duration = Duration::from_millis(40);
 const GAP: Duration = Duration::from_millis(500);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Zone {
     UpperBack,
     LowerBack,
@@ -145,35 +154,43 @@ pub(super) fn chair_report(p: &[u8; 90]) -> bool {
 pub struct Playback {
     permit: Option<Arc<()>>,
     test: Option<Instant>,
+    owner: Weak<Owner>,
 }
 pub struct Request {
     pub pid: u16,
-    permit: Weak<()>,
-    zone: Option<Zone>,
+    owner: Arc<Owner>,
+    action: Action,
     created: Instant,
 }
+enum Action {
+    Preview(Zone),
+    Audio,
+    Game(crate::chroma::haptics::Connection),
+    Impact(ImpactTarget, crate::meter::ImpactSource),
+}
+
+impl Request {
+    pub fn matches_seat(&self, unit: super::units::Unit) -> bool {
+        supported(self.pid)
+            && self.pid == unit.pid
+            && !unit.bluetooth
+            && unit != unit.persistent()
+            && match &self.action {
+                Action::Preview(_) | Action::Audio => true,
+                Action::Game(connection) => connection.unit == unit,
+                Action::Impact(target, _) => target.unit == unit,
+            }
+    }
+}
 impl Playback {
-    pub fn request(&mut self, pid: u16, zone: Option<Zone>) -> Request {
-        let permit = Arc::new(());
-        let request = Request {
-            pid,
-            permit: Arc::downgrade(&permit),
-            zone,
-            created: Instant::now(),
-        };
-        self.permit = Some(permit);
-        self.test = zone.map(|_| request.created);
-        request
+    pub fn request(&mut self, pid: u16, zone: Option<Zone>) -> Result<Request> {
+        match zone {
+            Some(z) => self.authorize(pid, Purpose::Preview, |_| Ok(Action::Preview(z))),
+            None => self.authorize(pid, Purpose::Audio, |_| Ok(Action::Audio)),
+        }
     }
     pub fn ready(&self) -> bool {
         self.test.is_none_or(|t| t.elapsed() >= GAP)
-    }
-    pub fn active(&self) -> bool {
-        self.test.is_none()
-            && self
-                .permit
-                .as_ref()
-                .is_some_and(|p| Arc::weak_count(p) != 0)
     }
     pub fn stop(&mut self) {
         self.permit = None;
@@ -202,7 +219,8 @@ impl Beats {
 }
 
 struct Monitor {
-    permit: Weak<()>,
+    owner: Arc<Owner>,
+    unit: super::units::Unit,
     source: Meter,
     link: Link,
     beats: Beats,
@@ -212,6 +230,9 @@ struct Monitor {
 pub struct Player {
     monitor: Option<Monitor>,
     last: Option<Instant>,
+    game: Option<games::Game>,
+    impact: Option<impact::Impact>,
+    recent: std::collections::VecDeque<Instant>,
 }
 
 fn enabled(link: &mut Link) -> Result<()> {
@@ -247,28 +268,64 @@ fn pulse(
 
 impl Player {
     pub fn start(&mut self, request: Request) -> Result<&'static str> {
-        self.monitor = None;
+        // A stale queued start must never replace a later active owner.
         ensure!(
-            request.permit.strong_count() != 0
-                && request.created.elapsed() < Duration::from_secs(2),
+            request.owner.valid() && request.created.elapsed() < Duration::from_secs(2),
             "Haptic request expired."
         );
         ensure!(supported(request.pid), "USB seat haptics required");
-        let mut link = PRODUCTS[&request.pid].open_controls()?;
-        if let Some(zone) = request.zone {
-            ensure!(
-                pulse(&mut link, zone, &request.permit, &mut self.last)?,
-                "Raise this region’s intensity to test it."
-            );
-            return Ok("Sent one haptic test pulse.");
-        }
-        enabled(&mut link)?;
+        let selected = super::units::selected();
         ensure!(
-            request.permit.strong_count() != 0,
-            "Haptic request cancelled."
+            match selected {
+                Some(unit) => request.matches_seat(unit),
+                None => matches!(request.action, Action::Game(_) | Action::Impact(..)),
+            },
+            "Haptic device disconnected."
         );
+        ensure!(
+            self.game.as_ref().is_none_or(|g| !g.owner.valid())
+                && self.monitor.as_ref().is_none_or(|m| !m.owner.valid())
+                && self.impact.as_ref().is_none_or(|m| !m.owner.valid()),
+            ownership::BUSY
+        );
+        self.monitor = None;
+        self.game = None;
+        self.impact = None;
+        let owner = request.owner;
+        match request.action {
+            Action::Game(connection) => {
+                ensure!(
+                    connection.unit.pid == request.pid,
+                    "Haptic device disconnected."
+                );
+                self.game = Some(games::Game::new(connection, owner)?);
+                return Ok("Game haptics enabled.");
+            }
+            Action::Impact(target, source) => {
+                ensure!(
+                    target.unit.pid == request.pid,
+                    "Haptic device disconnected."
+                );
+                self.impact = Some(impact::Impact::start(target, source, owner)?);
+                return Ok(IMPACT_ENABLED);
+            }
+            Action::Preview(zone) => {
+                let mut link = PRODUCTS[&request.pid].open_controls()?;
+                ensure!(
+                    pulse(&mut link, zone, &owner.permit, &mut self.last)?,
+                    "Raise this region’s intensity to test it."
+                );
+                return Ok("Sent one haptic test pulse.");
+            }
+            Action::Audio => {}
+        }
+        let unit = selected.ok_or_else(|| anyhow::anyhow!("Haptic device disconnected."))?;
+        let mut link = PRODUCTS[&request.pid].open_controls()?;
+        enabled(&mut link)?;
+        ensure!(owner.valid(), "Haptic request cancelled.");
         self.monitor = Some(Monitor {
-            permit: request.permit,
+            owner,
+            unit,
             source: Meter::start()?,
             link,
             beats: Beats::default(),
@@ -278,19 +335,36 @@ impl Player {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.monitor.as_ref().map(|m| m.next)
+        self.monitor
+            .as_ref()
+            .map(|m| m.next)
+            .or_else(|| self.game.as_ref().map(|m| m.next))
+            .or_else(|| self.impact.as_ref().map(|m| m.next))
     }
-    pub fn tick(&mut self, usb: &[u16], pairing: bool) -> Result<()> {
+    pub fn tick(
+        &mut self,
+        usb: &[u16],
+        arrivals: &std::collections::BTreeMap<u16, super::units::Unit>,
+        pairing: bool,
+    ) -> Result<()> {
+        if self.game.is_some() {
+            return self.tick_game(usb, arrivals, pairing);
+        }
+        if self.impact.is_some() {
+            return self.tick_impact(usb, arrivals, pairing);
+        }
         // Only put the session back if the route and meter stay valid.
         let Some(mut monitor) = self.monitor.take() else {
             return Ok(());
         };
-        if monitor.permit.strong_count() == 0 {
+        if !monitor.owner.valid() {
             return Ok(());
         }
         ensure!(!pairing, "Receiver pairing started.");
         ensure!(
-            usb.contains(&monitor.link.pid),
+            usb.iter().filter(|&&pid| pid == monitor.link.pid).count() == 1
+                && arrivals.get(&monitor.link.pid) == Some(&monitor.unit)
+                && super::units::accepts(monitor.link.pid, || Some(monitor.unit)),
             "Haptic device disconnected."
         );
         let now = Instant::now();
@@ -302,7 +376,12 @@ impl Player {
                     self.last.is_none_or(|t| t.elapsed() >= GAP),
                 )
             {
-                pulse(&mut monitor.link, zone, &monitor.permit, &mut self.last)?;
+                pulse(
+                    &mut monitor.link,
+                    zone,
+                    &monitor.owner.permit,
+                    &mut self.last,
+                )?;
             }
         }
         self.monitor = Some(monitor);
@@ -367,10 +446,10 @@ mod tests {
         };
         let mut ui = Playback::default();
         for zone in Zone::ALL {
-            let request = ui.request(PID, Some(zone));
+            let request = ui.request(PID, Some(zone))?;
             let mut last = None;
-            pulse(&mut link, zone, &request.permit, &mut last)?;
-            assert!(pulse(&mut link, zone, &request.permit, &mut last).is_err());
+            pulse(&mut link, zone, &request.owner.permit, &mut last)?;
+            assert!(pulse(&mut link, zone, &request.owner.permit, &mut last).is_err());
         }
         let reports = frames.borrow();
         assert_eq!(reports.len(), 4);
@@ -394,12 +473,12 @@ mod tests {
             io: Box::new(receiver),
         };
         let mut ui = Playback::default();
-        let request = ui.request(PID, None);
+        let request = ui.request(PID, None)?;
         let mut last = None;
         assert!(!pulse(
             &mut link,
             Zone::LeftLeg,
-            &request.permit,
+            &request.owner.permit,
             &mut last
         )?);
         assert!(last.is_some());
@@ -432,7 +511,7 @@ mod tests {
     #[test]
     fn off_unknown_bluetooth_and_cancelled_requests_cannot_pulse() {
         let mut ui = Playback::default();
-        let request = ui.request(PID, None);
+        let request = ui.request(PID, None).unwrap();
         assert!(ui.active());
         for (pid, gain) in [(PID, 0), (PID, 5), (0x0f46, 100), (PID, 100)] {
             if pid == PID && gain == 100 {
@@ -448,7 +527,7 @@ mod tests {
                 pid,
                 io: Box::new(receiver),
             };
-            assert!(pulse(&mut link, Zone::LowerBack, &request.permit, &mut None).is_err());
+            assert!(pulse(&mut link, Zone::LowerBack, &request.owner.permit, &mut None).is_err());
             assert!(frames.borrow().is_empty());
         }
     }

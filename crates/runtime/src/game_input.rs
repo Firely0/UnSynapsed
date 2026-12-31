@@ -7,6 +7,7 @@ use crate::{
     foreground::Target,
     game_keys::{Pairs, depth, pad, pair_key, response},
     input_mode,
+    pairing::radio::InputSource,
     product::Profiles,
 };
 use anyhow::{Result, ensure};
@@ -68,12 +69,17 @@ pub struct Config {
     fullscreen_shortcuts: bool,
     pub travel: Option<stream::Plan>,
     assignments: assignments::Table,
+    // An explicit manual session using only independently identified inputs.
+    // Never merge it into a seat-wide profile or persist it with a game.
+    physical_buttons: Option<u16>,
     #[cfg(any(windows, target_os = "linux"))]
     block: Block,
     #[cfg(target_os = "linux")]
     keyboard: Option<u16>,
-    #[cfg(target_os = "linux")]
+    // The owning connection disambiguates layer changes on every platform,
+    // and the physical USB source of a reviewed Wayland input.
     owners: BTreeMap<u8, u16>,
+    connections: BTreeMap<u16, InputSource>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Activation {
@@ -82,12 +88,54 @@ struct Activation {
 }
 
 impl Config {
+    pub fn bind_input(
+        &mut self,
+        pid: u16,
+        arrival: crate::catalog::units::Unit,
+        child: Option<(u16, &crate::pairing::Inventory)>,
+    ) -> Result<()> {
+        ensure!(
+            self.includes(pid) && !self.connections.contains_key(&pid),
+            "Choose one input profile per device."
+        );
+        self.attach_input(pid, arrival, child)
+    }
+
+    fn attach_input(
+        &mut self,
+        pid: u16,
+        arrival: crate::catalog::units::Unit,
+        child: Option<(u16, &crate::pairing::Inventory)>,
+    ) -> Result<()> {
+        let child = match child {
+            Some((id, inventory)) => {
+                let Some((slot, count)) = inventory
+                    .awake_slot(id)
+                    .filter(|_| inventory.receiver == arrival.pid)
+                else {
+                    anyhow::bail!("The selected device changed. Refresh the device list.");
+                };
+                Some((id, slot, count))
+            }
+            None => {
+                ensure!(
+                    arrival.pid == pid,
+                    "The selected device changed. Refresh the device list."
+                );
+                None
+            }
+        };
+        self.connections.insert(pid, InputSource { arrival, child });
+        Ok(())
+    }
+
     /// Only the digest is stored. The routing and compiled programs include
     /// both layers, playback modes and the expanded steps of nested macros.
     pub fn approval(&self, game: &crate::games::Game) -> Result<[u8; 32]> {
         use ring::digest::{SHA256, digest};
         ensure!(
             !game.removed
+                && self.physical_buttons.is_none()
                 && game.program.is_some()
                 && game.local_inputs().next().is_some()
                 && game.local_dpi == self.live_dpi.is_some()
@@ -114,6 +162,11 @@ impl Config {
             Some(plan) => serde_json::to_vec(&("linked-buttons-v1", reviewed, plan))?,
             None => serde_json::to_vec(&reviewed)?,
         };
+        let bytes = if let Some(package) = &game.package {
+            serde_json::to_vec(&("linked-windows-package-v1", package, bytes))?
+        } else {
+            bytes
+        };
         let bytes = if let Some(pid) = self.gaming_only {
             serde_json::to_vec(&("linked-snap-tap-gaming-v1", pid, self.local_gaming, bytes))?
         } else {
@@ -128,12 +181,38 @@ impl Config {
         // Bind a Wayland review to the exact source ownership as well.
         #[cfg(target_os = "linux")]
         let bytes = if crate::foreground::LINUX_SESSION.wayland && self.needs_filter() {
+            // Only the receiver has an evdev identity. A prior approval
+            // for a child PID alone must never authorize that wider scope.
+            use crate::catalog::onboard::local::physical::record::Sources;
+            let shared = self
+                .wayland_inputs()
+                .is_ok_and(|inputs| inputs.into_values().any(Sources::receiver));
             serde_json::to_vec(&(
-                "wayland-input-v1",
+                if shared {
+                    "wayland-receiver-v1"
+                } else {
+                    "wayland-input-v1"
+                },
                 self.block,
                 self.keyboard,
                 &self.owners,
                 bytes,
+            ))?
+        } else {
+            bytes
+        };
+        let bytes = if !self.connections.is_empty() || !game.additional_keyboards.is_empty() {
+            let connections: BTreeMap<_, _> = self
+                .connections
+                .iter()
+                .map(|(&pid, source)| (pid, (source.arrival.folder(), source.child)))
+                .collect();
+            serde_json::to_vec(&(
+                "linked-sources-v1",
+                &game.additional_keyboards,
+                connections,
+                &self.owners,
+                digest(&SHA256, &bytes).as_ref(),
             ))?
         } else {
             bytes
@@ -198,6 +277,21 @@ impl Config {
         Activation {
             pairs: self.gaming_only.is_none() || gaming,
             shortcuts: !self.fullscreen_shortcuts || fullscreen,
+        }
+    }
+    /// Typing Mode retains only the effective Gaming Mode shortcut mask.
+    /// Wayland must still verify the physical owner of each blocked key.
+    fn typing_mask(&self) -> Self {
+        Self {
+            #[cfg(any(windows, target_os = "linux"))]
+            block: self.block,
+            #[cfg(target_os = "linux")]
+            keyboard: self.keyboard,
+            #[cfg(target_os = "linux")]
+            owners: self.owners.clone(),
+            #[cfg(target_os = "linux")]
+            connections: self.connections.clone(),
+            ..Self::default()
         }
     }
     fn effective(&self, active: Activation) -> std::borrow::Cow<'_, Self> {
@@ -375,6 +469,19 @@ impl std::error::Error for ReleaseError {
     }
 }
 
+fn guard_running(guard: &mut platform::Guard) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        // A failed observer and a failed key release have different
+        // recovery paths. Windows reports the latter as ReleaseError.
+        guard.running()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(guard.running().map_err(ReleaseError)?)
+    }
+}
+
 pub struct Session {
     pub pid: u16,
     pub profile: String,
@@ -409,12 +516,18 @@ impl Session {
             "Enable a gaming shortcut or a key pair first"
         );
         Pairs(config.pairs.clone()).validate()?;
-        // A software pair requires foreground identity. Check eligibility
-        // before arming the link or entering a switch travel test.
+        // Check foreground eligibility before arming a link or entering
+        // a switch travel test. Every per-process Mac filter needs AX,
+        // including a plain mouse profile with no Snap Tap pairs.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !unsynapsed_engine::TEST_SUPPORT
-            && (!config.pairs.is_empty() || device_scoped() && config.needs_filter())
+            && (!config.pairs.is_empty()
+                || (device_scoped() || cfg!(target_os = "macos")) && config.needs_filter())
         {
+            #[cfg(target_os = "linux")]
+            if device_scoped() {
+                config.wayland_inputs()?;
+            }
             platform::preflight_pairs()?;
         }
         let stream = config
@@ -573,12 +686,13 @@ impl Session {
             return None;
         }
         let (pid, pair) = self.config.live_dpi?;
+        let source = *self.config.connections.get(&pid)?;
         let (target, _) = self.active.as_ref()?;
         if self.dpi_lease.is_some() {
             return None;
         }
         let lease = std::sync::Arc::new(());
-        let trigger = Trigger::Focus(target.clone(), std::sync::Arc::downgrade(&lease));
+        let trigger = Trigger::Focus(target.clone(), std::sync::Arc::downgrade(&lease), source);
         self.dpi_lease = Some(lease);
         Some(Request {
             sensor: Sensor::new(pid)?,
@@ -600,13 +714,23 @@ impl Session {
         }
         let (target, _) = self.active.as_ref()?;
         let plan = self.config.live_buttons.as_ref()?.clone();
+        let source = *self.config.connections.get(&plan.pid)?;
         let lease = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let focus = Some((target.clone(), std::sync::Arc::downgrade(&lease)));
+        let focus = Some((target.clone(), std::sync::Arc::downgrade(&lease), source));
         self.button_lease = Some(lease);
         Some(crate::catalog::buttons::live::Request { plan, focus })
     }
     pub fn poll(&mut self, gaming_active: bool) -> Result<()> {
-        let result = self.poll_inner(gaming_active);
+        self.poll_checked(gaming_active, None)
+    }
+    /// A shortcut is a one-shot request for the window at the original press.
+    /// A second window of the same executable needs a new press.
+    pub fn poll_window(&mut self, gaming_active: bool, expected: &Target) -> Result<bool> {
+        self.poll_checked(gaming_active, Some(expected))?;
+        Ok(self.active.as_ref().is_some_and(|(t, _)| t == expected))
+    }
+    fn poll_checked(&mut self, gaming_active: bool, expected: Option<&Target>) -> Result<()> {
+        let result = self.poll_inner(gaming_active, expected);
         if result.is_err() {
             // A failed filter or stream transition must not retain live
             // mouse leases or an old keyboard guard until the next poll.
@@ -614,7 +738,7 @@ impl Session {
         }
         result
     }
-    fn poll_inner(&mut self, gaming_active: bool) -> Result<()> {
+    fn poll_inner(&mut self, gaming_active: bool, expected: Option<&Target>) -> Result<()> {
         #[cfg(feature = "test-support")]
         if let Some(result) = script::poll(self) {
             return result;
@@ -627,15 +751,35 @@ impl Session {
                 crate::foreground::polling_active().is_some_and(|(full, _)| full)
             };
         let active = self.config.activation(gaming_active, fullscreen);
+        self.poll_target(active, expected, crate::foreground::target, |t, path| {
+            t.focused() && t.matches_program(path)
+        })
+    }
+
+    fn poll_target(
+        &mut self,
+        active: Activation,
+        expected: Option<&Target>,
+        foreground: impl FnOnce() -> Option<Target>,
+        current: impl Fn(&Target, &std::path::Path) -> bool,
+    ) -> Result<()> {
         let gate_changed = self.activation != active;
         let previous_target = if gate_changed {
             // A gate change must not hide a failed release or a worker
             // error by dropping the guard before its normal health check.
-            let previous = self
-                .finish_filter()?
-                .filter(|target| target.focused() && target.matches_program(&self.path));
+            let had_target = self.active.is_some();
+            let running = match &mut self.active {
+                Some((_, Some(guard))) => guard_running(guard)?,
+                _ => true,
+            };
+            let previous = self.finish_filter()?.filter(|target| {
+                running && expected.is_none_or(|t| t == target) && current(target, &self.path)
+            });
             if previous.is_none() {
                 self.release_live_leases();
+                if had_target && expected.is_some() {
+                    return Ok(());
+                }
             }
             self.activation = active;
             previous
@@ -653,12 +797,9 @@ impl Session {
             }
         }
         if let Some((target, guard)) = &mut self.active {
-            if target.focused()
-                && target.matches_program(&self.path)
-                && guard
-                    .as_mut()
-                    .map_or(Ok(true), |g| g.running())
-                    .map_err(ReleaseError)?
+            if expected.is_none_or(|t| t == target)
+                && current(target, &self.path)
+                && guard.as_mut().map_or(Ok(true), guard_running)?
             {
                 if let Some(keys) = &self.legacy {
                     keys.check()?;
@@ -672,8 +813,15 @@ impl Session {
                 s.poll(None, true)?;
             }
             self.release_focus()?;
+            // The worker can observe a brief focus change between UI polls.
+            // A window-bound shortcut needs another press even when the
+            // original window is already in front again.
+            if expected.is_some() {
+                return Ok(());
+            }
         }
-        let Some(target) = crate::foreground::target().filter(|t| t.matches_program(&self.path))
+        let Some(target) =
+            foreground().filter(|t| expected.is_none_or(|v| t == v) && current(t, &self.path))
         else {
             self.release_focus()?;
             if let Some(stream) = &mut self.stream {
@@ -685,24 +833,29 @@ impl Session {
             self.reconcile_live_focus(previous_target.as_ref(), Some(&target));
         }
         let effective = self.config.effective(active);
-        // Typing Mode retains the effective Gaming Mode OS shortcut mask.
-        let plain = Config {
-            #[cfg(any(windows, target_os = "linux"))]
-            block: effective.block,
-            #[cfg(target_os = "linux")]
-            keyboard: effective.keyboard,
-            ..Config::default()
-        };
-        let keys = if self.typing {
-            &plain
-        } else {
-            effective.as_ref()
-        };
+        let plain = self.typing.then(|| effective.typing_mask());
+        let keys = plain.as_ref().unwrap_or(effective.as_ref());
         let (guard, claim) = if keys.needs_filter() {
             ensure!(
                 !unsynapsed_engine::TEST_SUPPORT,
                 "Local input is unavailable in test builds"
             );
+            if let Some(pid) = keys.physical_buttons {
+                ensure!(
+                    (cfg!(windows)
+                        || (device_scoped() && crate::game_keys::mouse_ports::wayland(pid)))
+                        && keys
+                            .connections
+                            .get(&pid)
+                            .is_some_and(|source| source.arrival.pid == pid
+                                && !source.arrival.bluetooth
+                                && source.child.is_none())
+                        && keys
+                            .sources()
+                            .all(|&key| crate::game_keys::mouse_ports::eligible(pid, key)),
+                    "The selected device changed. Refresh the device list."
+                );
+            }
             let claim = claims::Claim::foreground(keys)?;
             (Some(platform::Guard::start(&target, keys)?), Some(claim))
         } else {
@@ -806,6 +959,40 @@ mod tests {
             assert_eq!(Session::select_link(&mut links, None).unwrap(), None);
         }
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_window_shortcut_cannot_reopen_a_finished_filter_after_brief_focus_loss() -> Result<()> {
+        let target = Target {
+            app: "Example".into(),
+            window: 1,
+        };
+        for gate in [false, true] {
+            for one_shot in [false, true] {
+                for ended in [false, true] {
+                    let mut session = leased_session();
+                    let mut next = session.activation;
+                    next.pairs ^= gate;
+                    session.active = Some((target.clone(), ended.then(platform::finished_guard)));
+                    session.poll_target(
+                        next,
+                        one_shot.then_some(&target),
+                        || Some(target.clone()),
+                        |t, _| t == &target,
+                    )?;
+                    assert_eq!(
+                        session.active(),
+                        !(one_shot && ended),
+                        "gate={gate}, one shot={one_shot}, filter ended={ended}"
+                    );
+                    assert_eq!(session.dpi_lease.is_none(), ended);
+                    assert_eq!(session.button_lease.is_none(), ended);
+                    session.stop()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn release_failure_reaches_typing_gate_and_stop_callers_without_a_live_lease() {

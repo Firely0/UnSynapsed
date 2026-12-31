@@ -175,6 +175,8 @@ pub(super) async fn handle(
 
 #[cfg(test)]
 mod tests {
+    mod revisions;
+
     use super::*;
     use crate::{
         catalog::PRODUCTS,

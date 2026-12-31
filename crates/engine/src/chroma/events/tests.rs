@@ -2,7 +2,9 @@ use super::*;
 use crate::chroma::{api::Session, testing};
 use serde_json::json;
 
+mod mappings;
 mod reload;
+mod wheels;
 
 #[test]
 fn signals_are_case_sensitive_scoped_and_inert_when_unknown() {

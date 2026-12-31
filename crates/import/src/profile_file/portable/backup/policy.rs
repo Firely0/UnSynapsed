@@ -55,15 +55,7 @@ pub(super) fn portable_steps(seq: &Sequence) -> bool {
 // owning separate local profiles. Use the sole non-dedicated route in that
 // case. Never guess between multiple alternate connections.
 pub(super) fn product(model: u16) -> Option<&'static catalog::Product> {
-    let main = PRODUCTS.get(&model).filter(|p| p.model == model)?;
-    if !main.dedicated() {
-        return Some(main);
-    }
-    let mut routes = PRODUCTS
-        .values()
-        .filter(|p| p.model == model && !p.dedicated());
-    let route = routes.next()?;
-    routes.next().is_none().then_some(route)
+    catalog::Product::catalog_editor(model)
 }
 
 pub(super) fn supported(model: u16, item: &Item) -> bool {
@@ -79,6 +71,7 @@ pub(super) fn unsupported_output(t: &Timeline) -> Option<u16> {
         .filter_map(|l| l.target)
         .chain(t.positions.keys().copied())
         .chain(t.extents.keys().copied())
+        .chain(t.orientations.keys().copied())
         .find_map(|output| match output {
             Output::Product(id) if PRODUCTS.get(&id).is_none_or(|p| p.model != id) => Some(id),
             _ => None,
@@ -116,11 +109,13 @@ fn preference(model: u16, key: &str, value: &Preference) -> bool {
         Preference::LocalSwitches(_) => {
             key == preference_key("Actuation", "Rapid Trigger", "Local switches")
         }
+        Preference::LocalInterrupt(_) => key == crate::game_keys::interrupt::FIELD,
         Preference::SystemLighting(_) => key == catalog::system::banks::key(),
         Preference::Cooling(_) => key == catalog::system::cooling::profile::key(),
         Preference::Fans(_) => key == catalog::vent::key(model),
         Preference::Surfaces(_) => key == catalog::calibration::surfaces::KEY,
         Preference::Wiring(_) => key == catalog::strips::KEY,
+        Preference::BoardLayout(layout) => key == catalog::board_ports::KEY && layout.valid(model),
         Preference::CameraViews(_) => key == preference_key("Camera", "Pan & Tilt", "View presets"),
         Preference::Parametric(_) => key == "Seiren parametric EQ banks",
         Preference::Combined(action) => {
@@ -149,6 +144,7 @@ fn preference(model: u16, key: &str, value: &Preference) -> bool {
         Preference::Turn(_)
         | Preference::AudioMixer(_)
         | Preference::SpeakerPair(_)
+        | Preference::StandReview(_)
         | Preference::Emote(_)
         | Preference::Switchblade(_) => false,
     }
@@ -190,8 +186,6 @@ pub(super) fn assignments(
     }
 }
 
-// A local keymap switch is deliberately not a hardware-encodable action.
-// Only a workspace backup can check its target against the other profiles.
 fn check_assignment(
     p: &catalog::Product,
     profile: &str,
@@ -199,28 +193,11 @@ fn check_assignment(
     key: &str,
     a: &crate::product::Assignment,
 ) -> Result<()> {
-    if let Some(action) = Action::from_binding(&a.binding) {
-        let route = p
-            .layout()
-            .buttons
-            .iter()
-            .find(|b| b.id == key && b.editable(p))
-            .and_then(|b| catalog::onboard::inputs::route(p, b));
-        ensure!(
-            !shift
-                && a.name.is_none()
-                && route.is_some_and(|r| {
-                    r.local_layers(p.model) && !(r.pulse() && matches!(action, Action::Hold(_)))
-                }),
-            "Unsupported keymap switch"
-        );
-        return Ok(());
-    }
     ensure!(
         supported_layer(p, key, shift, a),
         "Unsupported assignment layer"
     );
-    Controls::check_assignment(p, profile, shift, key, a)
+    Controls::check_banked_assignment(p, profile, shift, key, a)
 }
 
 fn supported_layer(
@@ -264,14 +241,36 @@ pub(super) fn unknown_route(item: &Item) -> Option<u16> {
         .find(|id| !PRODUCTS.contains_key(id))
 }
 
+type Orders = BTreeMap<(u16, String), Vec<u8>>;
+
+/// Snapshot the numeric order before dropping profiles. A missing
+/// intermediate map can otherwise make Next point somewhere new.
+pub(super) fn map_order(profiles: &[(u16, Item)]) -> Orders {
+    let mut banks = Orders::new();
+    for (id, item) in profiles {
+        let Item::Controls(c) = item else { continue };
+        let Some(member) = keymap(c) else { continue };
+        if keymaps::supported(*id) && (1..=8).contains(&member.id) && name(&member.bank, 512) {
+            let ids = banks.entry((*id, member.bank.clone())).or_default();
+            if let Err(at) = ids.binary_search(&member.id) {
+                ids.insert(at, member.id);
+            }
+        }
+    }
+    banks
+}
+
 /// A skipped profile cannot make a retained keypad profile ambiguous.
-pub(super) fn resolve_keymaps(profiles: &mut [(u16, Item)], report: &mut Report) {
+pub(super) fn resolve_keymaps(
+    profiles: &mut [(u16, Item)],
+    original: &Orders,
+    report: &mut Report,
+) {
     let conflicts = duplicate_keys(profiles.iter().filter_map(|(id, item)| {
         let Item::Controls(c) = item else { return None };
         let member = keymap(c)?;
         Some((*id, member.bank.clone(), member.id))
     }));
-    let mut banks = BTreeMap::<(u16, String), Vec<u8>>::new();
     for (id, item) in profiles.iter_mut() {
         let Item::Controls(c) = item else { continue };
         let Some(member) = keymap(c) else { continue };
@@ -279,26 +278,27 @@ pub(super) fn resolve_keymaps(profiles: &mut [(u16, Item)], report: &mut Report)
             report.conflicting_keymaps.insert(member.id);
             report.omitted.settings += 1;
             c.preferences.remove(keymaps::FIELD);
-        } else {
-            banks
-                .entry((*id, member.bank.clone()))
-                .or_default()
-                .push(member.id);
         }
     }
+    let banks = map_order(profiles);
     for (id, item) in profiles {
         let Item::Controls(c) = item else { continue };
         if !keymaps::supported(*id) {
             continue;
         }
         // Resolve only within this backup and this model's surviving bank.
-        let group =
-            keymap(c).and_then(|m| banks.get(&(*id, m.bank.clone())).map(|ids| (m.id, ids)));
+        let group = keymap(c).and_then(|m| {
+            let key = (*id, m.bank.clone());
+            Some((m.id, original.get(&key)?, banks.get(&key)?))
+        });
         let before = c.buttons[0].len();
         c.buttons[0].retain(|_, a| {
             Action::from_binding(&a.binding).is_none_or(|action| {
-                group.is_some_and(|(active, ids)| {
-                    ids.len() >= 2 && action.target(active, ids).is_ok()
+                group.is_some_and(|(active, prior, ids)| {
+                    ids.len() >= 2
+                        && action
+                            .target(active, ids)
+                            .is_ok_and(|target| action.target(active, prior).ok() == Some(target))
                 })
             })
         });

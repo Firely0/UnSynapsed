@@ -2,7 +2,10 @@
 //! can opt in to a hardware control. Switching models clears all live reads.
 pub(super) mod actuation;
 mod analog;
+mod camera_defaults;
 mod controller;
+mod controller_modes;
+mod controller_pulse;
 mod emote;
 mod gamepad_input;
 mod hand;
@@ -20,7 +23,6 @@ mod switchblade;
 mod turn;
 use crate::catalog::onboard::{inputs, knob};
 pub(crate) mod settings;
-#[cfg(any(windows, target_os = "linux"))]
 mod video;
 mod wheel;
 use super::*;
@@ -176,6 +178,7 @@ pub(super) struct Position {
 pub(super) struct Page {
     pid: Option<u16>,
     section: usize,
+    reveal_setting: Option<(&'static str, &'static str)>,
     view: usize,
     layer: usize,
     editing: Option<usize>,
@@ -186,6 +189,9 @@ pub(super) struct Page {
     surfaces: surfaces::Editor,
     calibration: pad_calibration::Editor,
     input_test: gamepad_input::Test,
+    mic_check: Option<Box<settings::setup::Check>>,
+    #[cfg(windows)]
+    loupedeck: Option<Box<settings::loupedeck::Panel>>,
     shortcuts: settings::instructions::Selection,
     report: Option<Box<settings::report::Viewer>>,
     pod_confirm: Option<crate::catalog::ble::pod::Destination>,
@@ -199,12 +205,17 @@ pub(super) struct Page {
     live: Option<(buttons::Target, [u8; 7])>,
     button_read: ButtonRead,
     local: settings::Drafts,
+    camera_defaults: camera_defaults::State,
+    controller_led: Option<crate::catalog::gamepad::lighting::View>,
+    controller_pulse: controller_pulse::Panel,
     wheels: wheel::Editor,
     #[cfg(any(windows, target_os = "linux"))]
     video: video::Video,
     pub(super) switches: actuation::Switches,
     pairs: actuation::pairs::Capture,
     saved_lighting: SavedLighting,
+    // A sampled Studio picture is a one-off, unlinked hardware gesture.
+    still_choice: Option<(String, u32)>,
     profile_name: String,
     keymap_name: String,
     pub(super) preview: bool,
@@ -220,6 +231,15 @@ pub(super) struct Page {
     pub(super) grouped: Option<shortcuts::dials::Mode>,
 }
 impl Page {
+    pub(super) fn switch_input(&self, model: u16) -> Option<crate::model::switches::Button> {
+        let p = PRODUCTS.get(&self.pid?).filter(|p| p.model == model)?;
+        let input = p.layout().buttons.get(self.editing?)?;
+        Some(crate::model::switches::Button::Catalog {
+            input: input.id.clone(),
+            shift: self.layer == 1,
+        })
+    }
+
     pub(super) fn editing_macro_shortcut(&self) -> bool {
         self.pid
             .and_then(|pid| PRODUCTS.get(&pid))
@@ -419,7 +439,18 @@ impl Page {
             self.wheels.rename(old, new);
         }
     }
+    pub(super) fn stop_mic_check(&mut self) {
+        self.mic_check = None;
+    }
     pub(super) fn stop_previews(&mut self) {
+        self.camera_defaults = Default::default();
+        self.controller_led = None;
+        self.controller_pulse = Default::default();
+        self.stop_mic_check();
+        #[cfg(windows)]
+        {
+            self.loupedeck = None;
+        }
         self.input_test = Default::default();
         self.calibration.stop();
         #[cfg(any(windows, target_os = "linux"))]
@@ -462,6 +493,15 @@ impl Page {
         self.profile_selected();
     }
     fn profile_selected(&mut self) {
+        self.input_test = Default::default();
+        self.camera_defaults = Default::default();
+        self.controller_led = None;
+        self.controller_pulse = Default::default();
+        self.mic_check = None;
+        #[cfg(windows)]
+        {
+            self.loupedeck = None;
+        }
         self.emote = Default::default();
         self.switchblade = Default::default();
         self.oled = Default::default();
@@ -481,7 +521,15 @@ impl Page {
         self.wheels.prefer_saved = true;
     }
     fn switch(&mut self, i: usize) {
+        self.reveal_setting = None;
         if self.section != i {
+            self.controller_led = None;
+            self.controller_pulse = Default::default();
+            self.mic_check = None;
+            #[cfg(windows)]
+            {
+                self.loupedeck = None;
+            }
             self.oled.leave();
             self.input_test = Default::default();
             self.shortcuts = None;
@@ -642,6 +690,9 @@ impl App {
         review: Option<Box<buttons::SlotEdit>>,
     ) {
         let saved = write && result.is_ok();
+        if result.is_ok() && self.product.opened(target.pid) {
+            self.remember_button_review(target);
+        }
         self.hardware.message = self.product.received(target, result, write);
         if saved
             && let Some(plan) = review
@@ -696,7 +747,11 @@ impl App {
             }
             switched = true;
         }
-        self.open_product(p.pid);
+        // The stick settings shortcut uses this same dialog on the
+        // current device. Preserve an existing local preview in that case.
+        if self.page != Screen::Product || !self.product.opened(p.pid) || switched {
+            self.open_product(p.pid);
+        }
         if switched {
             self.product.preview = true;
             self.product.profile_selected();
@@ -1020,6 +1075,9 @@ impl App {
         let section = p.tabs()[self.product.section];
         let mapping = section == "Customize" && p.can_assign();
         ui.push_id((p.pid, section), |ui| {
+            if !self.keyboard_mode_ready(ui, p, true) && section != "Overview" {
+                return;
+            }
             if let Some(panel) = DevicePanel::resolve(p, section) {
                 panel.render(self, ui, p);
                 return;
@@ -1068,6 +1126,7 @@ impl App {
                     self.switch_panel(ui, p, false, false);
                 } else if section == "Customize"
                     && (crate::catalog::onboard::actuation::behavior::zones(p.pid)
+                        || crate::game_keys::interrupt::supported(p.pid)
                         || crate::catalog::onboard::actuation::modtap::available(p.pid)
                         || crate::catalog::onboard::actuation::priority_on_customize(p.pid))
                     && !self.inline_controller_switches(p)
@@ -1145,6 +1204,9 @@ impl App {
                 });
             });
         });
+        // A conditional card can disappear while opening the page. Never
+        // scroll the user later in response to a stale catalog search.
+        self.product.reveal_setting = None;
         if self.product.pid == Some(p.pid) && self.page == Screen::Product {
             if self.product.memory.open {
                 self.show_catalog_memory(ui.ctx(), p);
@@ -1159,6 +1221,7 @@ impl App {
     }
 
     fn product_support(&mut self, ui: &mut Ui, p: &Product) {
+        self.v3_controller_modes(ui, p, false);
         if p.controller_test_only() {
             heading(ui, tr("Test inputs"));
             self.controller_input_test(ui, p);
@@ -1174,7 +1237,11 @@ impl App {
             return;
         }
         let tabs = p.tabs();
-        self.restore_overview(ui, p.pid);
+        crate::ui::hardware::connection_guide(ui, p);
+        self.controller_connection(ui, p);
+        if !p.controller_mode_only() {
+            self.restore_overview(ui, p.pid);
+        }
         if memory::available(p) {
             let spec = crate::catalog::onboard::MODELS[&p.model];
             let action = if spec.controller() {
@@ -1194,11 +1261,18 @@ impl App {
                     "Use Customize to assign the ten dynamic keys. Display sends key icons and trackpad images over USB. Pictures are saved in your local profile and the display has no read-back.",
                 ),
             );
+        } else if !p.can_write() && !p.separate_actions().is_empty() {
+            let actions = p
+                .separate_actions()
+                .iter()
+                .map(|a| tr(a))
+                .collect::<Vec<_>>();
+            caption(ui, trf!("Hardware · {0}", actions.join(" · ")));
         } else if tabs.len() == 1 {
             if !crate::catalog::gamepad::input::supported(p.pid) {
                 caption(ui, tr("This connection supports identification only."));
             }
-        } else {
+        } else if p.controls.iter().any(|c| !c.read_only()) {
             caption(
                 ui,
                 tr(
@@ -1223,33 +1297,33 @@ impl App {
             {
                 self.open_section(i);
             }
-            if section == "Customize" && p.can_assign() {
-                let inputs = p.layout().buttons.iter().filter(|b| {
-                    b.editable(p)
-                        && !matches!(
-                            inputs::route(p, b),
-                            Some(inputs::Route::Fixed | inputs::Route::StickGroup)
-                        )
-                });
-                let count = inputs.clone().count();
-                let physical = inputs
-                    .filter(|b| {
-                        buttons::stored_address(p, b).is_some()
-                            || knob::model(p.pid).is_some_and(|m| m.inputs.contains(&b.id.as_str()))
-                            || buttons::physical(p, &b.input, &b.view).is_some()
-                            || headset::input(p, &b.id).is_some_and(|s| {
-                                p.controls.contains(&crate::catalog::Control::Headset(s))
-                            })
-                    })
-                    .count();
-                caption(
-                    ui,
-                    trf!(
-                        "{0} assignable inputs · {1} with hardware mapping",
-                        count,
-                        physical
-                    ),
-                );
+            if section == "Customize" {
+                let a = p
+                    .assignment_support()
+                    .for_desktop(crate::game_input::device_scoped());
+                if a.inputs > 0 {
+                    caption(
+                        ui,
+                        trf!(
+                            "{0} assignable inputs · {1} with hardware mapping",
+                            a.inputs,
+                            a.device
+                        ),
+                    );
+                    let mut paths = Vec::new();
+                    for (count, label) in [
+                        (a.local, tr("Local playback")),
+                        (a.linked, tr("Linked Games")),
+                        (a.offline, tr("Edit assignments offline")),
+                    ] {
+                        if count > 0 {
+                            paths.push(format!("{label} ({count})"));
+                        }
+                    }
+                    if !paths.is_empty() {
+                        caption(ui, paths.join(" · "));
+                    }
+                }
             }
             if p.model == NAGA_V2 && section == "Scrolling" {
                 caption(
@@ -1287,7 +1361,14 @@ impl App {
                 .controls
                 .iter()
                 .filter(|c| c.tab_for(p.pid) == section)
-                .map(|c| tr(c.label()))
+                .map(|c| {
+                    let label = tr(c.label());
+                    if c.read_only() {
+                        trf!("{0} (read only)", label)
+                    } else {
+                        label.to_owned()
+                    }
+                })
                 .collect::<Vec<_>>();
             if !names.is_empty() {
                 caption(ui, trf!("Hardware · {0}", names.join(" · ")));
@@ -1355,9 +1436,15 @@ impl App {
     }
     // Special buttons have a saved local action even when their source is
     // unavailable or paused. Another armed control is no proof of playback.
-    fn inactive_special(&self, p: &Product, key: &Input, profile: Option<&str>) -> bool {
-        matches!(p.family, "Mouse" | "Keyboard")
-            && inputs::route(p, key) == Some(inputs::Route::Special)
+    fn inactive_special(
+        &self,
+        p: &Product,
+        key: &Input,
+        shift: bool,
+        profile: Option<&str>,
+    ) -> bool {
+        matches!(p.family, "Mouse" | "Keyboard" | "Laptop")
+            && matches!(inputs::route(p, key), Some(inputs::Route::Special(_)))
             && (self.stopped
                 || !self.hardware.connected.contains(&p.pid)
                 || self.catalog_preview(p.pid)
@@ -1370,7 +1457,7 @@ impl App {
                 || self
                     .playback
                     .get(&p.pid)
-                    .is_none_or(|s| !s.playing_special(&self.library, &key.id)))
+                    .is_none_or(|s| !s.playing_special(&self.library, &key.id, shift)))
     }
     pub(super) fn action_at(
         &self,
@@ -1394,20 +1481,29 @@ impl App {
             );
         }
         let active = self.library.products.get(&p.model);
-        let layer = active
-            .and_then(|v| v.entries.get(profile.unwrap_or(&v.selected)))
-            .map(|v| &v[usize::from(shift)]);
+        let layers = active.and_then(|v| v.entries.get(profile.unwrap_or(&v.selected)));
+        let layer = layers.map(|v| &v[usize::from(shift)]);
         let dynamic = active
             .filter(|_| !shift)
             .and_then(|s| s.preferences.get(profile.unwrap_or(&s.selected)))
             .and_then(crate::game_keys::depth::Mappings::get);
         let audio = headset::input(p, &key.id);
+        let local_layer = shift
+            && (crate::product::keymaps::desktop(p.model)
+                || crate::game_keys::mouse_ports::physical_only(p, key));
+        let local_override = local_layer
+            && layers
+                .and_then(|v| v[0].get(&key.id))
+                .is_some_and(|a| !row.original(p, key, false, a));
         let custom = layer.and_then(|map| map.get(&key.id)).filter(|a| {
-            audio.is_none() && (inputs::route(p, key).is_some() || !row.original(p, key, shift, a))
+            audio.is_none()
+                && (local_override
+                    || inputs::route(p, key).is_some()
+                    || !row.original(p, key, shift, a))
         });
         if shift
             && custom.is_none()
-            && inputs::route(p, key).is_some_and(|r| r.local_layers(p.model))
+            && (local_layer || inputs::route(p, key).is_some_and(|r| r.local_layers(p.model)))
         {
             // Unassigned keys keep their Standard command while held.
             let (label, _, kind) = self.action_at(p, key, false, profile);
@@ -1487,6 +1583,10 @@ impl App {
                 .count();
             let label = if views.len() == 1 {
                 String::new()
+            } else if crate::game_keys::mouse_ports::model(p)
+                && *view == crate::game_keys::mouse_ports::SIDE
+            {
+                trf!("{0} buttons", count)
             } else if view.starts_with("Side view") {
                 trf!("{0}-button plate", count)
             } else {
@@ -1498,7 +1598,8 @@ impl App {
                     && !self.is_shift_button(p, b)
             }) {
                 let (output, custom, category) = self.input_details(p, key);
-                let inactive = custom && self.inactive_special(p, key, None);
+                let inactive =
+                    custom && self.inactive_special(p, key, self.product.layer == 1, None);
                 rows.push(assignment::Row {
                     key: i,
                     view: label.clone(),
@@ -1546,8 +1647,7 @@ impl App {
         let Some(input) = p.layout().buttons.get(i) else {
             return;
         };
-        // Only Tartarus has a second local layer. Keep all other local
-        // pickers on Standard and honor the unsaved assignment guard above.
+        // Leave single-layer local controls on Standard.
         let shift = self.product.layer == 1
             && inputs::route(p, input).is_none_or(|r| !r.local() || r.local_layers(p.model));
         if !Self::opens_input(p, self.function_row(p, None), input, shift)
@@ -1684,7 +1784,10 @@ impl App {
             .enumerate()
             .filter(|(_, b)| b.view == view)
             .collect::<Vec<_>>();
-        let grid = visible.len() > 20
+        let fixed_thumb =
+            crate::game_keys::mouse_ports::model(p) && view == crate::game_keys::mouse_ports::SIDE;
+        let grid = fixed_thumb
+            || visible.len() > 20
             || (p.family != "Mouse" && visible.iter().filter(|(_, b)| b.x.is_some()).count() >= 10);
         let positioned = |b: &Input| {
             (b.x.is_some() && b.y.is_some() && b.w.is_some() && b.h.is_some())
@@ -1698,6 +1801,8 @@ impl App {
         let max_rows = left.max(visible.len() - left);
         let height = if diagram.is_some() {
             if p.model == 226 { 422. } else { 368. }
+        } else if fixed_thumb {
+            310.
         } else if keyboard {
             board_height + extras.div_ceil(8) as f32 * 44.
         } else if grid {
@@ -1745,7 +1850,7 @@ impl App {
                     self.hardware.plates.get(&p.pid).copied(),
                 )
         };
-        if !keyboard && !drawn && !self.photos.draw(ui, p.model, photo) {
+        if !fixed_thumb && !keyboard && !drawn && !self.photos.draw(ui, p.model, photo) {
             self.artwork.symbol(ui, "usb", photo.center(), 90.);
         }
         let mut bounds = b.with_max_y(b.top() + board_height).shrink2(vec2(20., 8.));
@@ -1793,7 +1898,7 @@ impl App {
                 continue;
             }
             let (value, changed, _) = self.action_at(p, key, shift, profile);
-            let inactive = changed && self.inactive_special(p, key, profile);
+            let inactive = changed && self.inactive_special(p, key, shift, profile);
             let highlight = changed && !inactive;
             let physical = hand::physical(left_handed, &p.layout().buttons, key);
             let group = diagram.and_then(|d| d.groups.get(&physical.id));
@@ -1811,6 +1916,19 @@ impl App {
             } else if let Some(keys) = &board {
                 let r = keys.bounds(*i);
                 (r, r.center())
+            } else if fixed_thumb {
+                // Front of the mouse up. The Hex has a ring around a rest
+                // with 2 at the front and 5 at the back. On the 12-button
+                // pad the first row is 1, 2, 3 and the last is 10, 11, 12.
+                let pitch = ((width - 32.) / 3.).clamp(22., 166.);
+                let offset = if visible.len() == 6 {
+                    let row = if n < 3 { -1. } else { 1. };
+                    row * if n % 3 == 1 { 100. } else { 44. }
+                } else {
+                    ((n / 3) as f32 - 1.5) * 66.
+                };
+                let point = center + vec2(((n % 3) as f32 - 1.) * pitch, offset);
+                (Rect::from_center_size(point, vec2(pitch - 6., 60.)), point)
             } else if grid {
                 let w = (width - 112.) / 12.;
                 let r = rect(
@@ -1821,13 +1939,13 @@ impl App {
                     42.,
                 );
                 (r, r.center())
-            } else if diagram.is_some() {
+            } else if let Some(diagram) = diagram {
                 let point = if let Some(line) = callout {
                     let mut start = line.start();
                     if let Some(group) = group {
                         // Several gestures share one physical control. Stack
                         // the labels alongside their single connector.
-                        let groups = &diagram.unwrap().groups;
+                        let groups = &diagram.groups;
                         let controls = visible
                             .iter()
                             .filter(|(_, b)| groups.get(&b.id) == Some(group));
@@ -1975,6 +2093,18 @@ impl App {
                     );
                 }
                 if !shaped || board.as_ref().is_some_and(boards::Board::labels) {
+                    let mut point = point;
+                    if fixed_thumb {
+                        text(
+                            ui,
+                            point - vec2(0., 12.),
+                            Align2::CENTER_CENTER,
+                            (n + 1).to_string(),
+                            15.,
+                            col,
+                        );
+                        point.y += 11.;
+                    }
                     let galley = keycap_line(
                         ui,
                         &value,
@@ -2150,6 +2280,7 @@ impl App {
     }
     fn input_layout(&mut self, ui: &mut Ui, p: &Product) {
         let width = ui.available_width();
+        crate::ui::hardware::connection_guide(ui, p);
         #[cfg(windows)]
         self.windows_support_row(ui, p);
         if crate::catalog::switchblade::supported(p.pid) {
@@ -2158,6 +2289,13 @@ impl App {
             self.product_map(ui, p, None);
         }
         self.local_activation(ui, p);
+        if crate::game_keys::mouse_ports::model(p)
+            && (crate::game_keys::mouse_ports::dock(p.pid)
+                || input_views(p).get(self.product.view)
+                    == Some(&crate::game_keys::mouse_ports::SIDE))
+        {
+            Self::physical_button_notice(ui, p.pid);
+        }
         let (s, _) = ui.allocate_exact_size(vec2(width, 46.), Sense::hover());
         let layers = function_row::supported(p.model)
             || p.layout().buttons.iter().any(|b| b.layer_editable(p, true));
@@ -2187,6 +2325,7 @@ impl App {
         }
         if crate::product::keymaps::supported(p.model)
             || controller::available(p)
+            || controller::travel_needs_usb(p)
             || (!oled_keyboard(p) && self.playback.contains_key(&p.pid))
         {
             let full = self.settings_page_width(p, "Customize", ui.available_width());
@@ -2334,6 +2473,29 @@ impl App {
         }
     }
 
+    fn pulse_input(p: &Product, input: &Input, route: Option<inputs::Route>) -> bool {
+        route.is_some_and(inputs::Route::pulse)
+            || crate::game_keys::assignments::momentary(p, input)
+            || matches!(input.input.as_str(), "ScrollUp" | "ScrollDown")
+    }
+
+    fn layer_kinds(
+        p: &Product,
+        input: &Input,
+        route: Option<inputs::Route>,
+        shift: bool,
+    ) -> Vec<ActionKind> {
+        let mut kinds = Self::assignment_kinds(p, input, route);
+        if shift
+            && (route.is_some()
+                || crate::game_keys::assignments::available(p, input)
+                || crate::product::keymaps::desktop(p.model))
+        {
+            kinds.retain(|k| !matches!(k, ActionKind::HyperShift | ActionKind::LocalKeymap));
+        }
+        kinds
+    }
+
     fn assignment_kinds(
         p: &Product,
         input: &Input,
@@ -2345,8 +2507,7 @@ impl App {
         let host = route.is_none() && crate::game_keys::assignments::available(p, input);
         let stored = |feature: &str| spec.is_none_or(|s| s.feature(feature));
         let local = route.is_some();
-        let pulse = route.is_some_and(inputs::Route::pulse)
-            || crate::game_keys::assignments::momentary(p, input);
+        let pulse = Self::pulse_input(p, input, route);
         [
             Shortcut,
             Mouse,
@@ -2369,19 +2530,22 @@ impl App {
         ]
         .into_iter()
         .filter(|&kind| {
+            if kind.is_turbo() && pulse {
+                return false;
+            }
             if host && !defaults::menu(p.model, &input.id).is_some_and(|menu| menu.offers(kind)) {
                 return false;
             }
             if local || host {
-                return kind == LocalKeymap && local && crate::product::keymaps::supported(p.model)
+                return kind == LocalKeymap && crate::product::keymaps::supported(p.model)
                     || !pulse
                         && kind == HyperShift
-                        && (host || route.is_some_and(|r| r.local_layers(p.model)))
+                        && (host || route.is_some_and(|r| r.local_modifier(p.model)))
                     || matches!(
                         kind,
                         Shortcut | Mouse | Media | DoubleClick | MacroRepeat | Disabled
                     )
-                    || (!pulse && kind.is_turbo());
+                    || kind.is_turbo();
             }
             if !defaults::menu(p.model, &input.id).is_some_and(|menu| {
                 menu.offers(kind)
@@ -2406,7 +2570,10 @@ impl App {
                 HyperShift => stored("hyperShiftGroup"),
                 MacroRepeat => input.offers_macro(p),
                 Mouse | TurboMouse | DoubleClick => stored("mouseGroup"),
-                Shortcut | TurboKey => stored("keyboardGroup"),
+                Shortcut | TurboKey => {
+                    stored("keyboardGroup")
+                        && !buttons::exceeds_payload(p, input, &Binding::new(kind))
+                }
                 Media => stored("multimediaGroup"),
                 Disabled => stored("disableGroup"),
                 _ => false,
@@ -2551,11 +2718,7 @@ impl App {
         self.product
             .editing
             .and_then(|i| p.layout().buttons.get(i))
-            .is_some_and(|b| {
-                !matches!(b.input.as_str(), "ScrollUp" | "ScrollDown")
-                    && !inputs::route(p, b).is_some_and(inputs::Route::pulse)
-                    && !crate::game_keys::assignments::momentary(p, b)
-            })
+            .is_some_and(|b| !Self::pulse_input(p, b, inputs::route(p, b)))
     }
     pub(super) fn catalog_key_allowed(&self) -> bool {
         let Some(p) = self.product.pid.and_then(|pid| PRODUCTS.get(&pid)) else {
@@ -2711,7 +2874,13 @@ impl App {
                 if software.current_clutch || software.current_fly {
                     self.reset_assignment_link();
                 }
-                self.product.draft = self.combine_mouse(ui, shown, old, original);
+                self.product.draft = self.combine_mouse(
+                    ui,
+                    shown,
+                    old,
+                    original,
+                    !Self::pulse_input(p, input, route),
+                );
             }
         }
     }
@@ -2743,8 +2912,7 @@ impl App {
         use ActionKind::*;
         let mut request = None;
         let local = route.is_some() || crate::game_keys::assignments::available(p, input);
-        let pulse = route.is_some_and(inputs::Route::pulse)
-            || crate::game_keys::assignments::momentary(p, input);
+        let pulse = Self::pulse_input(p, input, route);
         let action = &mut draft.binding;
         let spec = crate::catalog::onboard::MODELS.get(&p.model);
         let stages = defaults::stage_options(p);
@@ -2872,7 +3040,7 @@ impl App {
                     playback_options_for(
                         ui,
                         action,
-                        !pulse && !matches!(input.input.as_str(), "ScrollUp" | "ScrollDown"),
+                        !pulse,
                         local || (draft.name.is_some() && kinds.contains(&Shortcut)),
                     );
                     if action.kind == MacroQueue && local {
@@ -2912,7 +3080,17 @@ impl App {
             }
             ScrollStage => choice(ui, "scroll-stage", &stages, &mut action.value),
             Perfect180 => (),
-            Controller => choice(ui, "gamepad-output", &controller, &mut action.value),
+            Controller => {
+                choice(ui, "gamepad-output", &controller, &mut action.value);
+                if p.pid == crate::catalog::onboard::joystick::PID {
+                    caption(
+                        ui,
+                        tr(
+                            "The selected keymap stores one controller action per key. Use Controller for custom curves or keyboard passthrough.",
+                        ),
+                    );
+                }
+            }
             NativeDefault => caption(ui, tr(label(input::SPECIAL, action.value))),
             Profile if !navigation.is_empty() => {
                 choice(ui, "profile", &navigation, &mut action.value)
@@ -2935,17 +3113,16 @@ impl App {
             Media => choice(ui, "media", MEDIA, &mut action.value),
             _ => {}
         }
-        if matches!(action.kind, Shortcut | TurboKey) && kinds.contains(&TurboKey) {
+        if action.kind == TurboKey || action.kind == Shortcut && kinds.contains(&TurboKey) {
             assignment::toggle_turbo(ui, action, Shortcut, TurboKey);
         }
-        if action.kind.is_turbo() {
-            ui.add(
-                DragValue::new(&mut action.count)
-                    .range(1..=if local { 30 } else { 50 })
-                    .clamp_existing_to_range(false)
-                    .suffix(format!(" / {}", tr("sec"))),
-            );
+        if !local
+            && matches!(action.kind, Shortcut | TurboKey)
+            && buttons::exceeds_payload(p, input, &Binding::new(TurboKey))
+        {
+            caption(ui, assignment::turbo_key_limit());
         }
+        assignment::repeat_controls(ui, action, local, pulse);
         request.map_or(BindingPick::Ordinary, BindingPick::Mouse)
     }
 
@@ -2990,10 +3167,12 @@ impl App {
             return;
         }
         let layer = self.product.layer;
-        let dynamic = layer == 0 && crate::game_keys::depth::available(p, input);
+        let dynamic = layer == 0
+            && (crate::game_keys::depth::editable(p, input)
+                || crate::game_keys::depth::stages::available(p, input));
         use crate::game_keys::pad::Port;
         let ports = [Port::Controller, Port::Joystick]
-            .map(|port| (layer == 0 && port.available(p, input)).then_some(port));
+            .map(|port| (layer == 0 && port.editable(p, input)).then_some(port));
         if dynamic && self.product.depth.is_some() {
             self.edit_strokes(ctx, p, input);
             return;
@@ -3050,9 +3229,19 @@ impl App {
         let wheel = (layer == 0)
             .then(|| shortcuts::dials::Wheel::detect(p, input))
             .flatten();
-        let mut kinds = Self::assignment_kinds(p, input, route);
-        if layer == 1 && route.is_some() {
-            kinds.retain(|k| !matches!(k, ActionKind::HyperShift | ActionKind::LocalKeymap));
+        let mut kinds = Self::layer_kinds(p, input, route, layer == 1);
+        let protected = crate::game_keys::assignments::protected(p, input);
+        // A protected host source can still be remapped by the keyboard.
+        // Keep any such editor, and always allow removing an old local edit.
+        let reserved = protected
+            && crate::game_keys::assignments::board(p)
+            && target.is_none()
+            && buttons::stored_address(p, input).is_none()
+            && !dynamic
+            && !ports.iter().any(Option::is_some)
+            && wheel.is_none();
+        if reserved {
+            kinds.clear();
         }
         let mut cancel = false;
         let row = self.function_row(p, None);
@@ -3083,8 +3272,8 @@ impl App {
             wheel: wheel.map(|w| w.roller),
             dynamic,
             ports,
-            restore: route.is_none() && row.factory(p, input, layer == 1).is_some(),
-            menu: defaults::menu(p.model, &input.id),
+            restore: !reserved && route.is_none() && row.factory(p, input, layer == 1).is_some(),
+            menu: defaults::menu(p.model, &input.id).filter(|_| !reserved),
         };
         self.desk.changes.begin(
             drawer.id,
@@ -3093,6 +3282,19 @@ impl App {
         );
         let close = drawer.show(ctx, self, |app, ui, footer, next| {
             use assignment::{Pick, Tab};
+            if protected {
+                caption(ui,trf!("{0} is reserved during local playback. Choose another key for a desktop shortcut.",crate::i18n::input_caption(&input.label)));
+                if reserved {
+                    if current {
+                        ui.label(assignment_text(&app.product.draft,p));
+                        if app.load_error.is_none() && ui.link(tr("Clear local assignment")).clicked() {
+                            save = Some(false);
+                        }
+                    }
+                    cancel = command(footer,tr("Close")).clicked();
+                    return;
+                }
+            }
             if next.is_some() {
                 app.product.grouped = None;
             }
@@ -3140,19 +3342,21 @@ impl App {
             let before = app.product.draft.clone();
             if dynamic {
                 let saved = strokes::existing(&app.library, p, input);
-                let edit = if saved.is_some() {
+                let edit = if saved.and_then(crate::game_keys::depth::Action::stages).is_some() || !crate::game_keys::depth::available(p,input) {
+                    tr(crate::game_keys::depth::stages::TITLE)
+                } else if saved.is_some() {
                     tr("Edit Dynamic Keystroke")
                 } else {
-                    crate::game_keys::depth::TITLE
+                    tr(crate::game_keys::depth::TITLE)
                 };
                 if depth || command(ui, edit).clicked() {
-                    app.product.depth = Some(strokes::Editor::new(p.model, saved));
+                    app.product.depth = Some(strokes::Editor::new(p, input, saved));
                     app.reset_assignment_link();
                     app.product.initial_read = false;
                     return;
                 }
                 if let Some(rule) = saved {
-                    ui.colored_label(GREEN, rule.summary());
+                    ui.colored_label(GREEN, crate::ui::game_keys::labels::summary(rule));
                     caption(ui, tr("Saving another assignment here will replace this local action."));
                 }
                 ui.separator();
@@ -3168,7 +3372,8 @@ impl App {
                 app.product.draft = original;
             }
             let choice = app.assignment_actions(
-                ui, local_input, p.model, &app.product.draft.binding.clone(), software_clutch,
+                ui, local_input, profiles::Group::Catalog(p.model).editor_pid(),
+                &app.product.draft.binding.clone(), software_clutch,
             );
             if let Some(b) = choice {
                 app.product.draft.binding = b;
@@ -3182,7 +3387,7 @@ impl App {
                 app.product.initial_read = false;
             }
             let local = if route.is_none() && crate::game_keys::assignments::available(p, input) {
-                crate::game_keys::assignments::validate(p, input, draft, &app.library.macros).map(Some)
+                crate::game_keys::assignments::validate(p, input, layer == 1, draft, &app.library.macros).map(Some)
             } else {
                 route.map(|r| crate::catalog::onboard::local::validate_layer(p, r, layer == 1, draft, &app.library.macros)).transpose()
             };
@@ -3198,7 +3403,8 @@ impl App {
             } else if action.kind.is_macro() {
                 sequence.is_some() && !input.requires_macro_shortcut(p)
             } else {
-                action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
+                !(action.kind.is_turbo() && Self::pulse_input(p, input, route))
+                    && action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
             };
             let playback = sequence.map(|s| s.playable_on(p.pid, &app.library.macros)).transpose();
             let needs_trigger = input.requires_macro_shortcut(p);
@@ -3214,6 +3420,7 @@ impl App {
             let needs_button = app.shortcuts.wait_for_scroll_button(action,
                 p.family == "Mouse" && (live.is_none() || app.hardware.arrival(p.pid).is_none()));
             let blocked = app.load_error.as_deref()
+                .or_else(|| (!local_input && buttons::exceeds_payload(p, input, action)).then(assignment::turbo_key_limit))
                 .or_else(|| app.shortcuts.blocker())
                 .or_else(|| busy.then_some(tr("Waiting for the device. Try again when the current operation finishes.")))
                 .or_else(|| (!turn_valid).then_some(tr("Finish setting up the game for this turn.")))
@@ -3356,7 +3563,7 @@ impl App {
                     },
                 );
                 if !native && !app.hardware.radios.contains_key(&p.pid) {
-                    special::windows_filter_hint(ui, route, p.pid);
+                    app.hardware.windows_filter_hint(ui, route, p.pid);
                     #[cfg(windows)]
                     if route.windows_filter(p.pid) {
                         app.windows_support_button(ui, p.pid);
@@ -3368,6 +3575,9 @@ impl App {
                         tr("Local button playback can also remap the matching keyboard key in one game without a device filter."),
                     );
                 }
+            } else if crate::game_keys::mouse_ports::physical_only(p,input) {
+                Self::physical_button_notice(ui, p.pid);
+                caption(ui,tr("Open Buttons on this mouse in Customize."));
             } else if crate::game_keys::assignments::available(p, input) {
                 if crate::game_keys::assignments::legacy_macro_key(p.model, &input.id).is_some() {
                     caption(ui, tr(game_keys::LEGACY_MACRO_HINT));
@@ -3628,6 +3838,85 @@ fn gaming_map_blocked(id: &str, keys: crate::game_input::blocking::Keys) -> bool
 mod tests {
     use super::*;
 
+    #[test]
+    fn desktop_modifiers_are_available_only_on_standard() {
+        use crate::game_keys::assignments;
+        let mut checked = std::collections::BTreeSet::new();
+        for p in PRODUCTS.values().filter(|p| assignments::supported(p)) {
+            for b in &p.layout().buttons {
+                if !assignments::available(p, b) || !b.layer_editable(p, true) {
+                    continue;
+                }
+                let route = inputs::route(p, b);
+                let standard = App::layer_kinds(p, b, route, false);
+                let shifted = App::layer_kinds(p, b, route, true);
+                if standard.contains(&ActionKind::HyperShift) {
+                    checked.insert((p.pid, b.id.as_str()));
+                    if route.is_none() {
+                        let draft = Assignment {
+                            binding: Binding::new(ActionKind::HyperShift),
+                            name: None,
+                        };
+                        assert!(assignments::validate(p, b, false, &draft, &[]).is_ok());
+                        assert!(assignments::validate(p, b, true, &draft, &[]).is_err());
+                    }
+                }
+                for kind in [ActionKind::HyperShift, ActionKind::LocalKeymap] {
+                    assert!(!shifted.contains(&kind), "{:04X} {} {kind:?}", p.pid, b.id);
+                }
+                assert_eq!(
+                    shifted.contains(&ActionKind::Shortcut),
+                    standard.contains(&ActionKind::Shortcut)
+                );
+            }
+        }
+        for target in [(0x003e, "KEY_1"), (0x003f, "KEY_1"), (0x003f, "RightClick")] {
+            assert!(checked.contains(&target), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_connections_distinguish_reports_from_separate_actions() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let mut checked = Vec::new();
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.has_hardware() && !p.can_write())
+        {
+            app.product.select(p);
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                app.product_support(ui, p);
+            });
+            let labels = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                !labels.contains("Live controls update the device"),
+                "{:04X} {labels}",
+                p.pid
+            );
+            if p.separate_actions().is_empty() {
+                assert!(labels.contains("(read only)"), "{:04X} {labels}", p.pid);
+            } else {
+                for action in p.separate_actions() {
+                    assert!(labels.contains(action), "{:04X} {labels}", p.pid);
+                }
+            }
+            checked.push(p.pid);
+        }
+        for pid in [0x278, 0x566, 0x5aa, 0xf1b, 0xf3c] {
+            assert!(checked.contains(&pid), "{pid:04X}");
+        }
+    }
+
     fn wheel_editor(ctx: &Context, pid: u16, readable: bool, choose_trigger: bool) -> App {
         let mut app = App::workspace(ctx);
         let p = &PRODUCTS[&pid];
@@ -3687,6 +3976,204 @@ mod tests {
             }
         };
         app
+    }
+
+    #[test]
+    fn desktop_layers_show_inherited_actions_and_explicit_native_overrides() {
+        use crate::bindings::keymaps::Action;
+        for (pid, id) in [(0x0207, "KEY_Q"), (0x003f, "RightClick"), (0x003e, "KEY_1")] {
+            let p = &PRODUCTS[&pid];
+            let key = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
+            let mut app = App::workspace(&Context::default());
+            app.product.select(p);
+            let standard = Assignment {
+                binding: if pid == 0x0207 {
+                    Action::Hold(4).binding()
+                } else {
+                    Binding {
+                        value: 9,
+                        ..Binding::new(ActionKind::Shortcut)
+                    }
+                },
+                name: None,
+            };
+            let native = Assignment {
+                binding: crate::product::defaults::binding(pid, id, false).unwrap(),
+                name: None,
+            };
+            app.library
+                .products
+                .entry(pid)
+                .or_default()
+                .entries
+                .get_mut("Default")
+                .unwrap()[0]
+                .insert(id.into(), standard);
+            let (name, changed, kind) = app.action_at(p, key, false, None);
+            assert!(changed);
+            assert_eq!(app.action_at(p, key, true, None), (name, false, kind));
+            app.library
+                .products
+                .get_mut(&pid)
+                .unwrap()
+                .entries
+                .get_mut("Default")
+                .unwrap()[1]
+                .insert(id.into(), native.clone());
+            let (name, changed, _) = app.action_at(p, key, true, None);
+            assert_eq!(name, assignment_text(&native, p));
+            assert!(changed);
+            assert!(app.pending.is_none() && app.playback.is_empty());
+        }
+    }
+
+    #[test]
+    fn mouse_button_sessions_show_each_fixed_thumb_switch_without_a_firmware_route() {
+        use crate::game_keys::mouse_ports::{self, SIDE};
+        let ctx = Context::default();
+        configure(&ctx);
+        for pid in [0x15, 0x1f, 0x2e, 0x36, 0x3e, 0x3f, 0x40] {
+            let buttons = if pid == 0x36 { 6 } else { 12 };
+            let p = &PRODUCTS[&pid];
+            let mut app = App::workspace(&ctx);
+            app.page = Screen::Product;
+            app.product.select(p);
+            app.hardware.select(pid);
+            assert_eq!(input_views(p), ["Top view", SIDE]);
+            app.product.view = 1;
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680., 820.))),
+                    ..Default::default()
+                },
+                |ui| app.input_layout(ui, p),
+            );
+            let text: Vec<_> = frame
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            for i in 1..=buttons {
+                assert!(text.contains(&i.to_string()), "{pid:04X} {text:?}");
+            }
+            let mut edited = 0;
+            for (index, b) in p.layout().buttons.iter().enumerate() {
+                if !b.editable(p) {
+                    continue;
+                }
+                assert!(inputs::route(p, b).is_none());
+                let kinds = App::assignment_kinds(p, b, None);
+                assert!(
+                    kinds.contains(&ActionKind::Shortcut)
+                        && kinds.contains(&ActionKind::MacroRepeat)
+                );
+                assert_eq!(
+                    kinds.contains(&ActionKind::Disabled),
+                    !mouse_ports::dock(pid) && b.view != SIDE
+                );
+                assert!(buttons::physical(p, &b.input, &b.view).is_none());
+                app.edit_product_button(index);
+                assert_eq!(app.product.editing, Some(index));
+                edited += 1;
+            }
+            assert_eq!(edited, buttons + 6);
+            assert!(
+                app.pending.is_none() && app.playback.is_empty() && !app.foreground_inputs(pid)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn epic_mouse_extra_actions_require_a_distinct_translated_opt_in() -> anyhow::Result<()> {
+        use crate::{catalog::units::Unit, game_keys::mouse_ports::EPIC_DOCK as DOCK, games::Game};
+        let dir = tempfile::tempdir()?;
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let path = dir.path().join("viewer.exe");
+        std::fs::write(&path, [])?;
+        assert!(
+            app.save_game_links(
+                [(
+                    "viewer.exe".into(),
+                    Game {
+                        program: Some(path),
+                        ..Game::new_link()
+                    }
+                )]
+                .into()
+            )
+        );
+        let p = &PRODUCTS[&DOCK];
+        app.page = Screen::Product;
+        app.product.select(p);
+        app.hardware.select(DOCK);
+        app.hardware.connected = vec![DOCK];
+        app.hardware.inventory_current = true;
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"mouse_ports", 1));
+        app.library
+            .products
+            .entry(DOCK)
+            .or_default()
+            .entries
+            .get_mut("Default")
+            .unwrap()[0]
+            .insert(
+                "KEY_1".into(),
+                Assignment {
+                    binding: Binding {
+                        value: 6,
+                        ..Binding::new(ActionKind::Shortcut)
+                    },
+                    name: None,
+                },
+            );
+        for &language in Language::ALL {
+            language.activate();
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(522., 1100.))),
+                    ..Default::default()
+                },
+                |ui| app.key_session_card(ui, p),
+            );
+            let text: Vec<_> = frame
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => {
+                        if t.galley.text() == tr("Enable extra actions for this session") {
+                            assert!(!t.galley.elided && t.visual_bounding_rect().right() <= 522.);
+                        }
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for phrase in [
+                "Enable extra actions for this session",
+                "Windows keeps the original click, scroll or keystroke. Only this mouse triggers the extra action while the selected program has focus.",
+            ] {
+                assert!(
+                    text.iter().any(|t| t == tr(phrase)),
+                    "{language:?} {text:?}"
+                );
+            }
+            assert!(
+                !app.foreground_inputs(DOCK) && app.pending.is_none() && app.playback.is_empty()
+            );
+        }
+        Language::English.activate();
+        Ok(())
     }
 
     #[test]
@@ -3880,6 +4367,68 @@ mod tests {
     }
 
     #[test]
+    fn wheel_steps_have_no_turbo_but_tilt_and_middle_buttons_stay_holdable() {
+        use ActionKind::*;
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.family == "Mouse" || p.family == "Keyboard")
+        {
+            for b in p
+                .layout()
+                .buttons
+                .iter()
+                .filter(|b| matches!(b.input.as_str(), "ScrollUp" | "ScrollDown"))
+            {
+                let kinds = App::assignment_kinds(p, b, inputs::route(p, b));
+                assert!(
+                    !kinds.iter().any(|k| k.is_turbo()),
+                    "{:04X} {}",
+                    p.pid,
+                    b.id
+                );
+            }
+        }
+        for (pid, value) in [(0x008f, 9), (0x00a7, 104), (0x00e7, 104)] {
+            let p = &PRODUCTS[&pid];
+            for id in ["ScrollButton", "RepeatScrollLeft", "RepeatScrollRight"] {
+                let b = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
+                let kinds = App::assignment_kinds(p, b, inputs::route(p, b));
+                assert!(
+                    kinds.contains(&TurboMouse) && kinds.contains(&TurboKey),
+                    "{pid:04X} {id}"
+                );
+            }
+            let tilt = defaults::binding(pid, "RepeatScrollLeft", false).unwrap();
+            assert_eq!((tilt.kind, tilt.value, tilt.count), (TurboMouse, value, 50));
+        }
+    }
+
+    #[test]
+    fn turbo_choices_fit_the_selected_keyboard_report_on_both_layers() {
+        use ActionKind::*;
+        for pid in [0x0266, 0x0282, 0x02a6] {
+            let p = &PRODUCTS[&pid];
+            let b = p.layout().buttons.iter().find(|b| b.id == "KEY_A").unwrap();
+            let kinds = App::assignment_kinds(p, b, inputs::route(p, b));
+            for kind in [Shortcut, Mouse, TurboMouse, TurboKey] {
+                let fits = pid == 0x02a6 || kind != TurboKey;
+                assert_eq!(kinds.contains(&kind), fits, "{pid:04X} {kind:?}");
+                let mut draft = Assignment::default();
+                App::select_output(&mut draft, p, kind);
+                for i in 0..=1 {
+                    if !b.layer_editable(p, i == 1) {
+                        continue;
+                    }
+                    let mut layers = crate::product::Layers::default();
+                    layers[i].insert(b.id.clone(), draft.clone());
+                    let result = buttons::validate_stored(pid, &layers);
+                    assert_eq!(result.is_ok(), fits, "{pid:04X} {i} {kind:?} {result:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn software_clutch_uses_capabilities_not_connection_state() {
         for (pid, id) in [(0x67, "DKM_M_01"), (0x91, "DKM_SB_03")] {
             let p = &PRODUCTS[&pid];
@@ -4032,6 +4581,58 @@ mod tests {
         Language::English.activate();
     }
 
+    #[test]
+    fn quote_and_iso_backslash_open_ordinary_drawers_without_unlocking_system_inputs() {
+        use crate::game_keys::assignments;
+        let mut covered = std::collections::BTreeSet::new();
+        for p in PRODUCTS
+            .values()
+            .filter(|p| p.model == p.pid && assignments::board(p))
+        {
+            for b in p
+                .layout()
+                .buttons
+                .iter()
+                .filter(|b| b.layer_editable(p, false))
+            {
+                if assignments::protected(p, b) {
+                    assert!(!assignments::available(p, b), "{:04X} {}", p.pid, b.id);
+                }
+                if matches!(b.id.as_str(), "KEY_QUOTE" | "KEY_NON_US_BACKSLASH") {
+                    covered.insert(p.model);
+                    let kinds = App::assignment_kinds(p, b, inputs::route(p, b));
+                    for k in [
+                        ActionKind::MacroRepeat,
+                        ActionKind::Shortcut,
+                        ActionKind::Mouse,
+                        ActionKind::Media,
+                        ActionKind::Disabled,
+                    ] {
+                        assert!(kinds.contains(&k), "{:04X} {} {k:?}", p.pid, b.id);
+                    }
+                }
+            }
+        }
+        for pid in [0x203, 0x24f, 0x24a, 0x24b, 0x256, 0x26a, 0x28c] {
+            assert!(covered.contains(&pid));
+        }
+        for u in [
+            41, 57, 70, 71, 72, 83, 101, 224, 225, 226, 227, 228, 229, 230, 231,
+        ] {
+            assert!(!assignments::ordinary_key(u));
+        }
+        for pid in [0x203, 0x269] {
+            let p = &PRODUCTS[&pid];
+            let key = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|key| key.id == "KEY_CAPS_LOCK")
+                .unwrap();
+            assert!(assignments::protected(p, key));
+            assert_eq!(buttons::stored_address(p, key).is_some(), pid == 0x269);
+        }
+    }
     #[test]
     fn basilisk_mobile_third_side_button_accepts_an_extended_key_without_modifiers() {
         for pid in [0xd3, 0xd4] {
@@ -4196,7 +4797,13 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        draft = app.assignment_actions(ui, false, p.model, &current, false);
+                        draft = app.assignment_actions(
+                            ui,
+                            false,
+                            profiles::Group::Catalog(p.model).editor_pid(),
+                            &current,
+                            false,
+                        );
                     },
                 );
                 (frame, draft)
@@ -4546,6 +5153,13 @@ mod tests {
         app.product.preview = true;
         app.resolve_confirmation(true);
         assert!(app.pending.is_none() && app.desk.message.is_some());
+        let (mut app, t, action, _, plan) = review();
+        app.receive_catalog_button(t, Ok(action), true, Some(plan));
+        assert!(app.confirmation.is_some());
+        app.hardware.plates.insert(t.pid, 6);
+        app.recheck_device_context();
+        assert!(app.confirmation.is_none() && app.pending.is_none());
+        assert!(app.product.live.is_none());
         let (mut app, t, action, mut other, plan) = review();
         app.receive_catalog_button(t, Ok(action), true, Some(plan));
         assert!(app.confirmation.is_some());

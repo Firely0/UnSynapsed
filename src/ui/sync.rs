@@ -129,6 +129,13 @@ impl App {
         p.macro_names.retain(|key, _| p.maps.contains_key(key));
     }
 
+    pub(super) fn auto_read_assignments(&mut self) {
+        // A failed tick can arrive on its own or alongside an inventory
+        // that omitted the mouse. Wait for both readings to recover.
+        if !self.desk.mouse_unavailable && self.hardware.deferred_mouse != Some(self.pid) {
+            self.read_assignments();
+        }
+    }
     pub(super) fn read_assignments(&mut self) {
         // Mark this request when submitted. If the user switches profiles
         // while it runs, its reply must not cancel the next profile's scan.
@@ -155,6 +162,7 @@ impl App {
     }
 
     pub(super) fn refresh_settings(&mut self, mut next: Snapshot, keys: KeyRead) {
+        self.recheck_profile_readings();
         if self.following_slot
             && (self.snap.slot != next.slot || self.snap.named_slot != next.named_slot)
         {
@@ -189,13 +197,15 @@ impl App {
             dock_active,
         );
         self.snap = next;
+        self.remember_mouse_read();
         if scanned {
             self.reconcile_slot_bindings();
         }
     }
 
-    fn matches_assignment(&self, key: u16, binding: &Binding) -> bool {
-        let Some(actual) = self.snap.bindings.get(&key) else {
+    pub(super) fn matches_assignment(&self, profile: &Profile, key: u16) -> bool {
+        let (Some(binding), Some(actual)) = (profile.maps.get(&key), self.snap.bindings.get(&key))
+        else {
             return false;
         };
         if binding.kind == ActionKind::SavedSetting {
@@ -211,7 +221,7 @@ impl App {
             if !self.snap.ids.contains(&id) {
                 return false;
             }
-            let name = self.p.macro_names.get(&key);
+            let name = profile.macro_names.get(&key);
             if name.is_some() && self.snap.names.get(&id) != name {
                 return false;
             }
@@ -252,7 +262,7 @@ impl App {
                 {
                     return false;
                 }
-                p.maps.iter().any(|(&k, b)| !self.matches_assignment(k, b))
+                p.maps.keys().any(|&k| !self.matches_assignment(p, k))
             }
             Section::Wheel => wheel(p) != wheel(q),
             Section::Sensor => {

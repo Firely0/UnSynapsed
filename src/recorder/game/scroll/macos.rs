@@ -20,9 +20,9 @@ impl Wheel {
         }?;
         Ok(Self(tap))
     }
-    pub fn take(&mut self) -> Result<Vec<Step>> {
+    pub fn take(&mut self) -> Result<Vec<Pulse>> {
         ensure!(self.0.running(), "macOS stopped recording wheel input.");
-        self.0.state.borrow_mut().take()
+        self.0.state.borrow_mut().take(None)
     }
 }
 unsafe extern "C-unwind" fn on_scroll(
@@ -39,11 +39,18 @@ unsafe extern "C-unwind" fn on_scroll(
         if field(CGEventField::ScrollWheelEventIsContinuous) == 0
             && let Ok(mut q) = state.try_borrow_mut()
         {
-            q.add(false, field(CGEventField::ScrollWheelEventDeltaAxis1), 1);
+            let at = (CGEvent::timestamp(Some(original)) / 1_000_000) as u32;
+            q.add(
+                false,
+                field(CGEventField::ScrollWheelEventDeltaAxis1),
+                1,
+                at,
+            );
             q.add(
                 true,
                 field(CGEventField::ScrollWheelEventDeltaAxis2).saturating_neg(),
                 1,
+                at,
             );
         }
     }

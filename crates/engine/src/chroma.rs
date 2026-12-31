@@ -8,14 +8,17 @@ mod control;
 pub mod editor;
 pub mod events;
 mod frame;
+pub mod haptics;
 mod http;
+pub mod partner;
+pub mod reactive;
 mod server;
 mod stream;
 mod transport;
 mod websocket;
 
 use address::Address;
-pub use address::Inventory;
+pub use address::{Inventory, model_guid};
 pub use control::{AppInfo, MAX_RULES, Policy, Rules, valid_rules};
 pub use frame::{Frame, Kind};
 pub use server::{DISCOVERY as DISCOVERY_PORT, Ports, SECURE_PORT, WS_PORT, WSS_PORT};
@@ -43,6 +46,7 @@ pub struct Paint {
     pub owner: u64,
     pub frame: Arc<Frame>,
     underlay: Vec<u64>,
+    reactive: Option<reactive::Marker>,
 }
 
 impl Paint {
@@ -51,6 +55,7 @@ impl Paint {
             owner,
             frame,
             underlay: Vec::new(),
+            reactive: None,
         }
     }
 
@@ -94,7 +99,12 @@ struct Client {
     game: bool,
     registered: u8,
     foreground: bool,
+    focus_reported: bool,
+    last_frame: Option<std::time::Instant>,
     editor_source: bool,
+    haptic_source: bool,
+    reactive: reactive::Slot,
+    last_focus: Option<std::time::Instant>,
     events: events::Events,
     frames: BTreeMap<Address, frame::legacy::Canvas>,
     warning: Option<String>,
@@ -106,6 +116,8 @@ struct State {
     clients: BTreeMap<u64, Client>,
     rules: Rules,
     editor: std::sync::Weak<editor::Transfer>,
+    partner: std::sync::Weak<()>,
+    haptics: Option<haptics::Grant>,
     library: Arc<events::Library>,
     preview: Option<events::Audition>,
     inventory: Inventory,
@@ -126,7 +138,12 @@ impl State {
                 game,
                 registered,
                 foreground: false,
+                focus_reported: false,
+                last_frame: None,
                 editor_source: false,
+                haptic_source: false,
+                reactive: reactive::Slot::default(),
+                last_focus: None,
                 events: events::Events::default(),
                 frames: Default::default(),
                 warning: None,
@@ -135,10 +152,11 @@ impl State {
         id
     }
 
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&mut self) -> Snapshot {
         // Compose in priority order. A client that never painted the mouse
         // does not hide another client's mouse while it paints the keyboard.
         let now = std::time::Instant::now();
+        self.settle_wheels(now, 0);
         let mut frames = BTreeMap::new();
         for (owner, source, allowed) in self.ordered() {
             for (&address, frame) in &source.frames {
@@ -147,6 +165,7 @@ impl State {
                 }
                 address.publish(&mut frames, Paint::new(owner, frame.sample(now)));
             }
+            source.reactive_frame(owner, allowed, &mut frames, now);
             source
                 .events
                 .overlay(&self.library, now, owner, allowed, &mut frames);
@@ -180,7 +199,7 @@ impl Feed {
         state.listening.then_some(state.generation)
     }
     pub fn snapshot_for(&self, generation: u64) -> Option<Snapshot> {
-        let s = self.state();
+        let mut s = self.state();
         (s.listening && s.generation == generation).then(|| s.snapshot())
     }
     pub fn listening(&self) -> bool {
@@ -197,7 +216,7 @@ impl Feed {
         }
     }
     pub fn status(&self) -> String {
-        let s = self.state();
+        let mut s = self.state();
         if let Some(error) = &s.error {
             return error.clone();
         }
@@ -242,12 +261,14 @@ impl Host {
     pub fn set(&mut self, enabled: bool) {
         if !enabled {
             if let Some((stop, thread)) = self.task.take() {
+                self.feed.state().haptics = None;
                 let _ = stop.send(());
                 let _ = thread.join();
                 let mut s = self.feed.state();
                 s.listening = false;
                 s.ports = Ports::default();
                 s.clients.clear();
+                s.haptics = None;
                 s.disconnect_editor();
                 s.preview = None;
                 s.error = None;
@@ -265,6 +286,7 @@ impl Host {
                 let result = server::serve(feed.clone(), rx);
                 let mut state = feed.state();
                 state.clients.clear();
+                state.haptics = None;
                 state.preview = None;
                 state.listening = false;
                 state.ports = Ports::default();

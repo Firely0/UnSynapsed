@@ -1,6 +1,6 @@
 //! Lights reached over the local network.
 
-use unsynapsed_base::{activity, daytime, meter, storage};
-use unsynapsed_engine::{catalog, studio};
+use unsynapsed_base::{activity, daytime, storage};
+use unsynapsed_engine::{catalog, meter, studio};
 
 pub mod wifi;

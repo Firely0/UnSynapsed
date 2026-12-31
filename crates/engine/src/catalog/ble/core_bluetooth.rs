@@ -20,11 +20,12 @@ use objc2_core_bluetooth::{
 use objc2_foundation::{NSArray, NSData, NSError, NSObject, NSObjectProtocol, NSString};
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[path = "core_bluetooth/events.rs"]
@@ -93,11 +94,15 @@ impl Central {
         Ok(central)
     }
     fn next(&self) -> Result<Event> {
+        self.next_within(Duration::from_secs(3))
+    }
+    fn next_within(&self, timeout: Duration) -> Result<Event> {
         self.delegate.valid()?;
         let event = self
             .events
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(deadline::remaining(timeout)?)
             .context("No Core Bluetooth reply")?;
+        self.delegate.valid()?;
         if let Event::Failure(message) = event {
             bail!("{message}")
         }
@@ -138,6 +143,17 @@ pub(super) struct Target {
     central: Rc<Central>,
 }
 impl Target {
+    pub(super) fn numbered(&self, unit: Unit) -> Option<Result<()>> {
+        // The owner has a dedicated central. Check the system's connected
+        // peripheral list and its original delegate lifetime without opening
+        // a second peer or altering its notifications. This can retain only
+        // an existing dashboard entry, never authorize settings.
+        numbered::verified(unit, &self.key, || {
+            ensure!(self.active(), "Bluetooth disconnected");
+            Ok(())
+        })
+    }
+
     pub(super) fn active(&self) -> bool {
         autoreleasepool(|_| {
             self.central
@@ -259,6 +275,8 @@ impl Peer {
     }
 }
 pub(super) struct Connection {
+    stream: Stream,
+    numbered: Option<numbered::Subscription>,
     pub(super) pid: u16,
     peer: Peer,
     tx: Retained<CBCharacteristic>,
@@ -266,13 +284,13 @@ pub(super) struct Connection {
     pnp: Option<Retained<CBCharacteristic>>,
     command: bool,
     family: Family,
-    early: RefCell<Option<Vec<u8>>>,
+    early: RefCell<VecDeque<Vec<u8>>>,
 }
 // The Naga V3 Pro emits a status and sometimes a second notification
 // immediately after subscription. Neither can answer a command yet.
 fn settle_naga(events: &Receiver<Event>, input: &str) -> Result<()> {
     for _ in 0..3 {
-        match events.recv_timeout(Duration::from_millis(120)) {
+        match events.recv_timeout(deadline::remaining(Duration::from_millis(120))?) {
             Err(mpsc::RecvTimeoutError::Timeout) => return Ok(()),
             Ok(Event::Data(key, _)) if key == input => continue,
             Ok(Event::Failure(message)) => bail!("{message}"),
@@ -313,6 +331,8 @@ impl Connection {
                     rx.properties().contains(Props::Notify) && !rx.isNotifying(),
                     "Bluetooth notifications unavailable"
                 );
+                peer.central.delegate.subscribing(pid);
+                deadline::check()?;
                 peer.device.setNotifyValue_forCharacteristic(true, &rx);
                 peer.central.expect(Event::Subscribed(expected(input)))?;
                 ensure!(
@@ -322,6 +342,8 @@ impl Connection {
                 mode
             };
             let mut io = Self {
+                stream: Stream::default(),
+                numbered: None,
                 peer,
                 tx,
                 rx,
@@ -329,7 +351,7 @@ impl Connection {
                 pid,
                 pnp,
                 family,
-                early: RefCell::new(None),
+                early: RefCell::default(),
             };
             if pid == 0x00e9 {
                 settle_naga(&io.peer.central.events, &expected(input))?;
@@ -339,6 +361,28 @@ impl Connection {
             }
             Ok(io)
         })
+    }
+    pub(super) fn register(&mut self, unit: Unit, path: &str) -> Result<()> {
+        ensure!(self.subscribed()?, "Bluetooth notifications unavailable");
+        let lifetime = self.peer.central.delegate.lifetime().clone();
+        self.numbered = numbered::Subscription::new(unit, path, move || lifetime.current(true));
+        Ok(())
+    }
+    pub(super) fn unbroken(&self) -> bool {
+        self.subscribed().unwrap_or(false)
+    }
+    pub(super) fn subscribed(&self) -> Result<bool> {
+        self.peer.central.delegate.valid()?;
+        // SAFETY: This connection retains its own peer and notification
+        // characteristic. Reading their state does not change the delegate.
+        let active = autoreleasepool(|_| unsafe {
+            self.peer.device.state() == CBPeripheralState::Connected && self.rx.isNotifying()
+        });
+        Ok(self.peer.central.delegate.lifetime().current(active)
+            && self
+                .numbered
+                .as_ref()
+                .is_none_or(numbered::Subscription::current))
     }
     pub(super) fn product(&self, family: Family) -> Result<u16> {
         ensure!(family == self.family, "Bluetooth service changed");
@@ -363,6 +407,10 @@ fn naga_setup_only_consumes_startup_notifications() {
     let (tx, rx) = mpsc::channel();
     tx.send(Event::Data("input".into(), vec![1, 0, 0, 0, 0, 0, 0, 1]))
         .unwrap();
+    {
+        let _expired = deadline::until(Instant::now());
+        assert!(settle_naga(&rx, "input").is_err());
+    }
     tx.send(Event::Data("input".into(), vec![5])).unwrap();
     settle_naga(&rx, "input").unwrap();
     tx.send(Event::Data("other".into(), vec![5])).unwrap();
@@ -378,11 +426,81 @@ fn naga_setup_only_consumes_startup_notifications() {
     );
 }
 
+// Core Bluetooth can deliver notifications before didWriteValueFor.
+// Keep the whole response in order but release nothing until the write
+// completes on this characteristic. The largest rzDevice30 reply has a
+// header and up to 63 bytes in 20-byte notifications. The transaction and
+// body lengths are still checked by each accessory protocol.
+fn until_written(
+    family: Family,
+    mut next: impl FnMut() -> Result<Event>,
+) -> Result<VecDeque<Vec<u8>>> {
+    let [_, tx, rx] = family.ids().map(expected);
+    let limit = if family == Family::Rz30 { 5 } else { 1 };
+    let mut early = VecDeque::new();
+    loop {
+        match next()? {
+            Event::Written(key) if key == tx => return Ok(early),
+            Event::Data(key, data) => {
+                ensure!(key == rx, "Unexpected notification source");
+                ensure!(early.len() < limit, "Too many Bluetooth notifications");
+                early.push_back(data);
+            }
+            _ => bail!("Bluetooth command not acknowledged"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn early_notifications_wait_for_the_matching_write_and_keep_their_order() -> Result<()> {
+    let family = Family::Rz30;
+    let [_, tx, rx] = family.ids().map(expected);
+    let parts = [vec![0, 36, 0, 0, 0, 0, 0, 2], vec![1; 20], vec![2; 16]];
+    for prefix in 0..=parts.len() {
+        let mut events: VecDeque<_> = parts
+            .iter()
+            .map(|p| Event::Data(rx.clone(), p.clone()))
+            .collect();
+        events.insert(prefix, Event::Written(tx.clone()));
+        let buffered = until_written(family, || events.pop_front().context("Missing ack"))?;
+        assert_eq!(buffered, &parts[..prefix]);
+        assert_eq!(events.len(), parts.len() - prefix);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_oversized_or_unrelated_notifications_do_not_complete_a_write() {
+    for family in [Family::Rz30, Family::Pod, Family::Kitty] {
+        let [_, tx, rx] = family.ids().map(expected);
+        let data = || Event::Data(rx.clone(), vec![1]);
+        let early = if family == Family::Rz30 { 5 } else { 1 };
+        let mut overflow: Vec<_> = (0..=early).map(|_| data()).collect();
+        overflow.push(Event::Written(tx.clone()));
+        for scenario in [
+            vec![data()],
+            vec![data(), Event::Written(rx.clone())],
+            vec![Event::Data(tx.clone(), vec![1]), Event::Written(tx.clone())],
+            vec![data(), Event::Connected],
+            overflow,
+        ] {
+            let mut events = scenario.into_iter();
+            assert!(until_written(family, || events.next().context("Missing ack")).is_err());
+        }
+    }
+}
+
 impl Channel for Connection {
-    fn send(&self, data: &[u8]) -> Result<()> {
-        self.peer.central.delegate.valid()?;
+    fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    fn transmit(&self, data: &[u8]) -> Result<()> {
+        ensure!(self.subscribed()?, "Bluetooth accessory disconnected");
         ensure!(
-            self.early.borrow().is_none()
+            self.early.borrow().is_empty()
                 && matches!(
                     self.peer.central.events.try_recv(),
                     Err(mpsc::TryRecvError::Empty)
@@ -411,31 +529,29 @@ impl Channel for Connection {
                     !self.command || device.canSendWriteWithoutResponse(),
                     "Bluetooth accessory is busy"
                 );
+                deadline::check()?;
                 device.writeValue_forCharacteristic_type(&NSData::with_bytes(data), &self.tx, kind);
             }
             if !self.command {
-                let mut event = self.peer.central.next()?;
-                // A peripheral may publish the answer before Core Bluetooth
-                // reports write completion. Keep at most one such response.
-                if let Event::Data(k, v) = event {
-                    self.early.replace(Some(self.data(k, v)?));
-                    event = self.peer.central.next()?;
-                }
-                ensure!(
-                    event == Event::Written(expected(self.family.ids()[1])),
-                    "Bluetooth command not acknowledged"
-                );
+                let start = Instant::now();
+                let reply = until_written(self.family, || {
+                    let timeout = Duration::from_secs(3).saturating_sub(start.elapsed());
+                    self.peer.central.next_within(timeout)
+                })?;
+                self.early.replace(reply);
             }
             Ok(())
         })
     }
-    fn receive(&self) -> Result<Vec<u8>> {
-        if let Some(data) = self.early.take() {
+    fn next_packet(&self) -> Result<Vec<u8>> {
+        ensure!(self.subscribed()?, "Bluetooth accessory disconnected");
+        if let Some(data) = self.early.borrow_mut().pop_front() {
             return Ok(data);
         }
         let Event::Data(key, data) = self.peer.central.next()? else {
             bail!("Missing Bluetooth response")
         };
+        ensure!(self.subscribed()?, "Bluetooth accessory disconnected");
         self.data(key, data)
     }
 }

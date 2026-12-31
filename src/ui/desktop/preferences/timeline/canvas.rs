@@ -140,6 +140,10 @@ struct StrokeState {
 pub(super) struct Canvas {
     // Preview only the canvas pointer. No keyboard input in the editor.
     pulse: Option<(Output, u16, Instant, Rgb)>,
+    pub(super) simulated_buttons: Option<crate::studio::trigger::Button>,
+    // One playback seed across outputs, pauses and scrubbing. Rewind or
+    // loading another scene clears it without editing the saved layers.
+    pub(super) preview_phases: Option<std::hash::RandomState>,
     hover_key: Option<(Output, u16)>,
     tool: Tool,
     pub(super) current: Option<Output>,
@@ -153,7 +157,8 @@ pub(super) struct Canvas {
     drawing: Option<StrokeState>,
     no_names: bool,
     single_preview: bool,
-    placement: Option<Output>,
+    placement: Option<arrange::Drawing>,
+    active_drawing: Option<arrange::Drawing>,
     pub(super) rename: bool,
     clipboard: Vec<Layer>,
     pub(super) save: bool,
@@ -176,6 +181,21 @@ fn saved_layout(t: &Timeline, target: Output) -> Option<u8> {
         .iter()
         .filter(|l| l.target == Some(target))
         .find_map(|l| l.pixels.as_ref().map(|p| p.layout))
+}
+
+// A keyboard can have a complete LED table without a corresponding
+// physical drawing. Uniform square cells on an empty background convey
+// logical order. This distinction does not alter the live frame check.
+fn generic_keyboard_grid(pid: u16, map: &Layout) -> bool {
+    crate::catalog::PRODUCTS
+        .get(&pid)
+        .is_some_and(|p| matches!(p.family, "Keyboard" | "Laptop"))
+        && map.cells.len() > 1
+        && map.cells.iter().all(|cell| {
+            let [_, _, w, h] = cell.bounds;
+            w != 0 && w == h && w == map.cells[0].bounds[2]
+        })
+        && art::for_layout(map).bounds().is_none()
 }
 
 // A zone-only timeline has no saved regional layout ID. Offer a drawing
@@ -368,6 +388,7 @@ impl Canvas {
                     && destination.target != Some(id)
                 {
                     l.target = Some(id);
+                    l.instance = None;
                     l.select_all();
                 } else {
                     l.copy_selection(destination);
@@ -441,7 +462,12 @@ impl Canvas {
                     ComboBox::from_id_salt("layer-output")
                         .width(width)
                         .truncate()
-                        .selected_text(l.target.map_or(tr("All devices"), output_name))
+                        .selected_text(
+                            arrange::Drawing::of(l).map_or_else(
+                                || tr("All devices").to_owned(),
+                                arrange::Drawing::name,
+                            ),
+                        )
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_value(&mut l.target, None, tr("All devices"))
@@ -512,6 +538,7 @@ impl Canvas {
                 self.single_preview = false;
                 l.mask.clear();
                 l.pixels = None;
+                l.instance = None;
             }
         }
         if l.target.is_none() && self.current.is_some_and(|t| !zones.contains_key(&t)) {
@@ -532,6 +559,12 @@ impl Canvas {
                     .find(|t| layout::variants(model(**t)).next().is_some())
                     .copied()
             });
+        let drawing = arrange::Drawing::of(l);
+        if self.active_drawing != drawing {
+            self.active_drawing = drawing;
+            self.placement = drawing;
+            self.reset_view();
+        }
         if self.current != target {
             self.current = target;
             self.reset_view();
@@ -659,6 +692,9 @@ impl Board<'_> {
         }
     }
     fn set(&self, l: &mut Layer, cells: Set) {
+        if l.target != Some(self.target) {
+            l.instance = None;
+        }
         l.target = Some(self.target);
         if cells.is_empty() || (!self.pixels && self.zones.is_empty()) {
             l.clear_selection();
@@ -842,12 +878,77 @@ fn snapshot<'a>(
         items,
     })
 }
-fn chip(cell: &Cell, r: Rect, scale: f32) -> Rect {
+fn chip(cell: &Cell, view: art::View) -> Rect {
     let [x, y, w, h] = cell.bounds.map(f32::from);
+    let [w, h] = view.turn.size([w, h]);
     Rect::from_center_size(
-        r.min + vec2(x, y) * scale,
-        vec2((w * scale).max(3.), (h * scale).max(3.)),
+        view.point(pos2(x, y)),
+        vec2((w * view.scale).max(3.), (h * view.scale).max(3.)),
     )
+}
+
+fn display_cells(layout: &Layout, view: art::View) -> Vec<(&Cell, Rect)> {
+    let mut cells = layout
+        .visible()
+        .map(|cell| (cell, chip(cell, view)))
+        .collect::<Vec<_>>();
+    if layout.rows == 1 && cells.iter().any(|(c, _)| c.key.is_some()) {
+        // A keyboard with one row of coarse lighting zones can have
+        // overlapping rectangular bounds. Draw smaller targets last
+        // to match pointer priority. Never reorder the actual LED map.
+        cells.sort_by(|a, b| b.1.area().total_cmp(&a.1.area()));
+    }
+    cells
+}
+
+fn hit_cell<'a>(
+    rects: &[(&'a Cell, Rect)],
+    art: &art::Drawing<'_>,
+    at: Pos2,
+    view: art::View,
+) -> Option<&'a Cell> {
+    rects
+        .iter()
+        .filter(|(c, r)| art.hit(c.id, *r, at, view))
+        // An outer handle can extend over its neighbor. Prefer what is
+        // painted under the pointer, then the smaller of two targets.
+        .min_by(|a, b| {
+            art.on_light(b.0.id, b.1, at, view)
+                .cmp(&art.on_light(a.0.id, a.1, at, view))
+                .then_with(|| a.1.area().total_cmp(&b.1.area()))
+        })
+        .map(|(c, _)| *c)
+}
+
+fn marquee_hits(
+    rects: &[(&Cell, Rect)],
+    art: &art::Drawing<'_>,
+    marquee: Rect,
+    view: art::View,
+) -> Set {
+    let mut hits: Set = rects
+        .iter()
+        .filter(|(cell, r)| art.intersects(cell.id, *r, marquee, view))
+        .map(|(c, _)| c.id)
+        .collect();
+    // A small drag inside a single button must not select an oversized
+    // handle from the neighboring strip. Keep real edges and all drags
+    // spanning more than one foreground target.
+    if hits.len() > 1
+        && let Some(cell) = hit_cell(rects, art, marquee.center(), view)
+        && hits.contains(&cell.id)
+        && art.covers(cell.id, chip(cell, view), marquee, view)
+    {
+        for (other, r) in rects {
+            if other.id != cell.id
+                && hits.contains(&other.id)
+                && !art.crosses(other.id, *r, marquee, view)
+            {
+                hits.remove(&other.id);
+            }
+        }
+    }
+    hits
 }
 
 // Default positions span a normalized 2000-point field. Leave enough room
@@ -949,6 +1050,25 @@ impl Canvas {
             );
         }
     }
+    pub(super) fn preview<'a>(&self, ui: &Ui, mut scene: Cow<'a, Timeline>) -> Cow<'a, Timeline> {
+        if let Some(button) = &self.simulated_buttons
+            && scene.button_triggered()
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            scene = Cow::Owned(scene.simulate_buttons(button, Instant::now()));
+        }
+        if let Some(phases) = &self.preview_phases
+            && scene
+                .layers
+                .iter()
+                .any(|l| l.enabled() && l.motion.trigger == Some(crate::studio::Trigger::Random))
+        {
+            for layer in &mut scene.to_mut().layers {
+                layer.choose_random_start(phases);
+            }
+        }
+        scene
+    }
     fn overview(
         &mut self,
         ui: &mut Ui,
@@ -969,7 +1089,8 @@ impl Canvas {
             }
             ui.weak(tr("All devices"));
         });
-        let n = origins.len();
+        let drawings = arrange::Drawing::all(t, &origins);
+        let n = drawings.len();
         let h = self.display_height(ui);
         self.drawn_preview_height = Some(h);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -982,10 +1103,12 @@ impl Canvas {
         );
         let area = r.shrink2(half + vec2(6., 6.));
         let unit = area.size().max(Vec2::splat(1.)) / 2000.;
-        for (&id, &xy) in &origins {
+        for drawing in drawings {
+            let id = drawing.target;
+            let xy = drawing.center(t, &origins);
             let at = area.center() + vec2(xy[0] as f32, xy[1] as f32) * unit;
             let rect = Rect::from_center_size(at, half * 2.);
-            let handle = ui.interact(rect, ui.id().with(("overview", id)), Sense::hover());
+            let handle = ui.interact(rect, ui.id().with(("overview", drawing)), Sense::hover());
             let on = handle.hovered();
             ui.painter()
                 .rect_filled(rect, 4, Color32::from_gray(if on { 42 } else { 30 }));
@@ -996,7 +1119,7 @@ impl Canvas {
                 StrokeKind::Inside,
             );
             let painter = ui.painter_at(rect);
-            let selected = t.selected(id);
+            let selected = self.preview(ui, t.selected(id));
             let offline = (!zones.contains_key(&id))
                 .then(|| offline_zones(id))
                 .flatten();
@@ -1006,26 +1129,25 @@ impl Canvas {
                 .or(offline.as_deref())
                 .unwrap_or_default();
             if let Some(layout) = self.overview_map(id, maps, t) {
-                let art = art::get(layout.outline);
+                let art = art::for_layout(layout);
                 let logical = Rect::from_min_size(
                     Pos2::ZERO,
                     vec2(layout.size[0] as f32, layout.size[1] as f32),
                 );
-                let bounds = art.bounds.map_or(logical, |r| r.union(logical));
-                let size = bounds.size();
+                let bounds = art.bounds().map_or(logical, |r| r.union(logical));
+                let turn = drawing.orientation(t);
+                let [w, h] = turn.size([bounds.width(), bounds.height()]);
+                let size = vec2(w, h);
                 let k = ((rect.height() - if self.no_names { 10. } else { 27. }) / size.y)
                     .min((rect.width() - 10.) / size.x)
                     .max(0.);
                 if k > 0. {
-                    let b = Rect::from_center_size(
+                    let view = art::View::centered(
                         at - vec2(0., if self.no_names { 0. } else { 9. }),
-                        size * k,
-                    )
-                    .translate(-bounds.min.to_vec2() * k);
-                    let view = art::View {
-                        origin: b.min,
-                        scale: k,
-                    };
+                        bounds,
+                        k,
+                        turn,
+                    );
                     art.outline(&painter, view);
                     let board = Board {
                         target: id,
@@ -1038,7 +1160,7 @@ impl Canvas {
                         || layout.preview_only()
                         || selected.reactive();
                     let mut zone_colors = BTreeMap::new();
-                    for c in layout.visible() {
+                    for (c, r) in display_cells(layout, view) {
                         let evaluate = || {
                             board
                                 .color(&selected, c, position, battery, None)
@@ -1053,7 +1175,7 @@ impl Canvas {
                                 .or_insert_with(evaluate)
                         };
                         if !art.draw(&painter, c.id, view, color, Stroke::NONE) {
-                            painter.rect_filled(chip(c, b, k), 1, color);
+                            painter.rect_filled(r, 1, color);
                         }
                     }
                 }
@@ -1061,14 +1183,14 @@ impl Canvas {
                 self.zone_overview(&painter, rect, &selected, items, preview);
             }
             if !self.no_names {
-                let label = input_line(ui, output_name(id), 12., (rect.width() - 8.).max(1.), INK);
+                let label = input_line(ui, &drawing.name(), 12., (rect.width() - 8.).max(1.), INK);
                 painter.galley(
                     rect.center_bottom() - vec2(label.size().x * 0.5, label.size().y + 5.),
                     label,
                     INK,
                 );
             }
-            handle.on_hover_text(output_name(id));
+            handle.on_hover_text(drawing.name());
         }
     }
 
@@ -1081,13 +1203,17 @@ impl Canvas {
         ms: u32,
         battery: Option<u8>,
     ) {
-        let art = art::get(b.layout.outline);
+        let art = art::for_layout(b.layout);
         let rect = Rect::from_min_size(
             Pos2::ZERO,
             vec2(b.layout.size[0] as f32, b.layout.size[1] as f32),
         );
-        let bounds = art.bounds.map_or(rect, |r| r.union(rect));
-        let size = bounds.size();
+        let bounds = art.bounds().map_or(rect, |r| r.union(rect));
+        let turn = t.layers[active]
+            .instance
+            .map_or_else(|| t.orientation(b.target), |i| i.orientation);
+        let [width, height] = turn.size([bounds.width(), bounds.height()]);
+        let size = vec2(width, height);
         let w = ui.available_width();
         let h = self.display_height(ui);
         self.drawn_preview_height = Some(h);
@@ -1134,25 +1260,10 @@ impl Canvas {
             });
         }
         self.pan = self.pan.clamp(-limit, limit);
-        let map = Rect::from_center_size(frame.center() + self.pan, size * k)
-            .translate(-bounds.min.to_vec2() * k);
-        let view = art::View {
-            origin: map.min,
-            scale: k,
-        };
+        let view = art::View::centered(frame.center() + self.pan, bounds, k, turn);
         art.outline(&p, view);
-        let rects = b
-            .layout
-            .visible()
-            .map(|cell| (cell, chip(cell, map, k)))
-            .collect::<Vec<_>>();
-        let hit_at = |pt: Pos2| {
-            rects
-                .iter()
-                .filter(|(c, r)| art.hit(c.id, *r, pt, view))
-                .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
-                .map(|(c, _)| *c)
-        };
+        let rects = display_cells(b.layout, view);
+        let hit_at = |pt: Pos2| hit_cell(&rects, &art, pt, view);
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let hot = response.hover_pos().and_then(hit_at);
         let centering =
@@ -1164,12 +1275,18 @@ impl Canvas {
             if let Some(point) = response.interact_pointer_pos()
                 && (response.clicked() || response.dragged())
             {
-                let offset = (point - map.min) / k;
-                t.layers[active].motion.center = std::array::from_fn(|i| {
-                    (offset[i] * 1000. / rect.size()[i])
-                        .round()
-                        .clamp(0., 1000.) as u16
-                });
+                let offset = view.local(point);
+                if t.layers[active].motion.canvas_center.is_some() {
+                    let pt = t.canvas_point(&t.layers[active], b.layout, [offset.x, offset.y]);
+                    t.layers[active].motion.canvas_center =
+                        Some(pt.map(|n| n.round().clamp(-1000., 1000.) as i16));
+                } else {
+                    t.layers[active].motion.center = std::array::from_fn(|i| {
+                        (offset[i] * 1000. / rect.size()[i])
+                            .round()
+                            .clamp(0., 1000.) as u16
+                    });
+                }
             }
             if response.clicked() || response.drag_stopped() {
                 self.center = false;
@@ -1243,11 +1360,7 @@ impl Canvas {
                     } else {
                         p.rect_filled(marquee, 0, Color32::from_rgba_unmultiplied(68, 215, 44, 40));
                         p.rect_stroke(marquee, 0, Stroke::new(1., GREEN), StrokeKind::Inside);
-                        rects
-                            .iter()
-                            .filter(|(_, r)| r.intersects(marquee))
-                            .map(|(c, _)| c.id)
-                            .collect()
+                        marquee_hits(&rects, &art, marquee, view)
                     };
                 }
                 Tool::Pen | Tool::Clear => {
@@ -1276,7 +1389,7 @@ impl Canvas {
         let selected = b.selection(layer);
         let explicit =
             layer.selection_cleared() || layer.pixels.is_some() || !layer.mask.is_empty();
-        let scene = t.selected(b.target);
+        let scene = self.preview(ui, t.selected(b.target));
         let next = hot
             .filter(|_| enabled && scene.reactive())
             .map(|c| (b.target, c.id));
@@ -1392,9 +1505,8 @@ impl Canvas {
             }
         }
         if centering {
-            let [x, y] = t.layers[active].motion.center;
-            let center =
-                map.min + vec2(x as f32 * rect.width(), y as f32 * rect.height()) * (k / 1000.);
+            let [x, y] = t.local_center(&t.layers[active], b.layout);
+            let center = view.point(pos2(x, y));
             for (width, color) in [(3., Color32::BLACK), (1.5, Color32::WHITE)] {
                 let pen = Stroke::new(width, color);
                 p.circle_stroke(center, 9., pen);
@@ -1507,12 +1619,14 @@ impl Editor {
             return;
         };
         if ready.map.preview_only() {
-            ui.weak(trf!(
-                "{0} supports offline preview only in Studio.",
-                output_name(target)
-            ));
+            let mut name = output_name(target).to_owned();
+            if !layout::design::preview_only(snap.pid) {
+                name = format!("{name} · {}", layout_name(id));
+            }
+            ui.weak(trf!("{0} supports offline preview only in Studio.", name));
         }
         if ready.per_led
+            && !ready.map.preview_only()
             && let Some(issue) = snap.connected.and_then(|m| m.frames.err())
         {
             ui.horizontal_wrapped(|ui| {
@@ -1562,6 +1676,9 @@ impl Editor {
                 .any(|cell| items.iter().any(|p| p.0 == cell.region))
         {
             return;
+        }
+        if generic_keyboard_grid(snap.pid, ready.map) {
+            ui.weak(tr("Light positions on this grid are approximate."));
         }
         let board = Board {
             target,

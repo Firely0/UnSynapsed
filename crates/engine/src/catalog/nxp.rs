@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Write};
 mod game;
 mod protocol;
+pub(super) use game::Dimmer;
 pub use game::GameLights;
 use protocol::{Board, Query};
 
@@ -142,7 +143,9 @@ impl State {
     }
     fn show(self, control: Control) -> Result<Value> {
         Ok(match (self, control) {
-            (Self::Battery(n, on), Control::Battery(0)) => Value::Battery(n, on),
+            (Self::Battery(n, on), Control::Battery(0)) => {
+                Value::Battery(n, crate::catalog::Charge::Known(on))
+            }
             (Self::Intensity(enabled, level), Control::Sound(Haptic)) => {
                 Value::Haptics { enabled, level }
             }

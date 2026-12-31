@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     game_keys::{
-        depth::{Action, Mappings, original},
+        depth::{Action, Mappings},
         pad::{Control, Destination, Mapping, Port, digital, supported},
     },
     product::defaults,
@@ -31,12 +31,10 @@ impl Quick {
         p.pid == p.model
             && !p.bluetooth
             && self.keys().iter().all(|(key, _)| {
-                p.layout().buttons.iter().any(|b| {
-                    b.id == *key
-                        && Port::Controller.available(p, b)
-                        && !digital(p, b)
-                        && original(p, b).is_ok()
-                })
+                p.layout()
+                    .buttons
+                    .iter()
+                    .any(|b| b.id == *key && Port::Controller.editable(p, b) && !digital(p, b))
             })
     }
     pub fn assigned(self, set: &Profiles) -> bool {
@@ -139,6 +137,34 @@ impl Default for Keyboard {
 impl Keyboard {
     pub const PASS: &str = "Keyboard Input Passthrough";
     pub const OVERRIDE: &str = "Gamepad Override";
+    pub fn initial(model: u16) -> Self {
+        Self {
+            passthrough: true,
+            override_mapped: model != 0x02eb,
+        }
+    }
+    /// The first edit can create an initial device profile from any tab.
+    pub fn initialize_devices(old: &crate::model::Library, new: &mut crate::model::Library) {
+        for (&model, set) in &mut new.products {
+            if !Self::initial(model).override_mapped && !old.products.contains_key(&model) {
+                for name in set.entries.keys().cloned().collect::<Vec<_>>() {
+                    Self::initialize(model, set, &name);
+                }
+            }
+        }
+    }
+    /// Older profiles stored "on" by omitting the override. Seed only blank
+    /// profiles. Copies and renames must preserve that old representation.
+    pub fn initialize(model: u16, set: &mut Profiles, name: &str) {
+        let defaults = Self::initial(model);
+        if !defaults.override_mapped && set.entries.contains_key(name) {
+            set.preferences
+                .entry(name.to_owned())
+                .or_default()
+                .entry(preference_key("Customize", INPUT_PANEL, Self::OVERRIDE))
+                .or_insert(Preference::Toggle(false));
+        }
+    }
     pub fn get(profile: &Profiles) -> Self {
         let enabled = |key: &str| {
             !matches!(
@@ -164,10 +190,10 @@ impl Keyboard {
             (Self::OVERRIDE, self.override_mapped),
         ] {
             let field = preference_key("Customize", INPUT_PANEL, key);
-            if value {
+            if value && key == Self::PASS {
                 prefs.remove(&field);
             } else {
-                prefs.insert(field, Preference::Toggle(false));
+                prefs.insert(field, Preference::Toggle(value));
             }
         }
         if prefs.is_empty() {
@@ -180,6 +206,30 @@ impl Keyboard {
 mod tests {
     use super::*;
     use crate::{catalog::PRODUCTS, game_keys::pad::Curve};
+    #[test]
+    fn new_keypad_maps_keep_typing_and_old_implicit_override_survives() {
+        use crate::model::Library;
+        let model = 0x02eb;
+        let mut old = Library::default();
+        let set = old.products.entry(model).or_default();
+        assert!(Keyboard::get(set).override_mapped);
+        set.copy_active("Copied".into(), false);
+        let mut same = old.clone();
+        Keyboard::initialize_devices(&old, &mut same);
+        assert_eq!(old, same);
+        let mut first = old.clone();
+        first.products.entry(0x02d0).or_default();
+        Keyboard::initialize_devices(&Library::default(), &mut first);
+        assert!(first.products[&0x02d0].preferences.is_empty());
+        let set = first.products.get_mut(&model).unwrap();
+        let prefs = Keyboard::get(set);
+        assert!(prefs.passthrough && !prefs.override_mapped);
+        set.selected = "Default".into();
+        assert_eq!(Keyboard::get(set), prefs);
+        Keyboard::default().save(set);
+        Keyboard::initialize_devices(&Library::default(), &mut first);
+        assert!(Keyboard::get(&first.products[&model]).override_mapped);
+    }
 
     #[test]
     fn groups_are_atomic_and_never_reset_an_individual_curve() {

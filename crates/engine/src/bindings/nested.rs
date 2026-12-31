@@ -1,13 +1,18 @@
 //! Dependency order is shared by import, export, and onboard conversion.
 //! Keep references in the editor. Only pass resolved events to device code.
-use super::{Sequence, Step, loops::MAX_EVENTS};
+use super::{
+    Sequence, Step,
+    loops::{Expansion, MAX_EVENTS},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
 };
 
-type StepCheck = fn(&[Step]) -> Result<()>;
+/// Local checks report the original editor row even when a preceding
+/// gesture, text row, loop or nested call expanded to several events.
+pub(super) type StepCheck = fn(&[Step], &[usize]) -> Result<()>;
 
 impl Sequence {
     /// Resolve calls within the supplied group only. A pre-existing local
@@ -89,23 +94,36 @@ impl Sequence {
     /// Local playback can keep random delays and horizontal scroll events.
     /// Check every child independently before merging its held controls.
     pub(crate) fn local_steps(&self, library: &[Self], validate: StepCheck) -> Result<Vec<Step>> {
-        let events = match self.resolve_for(library, Some(validate))? {
-            Cow::Borrowed(seq) => seq.expand_with(&Default::default(), true)?,
-            Cow::Owned(seq) => seq.steps,
-        };
-        validate(&events)?;
-        Ok(events)
+        self.playback_steps(library, Expansion::Desktop, validate)
+    }
+
+    pub(crate) fn mapped_steps(&self, library: &[Self], validate: StepCheck) -> Result<Vec<Step>> {
+        self.playback_steps(library, Expansion::Mapped, validate)
+    }
+
+    fn playback_steps(
+        &self,
+        library: &[Self],
+        destination: Expansion,
+        validate: StepCheck,
+    ) -> Result<Vec<Step>> {
+        match self.resolve_for(library, Some((destination, validate)))? {
+            Cow::Borrowed(seq) => seq.expand_with(&Default::default(), destination, Some(validate)),
+            Cow::Owned(seq) => Ok(seq.steps),
+        }
     }
 
     fn resolve_for<'a>(
         &'a self,
         library: &[Self],
-        local: Option<StepCheck>,
+        local: Option<(Expansion, StepCheck)>,
     ) -> Result<Cow<'a, Self>> {
         if !self.steps.iter().any(|s| matches!(s, Step::Macro(_))) {
             return Ok(Cow::Borrowed(self));
         }
         let mut children = BTreeMap::new();
+        let destination = local.map_or(Expansion::Onboard, |(mode, _)| mode);
+        let check = local.map(|(_, validate)| validate);
         // A deep chain can repeat the same 8192 events at every level.
         // Limit aggregate scratch storage as well as each output.
         let mut budget = MAX_EVENTS * 32;
@@ -113,8 +131,8 @@ impl Sequence {
         order.pop(); // root is last, and does not need a cached copy
         for seq in order {
             let mut steps = seq
-                .expand_with(&children, local.is_some())
-                .map_err(|e| anyhow::anyhow!("“{}” · {e:#}", seq.name))?;
+                .expand_with(&children, destination, check)
+                .map_err(|e| anyhow::anyhow!("Macro {} · {e:#}", seq.name))?;
             budget = budget
                 .checked_sub(
                     steps
@@ -138,32 +156,31 @@ impl Sequence {
             );
             // A child must be playable independently. Never let its final
             // release consume a press from another macro.
-            match local {
-                Some(validate) => validate(&flat.steps),
-                None => flat.encode().map(drop),
+            if local.is_none() {
+                flat.encode()
+                    .map_err(|e| anyhow::anyhow!("Macro {} · {e:#}", seq.name))?;
             }
-            .map_err(|e| anyhow::anyhow!("“{}” · {e:#}", seq.name))?;
             children.insert(seq.name.as_str(), flat);
         }
         Ok(Cow::Owned(Self {
             name: self.name.clone(),
-            steps: self.expand_with(&children, local.is_some())?,
+            steps: self.expand_with(&children, destination, check)?,
         }))
     }
 
-    pub(super) fn append_call(
-        &self,
-        parent: &[Step],
-        at: usize,
-        out: &mut Vec<Step>,
-    ) -> Result<()> {
+    /// Inline one verified call after the caller's preceding steps. Share
+    /// mouse mask and media ownership rules between playback and export.
+    pub fn append_call(&self, parent: &[Step], at: usize, out: &mut Vec<Step>) -> Result<()> {
+        ensure!(
+            matches!(parent.get(at), Some(Step::Macro(name)) if name == &self.name),
+            "Missing nested macro"
+        );
         let row = at + 1;
         let steps = super::parts::call_body(parent, at, &self.steps)
             .with_context(|| format!("Macro “{}” on row {row}", self.name))?;
         ensure!(
-            steps.len() <= MAX_EVENTS - out.len(),
-            "Macro “{}” on row {row} exceeds the 8192-event onboard limit",
-            self.name
+            out.len() <= MAX_EVENTS && steps.len() <= MAX_EVENTS - out.len(),
+            "Row {row} · Use at most 8192 events"
         );
         // Mouse reports describe a full mask. Preserve a button already
         // held by the caller throughout a child's independent gestures.

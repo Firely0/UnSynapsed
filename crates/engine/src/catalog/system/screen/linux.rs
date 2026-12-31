@@ -7,6 +7,7 @@ use x11rb::{
 };
 mod canvas;
 pub use canvas::wayland_canvas;
+mod manufacturer;
 mod mutter;
 mod outputs;
 mod profiles;
@@ -52,7 +53,16 @@ fn external(pid: u16) -> Result<Option<External>> {
         .then(|| crate::catalog::display::active_monitor(pid))
         .transpose()
 }
+pub(super) fn observed_rate(pid: u16) -> Result<u32> {
+    if wayland() {
+        return outputs::observed_rate(pid);
+    }
+    Ok(snapshot(pid, false)?.panel.rate)
+}
 fn screen(pid: u16) -> Result<Display> {
+    snapshot(pid, true)
+}
+fn snapshot(pid: u16, color: bool) -> Result<Display> {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
     let external = external(pid)?;
     let display = std::env::var("DISPLAY").unwrap_or_default();
@@ -132,13 +142,19 @@ fn screen(pid: u16) -> Result<Display> {
         u16::from(state.rotation),
         ids
     );
-    let colors = profiles::read(&name, pid != FAST)
-        .map_err(|_| "No associated profiles from the system color manager.".into());
+    let colors = if color {
+        profiles::read(&name, pid != FAST)
+            .map_err(|_| "No associated profiles from the system color manager.".into())
+    } else {
+        Err(String::new())
+    };
     let panel = Panel {
         key,
         size,
         rates: ids.keys().copied().collect(),
         rate: active,
+        signal: None,
+        boe: color && manufacturer::boe(pid, &name),
         colors,
     }
     .normalize()?;
@@ -197,7 +213,7 @@ impl Host for Desktop {
         }
         let d = screen(self.0)?;
         ensure!(current == &d.panel, "The display changed");
-        profiles::select(&d.name, name, self.0 != FAST)
+        profiles::select(&d.name, name, self.0 != FAST, current)
     }
 }
 

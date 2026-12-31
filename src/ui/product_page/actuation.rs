@@ -10,7 +10,15 @@ use table::priority::{GamingGate, GateRequest, GateStatus};
 mod behavior;
 mod gaming;
 pub(in crate::ui) mod pairs;
+mod presets;
 mod priority;
+
+fn live_only_hint(ui: &mut Ui) {
+    caption(
+        ui,
+        tr("Edit this setting with slot 1 active. It is excluded from onboard profile saves."),
+    );
+}
 
 #[derive(Default)]
 pub(in crate::ui) struct Switches {
@@ -26,6 +34,7 @@ pub(in crate::ui) struct Switches {
     priority: priority::Editor,
     behavior: behavior::Editor,
     gaming: gaming::Editor,
+    preset: Option<presets::Choice>,
 }
 impl Switches {
     pub(super) fn gaming_map_filter(
@@ -696,6 +705,7 @@ impl App {
             .and_then(|set| set.preferences.get(&set.selected))
             .map(response::Settings::read)
             .unwrap_or_default();
+        let local_interrupt = crate::game_keys::interrupt::supported(p.pid);
         let state = &mut self.product.switches;
         let mut data = if live {
             state.live.as_ref().map(|s| &s.values).unwrap_or(&saved)
@@ -705,6 +715,14 @@ impl App {
         .clone();
         if response::supported(p.pid) {
             host.combine(&mut data);
+        }
+        if local_interrupt {
+            data.interruption = self
+                .library
+                .products
+                .get(&p.model)
+                .and_then(|s| s.preferences.get(&s.selected))
+                .and_then(|prefs| crate::game_keys::interrupt::read(p, prefs));
         }
         let ready = free && (!live || state.live.is_some()) && state.waiting.is_none();
         let mut refresh = false;
@@ -777,7 +795,7 @@ impl App {
                 });
                 ui.add_space(8.);
                 if customize {
-                    if table::gaming::available(p.pid) {
+                    if table::gaming::available(p.pid) || table::gaming::custom(p.pid) {
                         let gaming = state.gaming.show(ui, p, &data, state.live.as_deref(), ready);
                         if !gaming.empty() {
                             next = Some(Tuning { gaming, ..Default::default() });
@@ -823,16 +841,22 @@ impl App {
                         next = next.take().or(state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gate));
                         ui.add_space(12.);
                     }
-                    if !(table::behavior::zones(p.pid) || table::behavior::interrupts(p.pid)) {
+                    if !(table::behavior::zones(p.pid) || table::behavior::interrupts(p.pid) || local_interrupt) {
                         return;
                     }
-                    next = next.take().or(state.behavior.show(ui, p, &data, state.live.as_deref(), ready));
+                    next = next.take().or(state.behavior.show(ui, p, &data, state.live.as_deref(), ready, free));
                     return;
                 }
                 state.keyboard(ui, p, &data, &mut self.boards);
+                if table::legacy(p.pid) {
+                    caption(ui, tr("Actuation is stored on the keyboard. Rapid Trigger runs in UnSynapsed over USB."));
+                } else if !crate::game_keys::depth::live(p) {
+                    caption(ui, tr("Switch settings are stored on the keyboard. Connect by USB to test key travel."));
+                }
                 let switches = state.controls(ui, p, &data, ready).map(|edit| change(&state.selected, p.model, &data, edit));
+                let preset = state.presets(ui, p, self.library.products.get(&p.model), ready);
                 let priority = state.priority.show(ui, p, &data, state.live.as_deref(), ready, &mut gate);
-                next = switches.or(priority);
+                next = switches.or(preset).or(priority);
             });
         });
         if dismiss {
@@ -856,6 +880,21 @@ impl App {
         }
         if refresh {
             self.switch_request(p.pid, None);
+            return;
+        }
+        if local_interrupt
+            && free
+            && let Some(rule) = next.as_mut().and_then(|d| d.interruption.take())
+        {
+            let mut library = self.library.clone();
+            let set = library.products.entry(p.model).or_default();
+            let prefs = set.preferences.entry(set.selected.clone()).or_default();
+            match crate::game_keys::interrupt::save(p, prefs, rule) {
+                Ok(()) => {
+                    self.update_library(library);
+                }
+                Err(e) => self.info(format!("{e:#}")),
+            }
             return;
         }
         let Some(mut delta) = next.filter(|_| ready) else {

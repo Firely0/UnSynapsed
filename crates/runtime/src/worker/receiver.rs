@@ -19,7 +19,8 @@ impl Session {
                 && Some(unit) == self.arrival(receiver)
                 && !unit.bluetooth
                 && unit.pid == receiver
-                && removing.is_none_or(|pid| slots.devices().any(|d| d.pid == pid)),
+                && removing
+                    .is_none_or(|pid| pid != receiver && slots.devices().any(|d| d.pid == pid)),
             "Check the receiver again."
         );
         anyhow::ensure!(
@@ -59,7 +60,7 @@ impl Session {
                 if remove {
                     self.forget_slot();
                     self.link = None;
-                    self.power = (None, false);
+                    self.power = (None, crate::catalog::Charge::Unavailable);
                 } else {
                     // The next scan invalidates changed connections. If the
                     // bind fails, an unchanged slot must not look like a new

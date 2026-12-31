@@ -1,5 +1,6 @@
 //! Sample the selected USB keyboard while a Reactive layer is playing.
 //! Never read an event stream or use another keyboard's state.
+use super::Indicators;
 use crate::catalog::{PRODUCTS, onboard::output, units};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -15,10 +16,14 @@ use std::{
 const WORD: usize = usize::BITS as usize;
 type Keys = [usize; 256 / WORD];
 const GET_KEYS: libc::Ioctl = libc::_IOR::<Keys>(b'E' as u32, 0x18);
+// Linux UAPI input.h, EVIOCGBIT(EV_LED) and EVIOCGLED. The first three
+// bits are LED_NUML, LED_CAPSL and LED_SCROLLL in the same order as LOCKS.
+const LED_CAPS: libc::Ioctl = libc::_IOR::<usize>(b'E' as u32, 0x20 + 0x11);
+const GET_LEDS: libc::Ioctl = libc::_IOR::<usize>(b'E' as u32, 0x19);
 const GET_ID: libc::Ioctl = libc::_IOR::<libc::input_id>(b'E' as u32, 2);
 const MASK: libc::Ioctl = libc::_IOW::<libc::input_mask>(b'E' as u32, 0x93);
 
-pub(super) struct Keyboard {
+pub(crate) struct Keyboard {
     files: Vec<File>,
     denied: Vec<PathBuf>,
     devices: Vec<u8>,
@@ -94,7 +99,7 @@ fn verify(file: &File, node: &Path, pid: u16) -> Result<()> {
 }
 
 impl Keyboard {
-    pub(super) fn open(pid: u16, keys: &[u8]) -> Result<Self> {
+    pub(crate) fn open(pid: u16, keys: &[u8]) -> Result<Self> {
         ensure!(
             PRODUCTS
                 .get(&pid)
@@ -161,7 +166,7 @@ impl Keyboard {
         Ok(keyboard)
     }
 
-    pub(super) fn down(&mut self, keys: &[u8], state: &mut [bool; 256]) -> Result<()> {
+    pub(crate) fn down(&mut self, keys: &[u8], state: &mut [bool; 256]) -> Result<()> {
         if self.files.is_empty() {
             return x11(&self.denied, &mut self.devices, keys, state);
         }
@@ -178,6 +183,41 @@ impl Keyboard {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn indicators(&self, requested: u8) -> Indicators {
+        selected_leds(
+            requested,
+            self.files.iter().map(|file| {
+                let read = |request| {
+                    let mut word = 0usize;
+                    // SAFETY: one native word on this already verified, masked
+                    // evdev descriptor. Neither query consumes input events.
+                    let n = unsafe { libc::ioctl(file.as_raw_fd(), request, &raw mut word) };
+                    (n == size_of::<usize>() as i32).then_some(word as u8)
+                };
+                let bits = read(LED_CAPS)? & requested;
+                Some((bits, if bits == 0 { 0 } else { read(GET_LEDS)? }))
+            }),
+        )
+    }
+}
+
+fn selected_leds(requested: u8, samples: impl Iterator<Item = Option<(u8, u8)>>) -> Indicators {
+    let mut yes = 0;
+    let mut no = 0;
+    for sample in samples {
+        let Some((caps, on)) = sample else {
+            return Indicators::default();
+        };
+        yes |= requested & caps & on;
+        no |= requested & caps & !on;
+    }
+    // A read failure, X11-only input or conflicting interfaces provide
+    // no authority to force a layer on or off.
+    Indicators {
+        known: yes ^ no,
+        on: yes & !no,
     }
 }
 
@@ -262,6 +302,19 @@ fn matches_node(node: &Path, name: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_matching_indicators_with_known_state_control_singleton_locks() {
+        let lights = |values: &[Option<(u8, u8)>]| selected_leds(6, values.iter().copied());
+        assert_eq!(lights(&[]), Indicators::default());
+        assert_eq!(lights(&[Some((0, 7))]), Indicators::default());
+        assert_eq!(lights(&[Some((7, 3))]), Indicators { known: 6, on: 2 });
+        assert_eq!(lights(&[Some((7, 3)), None]), Indicators::default());
+        assert_eq!(
+            lights(&[Some((7, 3)), Some((2, 0))]),
+            Indicators { known: 4, on: 0 }
+        );
+    }
 
     #[test]
     fn only_requested_hid_keys_are_combined_across_interfaces() {

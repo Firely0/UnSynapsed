@@ -3,12 +3,13 @@
 use super::*;
 mod files;
 mod libraries;
+mod macro_files;
 mod review;
 mod selection;
 use crate::{model::recovery::Recovery, synapse};
 use anyhow::{Context as _, Result, anyhow};
 pub(super) use libraries::Libraries;
-pub(super) use review::{Change, Data};
+pub(super) use review::{Change, Data, Fields};
 use std::{
     path::PathBuf,
     sync::{
@@ -27,6 +28,19 @@ impl<T> Drop for Pending<T> {
 }
 
 impl<T: Send + 'static> Pending<T> {
+    #[cfg(test)]
+    pub(super) fn completed(result: Result<T>) -> Self {
+        let (task, tx) = Self::channel();
+        tx.send(result).unwrap();
+        task
+    }
+
+    #[cfg(test)]
+    pub(super) fn channel() -> (Self, mpsc::Sender<Result<T>>) {
+        let (tx, rx) = mpsc::channel();
+        (Self(rx, Arc::default()), tx)
+    }
+
     pub(super) fn spawn(run: impl FnOnce() -> Result<T> + Send + 'static) -> Result<Self> {
         Self::spawn_cancellable(move |_| run())
     }
@@ -103,16 +117,17 @@ impl Source {
 impl Input {
     fn start(self, library: &Library, model: &'static Model) -> Dialog {
         let before = library.clone();
-        reading(move |cancel| {
-            self.read_cancellable(before, model, cancel)
-                .map(Box::new)
-                .map(Transfer::Checked)
-        })
+        reading(move |cancel| self.read_cancellable(before, model, cancel))
     }
 
     #[cfg(test)]
     fn read(self, before: Library, model: &'static Model) -> Result<Change> {
-        self.read_cancellable(before, model, &AtomicBool::new(false))
+        let cancel = AtomicBool::new(false);
+        match self.read_cancellable(before, model, &cancel)? {
+            Transfer::Checked(change) => Ok(*change),
+            Transfer::MacroOptions(files) => files.read(&cancel),
+            _ => unreachable!(),
+        }
     }
 
     fn read_cancellable(
@@ -120,37 +135,41 @@ impl Input {
         before: Library,
         model: &'static Model,
         cancel: &AtomicBool,
-    ) -> Result<Change> {
+    ) -> Result<Transfer> {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Import cancelled");
-        match self {
-            Self::Macros(paths) => Change::read(
-                before,
-                model,
-                Data::Macros(synapse::read_group_cancellable(&paths, || {
-                    cancel.load(Ordering::Relaxed)
-                })?),
-                None,
-            ),
+        let change = match self {
+            Self::Macros(paths) => {
+                let mut files = Box::new(macro_files::Picker::open(&paths, before, model, cancel)?);
+                if files.needs_review() {
+                    return Ok(Transfer::MacroOptions(files));
+                }
+                files.read(cancel)?
+            }
             Self::Database(dir, product) => {
                 anyhow::ensure!(
                     database_folder(&dir),
                     "Use the full path to the folder that contains CURRENT."
                 );
-                Change::database(before, model, &dir, product, true, false)
+                Change::database(before, model, &dir, product, true, false)?
             }
-        }
+        };
+        Ok(Transfer::Checked(Box::new(change)))
     }
 }
 
 enum Transfer {
-    Folder(Option<u16>),
+    Folder(Option<u16>, Option<PathBuf>),
     File(Box<files::Picker>),
+    MacroOptions(Box<macro_files::Picker>),
     Checked(Box<Change>),
     Written(PathBuf),
     Accepted(Box<Change>),
     Saved(Box<Change>),
     Preview(Recovery),
     Restored(Library, PathBuf),
+    Workspace(Box<desktop::WorkspaceSave>),
+    ReviewWorkspace(Box<desktop::WorkspaceRepair>),
+    RepairedWorkspace(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -161,17 +180,68 @@ enum Phase {
 
 enum Dialog {
     Profiles(Box<files::Picker>),
+    MacroOptions(Box<macro_files::Picker>),
     Confirm(Box<Change>),
     Written(PathBuf),
     Folder {
         product: Option<u16>,
+        detected: Option<PathBuf>,
         path: String,
         selected: Option<PathBuf>,
         browser: file_browser::Browser,
     },
     Working(Pending<Transfer>, Phase),
     Review(Box<Recovery>, String),
+    RepairWorkspace(Box<desktop::WorkspaceRepair>),
+    ConfirmWorkspace(Box<desktop::WorkspaceSave>),
     Message(String),
+}
+
+// A setup read can produce a final preview directly, or need one of the
+// ordinary file pickers first. Keep the source step alive under that picker
+// so Cancel restores the path and selection without rereading anything.
+pub(super) enum SetupRead {
+    Preview(Box<Change>),
+    Options(SetupOptions),
+}
+
+pub(super) struct SetupOptions(Dialog);
+
+impl SetupRead {
+    pub(super) fn preview(change: Change) -> Self {
+        Self::Preview(Box::new(change))
+    }
+
+    pub(super) fn profiles(
+        path: &std::path::Path,
+        before: Library,
+        model: &'static Model,
+    ) -> Result<Self> {
+        let picker = files::Picker::open(path, None, Some((before, model)))?;
+        Ok(Self::Options(SetupOptions(Dialog::Profiles(picker))))
+    }
+
+    pub(super) fn macros(
+        paths: &[PathBuf],
+        before: Library,
+        model: &'static Model,
+        missing_profiles: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
+        let mut picker = Box::new(macro_files::Picker::open(paths, before, model, cancel)?);
+        picker.missing_profiles = missing_profiles;
+        if picker.needs_review() {
+            Ok(Self::Options(SetupOptions(Dialog::MacroOptions(picker))))
+        } else {
+            picker.read(cancel).map(Self::preview)
+        }
+    }
+}
+
+impl SetupOptions {
+    pub(super) fn open(self, app: &mut App) {
+        app.imports.dialog = Some(self.0);
+    }
 }
 
 fn reading(run: impl FnOnce(&AtomicBool) -> Result<Transfer> + Send + 'static) -> Dialog {
@@ -204,7 +274,36 @@ impl Dialog {
     fn body(&mut self, ui: &mut Ui) -> Action {
         ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(270., 492.));
         match self {
+            Dialog::ConfirmWorkspace(plan) => {
+                plan.show_review(ui);
+                return ui
+                    .horizontal_wrapped(|ui| {
+                        if command(ui, tr("Cancel")).clicked() {
+                            Action::Close
+                        } else if primary(ui, plan.review_action(), true) {
+                            Action::SaveFile
+                        } else {
+                            Action::Wait
+                        }
+                    })
+                    .inner;
+            }
+            Dialog::RepairWorkspace(plan) => {
+                plan.show(ui);
+                return ui
+                    .horizontal_wrapped(|ui| {
+                        if command(ui, tr("Cancel")).clicked() {
+                            Action::Close
+                        } else if primary(ui, tr("Repair profile links"), true) {
+                            Action::Restore
+                        } else {
+                            Action::Wait
+                        }
+                    })
+                    .inner;
+            }
             Dialog::Profiles(p) => return p.show(ui),
+            Dialog::MacroOptions(p) => return p.show(ui),
             Dialog::Confirm(change) => {
                 let unchanged = !change.pending() && change.before == change.after;
                 if unchanged {
@@ -264,6 +363,7 @@ impl Dialog {
             }
             Dialog::Folder {
                 product,
+                detected,
                 path,
                 selected,
                 browser,
@@ -273,6 +373,15 @@ impl Dialog {
                     .and_then(|id| crate::catalog::PRODUCTS.get(&id))
                     .map_or(tr("all supported devices"), |p| p.name);
                 ui.label(trf!("Import profiles and their referenced macros for {0} into your local library. Your device settings stay unchanged.", name));
+                if let Some(dir) = detected {
+                    ui.separator();
+                    ui.strong(synapse::app_engine_label(dir));
+                    if command(ui, tr("Use detected database")).clicked() {
+                        return Action::Import(dir.clone());
+                    }
+                    ui.separator();
+                    ui.strong(tr("Use a backup"));
+                }
                 caption(
                     ui,
                     tr(
@@ -363,7 +472,7 @@ impl Dialog {
 }
 
 fn database_folder(dir: &std::path::Path) -> bool {
-    dir.is_absolute() && dir.join("CURRENT").is_file()
+    dir.is_absolute() && synapse::sources::database_folder(dir)
 }
 
 #[derive(Default)]
@@ -373,6 +482,56 @@ pub(super) struct Imports {
 }
 
 impl App {
+    pub(super) fn review_interrupted_workspace(&mut self, desktop: PathBuf) {
+        if !self.import_modal() {
+            self.imports.dialog = Some(start(Phase::Reading, move || {
+                desktop::WorkspaceRepair::read(&desktop)
+                    .map(Box::new)
+                    .map(Transfer::ReviewWorkspace)
+            }));
+        }
+    }
+    pub(super) fn save_workspace(&mut self, save: desktop::WorkspaceSave) -> Result<()> {
+        anyhow::ensure!(
+            !self.import_modal(),
+            "Wait for the current changes to finish, then try again."
+        );
+        if save.needs_review() {
+            save.verify_review(self)?;
+            self.imports.dialog = Some(Dialog::ConfirmWorkspace(Box::new(save)));
+            return Ok(());
+        }
+        self.commit_workspace_save(save)
+    }
+    fn commit_workspace_save(&mut self, mut save: desktop::WorkspaceSave) -> Result<()> {
+        save.verify_review(self)?;
+        let task = Pending::spawn(move || {
+            save.write()?;
+            Ok(Transfer::Workspace(Box::new(save)))
+        })?;
+        self.imports.dialog = Some(Dialog::Working(task, Phase::Writing));
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn confirm_workspace_review(&mut self, accept: bool) -> Result<()> {
+        let Some(Dialog::ConfirmWorkspace(save)) = self.imports.dialog.take() else {
+            anyhow::bail!("Missing workspace review");
+        };
+        if accept {
+            self.commit_workspace_save(*save)?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn complete_workspace_save(&mut self) -> Result<Option<String>> {
+        let Some(Dialog::Working(task, Phase::Writing)) = self.imports.dialog.take() else {
+            anyhow::bail!("Missing workspace save");
+        };
+        let Transfer::Workspace(save) = task.0.recv_timeout(Duration::from_secs(10))?? else {
+            anyhow::bail!("Unexpected transfer");
+        };
+        save.finish(self)
+    }
     pub(super) fn writing_import(&self) -> bool {
         matches!(
             self.imports.dialog,
@@ -393,11 +552,9 @@ impl App {
             let model = route(self.pid).model;
             self.imports.dialog = Some(reading(move |cancel| {
                 match source.resolve(|| synapse::default_store().ok()) {
-                    Ok(input) => input
-                        .read_cancellable(before, model, cancel)
-                        .map(Box::new)
-                        .map(Transfer::Checked),
-                    Err(product) => Ok(Transfer::Folder(product)),
+                    Ok(Input::Database(dir, product)) => Ok(Transfer::Folder(product, Some(dir))),
+                    Ok(input) => input.read_cancellable(before, model, cancel),
+                    Err(product) => Ok(Transfer::Folder(product, None)),
                 }
             }));
         }
@@ -418,15 +575,38 @@ impl App {
 
     fn accept_step(&mut self, step: Transfer) -> Option<Dialog> {
         match step {
-            Transfer::Folder(product) => Some(Dialog::Folder {
+            Transfer::ReviewWorkspace(plan) => Some(Dialog::RepairWorkspace(plan)),
+            Transfer::RepairedWorkspace(path) => {
+                self.workspace_repaired();
+                Some(Dialog::Message(format!(
+                    "Profile links repaired. Reopen UnSynapsed to continue. Original files · {}",
+                    path.display()
+                )))
+            }
+            Transfer::Workspace(save) => match save.finish(self) {
+                Ok(message) => message.map(Dialog::Message),
+                Err(error) => Some(Dialog::Message(format!(
+                    "Could not complete the operation. {error:#}"
+                ))),
+            },
+            Transfer::Folder(product, detected) => Some(Dialog::Folder {
                 product,
+                detected,
                 path: String::new(),
                 selected: None,
                 browser: Default::default(),
             }),
             Transfer::File(picker) => Some(Dialog::Profiles(picker)),
+            Transfer::MacroOptions(files) => Some(Dialog::MacroOptions(files)),
             Transfer::Written(path) => Some(Dialog::Written(path)),
-            Transfer::Checked(change) => Some(Dialog::Confirm(change)),
+            Transfer::Checked(change) => {
+                if let Some(setup) = &mut self.welcome {
+                    setup.review = Some(*change);
+                    None
+                } else {
+                    Some(Dialog::Confirm(change))
+                }
+            }
             Transfer::Preview(recovery) => {
                 let report = recovery.report();
                 Some(Dialog::Review(Box::new(recovery), report))
@@ -565,13 +745,24 @@ impl App {
         let title = self.import_window_controls(&modal.backdrop_response, writing);
         let restore = modal.inner == Action::Restore;
         let close = modal.inner == Action::Close;
-        if restore && let Dialog::Review(plan, _) = dialog {
+        if restore && let Dialog::RepairWorkspace(plan) = dialog {
+            self.imports.dialog = Some(start(Phase::Writing, move || {
+                plan.commit().map(Transfer::RepairedWorkspace)
+            }));
+        } else if restore && let Dialog::Review(plan, _) = dialog {
             self.imports.dialog = Some(start(Phase::Writing, move || {
                 let (library, backup) = plan.restore(model)?;
                 Ok(Transfer::Restored(library, backup))
             }));
         } else if !writing && (close || (!title && modal.should_close())) {
             // Process Cancel before a concurrently completed read can start saving.
+            ctx.request_repaint();
+        } else if modal.inner == Action::CheckFile
+            && let Dialog::MacroOptions(picker) = dialog
+        {
+            self.imports.dialog = Some(reading(move |cancel| {
+                picker.read(cancel).map(Box::new).map(Transfer::Checked)
+            }));
             ctx.request_repaint();
         } else if let Dialog::Profiles(picker) = dialog {
             if modal.inner != Action::Wait {
@@ -582,8 +773,15 @@ impl App {
             && let Dialog::Confirm(change) = dialog
         {
             self.imports.dialog = Some(start(Phase::Reading, move || {
-                change.refresh().map(Box::new).map(Transfer::Checked)
+                change.refresh_dialog().map(Box::new).map(Transfer::Checked)
             }));
+            ctx.request_repaint();
+        } else if let Action::SaveFile = modal.inner
+            && let Dialog::ConfirmWorkspace(save) = dialog
+        {
+            if let Err(error) = self.commit_workspace_save(*save) {
+                self.imports.dialog = Some(Dialog::Message(format!("{error:#}")));
+            }
             ctx.request_repaint();
         } else if let Action::SaveFile = modal.inner
             && let Dialog::Confirm(change) = dialog
@@ -600,9 +798,12 @@ impl App {
         {
             self.imports.dialog = match result {
                 Ok(step) => self.accept_step(step),
-                Err(e) => Some(Dialog::Message(format!(
-                    "Could not complete the operation. {e:#}"
-                ))),
+                Err(e) => {
+                    self.check_workspace_error(&e);
+                    Some(Dialog::Message(format!(
+                        "Could not complete the operation. {e:#}"
+                    )))
+                }
             };
             ctx.request_repaint();
         } else {
@@ -726,6 +927,71 @@ mod tests {
         assert_eq!(std::fs::read(path)?, bytes);
         assert!(app.start_desktop() && app.welcome.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn a_detected_store_and_a_backup_remain_separate_until_the_user_chooses() {
+        use eframe::egui::Event;
+        let detected = PathBuf::from("private-home/https_apps-mac.razer.com_0.indexeddb.leveldb");
+        let copy = PathBuf::from("Copy");
+        for (button, expected) in [("Use detected database", &detected), ("Import", &copy)] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let mut dialog = app
+                .accept_step(Transfer::Folder(Some(0xa7), Some(detected.clone())))
+                .unwrap();
+            let Dialog::Folder {
+                product: Some(0xa7),
+                path,
+                selected,
+                ..
+            } = &mut dialog
+            else {
+                panic!("wrong product or source choice skipped");
+            };
+            *path = copy.display().to_string();
+            *selected = Some(copy.clone());
+            let mut frame = |events| {
+                let mut action = Action::Wait;
+                let out = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 520., 640.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| action = dialog.body(ui),
+                );
+                (out, action)
+            };
+            let (_, first) = frame(vec![]);
+            assert!(first == Action::Wait);
+            let (out, waiting) = frame(vec![]);
+            assert!(waiting == Action::Wait);
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == "Synapse 4 · macOS")));
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text().contains("private-home"))));
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == button => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            frame(vec![Event::PointerMoved(pos)]);
+            let press = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(frame(vec![press(true)]).1 == Action::Wait);
+            assert!(frame(vec![press(false)]).1 == Action::Import(expected.clone()));
+        }
     }
 
     #[test]

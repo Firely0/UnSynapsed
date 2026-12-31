@@ -3,6 +3,7 @@
 //! Never request the default input.
 mod apps;
 mod auth;
+pub(super) mod check_mic;
 mod layout;
 mod routed;
 use super::{
@@ -16,6 +17,7 @@ use pulseaudio::{
         stream::{BufferAttr, StreamFlags},
     },
 };
+pub(super) use routed::streams::playback_clients;
 pub use routed::streams::{AppStream, StreamKey, StreamRoutes};
 use std::ffi::CString;
 const RATE: u32 = 48000;
@@ -48,13 +50,13 @@ fn flags() -> StreamFlags {
         ..Default::default()
     }
 }
-fn buffers(channels: u8) -> BufferAttr {
+fn buffers(channels: u8, sidetone: bool) -> BufferAttr {
     let ms = RATE / 1000 * 4 * u32::from(channels);
     BufferAttr {
-        max_length: ms * 120,
-        target_length: ms * 30,
-        minimum_request_length: ms * 5,
-        fragment_size: ms * 10,
+        max_length: ms * if sidetone { 40 } else { 120 },
+        target_length: ms * if sidetone { 12 } else { 30 },
+        minimum_request_length: ms * if sidetone { 3 } else { 5 },
+        fragment_size: ms * if sidetone { 4 } else { 10 },
         ..Default::default()
     }
 }
@@ -70,6 +72,39 @@ fn surround_map() -> p::ChannelMap {
         SideLeft,
         SideRight,
     ])
+}
+
+// The Pulse bridge can reuse the same ALSA node name on a fresh USB
+// arrival. The native PipeWire object serial must still identify this
+// exact input when the asynchronous lookup finishes.
+fn check_microphone(mic: &voice::Input, source: &p::SourceInfo, bus: &Shared) -> Result<()> {
+    ensure!(!bus.stopped(), "Canceled");
+    let same = match mic.identity {
+        voice::Identity::PulseIndex(index) => source.index == index,
+        voice::Identity::PipeWireSerial(serial) => {
+            routed::prop(&source.props, c"object.serial").and_then(|s| s.parse::<u64>().ok())
+                == Some(serial)
+        }
+    };
+    ensure!(
+        same && source.name.as_bytes() == mic.name.as_bytes()
+            && source.monitor_of_sink_index.is_none(),
+        "The microphone changed."
+    );
+    Ok(())
+}
+
+async fn microphone(client: &Client, mic: &voice::Input, bus: &Shared) -> Result<p::SourceInfo> {
+    let source = match mic.identity {
+        voice::Identity::PulseIndex(index) => client.source_info(index).await?,
+        voice::Identity::PipeWireSerial(_) => {
+            client
+                .source_info_by_name(CString::new(mic.name.as_str())?)
+                .await?
+        }
+    };
+    check_microphone(mic, &source, bus)?;
+    Ok(source)
 }
 
 async fn capture(
@@ -89,23 +124,7 @@ async fn capture(
             );
             s
         }
-        Source::Microphone(mic) => {
-            // Native PipeWire object serials and Pulse source indexes have
-            // separate namespaces. Only use an index from Pulse itself.
-            let s = match mic.index {
-                Some(index) => client.source_info(index).await?,
-                None => {
-                    client
-                        .source_info_by_name(CString::new(mic.name.as_str())?)
-                        .await?
-                }
-            };
-            ensure!(
-                s.name.as_bytes() == mic.name.as_bytes() && s.monitor_of_sink_index.is_none(),
-                "The microphone changed."
-            );
-            s
-        }
+        Source::Microphone(mic) => microphone(client, mic, bus).await?,
         Source::Monitor(id) => {
             let output = client.sink_info_by_name(CString::new(id.as_str())?).await?;
             let index = output
@@ -149,7 +168,7 @@ async fn record(
             no_remix_channels: layout.discrete(),
             ..flags()
         },
-        buffer_attr: buffers(n),
+        buffer_attr: buffers(n, bus.sidetone.is_some()),
         props,
         ..Default::default()
     };
@@ -215,7 +234,13 @@ async fn playback(
         // The speaker pair is clocked by two independent devices.
         sync_id: index,
         flags: flags(),
-        buffer_attr: buffers(2),
+        buffer_attr: buffers(
+            2,
+            ready
+                .system
+                .as_ref()
+                .is_some_and(|bus| bus.sidetone.is_some()),
+        ),
         props,
         ..Default::default()
     };
@@ -279,7 +304,11 @@ impl Streams {
                 None
             }
         };
-        let ready = Ready::default();
+        let ready = if mode == Mode::Sidetone {
+            PlaybackState::for_system(bus)
+        } else {
+            Ready::default()
+        };
         let front = taps(devices.front.is_some());
         let rear = taps(true);
         let a = if let Some(id) = devices.front {
@@ -303,6 +332,9 @@ impl Streams {
         )
         .await?;
         let input = if let Some(id) = devices.source {
+            if let Some(tap) = rear.as_ref() {
+                tap.offer(&id, bus);
+            }
             Some(
                 capture(
                     client,
@@ -339,6 +371,9 @@ impl Streams {
                     queue.push((*index, tap));
                 }
             }
+            if let Some(first) = taps.first() {
+                first.offer(id, &live.bus);
+            }
             inputs.push(capture(client, id, &live.bus, taps).await?);
         }
         for (bus, (id, taps)) in wires.outputs.iter().zip(sources).enumerate() {
@@ -370,7 +405,7 @@ impl Streams {
         Ok(())
     }
 }
-fn connect() -> Result<Client> {
+pub(in crate::catalog) fn connect() -> Result<Client> {
     let path = backend::socket()?;
     let (socket, _) =
         unsynapsed_base::local::socket(std::path::Path::new(&path)).context(CHECK_AUDIO)?;
@@ -406,7 +441,7 @@ pub(super) fn play(devices: Endpoints, bus: Shared, mode: Mode) -> Result<()> {
         .block_on(async {
             let streams =
                 audio_request(TIMEOUT, Streams::open(&client, devices, &bus, mode)).await?;
-            run(streams, bus, mode).await
+            run(&client, streams, bus, mode).await
         })
 }
 
@@ -467,7 +502,7 @@ pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Resu
                 Streams::broadcast(&client, wires, &live),
             )
             .await?;
-            run(streams, live.bus, Mode::Live).await
+            run(&client, streams, live.bus, Mode::Live).await
         })
 }
 
@@ -483,7 +518,20 @@ fn wait_ready(ready: &Ready, count: usize, bus: &Shared) -> Result<()> {
     Ok(())
 }
 
-async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
+pub(super) fn blade_ports() -> Result<Vec<(Key, blade::Port)>> {
+    let client = connect()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(scan_ports(&client))
+}
+
+async fn scan_ports(client: &Client) -> Result<Vec<(Key, blade::Port)>> {
+    let sinks = audio_request(TIMEOUT, client.list_sinks()).await?;
+    Ok(routed::blade_ports(&sinks))
+}
+
+async fn run(client: &Client, streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
     wait_ready(&streams.ready, streams.outputs.len(), &bus)?;
     if mode == Mode::Test && bus.meters.is_some() {
         let mut checked = Instant::now();
@@ -503,10 +551,20 @@ async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
     if bus.stopped() {
         return Ok(());
     }
+    if let Some(guard) = bus.blade {
+        guard.check(&scan_ports(client).await?)?;
+    }
     bus.opened.store(true, Ordering::Release);
     let start = Instant::now();
     let mut checked = start;
+    let mut port_check = start;
     while !bus.stopped() && bus.duration(mode).is_none_or(|end| start.elapsed() < end) {
+        if let Some(guard) = bus.blade
+            && port_check.elapsed() >= blade::CHECK_INTERVAL
+        {
+            guard.check(&scan_ports(client).await?)?;
+            port_check = Instant::now();
+        }
         if checked.elapsed() >= Duration::from_secs(1) {
             audio_request(TIMEOUT, streams.check()).await?;
             checked = Instant::now();
@@ -523,6 +581,44 @@ async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphone_lookup_preserves_pipewire_identity_and_obeys_a_pending_stop() -> Result<()> {
+        let bus = Shared::new(Mix::default());
+        let input = voice::input("pipewire:usb:2:3:7254893010:alsa_input.device:mono")?;
+        let pulse = voice::input("usb:2:15:alsa_input.device:mono")?;
+        let mut live = p::SourceInfo {
+            index: 15,
+            name: c"alsa_input.device".into(),
+            ..Default::default()
+        };
+        check_microphone(&pulse, &live, &bus)?;
+        assert!(check_microphone(&input, &live, &bus).is_err());
+        live.props.set_bytes(c"object.serial", b"7254893011\0");
+        assert!(check_microphone(&input, &live, &bus).is_err());
+        live.props.set_bytes(c"object.serial", b"7254893010\0");
+        check_microphone(&input, &live, &bus)?;
+        live.index += 1;
+        assert!(check_microphone(&pulse, &live, &bus).is_err());
+        live.monitor_of_sink_index = Some(9);
+        assert!(check_microphone(&input, &live, &bus).is_err());
+        live.monitor_of_sink_index = None;
+        bus.stop();
+        assert!(check_microphone(&input, &live, &bus).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sidetone_keeps_short_requests_without_changing_other_buffers() {
+        assert!(flags().no_move);
+        for n in [1, 2] {
+            let ms = RATE / 1000 * 4 * u32::from(n);
+            let active = buffers(n, true);
+            assert_eq!(active.target_length, 12 * ms);
+            assert_eq!(active.fragment_size, 4 * ms);
+            assert_eq!(buffers(n, false).target_length, 30 * ms);
+        }
+    }
 
     #[test]
     fn a_system_output_stopped_during_render_hands_back_only_silence() {

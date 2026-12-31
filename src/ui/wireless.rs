@@ -4,9 +4,14 @@ mod dock;
 mod hue;
 pub(super) use hue::HueSettings;
 mod lighting;
+mod linked;
+mod names;
+mod projection;
 mod room;
 use crate::chroma::Feed;
-use crate::pairing::{Inventory as Radios, KEYBOARDS, Kind, MICE, RECEIVERS, supports};
+use crate::pairing::{
+    Inventory as Radios, KEYBOARDS, Kind, MICE, RECEIVERS, original, receivers, supports,
+};
 
 // Consent belongs to the running area or lamp, never to an IP address,
 // a saved effect or a future connection. No worker request on toggle.
@@ -84,13 +89,8 @@ impl PairDialog {
     pub(super) fn busy(&self) -> bool {
         self.open || self.pairing.is_some() || self.checking || self.removing
     }
-    pub fn open_for_connected(&mut self, connected: &[u16]) {
-        let mut receivers = RECEIVERS.iter().filter(|r| connected.contains(&r.0));
-        let selected = match (receivers.next(), receivers.next()) {
-            (Some(&(id, _)), None) => id,
-            _ => 0,
-        };
-        self.receiver_for(selected);
+    pub fn open_for_connected(&mut self, browser: &hardware::Browser, pid: u16) {
+        self.receiver_for(browser.pairing_receiver(pid).unwrap_or(0));
     }
     pub fn receiver_for(&mut self, receiver: u16) {
         *self = Self {
@@ -249,6 +249,16 @@ fn radio_name(pid: u16) -> &'static str {
 // Compatibility belongs to the model, including its cable and Bluetooth
 // pages. These names must never become selectable connections on their own.
 pub(super) fn compatible_receivers(ui: &mut Ui, model: u16) {
+    if let Some(id) = crate::pairing::fixed_receiver(model) {
+        caption(
+            ui,
+            trf!(
+                "Compatible receivers · {0}",
+                format_args!("USB 1532:{id:04X}")
+            ),
+        );
+        return;
+    }
     let radios = MICE.iter().chain(KEYBOARDS).filter(|(pid, _)| {
         crate::catalog::PRODUCTS
             .get(pid)
@@ -261,6 +271,17 @@ pub(super) fn compatible_receivers(ui: &mut Ui, model: u16) {
         .collect::<Vec<_>>();
     if !names.is_empty() {
         caption(ui, trf!("Compatible receivers · {0}", names.join(" · ")));
+    }
+    let originals = receivers()
+        .filter(|(id, _)| original::host(*id) && radios.clone().any(|(pid, _)| supports(*id, *pid)))
+        .map(|(id, name)| format!("{name} ({id:04X})"))
+        .collect::<Vec<_>>();
+    if !originals.is_empty() {
+        ui.collapsing(tr("Compatible bundled receivers"), |ui| {
+            for label in originals {
+                caption(ui, label);
+            }
+        });
     }
 }
 
@@ -320,9 +341,12 @@ fn passphrase_paste_is_bounded_and_not_recoverable_by_undo() {
 pub(super) struct WifiDialog {
     pub hue: hue::HueDialog,
     room: room::Room,
+    live_page: Option<Light>,
     pub open: bool,
     setup: bool,
-    pub lights: Vec<Light>,
+    pub lights: wifi::Lights,
+    names: names::Names,
+    links: linked::Links,
     load_error: bool,
     selected: Option<Light>,
     controls: Option<Controls>,
@@ -347,9 +371,12 @@ impl Default for WifiDialog {
             open: false,
             hue: Default::default(),
             room: Default::default(),
+            live_page: None,
             setup: false,
             load_error: list.is_err(),
             lights: list.unwrap_or_default(),
+            names: Default::default(),
+            links: Default::default(),
             selected: None,
             controls: None,
             preview: None,
@@ -387,10 +414,20 @@ impl WifiDialog {
             return;
         }
         self.preview = None;
+        let job = match self.links.route(&self.lights, job) {
+            Ok(job) => job,
+            Err(e) => {
+                self.message = e.to_string();
+                return;
+            }
+        };
         self.message = match job {
             Request::Discover => "Searching this network for Razer lights…",
             Request::Join(..) => "Sending settings to the Key Light…",
-            Request::Apply(..) => "Applying and reading back…",
+            Request::ReviewKeys(_) => "Checking ownership…",
+            Request::Apply(..) | Request::Rename(..) | Request::ApplyKeys(_) => {
+                "Applying and reading back…"
+            }
             _ => "Waiting for the light…",
         }
         .into();
@@ -402,12 +439,22 @@ impl WifiDialog {
             ctx.request_repaint();
         });
     }
-    fn save(&mut self, list: Vec<Light>) -> bool {
+    fn writable(&mut self) -> bool {
         if self.load_error {
             self.message = "Cannot overwrite an unreadable light list.".into();
             return false;
         }
-        match wifi::save(&list, &self.lights) {
+        true
+    }
+    fn save(&mut self, list: wifi::Lights) -> bool {
+        if !self.writable() {
+            return false;
+        }
+        let result = wifi::save(&list, &self.lights);
+        self.saved(list, result)
+    }
+    fn saved(&mut self, list: wifi::Lights, result: anyhow::Result<()>) -> bool {
+        match result {
             Ok(()) => {
                 self.lights = list;
                 true
@@ -418,11 +465,11 @@ impl WifiDialog {
             }
         }
     }
-    fn receive(&mut self, ctx: &Context) {
+    fn receive(&mut self) -> Option<Light> {
         use std::sync::mpsc::TryRecvError;
-        let Some(rx) = &self.pending else { return };
+        let rx = self.pending.as_ref()?;
         let result = match rx.try_recv() {
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err("Wi-Fi worker stopped".into()),
             Ok(result) => result,
         };
@@ -442,20 +489,15 @@ impl WifiDialog {
                 };
                 self.discovered = found;
             }
-            Ok(Response::Added(light)) => {
-                let mut next = self.lights.clone();
-                next.retain(|l| !light.same(*l));
-                next.push(light);
-                if self.save(next) {
-                    self.select(ctx, light);
-                    self.address.clear();
-                    self.discovered.clear();
-                    self.message = format!("Added {} to Wi-Fi lights.", light.name());
-                }
-            }
+            Ok(Response::Added(light)) => return Some(light),
             Ok(Response::Identified(l)) => {
                 self.message = format!("Identification sent to {} · {}.", l.name(), l.suffix())
             }
+            Ok(Response::NetworkName(light, name, changed)) => {
+                self.receive_network_name(light, name, changed);
+            }
+            Ok(Response::ReviewedKeys(review)) => self.reviewed_keys(review),
+            Ok(Response::AppliedKeys(results)) => self.applied_keys(results),
             Ok(Response::Setup(l)) => {
                 self.identified = Some(l);
                 self.message = "Check which light flashed before continuing.".into();
@@ -476,6 +518,7 @@ impl WifiDialog {
                 .into();
             }
         }
+        None
     }
     fn provision(&mut self, ui: &mut Ui, job: &mut Option<Request>) {
         ui.label(tr("Use the system Wi-Fi menu to join your Key Light Chroma’s setup network, then identify it here."));
@@ -526,7 +569,8 @@ impl WifiDialog {
             });
         }
     }
-    fn find(&mut self, ui: &mut Ui, job: &mut Option<Request>) {
+    fn find(&mut self, ui: &mut Ui, job: &mut Option<Request>, forget: &mut Option<Light>) {
+        self.room_screen_status(ui);
         ui.label(tr(
             "Connect your computer and the light to the same local network.",
         ));
@@ -568,12 +612,9 @@ impl WifiDialog {
             ui.add_space(9.);
             overline(ui, tr("MY LIGHTS"));
             ui.horizontal_wrapped(|ui| {
-                for &l in &self.lights {
+                for &l in self.lights.iter() {
                     if ui
-                        .selectable_label(
-                            self.selected == Some(l),
-                            format!("{} · {}", l.name(), l.suffix()),
-                        )
+                        .selectable_label(self.selected == Some(l), self.lights.title(l))
                         .clicked()
                     {
                         self.selected = Some(l);
@@ -588,6 +629,16 @@ impl WifiDialog {
             });
         }
         if let Some(l) = self.selected {
+            self.local_name(ui, l);
+            if crate::catalog::room_lights::supports_stream(l.pid) {
+                room::wave_hint(ui, l.pid);
+                if command(ui, tr("Open live effects")).clicked() {
+                    self.live_page = Some(l);
+                    self.open = false;
+                    self.clear_setup();
+                    return;
+                }
+            }
             if self.room.active(l) {
                 ui.label(tr("UnSynapsed override is active on the device page."));
                 if command(ui, tr("Stop override")).clicked() {
@@ -595,25 +646,34 @@ impl WifiDialog {
                 }
                 return;
             }
+            self.network_name(ui, l, job);
             ui.horizontal_wrapped(|ui| {
                 ui.label(l.ip.to_string());
-                if command(ui, tr("Identify")).clicked() {
+                let available = l.pid != wifi::KEY_LIGHT
+                    || self
+                        .controls
+                        .as_ref()
+                        .is_some_and(|c| c.key_access == wifi::KeyAccess::Free);
+                if ui
+                    .add_enabled_ui(available, |ui| command(ui, tr("Identify")))
+                    .inner
+                    .clicked()
+                {
                     *job = Some(Request::Identify(l));
                 }
                 if command(ui, tr("Read settings")).clicked() {
                     *job = Some(Request::Read(l));
                 }
                 if command(ui, tr("Forget locally")).clicked() {
-                    let mut list = self.lights.clone();
-                    list.retain(|x| *x != l);
-                    if self.save(list) {
-                        self.selected = None;
-                        self.controls = None;
-                        self.message = "Removed from this computer.".into();
-                    }
+                    *forget = Some(l);
                 }
             });
-            if let Some(c) = &self.controls
+            if forget.is_some() {
+                return;
+            }
+            let ready = self.linked_keys(ui, l, job);
+            if ready
+                && let Some(c) = &self.controls
                 && let Some(s) = lighting::edit(ui, l.pid, c, &mut self.preview)
                 && job.is_none()
             {
@@ -622,6 +682,8 @@ impl WifiDialog {
         }
     }
     fn clear_setup(&mut self) {
+        self.names = Default::default();
+        self.links.close();
         self.preview = None;
         self.password.zeroize();
         self.password = empty_password();
@@ -629,16 +691,12 @@ impl WifiDialog {
         self.identified = None;
         self.confirmed = false;
     }
-    pub(super) fn poll(&mut self, ctx: &Context) {
-        self.receive(ctx);
-        self.hue.receive(ctx);
-        self.poll_room(ctx);
-    }
-    fn show(&mut self, ctx: &Context) {
+    fn show(&mut self, ctx: &Context) -> Option<Light> {
         if !self.open {
-            return;
+            return None;
         }
         let mut job = None;
+        let mut forget = None;
         let busy = self.pending.is_some();
         let m = dialog("wifi-setup").show(ctx, |ui| {
             ui.set_width(516.);
@@ -666,7 +724,7 @@ impl WifiDialog {
                         if self.setup {
                             self.provision(ui, &mut job);
                         } else {
-                            self.find(ui, &mut job);
+                            self.find(ui, &mut job, &mut forget);
                         }
                     });
             });
@@ -684,9 +742,12 @@ impl WifiDialog {
             self.open = false;
             self.clear_setup();
             self.setup = false;
+        } else if forget.is_some() {
+            return forget;
         } else if let Some(job) = job {
             self.start(ctx, job);
         }
+        None
     }
 }
 
@@ -698,19 +759,23 @@ impl App {
         let d = &mut self.pair;
         let mut job = None;
         let mut preview = false;
+        let mut firmware_help = false;
         let m = dialog("pair-mouse").show(ctx, |ui| {
             ui.set_width(510.);
             heading(ui, tr("HyperSpeed Pairing Utility"));
             ui.add_enabled_ui(self.pending.is_none() && d.remove.is_none(), |ui| {
                 let prev_receiver = d.receiver;
-                let receiver_name = RECEIVERS.iter().find(|r| r.0 == d.receiver).map_or(tr("Choose a receiver"), |r| r.1);
+                let receiver_name = receivers().find(|r| r.0 == d.receiver).map_or(tr("Choose a receiver"), |r| r.1);
                 Grid::new("pair-settings").spacing(vec2(14., 8.)).show(ui, |ui| {
                     ui.label(tr("Receiver"));
                     ComboBox::from_id_salt("receiver")
                         .width(380.)
                         .selected_text(receiver_name)
                         .show_ui(ui, |ui| {
-                            for &(id, name) in RECEIVERS {
+                            for &(id, name) in receivers().filter(|(id, _)| {
+                                !original::host(*id) || self.hardware.connected.contains(id)
+                                    && !self.hardware.radios.contains_key(id)
+                            }) {
                                 ui.selectable_value(&mut d.receiver, id, name);
                             }
                         });
@@ -721,16 +786,29 @@ impl App {
                 });
             });
             ui.add_space(10.);
+            if original::host(d.receiver) {
+                caption(ui, tr("You can add one compatible device. The original device stays paired. If the check fails, check the receiver firmware."));
+            }
+            if d.receiver == crate::pairing::HYPERPOLLING {
+                if let Some(kind) = d.radios.and_then(|slots| slots.hyperpolling_mode()) {
+                    caption(ui, match kind {
+                        Kind::Mouse => tr("Mouse firmware. One mouse can be paired."),
+                        Kind::Keyboard => tr("Keyboard firmware. One keyboard can be paired."),
+                    });
+                }
+                firmware_help = ui.link(tr("Switching firmware in Razer Synapse")).clicked();
+            }
             if let Some(radios) = d.radios {
                 overline(ui, tr("PAIRED DEVICES"));
                 for device in radios.devices() {
                     ui.horizontal_wrapped(|ui| {
-                        let label = if supports(d.receiver, device.pid) {
+                        let primary = original::host(d.receiver) && d.receiver == device.pid;
+                        let label = if primary || supports(d.receiver, device.pid) {
                             radio_name(device.pid).to_owned()
                         } else {
                             trf!("Radio {0}", format_args!("{:04X}", device.pid))
                         };
-                        if supports(d.receiver, device.pid) {
+                        if primary || supports(d.receiver, device.pid) {
                             paired_device_thumbnail(ui, &mut self.photos, &self.artwork, device.pid);
                         }
                         if d.highlight.is_some_and(|(_, pid)| pid == device.pid) {
@@ -739,7 +817,9 @@ impl App {
                             ui.label(label);
                         }
                         caption(ui, if device.awake { tr("Awake") } else { tr("Asleep") });
-                        if radios.known() && d.remove.is_none() && self.pending.is_none() && small(ui, tr("Unpair…")).clicked() {
+                        if primary {
+                            caption(ui, tr("Original device"));
+                        } else if radios.known() && d.remove.is_none() && self.pending.is_none() && small(ui, tr("Unpair…")).clicked() {
                             d.remove = Some(device.pid);
                         }
                     });
@@ -867,6 +947,9 @@ impl App {
         if preview {
             self.preview_receiver_report(self.pair.receiver);
         }
+        if firmware_help {
+            self.open_website("https://www.razer.com/newsroom/product-news/4000-hz-hyperpolling-expands-blackwidow".into());
+        }
         if let Some(job) = job {
             self.send(job);
             if self.pending.is_none() {
@@ -877,12 +960,71 @@ impl App {
             }
         }
     }
+    fn update_lights(&mut self, light: Light, edit: fn(&mut wifi::Lights, Light)) -> bool {
+        if self.wifi.pending.is_some() || !self.wifi.writable() {
+            return false;
+        }
+        if self.wifi.room.active(light) {
+            self.wifi.message = "UnSynapsed override is active on the device page.".into();
+            return false;
+        }
+        let previous = self.wifi.lights.clone();
+        let mut next = previous.clone();
+        edit(&mut next, light);
+        let result = wifi::save_after(&next, &previous, |l| self.discard_room_options(l));
+        if !self.wifi.saved(next, result) {
+            return false;
+        }
+        self.wifi.room.reset_view();
+        self.wifi.live_page = None;
+        self.wifi.links = Default::default();
+        true
+    }
+
+    pub(super) fn poll_wifi(&mut self, ctx: &Context) {
+        if let Some(l) = self.wifi.receive()
+            && self.update_lights(l, wifi::Lights::remember)
+        {
+            self.wifi.select(ctx, l);
+            self.wifi.address.clear();
+            self.wifi.discovered.clear();
+            self.wifi.message = format!("Added {} to Wi-Fi lights.", l.name());
+        }
+        self.wifi.hue.receive(ctx);
+        self.wifi.poll_room(ctx);
+    }
+
     pub(super) fn wireless_dialogs(&mut self, ctx: &Context) {
         self.pair_dialog(ctx);
-        self.wifi.show(ctx);
+        if let Some(l) = self.wifi.show(ctx)
+            && self.wifi.selected == Some(l)
+            && self.wifi.lights.contains(&l)
+            && self.update_lights(l, wifi::Lights::forget)
+        {
+            self.wifi.selected = None;
+            self.wifi.controls = None;
+            self.wifi.clear_setup();
+            self.wifi.message = "Removed from this computer.".into();
+        }
+        if let Some(light) = self.wifi.live_page.take()
+            && self.wifi.selected == Some(light)
+            && self.wifi.lights.contains(&light)
+            && self.wifi.pending.is_none()
+        {
+            self.open_light(ctx, light);
+            self.wifi.open_live(light);
+        }
         if self.wifi.hue.open {
             let mut hue = std::mem::take(&mut self.wifi.hue);
-            hue.show(ctx, self.timelines(), self.room_feed());
+            let mut scenes = std::mem::take(&mut self.wifi.room.scenes);
+            hue.show(
+                ctx,
+                self.timelines(),
+                self.room_feed(),
+                &mut scenes,
+                self.library.products.get(&crate::product::hue::MODEL),
+            );
+            self.wifi.room.scenes = scenes;
             self.wifi.hue = hue;
         }
         if self.wifi.hue.presets_dirty && !ctx.input(|i| i.pointer.primary_down()) {

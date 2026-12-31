@@ -187,7 +187,7 @@ fn single_key(steps: &[Step], method: Playback, links: &[Link]) -> Option<Bindin
     };
     if method != Playback::Once
         || key != up
-        || !matches!(key, 4..=40 | 42..=56 | 58..=69 | 73..=82 | 84..=99 | 104..=115)
+        || !crate::game_keys::assignments::ordinary_key(key)
         || links.iter().any(|l| l.chord.usage == key)
     {
         return None;
@@ -342,6 +342,12 @@ impl App {
     }
     pub(super) fn shortcut_title(&self, a: &Destination) -> String {
         match a {
+            Destination::Local(target) => local::title(
+                target,
+                self.game_links().iter().find_map(|(id, game)| {
+                    (game.shortcut_id() == Some(target.program)).then(|| game.title(id))
+                }),
+            ),
             Destination::Profile { model, slot, scene } => {
                 let name = if *model == WIRED {
                     self.library.onboard.get(&slot.id)
@@ -362,6 +368,8 @@ impl App {
             Destination::Mic(action) => tr(action.name()).into(),
             Destination::Speakers(action) => self.sound_title(*action),
             Destination::Mixer(id) => self.mixer_shortcut_name(*id),
+            Destination::NextPad { blade } => pad::title(*blade),
+            Destination::CameraView(a) => camera::title(a),
             Destination::AudioEq(a) => format!(
                 "{} · {}",
                 games::device_name(a.target.pid),
@@ -388,6 +396,7 @@ impl App {
             Destination::Room(choice) => choice.label(),
             Destination::Lighting { name, .. } => trf!("Lighting · {0}", name),
             Destination::Hypershift { pid } => shift_title(*pid),
+            Destination::LocalKeymap { pid, action } => local_map_title(*pid, *action),
             Destination::Keymap { action, .. } => notice(action.label()),
             Destination::Macro { name, .. } => name.clone(),
             Destination::Launch(a) => a.label(),
@@ -618,11 +627,11 @@ impl App {
             ui.spacing_mut().item_spacing.y = 4.;
             let enabled = sensitivity::fly_enabled(self, p.model);
             let mut requested = enabled;
-            ui.horizontal_wrapped(|ui| {
+            crate::ui::style::header_row(ui, |ui| {
                 ui.add_enabled_ui(self.scene_ready(), |ui| {
                     field_switch(ui, &mut requested, tr("ON-THE-FLY SENSITIVITY"));
                 });
-                crate::ui::style::FeatureDisclosure::fly().show(ui);
+                crate::ui::style::FeatureDisclosure::fly().show_inline(ui);
             });
             if requested != enabled {
                 let mut next = self.library.clone();
@@ -1111,6 +1120,9 @@ impl App {
                     }
                 }
                 Extra::Profiles => {
+                    if let Some(target) = self.switch_profile_picker(ui, model) {
+                        chosen = Some(Destination::Local(target));
+                    }
                     let targets = self
                         .stored_choices()
                         .into_iter()
@@ -1224,7 +1236,7 @@ impl App {
                             "Adjust all available Chroma outputs. Each turn changes live brightness by 1%. Saved profiles stay unchanged.",
                         ),
                     );
-                    let available = !self.brightness_targets().is_empty();
+                    let available = !self.brightness_targets().is_empty() || self.has_live_light();
                     if !available {
                         caption(ui, tr("Connect a supported lighting device first."));
                     }
@@ -1293,9 +1305,40 @@ impl App {
                         .maps
                         .show(ui, profile, previous.as_ref());
                 }
+                Extra::Sensitivity => {
+                    caption(ui, tr("Choose an action. UnSynapsed must be running."));
+                    // Resolve the same device as App Shortcuts. Never substitute a
+                    // second mouse for an absent or ambiguous sensor. Wheel motion
+                    // needs a verified live button, unavailable on these inputs.
+                    if let Some(sensor) = self.shortcut_sensor(model) {
+                        for action in sensitivity::choices(sensor, self.trigger_can_hold(), false) {
+                            if ui.button(notice(action.label())).clicked() {
+                                chosen = Some(Destination::Sensitivity { model, action });
+                            }
+                        }
+                        if sensor.accepts(Adjustment::OnTheFly) {
+                            caption(
+                                ui,
+                                tr(
+                                    "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.",
+                                ),
+                            );
+                        }
+                    } else {
+                        caption(
+                            ui,
+                            tr("Connect one mouse of this model to choose a sensitivity action."),
+                        );
+                    }
+                }
                 Extra::Devices | Extra::Lighting => {
                     caption(ui, tr("Choose an action. UnSynapsed must be running."));
                     let mut found = false;
+                    if matches!(panel, Extra::Devices)
+                        && let Some(target) = self.switch_profile_picker(ui, model)
+                    {
+                        chosen = Some(Destination::Local(target));
+                    }
                     for (action, title) in
                         self.destinations()
                             .into_iter()
@@ -1308,8 +1351,14 @@ impl App {
                                 // from a held mouse button. Explicit global
                                 // shortcuts remain available below.
                                 _ => {
-                                    (!matches!(action, Destination::Hypershift { .. })
-                                        || self.trigger_can_hold())
+                                    (!matches!(
+                                        action,
+                                        Destination::Hypershift { .. }
+                                            | Destination::Sensitivity {
+                                                action: Adjustment::Clutch(_),
+                                                ..
+                                            }
+                                    ) || self.trigger_can_hold())
                                         && !matches!(action, Destination::Macro { .. })
                                         && action.wheel_model().is_none()
                                 }
@@ -1332,7 +1381,12 @@ impl App {
                                     && !l.mouse6()
                                     && (!matches!(l.action, Destination::Hypershift { .. })
                                         || self.trigger_can_hold())
-                                    && !matches!(l.action, Destination::WheelButton(_))
+                                    && !matches!(
+                                        l.action,
+                                        Destination::WheelButton(_)
+                                            | Destination::NextPad { .. }
+                                            | Destination::CameraView(_)
+                                    )
                                     && !self.shortcuts.registry.errors.contains_key(&l.chord)
                             })
                             .peekable();
@@ -1443,6 +1497,7 @@ impl App {
         }
         if let Some(l) = &self.shortcuts.inline.link {
             ui.colored_label(GREEN, self.shortcut_title(&l.action));
+            self.shortcut_output_preview(ui, l);
             #[cfg(target_os = "linux")]
             if crate::hotkeys::wayland::session()
                 && !self.shortcuts.inline.waiting_for_button
@@ -1523,7 +1578,7 @@ impl App {
                 caption(
                     ui,
                     tr(
-                        "Save Hypershift assignments on the keypad. This shortcut holds that layer during local playback.",
+                        "Save Hypershift assignments on this device. This shortcut holds that layer during local playback.",
                     ),
                 );
             }
@@ -1712,11 +1767,9 @@ impl App {
         #[cfg(target_os = "linux")]
         if crate::hotkeys::wayland::session() {
             caption(ui, tr(crate::hotkeys::wayland::NOTICE));
-        } else {
-            caption(
-                ui,
-                tr("Unicode text replaces the clipboard and pastes with Ctrl+V."),
-            );
+        }
+        if self.macro_uses_text(&name) {
+            caption(ui, text_route(true));
         }
         if ui.link(tr("Configure Macros")).clicked() {
             self.configure_macro(Some(name));
@@ -1789,6 +1842,12 @@ impl App {
                 .is_some_and(|kind| self.shortcuts.registry.approved(link.chord, kind))
         {
             self.info("Approve the suggested Wayland shortcut before saving.");
+            return None;
+        }
+        if let Destination::Local(local) = &link.action
+            && let Err(e) = self.check_local_profile(local, Some(link.chord))
+        {
+            self.info(format!("{e:#}"));
             return None;
         }
         if let Destination::Macro { name, revision, .. } = &link.action
@@ -2083,6 +2142,52 @@ mod tests {
             assert!(app.pending.is_none());
         }
         assert!(!App::dedicated_fly_available(0x2b3));
+    }
+
+    #[test]
+    fn fly_disclosure_wraps_before_the_card_help_button_in_all_languages() {
+        let old = Language::current();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        crate::ui::configure_fonts(&ctx);
+        for scale in [1., 1.5] {
+            ctx.set_pixels_per_point(scale);
+            for &language in Language::ALL {
+                language.activate();
+                for width in [330., 472.] {
+                    let mut help = Rect::NOTHING;
+                    let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                        ui.set_width(width);
+                        let right = ui.max_rect().right();
+                        crate::ui::style::begin_card_header(ui);
+                        app.software_fly_card(ui, &PRODUCTS[&0x59]);
+                        let y = crate::ui::style::finish_card_header(ui).unwrap();
+                        help = Rect::from_center_size(pos2(right - 10., y), Vec2::splat(20.));
+                    });
+                    let mut labels = Vec::new();
+                    for shape in frame.shapes {
+                        if let Shape::Text(t) = shape.shape {
+                            if [tr("Unofficial"), tr("Software-based")].contains(&t.galley.text()) {
+                                labels.push(t.visual_bounding_rect().center().y);
+                            }
+                            assert!(
+                                !t.visual_bounding_rect().intersects(help),
+                                "{language:?} {width} {}",
+                                t.galley.text()
+                            );
+                        }
+                    }
+                    assert_eq!(labels.len(), 2, "{language:?} {width}");
+                    if width >= 472. {
+                        assert!(
+                            (labels[1] - labels[0]).abs() < 6.,
+                            "{language:?} {labels:?}"
+                        );
+                    }
+                }
+            }
+        }
+        old.activate();
     }
 
     #[test]

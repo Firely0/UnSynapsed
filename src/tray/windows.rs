@@ -57,7 +57,7 @@ struct State {
     keys: RefCell<crate::recorder::windows::Input>,
     exit: Cell<Exit>,
     items: RefCell<Vec<Item>>,
-    chosen: RefCell<Option<Item>>,
+    chosen: RefCell<super::Selection>,
 }
 
 pub(crate) struct Tray(Rc<State>);
@@ -103,9 +103,12 @@ impl Tray {
     pub(crate) fn finish_keys(&self, recording: bool) {
         self.0.keys.borrow_mut().finish(&self.0.ctx, recording);
     }
+    pub(crate) fn can_hide(&self) -> bool {
+        self.0.available.get() && self.0.exit.get() == Exit::Idle
+    }
     pub(crate) fn hide(&self) -> bool {
         self.0.keys.borrow_mut().reset();
-        if !self.0.available.get() || self.0.exit.get() != Exit::Idle {
+        if !self.can_hide() {
             return false;
         }
         self.0
@@ -115,7 +118,7 @@ impl Tray {
     }
 
     pub(crate) fn notify(&self, title: &str, message: &str) {
-        if !self.0.available.get() || self.0.exit.get() != Exit::Idle || self.0.hwnd.is_null() {
+        if !self.can_hide() || self.0.hwnd.is_null() {
             return;
         }
         let data = NOTIFYICONDATAW {
@@ -135,7 +138,19 @@ impl Tray {
         self.0.items.replace(items);
     }
     pub(crate) fn take_item(&self) -> Option<Item> {
-        self.0.chosen.take()
+        self.0.chosen.borrow_mut().item.take()
+    }
+    pub(crate) fn capture_request(&self) -> Option<super::CaptureRequest> {
+        // A lighting release or keyboard handoff can veto this frame's
+        // WM_CLOSE. Remember its arrival so Quit still runs after the veto.
+        if self.0.exit.get() == Exit::Posted && self.0.ctx.input(|i| i.viewport().close_requested())
+        {
+            self.0.exit.set(Exit::Repaint);
+        }
+        self.0
+            .chosen
+            .borrow_mut()
+            .capture_request(self.0.exit.get() != Exit::Idle)
     }
     pub(crate) fn show(&self) {
         self.0.show();
@@ -217,7 +232,7 @@ impl State {
             SHOW => self.show(),
             id if id >= DEVICE => {
                 if let Some(item) = items.get((id - DEVICE) as usize) {
-                    self.chosen.replace(Some(item.clone()));
+                    self.chosen.borrow_mut().choose(item.clone());
                     if item.action == super::Action::Open {
                         self.show();
                     }
@@ -264,6 +279,20 @@ impl Menu {
             // The top-level menu owns each inserted submenu. No application
             // data or Rust pointers are passed to the nested native loop.
             unsafe {
+                if group[0].action == super::Action::StopAppMic {
+                    if InsertMenuW(
+                        self.0,
+                        pos,
+                        MF_BYPOSITION | MF_STRING,
+                        DEVICE as usize + offset,
+                        wide(&group[0].title).as_ptr(),
+                    ) == 0
+                    {
+                        return;
+                    }
+                    offset += 1;
+                    continue;
+                }
                 let sub = CreatePopupMenu();
                 if sub.is_null() {
                     return;
@@ -433,7 +462,10 @@ unsafe extern "system" fn callback(
     restart: usize,
 ) -> LRESULT {
     match msg {
-        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+        WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+        | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN
+        | WM_RBUTTONDBLCLK | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP
+        | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
             if let Some(state) = lookup(hwnd)
                 && !state.menu_open.get()
                 && state.keys.try_borrow().is_ok_and(|keys| keys.armed())
@@ -484,6 +516,9 @@ unsafe extern "system" fn callback(
 
 #[cfg(test)]
 impl Tray {
+    pub(crate) fn mock_choose(&self, item: Item) {
+        self.0.chosen.borrow_mut().choose(item);
+    }
     pub(crate) fn mock_posted_exit(&self) {
         self.0.exit.set(Exit::Posted);
     }
@@ -531,6 +566,9 @@ mod tests {
         let row = Item {
             pid: 1,
             unit: None,
+            arrival: Some(crate::catalog::units::Unit::new(1, b"mouse", 1)),
+            child: None,
+            generation: 0,
             connection: 1,
             device: "Mouse".into(),
             title: "Work & Play".into(),
@@ -585,9 +623,12 @@ mod tests {
     fn hide_requires_a_live_icon_and_respects_a_queued_exit() {
         let ctx = Context::default();
         let tray = Tray::mock(&ctx, false, false);
+        assert!(!tray.can_hide());
         assert!(!tray.hide());
         tray.0.available.set(true);
+        assert!(tray.can_hide());
         tray.0.exit.set(Exit::Repaint);
+        assert!(!tray.can_hide());
         assert!(!tray.hide());
         assert!(tray.take_exit());
         assert!(!tray.take_exit());

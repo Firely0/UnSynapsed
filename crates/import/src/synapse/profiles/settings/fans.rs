@@ -31,18 +31,24 @@ impl Settings {
                 }) {
                     s.names.insert(port, name.into());
                 }
-                if let Some(p) = pwm(&v["thermal"]).filter(|p| p.validate(pid).is_ok()) {
+                if let Some(p) =
+                    pwm(&v["thermal"], &mut self.skipped).filter(|p| p.validate(pid).is_ok())
+                {
                     s.channels.insert(port, p);
                 } else {
                     self.skipped += 1
                 }
+            }
+            if s.channels.is_empty() {
+                // Port labels do not grant a linked edit over eight fans.
+                s.linked = false;
             }
         } else {
             let result = match pid {
                 PAD if d["fanController"].is_object() => {
                     let v = &d["fanController"];
                     s.show_rpm = v["showInRPM"] == true;
-                    pad(v)
+                    pad(v, &mut self.skipped)
                 }
                 CORE if d["fiverFanController"].is_object() => {
                     s.show_rpm = true;
@@ -56,11 +62,36 @@ impl Settings {
             };
             s.channels.insert(1, p);
         }
-        if s.validate(pid).is_ok() {
+        if s.validate_saved(pid).is_ok() {
             self.local
                 .insert(vent::key(pid), Preference::Fans(Box::new(s)));
         } else if !s.channels.is_empty() {
             self.skipped += 1;
+        }
+    }
+
+    pub(in crate::synapse::profiles) fn fan_notes(&self, name: &str, notes: &mut Vec<String>) {
+        if !matches!(self.model, PAD | PWM) {
+            return;
+        }
+        let Some(Preference::Fans(s)) = self.local.get(&vent::key(self.model)) else {
+            return;
+        };
+        for (&port, label) in &s.names {
+            if !s.channels.contains_key(&port) {
+                notes.push(format!(
+                    "{name} · Fan {port} · {label} · Name only. No usable fan plan."
+                ));
+            }
+        }
+        if self.model == PAD
+            && let Some(p) = s.channels.get(&1)
+        {
+            for (key, missing) in ["low", "mid", "high"].into_iter().zip(p.unset) {
+                if missing {
+                    notes.push(format!("{name} · Missing fixed fan speed · fixed.{key}"));
+                }
+            }
         }
     }
 }
@@ -90,7 +121,26 @@ fn points(p: &mut Program, source: Source, index: u8, points: &Value) -> Option<
     });
     Some(())
 }
-fn pwm(v: &Value) -> Option<Program> {
+// Curves are independent. Reject a bad inactive preset without losing a
+// valid selected mode, or accidentally substituting a built-in curve.
+fn add_curve(
+    p: &mut Program,
+    pid: u16,
+    source: Source,
+    index: u8,
+    rows: &Value,
+    skipped: &mut usize,
+) {
+    if rows.is_null() {
+        return;
+    }
+    let before = p.curves.len();
+    if points(p, source, index, rows).is_none() || p.validate_saved(pid).is_err() {
+        p.curves.truncate(before);
+        *skipped += 1;
+    }
+}
+fn pwm(v: &Value, skipped: &mut usize) -> Option<Program> {
     let c = &v["activeThermalIndicator"];
     if c["isEnabled"] != true {
         return None;
@@ -105,15 +155,19 @@ fn pwm(v: &Value) -> Option<Program> {
         _ => return None,
     }
     if !v["fanSpeedValue"].is_null() || p.mode == Mode::Fixed {
-        p.levels[0] = u16::from(number(&v["fanSpeedValue"])?);
+        match number(&v["fanSpeedValue"]).filter(|v| (20..=100).contains(v)) {
+            Some(value) => p.levels[0] = u16::from(value),
+            None if p.mode == Mode::Fixed => return None,
+            None => *skipped += 1,
+        }
     }
-    points(&mut p, Source::Cpu, 0, &v["advancedSetting"])?;
+    add_curve(&mut p, PWM, Source::Cpu, 0, &v["advancedSetting"], skipped);
     if p.mode == Mode::Curve && p.curves.is_empty() {
         return None;
     }
     Some(p)
 }
-fn pad(v: &Value) -> Option<Program> {
+fn pad(v: &Value, skipped: &mut usize) -> Option<Program> {
     let mut p = Program::default_for(PAD);
     p.mode = if v["isEnabled"] == false {
         Mode::Off
@@ -125,30 +179,57 @@ fn pad(v: &Value) -> Option<Program> {
         }
     };
     let f = &v["fixed"];
-    if !f.is_null() {
-        p.fixed = number(&f["active"])?;
-        for (i, k) in ["low", "mid", "high"].iter().enumerate() {
-            p.levels[i] = f[*k].as_u64()?.try_into().ok()?;
+    match number(&f["active"]).filter(|v| *v < 3) {
+        Some(i) => p.fixed = i,
+        None if p.mode == Mode::Fixed => return None,
+        None if !f.is_null() => *skipped += 1,
+        None => (),
+    }
+    for (i, key) in ["low", "mid", "high"].into_iter().enumerate() {
+        if let Some(value) = f[key]
+            .as_u64()
+            .filter(|n| (500..=2700).contains(n) && n % 50 == 0)
+        {
+            p.levels[i] = value as u16;
+        } else {
+            p.levels[i] = 0;
+            p.unset[i] = true;
+            if !f.is_null() {
+                *skipped += 1;
+            }
         }
-    } else if p.mode == Mode::Fixed {
-        return None;
     }
     let smart = &v["smart"];
     if !smart.is_null() {
-        p.source = match smart["activeObject"].as_str()? {
-            "cpu" => Source::Cpu,
-            "gpu" => Source::Gpu,
-            "cpu_gpu" => Source::Both,
-            _ => return None,
+        let source = match smart["activeObject"].as_str() {
+            Some("cpu") => Some(Source::Cpu),
+            Some("gpu") => Some(Source::Gpu),
+            Some("cpu_gpu") => Some(Source::Both),
+            _ => None,
         };
-        p.index = number(&smart["active"])?.checked_sub(3)?;
+        let active = number(&smart["active"]).filter(|v| (3..=5).contains(v));
+        if let (Some(source), Some(active)) = (source, active) {
+            p.source = source;
+            p.index = active - 3;
+        } else if p.mode == Mode::Curve {
+            return None;
+        } else {
+            *skipped += 1;
+        }
         for (key, sensor) in [
             ("cpu", Source::Cpu),
             ("gpu", Source::Gpu),
             ("cpu_gpu", Source::Both),
         ] {
             for (index, mode) in ["quiet", "balanced", "performance"].iter().enumerate() {
-                points(&mut p, sensor, index as u8, &smart[key][*mode])?;
+                add_curve(
+                    &mut p,
+                    PAD,
+                    sensor,
+                    index as u8,
+                    &smart[key][*mode],
+                    skipped,
+                );
             }
         }
     }
@@ -158,6 +239,9 @@ fn pad(v: &Value) -> Option<Program> {
             .iter()
             .any(|c| c.source == p.source && c.index == p.index)
     {
+        return None;
+    }
+    if p.mode == Mode::Fixed && p.unset.iter().all(|missing| *missing) && p.curves.is_empty() {
         return None;
     }
     Some(p)
@@ -314,6 +398,88 @@ mod tests {
         };
         (**bank).clone()
     }
+    #[test]
+    fn sparse_pad_levels_do_not_replace_or_erase_valid_presets() {
+        let curve = json!([{"temperature":27,"fanSpeedValue":1250},{"temperature":83,"fanSpeedValue":2350}]);
+        let mut d = json!({"fanController":{"activeMode":2,"isEnabled":true,
+            "smart":{"active":4,"activeObject":"gpu","gpu":{"balanced":curve,"quiet":[{}]},
+            "cpu":{"performance":[{"temperature":62,"fanSpeedValue":1500},{"temperature":60,"fanSpeedValue":2300}]}}}});
+        for fixed in [
+            Value::Null,
+            json!({"active":0}),
+            json!({"active":1,"low":400,"mid":0,"high":2850}),
+            json!({"active":2,"low":"not a number","mid":1222}),
+        ] {
+            d["fanController"]["fixed"] = fixed;
+            let plan = get(PAD, d.clone());
+            plan.validate(PAD).unwrap();
+            let p = &plan.channels[&1];
+            assert_eq!(p.mode, Mode::Curve);
+            assert_eq!(p.levels, [0; 3]);
+            assert_eq!(p.unset, [true; 3]);
+            assert_eq!(p.curves.len(), 1);
+            assert_eq!(p.points(PAD), [(27, 1250), (83, 2350)]);
+        }
+        d["fanController"]["activeMode"] = json!(1);
+        d["fanController"]["fixed"] = json!({"active":1,"low":1350,"high":2450});
+        let plan = get(PAD, d.clone());
+        plan.validate_saved(PAD).unwrap();
+        assert!(plan.validate(PAD).is_err());
+        let p = &plan.channels[&1];
+        assert_eq!(p.levels, [1350, 0, 2450]);
+        assert_eq!(p.mode, Mode::Fixed);
+        assert_eq!(p.fixed_speed(), None);
+        assert_eq!(p.curves.len(), 1);
+        let mut notes = vec![];
+        Settings::read(&PRODUCTS[&PAD], &d).fan_notes("Paper", &mut notes);
+        assert_eq!(notes, ["Paper · Missing fixed fan speed · fixed.mid"]);
+        d["fanController"]["fixed"]["active"] = json!(2);
+        let plan = get(PAD, d.clone());
+        plan.validate(PAD).unwrap();
+        assert_eq!(plan.channels[&1].fixed_speed(), Some(2450));
+        d["fanController"]["activeMode"] = json!(2);
+        d["fanController"]["smart"]["gpu"]["balanced"] = json!([]);
+        let bad = Settings::read(&PRODUCTS[&PAD], &d);
+        assert!(!bad.local.contains_key(&vent::key(PAD)));
+        d["fanController"]["isEnabled"] = json!(false);
+        let off = get(PAD, d);
+        assert_eq!(off.channels[&1].mode, Mode::Off);
+        off.validate(PAD).unwrap();
+    }
+
+    #[test]
+    fn pwm_names_survive_missing_thermal_blocks_without_linking_or_inventing_a_channel() {
+        let mut d = json!({"portsConfig":{"isPortLinked":true,"currentActivePort":28},"ports":[
+            {"id":26,"name":"Intake"},
+            {"id":27,"name":" Rear ","thermal":{"activeThermalIndicator":{"isEnabled":true,"modeSelected":"MANUAL"}}},
+            {"id":28,"name":"Top","thermal":{"activeThermalIndicator":{"isEnabled":true,"modeSelected":"ADVANCED"},"advancedSetting":[]}},
+            {"id":29,"name":"Dupe"},{"id":29,"name":"Dupe"},
+            {"id":30,"name":"Control\nname"}
+        ]});
+        let plan = get(PWM, d.clone());
+        assert_eq!(
+            plan.names,
+            BTreeMap::from([(1, "Intake".into()), (2, "Rear".into()), (3, "Top".into())])
+        );
+        assert!(!plan.linked && plan.channels.is_empty());
+        assert_eq!(plan.selected, Some(3));
+        assert!(plan.validate(PWM).is_err());
+        let mut notes = vec![];
+        Settings::read(&PRODUCTS[&PWM], &d).fan_notes("Slate", &mut notes);
+        assert_eq!(notes.len(), 3);
+        assert_eq!(
+            notes[1],
+            "Slate · Fan 2 · Rear · Name only. No usable fan plan."
+        );
+        d["ports"][1]["thermal"]["fanSpeedValue"] = json!(76);
+        d["ports"][1]["thermal"]["advancedSetting"] = json!([{}]);
+        let plan = get(PWM, d);
+        assert_eq!(plan.channels.len(), 1);
+        assert_eq!(plan.channels[&2].levels[0], 76);
+        assert_eq!(plan.channels[&2].mode, Mode::Fixed);
+        assert!(plan.channels[&2].curves.is_empty());
+    }
+
     #[test]
     fn fan_profiles_keep_channel_ids_and_independent_curves() {
         let p = get(

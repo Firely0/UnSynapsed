@@ -6,11 +6,18 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub map: p::ChannelMap,
-    slots: Option<[Option<usize>; 8]>,
+    slots: Option<[Option<usize>; 12]>,
 }
 impl Layout {
     pub fn supported(map: &p::ChannelMap) -> bool {
-        *map == p::ChannelMap::stereo() || positions(map).is_some()
+        Self::present(map).is_some()
+    }
+
+    pub fn present(map: &p::ChannelMap) -> Option<[bool; 12]> {
+        if *map == p::ChannelMap::stereo() {
+            return Some(std::array::from_fn(|i| i < 2));
+        }
+        Some(positions(map)?.map(|slot| slot.is_some()))
     }
 
     pub fn select(input: &Source, bus: &Shared, map: &p::ChannelMap) -> Result<Self> {
@@ -50,8 +57,8 @@ impl Layout {
             |i: usize| f32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().expect("full sample"));
         for tap in taps {
             if let Some(slots) = &self.slots {
-                tap.feed(data.len() / (4 * width) * 8, 8, |i| {
-                    slots[i % 8].map_or(0., |offset| read(i / 8 * width + offset))
+                tap.feed(data.len() / (4 * width) * 12, 12, |i| {
+                    slots[i % 12].map_or(0., |offset| read(i / 12 * width + offset))
                 });
             } else {
                 tap.feed(data.len() / 4, width, read);
@@ -61,14 +68,24 @@ impl Layout {
     }
 }
 
-fn positions(map: &p::ChannelMap) -> Option<[Option<usize>; 8]> {
-    if !(3..=8).contains(&map.num_channels()) {
+fn positions(map: &p::ChannelMap) -> Option<[Option<usize>; 12]> {
+    use p::ChannelPosition::*;
+    let height = map.num_channels() == 12;
+    if !height && !(3..=8).contains(&map.num_channels()) {
         return None;
     }
-    let mut slots = [None; 8];
+    let mut slots = [None; 12];
     let layout = surround_map();
     for (offset, name) in map.into_iter().enumerate() {
-        let idx = layout.into_iter().position(|v| v == name)?;
+        // A complete 7.1.4 stream names all 12 speakers exactly once.
+        // Rear describes the back pair in PulseAudio's channel map.
+        let idx = match name {
+            TopFrontLeft if height => 8,
+            TopFrontRight if height => 9,
+            TopRearLeft if height => 10,
+            TopRearRight if height => 11,
+            _ => layout.into_iter().position(|v| v == name)?,
+        };
         if slots[idx].replace(offset).is_some() {
             return None;
         }
@@ -112,7 +129,7 @@ mod tests {
 
     fn render(tap: Tap, bus: Shared, rear: bool) -> Vec<f32> {
         let mut sink = Sink::new(bus, Mode::Live, RATE, rear, Some(tap));
-        let mut out = vec![0.; 2048];
+        let mut out = vec![0.; 3072];
         sink.render(out.len(), 2, |i, x| out[i] = x);
         out
     }
@@ -129,6 +146,10 @@ mod tests {
             RearRight,
             SideLeft,
             SideRight,
+            TopFrontLeft,
+            TopFrontRight,
+            TopRearLeft,
+            TopRearRight,
         ];
         for order in [
             &[0, 1, 2, 3, 6, 7][..],
@@ -137,21 +158,22 @@ mod tests {
             &[2, 0, 1, 6, 7, 4, 5, 3],
             &[0, 1, 6, 7],
             &[0, 1, 2],
+            &[0, 1, 4, 5, 2, 3, 6, 7, 10, 11, 8, 9],
         ] {
             let map = p::ChannelMap::new(order.iter().map(|&i| positions[i]));
             let layout = Layout::select(&monitor, &headset(), &map).unwrap();
             assert_eq!(layout.map, map);
             assert!(layout.discrete());
-            let mut expected = vec![0f32; 2400 * 8];
+            let mut expected = vec![0f32; 2400 * 12];
             let mut bytes = vec![0u8; 2400 * order.len() * 4];
             for (offset, &channel) in order.iter().enumerate() {
                 let frame = 50 + channel * 96;
-                expected[frame * 8 + channel] = 0.5;
+                expected[frame * 12 + channel] = 0.5;
                 let i = (frame * order.len() + offset) * 4;
                 bytes[i..i + 4].copy_from_slice(&0.5f32.to_le_bytes());
             }
             let direct = Tap::new(RATE);
-            direct.feed(expected.len(), 8, |i| expected[i]);
+            direct.feed(expected.len(), 12, |i| expected[i]);
             let tap = Tap::new(RATE);
             let taps = std::slice::from_ref(&tap);
             assert!(!layout.feed(&bytes[..bytes.len() - 1], taps));
@@ -160,6 +182,33 @@ mod tests {
             assert!(reference.iter().any(|x| x.abs() > 0.01));
             assert_eq!(render(tap, headset(), true), reference, "{order:?}");
         }
+    }
+
+    #[test]
+    fn app_audio_requires_all_four_named_heights_in_a_complete_pcm_layout() {
+        let bed = surround_map();
+        let add = |extra: &[p::ChannelPosition]| {
+            p::ChannelMap::new(bed.into_iter().chain(extra.iter().copied()))
+        };
+        assert!(Layout::supported(&add(&[
+            TopRearLeft,
+            TopRearRight,
+            TopFrontLeft,
+            TopFrontRight
+        ])));
+        assert!(!Layout::supported(&add(&[TopRearLeft, TopRearRight])));
+        assert!(!Layout::supported(&add(&[
+            TopRearLeft,
+            TopRearRight,
+            TopFrontLeft,
+            TopFrontLeft
+        ])));
+        assert!(!Layout::supported(&add(&[
+            TopRearLeft,
+            TopRearRight,
+            TopFrontLeft,
+            TopFrontCenter
+        ])));
     }
 
     #[test]
@@ -212,7 +261,7 @@ mod tests {
         );
         let mic = Source::Microphone(voice::Input {
             name: "mic".into(),
-            index: None,
+            identity: voice::Identity::PulseIndex(9),
         });
         for source in [mic, Source::SelectedInput("line".into())] {
             let inputs = Layout::select(&source, &headset(), &map).unwrap();

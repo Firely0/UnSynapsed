@@ -1,6 +1,7 @@
 //! Razer Audio Mixer, with explicit desktop devices for all four mixes.
 //! Loading a profile restores the grid but never opens a recording device.
 use super::*;
+use crate::catalog::units::Unit;
 use crate::{
     catalog::levels::surround::broadcast::{
         Level,
@@ -16,11 +17,17 @@ pub(in crate::ui) use surface::{MAPPING, default_action};
 #[derive(Default)]
 pub(super) struct Desk {
     surface: Option<surface::Surface>,
+    status: Option<surface::Status>,
     editing: Option<(String, Console)>,
     active: Option<(String, Console)>,
-    review: Option<(String, Console)>,
+    review: Option<(String, Console, Option<Unit>)>,
     db: bool,
     applied: Option<Console>,
+}
+impl Desk {
+    pub(super) fn cancel_review(&mut self) {
+        self.review = None;
+    }
 }
 fn from_profile(settings: Option<&Preferences>) -> Console {
     let mut c = Console::default();
@@ -88,10 +95,19 @@ impl App {
             .filter(|(prev, _)| *prev == name)
             .map_or(original, |(_, c)| c);
         let mut dragging = false;
+        let mut rebind = None;
         let connected = self.hardware.connected.contains(&PID);
+        let unit = self
+            .hardware
+            .arrival(PID)
+            .filter(|u| !u.bluetooth && u.pid == PID);
         let active = state.session.is_some() || state.desk.waiting();
         let same = state.session.as_ref().is_none_or(|s| s.pid == PID);
-        let ready = connected && !active && !self.routing_audio() && state.scan.is_none();
+        let ready = connected
+            && !active
+            && !self.routing_audio()
+            && state.scan.is_none()
+            && (!saved.surface || unit.is_some());
 
         ui.add_space(14.);
         let available = (ui.available_width() - 32.).max(1.);
@@ -125,7 +141,7 @@ impl App {
                     let actions = |ui: &mut Ui| {
                         if ui
                             .add_enabled(
-                                !active && state.scan.is_none(),
+                                same && !state.desk.waiting() && state.scan.is_none(),
                                 Button::new(tr("Refresh devices")).corner_radius(4),
                             )
                             .clicked()
@@ -149,7 +165,7 @@ impl App {
                         ) {
                             let devices = state.devices.as_ref().unwrap().as_ref().unwrap();
                             match saved.check(devices) {
-                                Ok(()) => state.desk.review = Some((name.clone(), saved)),
+                                Ok(()) => state.desk.review = Some((name.clone(), saved, unit)),
                                 Err(e) => self.info(e.to_string()),
                             }
                         }
@@ -189,7 +205,7 @@ impl App {
                 }
                 if !same {
                     caption(ui, tr("Another device has an active mixer."));
-                } else if !connected {
+                } else if !connected || (saved.surface && unit.is_none()) {
                     caption(ui, tr("Connect the Audio Mixer to start mixing."));
                 } else if self.routing_audio() {
                     caption(ui, tr("Stop the other audio session first."));
@@ -224,9 +240,21 @@ impl App {
                     caption(ui, tr("Reading local audio devices…"));
                 }
                 if let Some(Ok(devices)) = &state.devices
-                    && let Some((profile, p)) = &state.desk.review
+                    && state.scan.is_none()
+                    && same
+                    && !state.desk.waiting()
+                    && state.desk.review.is_none()
                 {
-                    if *profile != name || *p != saved || !ready {
+                    let live = state
+                        .session
+                        .as_ref()
+                        .filter(|_| connected && !self.routing_audio());
+                    rebind = state.routes.console(ui, live, devices, &c);
+                }
+                if let Some(Ok(devices)) = &state.devices
+                    && let Some((profile, p, arrival)) = &state.desk.review
+                {
+                    if *profile != name || *p != saved || *arrival != unit || !ready {
                         state.desk.review = None;
                     } else if let Some(accept) = review_routes(
                         ui,
@@ -239,7 +267,10 @@ impl App {
                         if accept {
                             match saved.check(devices).and_then(|()| {
                                 if saved.surface {
-                                    state.desk.surface = Some(surface::Surface::open(saved)?);
+                                    let unit = unit.ok_or_else(|| {
+                                        anyhow::anyhow!("Select the connected Audio Mixer.")
+                                    })?;
+                                    state.desk.surface = Some(surface::Surface::open(saved, unit)?);
                                     Ok(None)
                                 } else {
                                     Session::start_console(&saved).map(Some)
@@ -271,7 +302,9 @@ impl App {
                     dragging: false,
                 };
                 ui.add_enabled_ui(
-                    same && !state.desk.waiting() && state.desk.review.is_none(),
+                    same && !state.desk.waiting()
+                        && state.desk.review.is_none()
+                        && rebind.is_none(),
                     |ui| {
                         shared_card_columns(ui, 2, split, |ui, column| {
                             if column == 0 {
@@ -290,7 +323,30 @@ impl App {
             }
         });
         let dragging = dragging || c != original && ui.input(|i| i.pointer.primary_down());
-        state.finish(self, name, original, c, dragging);
+        if let Some(next) = rebind {
+            if let (Some(session), Some(Ok(devices))) = (&mut state.session, &state.devices)
+                && session.started()
+                && self.save_console(&name, next)
+            {
+                match session.rebind_console(&next, devices) {
+                    Ok(()) => {
+                        state.desk.active = Some((name, next));
+                        state.desk.applied = Some(next);
+                        state.desk.editing = None;
+                        if let Some(surface) = &mut state.desk.surface {
+                            surface.saved(next);
+                        }
+                        state.peaks.fill(0);
+                    }
+                    Err(e) => {
+                        state.close_desk();
+                        self.info(format!("Mixer stopped. {e:#}"));
+                    }
+                }
+            }
+        } else {
+            state.finish(self, name, original, c, dragging);
+        }
         self.mixer = state;
     }
 }
@@ -357,44 +413,16 @@ impl View<'_> {
                     ui.add_space(3.);
                     let inline = ui.available_width() >= 340.;
                     let title = tr(label);
-                    if !inline {
-                        ui.label(title);
-                    }
-                    let choice = &mut c.sources[i];
-                    let label = choice.map_or(tr("Choose source"), |f| {
-                        self.devices.source(f).label_or(f.key(), tr("Unavailable"))
-                    });
                     let mut source = |ui: &mut Ui| {
                         ui.add_enabled_ui(!self.active, |ui| {
-                            card_combo(ui, "source", label)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(choice, None, tr("No input"));
-                                    let mut found = false;
-                                    for (name, map) in [
-                                        (tr("Playback devices"), Feed::Output as fn(_) -> _),
-                                        (tr("Recording devices"), Feed::Input as fn(_) -> _),
-                                    ] {
-                                        let f = map([0; 32]);
-                                        if Console::allows(i, f) {
-                                            overline(ui, name);
-                                            for device in &self.devices.source(f).available {
-                                                if i != 0 || device.pid == Some(PID) {
-                                                    ui.selectable_value(
-                                                        choice,
-                                                        Some(map(device.key)),
-                                                        &device.label,
-                                                    );
-                                                    found = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if !found {
-                                        caption(ui, tr("No matching devices"));
-                                    }
-                                })
-                                .response
-                                .on_hover_text(label);
+                            strips::source(
+                                ui,
+                                self.devices,
+                                PID,
+                                i,
+                                &mut c.sources[i],
+                                ui.available_width(),
+                            );
                         });
                     };
                     if inline {
@@ -403,6 +431,7 @@ impl View<'_> {
                             source(ui);
                         });
                     } else {
+                        ui.label(title);
                         source(ui);
                     }
                     self.level(ui, &mut c.inputs[i], i);
@@ -545,10 +574,7 @@ mod tests {
             active: [0; 32],
             available: Vec::new(),
         };
-        let devices = Devices {
-            inputs: empty(),
-            outputs: empty(),
-        };
+        let devices = Devices::simulated(empty(), empty());
         for width in [340., 520.] {
             for db in [false, true] {
                 let ctx = Context::default();
@@ -590,7 +616,7 @@ mod tests {
         state.desk.active = Some(current.clone());
         state.desk.applied = Some(current.1);
         state.desk.editing = Some(current.clone());
-        state.desk.review = Some(current.clone());
+        state.desk.review = Some((current.0.clone(), current.1, None));
         assert_eq!(state.current_desk(&lib), current);
         assert_eq!(state.desk.applied, Some(current.1));
         lib.products.entry(PID).or_default().selected = "Another profile".into();

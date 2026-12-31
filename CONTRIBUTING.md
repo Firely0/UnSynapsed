@@ -31,6 +31,8 @@ cargo check --locked --config profile.dev.package.unsynapsed.debug-assertions=fa
 
 For a faster edit cycle, name the [crate](docs/guide.md#building) you are changing, for example `cargo test --locked -p unsynapsed-engine`.
 
+Keep synthetic device and profile data in a temporary directory. Test library overrides apply to the current thread. Pass an explicit temporary path to any worker that needs the same files.
+
 The final check exercises the release guard against shipping test-only hardware behavior. Only enable `test-support` under `[dev-dependencies]`. Dependencies do not inherit the caller's `cfg(test)`, so use `unsynapsed_engine::TEST_SUPPORT` for hardware guards (`crate::TEST_SUPPORT` inside the engine).
 
 For changes to the optional Windows accessory driver, follow the [driver guide](drivers/windows/README.md). The desktop build and its tests do not require the Windows Driver Kit.
@@ -41,6 +43,7 @@ For [macro imports](docs/guide.md#supported-macro-sources), use a small syntheti
 
 - Check the feature on each eligible connection. Reuse the [shared UI labels](AGENTS.md#feature-disclosures-and-welcome) to explain when a feature requires the running app or a particular operating system. Welcome should use the same checks as the device page. Test both the available and unavailable cases.
 - Keep previews read-only and keep temporary overrides separate from saved profiles and device memory. Test recovery after a timeout and after replacing a device with the same model.
+- For a remap, say what the button normally sends, which app had focus, whether the original action also ran and what happened on release or a change of focus.
 - For [local API](docs/local-api.md) changes, keep the [schema](docs/local-api.openapi.json), documentation and tests in sync. Use existing cached readings, preserve unknown values and keep access optional, authenticated and read-only.
 
 ### Test a device change

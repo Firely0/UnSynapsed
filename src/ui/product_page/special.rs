@@ -7,20 +7,16 @@ use crate::catalog::onboard::{Request, cooling, joystick, local, pod};
 use inputs::Route;
 pub(in crate::ui) use mouse_shift::MouseShifts;
 
-pub(super) fn windows_filter_hint(ui: &mut Ui, route: Route, pid: u16) {
-    if cfg!(windows) && route.windows_filter(pid) {
-        caption(
-            ui,
-            tr(
-                "Replacing the original action needs a device filter. See Local playback → Check Windows support.",
-            ),
-        );
-    }
-}
-
 fn playback_caption(p: &Product, input: &str, caption: &local::Caption) -> String {
     use local::Caption;
     match caption {
+        Caption::Travel(detail, output) => {
+            let action = crate::ui::game_keys::labels::travel_detail(detail);
+            output.as_ref().map_or_else(
+                || format!("{input} → {action}"),
+                |target| format!("{} · {action}", playback_caption(p, input, target)),
+            )
+        }
         Caption::Assignment(a) => format!("{input} → {}", assignment_text(a, p)),
         Caption::Pad(target) => format!(
             "{input} → {} · {}",
@@ -47,6 +43,26 @@ fn playback_label(p: &Product, rule: &local::Rule) -> String {
     playback_caption(p, &input_caption(rule.input), &rule.caption)
 }
 
+impl crate::ui::hardware::Browser {
+    pub(super) fn windows_filter_hint(&self, ui: &mut Ui, route: Route, pid: u16) {
+        if cfg!(windows) && route.windows_filter(pid) {
+            #[cfg(windows)]
+            if let Some(status) = self
+                .input_check(pid)
+                .and_then(|check| check.for_input(route))
+            {
+                caption(ui, trf!("Last Windows check · {0}", notice(status)));
+                return;
+            }
+            caption(
+                ui,
+                tr(
+                    "Replacing the original action needs a device filter. See Local playback → Check Windows support.",
+                ),
+            );
+        }
+    }
+}
 impl App {
     #[cfg(windows)]
     fn input_support_unavailable(&self, pid: u16) -> Option<&'static str> {
@@ -130,7 +146,7 @@ impl App {
             } else {
                 ui.label(tr(route.description()));
             }
-            windows_filter_hint(ui, route, p.pid);
+            self.hardware.windows_filter_hint(ui, route, p.pid);
             if route == Route::StickGroup {
                 direction_choice(ui, &mut eight);
                 for (i, key) in p.layout().buttons.iter().enumerate() {
@@ -220,15 +236,19 @@ impl App {
                 || self.stopped
                 || self.recorder.is_some()
                 || !session.current(&self.library)
+                || !session.keymap_unit_current(self.keypad_arrival(*pid))
                 || (session.automatic()
                     && (self.editor.game_take.is_some()
-                        || self.catalog_inactive(*pid, false)
+                        || self.local_playback_inactive(*pid)
                         || self.foreground_inputs(*pid)
                         || !session.links_current(
                             &self.shift_shortcuts(*pid),
                             self.mouse_hold(*pid).as_ref(),
                         )
-                        || self.local_approvals().get(pid).is_none_or(|a| a.paused)))
+                        || self
+                            .local_approvals()
+                            .get(pid)
+                            .is_none_or(|a| !session.still_approved(a))))
                 || !self.hardware.connected.contains(pid)
                 || self.hardware.radios.contains_key(pid)
             {
@@ -327,6 +347,24 @@ impl App {
                 });
                 ui.separator();
             }
+            if matches!(p.pid, 0x0f59 | 0x0f5c) {
+                // Both Synapse profiles have a hold default. Only the stand
+                // guide describes a timed hold without the software.
+                let native = if p.pid == 0x0f59 {
+                    tr(
+                        "With lighting apps closed, tap to turn on the stand lights or change effects. Hold for 3 seconds to turn them off.",
+                    )
+                } else {
+                    tr(
+                        "With lighting apps closed, tap to change the dock’s lighting effect. The hold action is unconfirmed.",
+                    )
+                };
+                caption(ui, native);
+                caption(
+                    ui,
+                    tr("One assignment covers taps and holds while local playback is on."),
+                );
+            }
             let running = self.playback.contains_key(&p.pid);
             let title = match self.playback.get(&p.pid) {
                 Some(s) if s.identifying() => "Local playback · Turn the wheel once",
@@ -367,6 +405,13 @@ impl App {
             return;
         }
         self.mouse_shift_panel(ui, p);
+        #[cfg(windows)]
+        if let Some(check) = self.hardware.input_check(p.pid) {
+            caption(
+                ui,
+                trf!("Last Windows check · {0}", notice(check.summary())),
+            );
+        }
         let session = self.playback.get(&p.pid);
         if session.is_none_or(|s| s.automatic())
             && !self.foreground_inputs(p.pid)
@@ -413,12 +458,6 @@ impl App {
             );
             return;
         }
-        caption(
-            ui,
-            tr(
-                "Save a Standard assignment to start playback automatically. Test inputs is optional and only applies to the current session.",
-            ),
-        );
         if let Some(s) = self.playback.get_mut(&p.pid) {
             let mut stop = false;
             let armed = s.armed();
@@ -472,6 +511,10 @@ impl App {
                     ),
                 );
             }
+            let travel = s.required_travel();
+            if travel != 0 {
+                crate::ui::game_keys::keypad_travel_warning(ui);
+            }
             for (i, rule) in s.rules.iter().enumerate() {
                 let bit = 1 << i;
                 if s.keep_native && s.defaults & bit != 0 {
@@ -483,7 +526,7 @@ impl App {
                         let ready = detected || wheels & bit == 0;
                         let mut selected = s.checked & bit != 0;
                         if ui
-                            .add_enabled_ui(ready && p.pid != pod::PID, |ui| {
+                            .add_enabled_ui(ready && p.pid != pod::PID && travel & bit == 0, |ui| {
                                 check_option(ui, &mut selected, playback_label(p, rule))
                             })
                             .inner
@@ -594,10 +637,6 @@ impl App {
                             tr(
                                 "Testing temporarily puts the built-in keyboard in software mode. Check the other function keys too. Cancel or stop playback to restore the original mode.",
                             )
-                        } else if matches!(p.pid, 0x0f59 | 0x0f5c) {
-                            tr(
-                                "This button sends the same press for a tap and a hold. The assignment replaces both while playback is active.",
-                            )
                         } else {
                             tr(
                                 "Testing uses software mode on this device. Other onboard assignments may pause until you cancel or stop playback.",
@@ -663,6 +702,20 @@ impl App {
             local::supported(p.pid) && !self.stopped && self.hardware.connected.contains(&p.pid);
         self.local_assignment_picker(ui, p, eight);
         let (rules, warnings, _) = local::playback_rules(p, &self.library, eight);
+        if rules.iter().any(local::Rule::uses_travel) {
+            caption(
+                ui,
+                tr("Test all maps in Local playback before enabling switch travel."),
+            );
+            crate::ui::game_keys::keypad_travel_warning(ui);
+        } else {
+            caption(
+                ui,
+                tr(
+                    "Save a Standard assignment to start playback automatically. Test inputs is optional and only applies to the current session.",
+                ),
+            );
+        }
         for rule in &rules {
             ui.label(playback_label(p, rule));
         }
@@ -689,8 +742,15 @@ impl App {
             );
         }
         if primary(ui, tr("Test inputs"), ready) {
-            match local::Session::start(p.pid, &self.library, eight, self.worker.input_mode()) {
+            match local::Session::start(
+                p.pid,
+                &self.library,
+                eight,
+                self.worker.input_mode(),
+                self.keypad_arrival(p.pid),
+            ) {
                 Ok(s) => {
+                    self.worker.follow_keymap(&s);
                     self.playback.insert(p.pid, s);
                 }
                 Err(e) => self.info(format!("{e:#}")),
@@ -699,7 +759,7 @@ impl App {
     }
 
     fn local_assignment_picker(&mut self, ui: &mut Ui, p: &Product, eight: bool) {
-        let shift = self.product.layer == 1 && crate::product::keymaps::supported(p.model);
+        let shift = self.product.layer == 1 && inputs::layer_target(p.model);
         let entries = self
             .library
             .products
@@ -715,6 +775,7 @@ impl App {
                         continue;
                     };
                     if !b.assignment_allowed(p)
+                        || (shift && !route.local_layers(p.model))
                         || self.shift_key_at(p, b, shift, None)
                         || matches!(route, Route::Stick(mode) if mode != eight)
                     {
@@ -723,9 +784,9 @@ impl App {
                     let custom = entries.is_some_and(|map| map.contains_key(&b.id))
                         || !shift && super::analog::saved(&self.library, p, b).is_some();
                     let mut label = hand::caption(p, b);
-                    if custom && route == Route::Special {
-                        let (output, _, _) = self.action_at(p, b, false, None);
-                        let status = if self.inactive_special(p, b, None) {
+                    if custom && matches!(route, Route::Special(_)) {
+                        let (output, _, _) = self.action_at(p, b, shift, None);
+                        let status = if self.inactive_special(p, b, shift, None) {
                             trf!("Saved, inactive · {0}", output)
                         } else {
                             output
@@ -937,7 +998,28 @@ fn special_picker_keeps_saved_actions_visible_and_respects_a_dirty_drawer() {
             frame(vec![Event::PointerMoved(pos), event(true)]);
             frame(vec![event(false)]);
         };
+        // The local picker follows the active layer. An edit on one
+        // layer must never replace the saved assignment on the other.
+        let alt = crate::hotkeys::Chord {
+            usage: 110,
+            mods: 1,
+        }
+        .binding();
+        let set = app.library.products.get_mut(&p.model).unwrap();
+        set.entries.get_mut(&set.selected).unwrap()[1].insert(
+            "DKM_M_02".into(),
+            Assignment {
+                binding: alt.clone(),
+                name: None,
+            },
+        );
         app.product.layer = 1;
+        click(&mut app, "Assign a control");
+        click(&mut app, "F19");
+        assert_eq!(app.product.layer, 1);
+        assert_eq!(app.product.draft.binding, alt);
+        app.close_binding();
+        app.product.layer = 0;
         click(&mut app, "Assign a control");
         click(&mut app, "F20");
         assert_eq!(app.product.layer, 0);
@@ -1018,6 +1100,66 @@ fn restore_volume_preserves_other_assignments_profiles_and_layers() {
 }
 
 #[test]
+fn stands_describe_one_button_before_enabling_local_playback() {
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    let before = Language::current();
+    for &lang in Language::ALL {
+        lang.activate();
+        crate::ui::configure_fonts(&ctx);
+        for scale in [1., 2.] {
+            ctx.set_pixels_per_point(scale);
+            for pid in [0x0f59, 0x0f5c] {
+                let p = &PRODUCTS[&pid];
+                app.product.select(p);
+                let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(320.);
+                    app.special_inputs(ui, p);
+                });
+                let visible = |note: &str| {
+                    output.shapes.iter().any(|s| {
+                        if let Shape::Text(t) = &s.shape
+                            && t.galley.text() == note
+                        {
+                            assert!(
+                                t.galley.size().x <= 322.,
+                                "{lang:?} {pid:04X} {scale} {note}"
+                            );
+                            return true;
+                        }
+                        false
+                    })
+                };
+                assert!(
+                    visible(tr(
+                        "One assignment covers taps and holds while local playback is on."
+                    )),
+                    "{lang:?} {pid:04X}"
+                );
+                assert_eq!(
+                    visible(tr(
+                        "With lighting apps closed, tap to turn on the stand lights or change effects. Hold for 3 seconds to turn them off."
+                    )),
+                    pid == 0x0f59,
+                    "{lang:?} {pid:04X}"
+                );
+                assert_eq!(
+                    visible(tr(
+                        "With lighting apps closed, tap to change the dock’s lighting effect. The hold action is unconfirmed."
+                    )),
+                    pid == 0x0f5c,
+                    "{lang:?} {pid:04X}"
+                );
+                assert!(
+                    app.playback.is_empty() && app.pending.is_none() && app.confirmation.is_none()
+                );
+            }
+        }
+    }
+    before.activate();
+}
+
+#[test]
 fn wasd_selects_paired_axes_without_replacing_other_layers_or_diagonals() {
     for pid in [0x22b, 0x244, 0x2eb] {
         let p = &PRODUCTS[&pid];
@@ -1044,6 +1186,52 @@ fn wasd_selects_paired_axes_without_replacing_other_layers_or_diagonals() {
         assert!(warnings.is_empty());
         assert_eq!(defaults, 0);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_input_results_follow_the_arrival_and_control_and_never_authorize_playback() {
+    use crate::catalog::units::Unit;
+    use local::WindowsSupport;
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::workspace(&ctx);
+    let pid = 0x022b;
+    let h = &mut app.hardware;
+    let unit = Unit::new(pid, b"Tartarus", 1);
+    h.connected.push(pid);
+    h.arrivals.insert(pid, unit);
+    h.record_input_check(
+        pid,
+        Ok(WindowsSupport::Separate {
+            keypad: Ok("Razer filter detected. Synapse can stay closed."),
+            wheel: Err("No compatible filter".into()),
+        }),
+    );
+    let result = h.input_check(pid).unwrap();
+    let p = &PRODUCTS[&pid];
+    let wheel = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.id == "ScrollUp")
+        .and_then(|b| inputs::route(p, b))
+        .unwrap();
+    assert_eq!(result.for_input(wheel), Some("No compatible filter"));
+    assert!(
+        result
+            .for_input(Route::Stick(true))
+            .unwrap()
+            .starts_with("Razer")
+    );
+    h.arrivals.insert(pid, Unit::new(pid, b"Tartarus", 2));
+    assert!(h.input_check(pid).is_none());
+    h.discovered(Err("inventory unavailable".into()));
+    h.connected.push(pid);
+    h.arrivals.insert(pid, unit);
+    assert!(h.input_check(pid).is_none());
+    assert!(app.playback.is_empty());
+    assert!(app.local_approvals().is_empty());
 }
 
 #[cfg(windows)]

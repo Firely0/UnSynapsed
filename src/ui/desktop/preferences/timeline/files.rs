@@ -1,4 +1,5 @@
 mod animation;
+mod targets;
 use super::*;
 use crate::{
     studio::exchange::{self, Entry},
@@ -13,6 +14,8 @@ enum Phase {
     Choose,
     Opening(Pending<crate::chroma::animation::Animation>),
     Reading(Pending<exchange::Review>),
+    Rendering(Pending<animation::Rendered>),
+    LargeClip(animation::Rendered),
     Writing(Pending<PathBuf>),
     Review(exchange::Review),
     Saved(PathBuf),
@@ -25,6 +28,7 @@ pub(super) struct Transfer {
     exports: Option<BTreeSet<String>>,
     animation: animation::Picker,
     phase: Phase,
+    issues: Option<Vec<Vec<targets::Issue>>>,
 }
 
 fn title_of(s: &str) -> String {
@@ -147,7 +151,7 @@ fn pack_selection(ui: &mut Ui, entries: &mut [Entry]) {
     });
 }
 
-fn review_entry(ui: &mut Ui, e: &mut Entry) {
+fn review_entry(ui: &mut Ui, e: &mut Entry, issues: &[targets::Issue]) {
     ui.separator();
     ui.add_enabled(
         e.data.is_some(),
@@ -164,17 +168,21 @@ fn review_entry(ui: &mut Ui, e: &mut Entry) {
             .id_salt("lighting-layers")
             .show(ui, |ui| review_layers(ui, t));
     }
-    let mut notes = e.review_notes();
+    let mut notes = e
+        .review_notes()
+        .map(notice)
+        .chain(issues.iter().map(targets::Issue::label));
     let warning = Color32::from_rgb(243, 185, 101);
     for note in notes.by_ref().take(2) {
-        ui.colored_label(warning, notice(note));
+        ui.colored_label(warning, note);
     }
-    if e.notes.len() > 2 {
-        CollapsingHeader::new(trf!("And {0} more issues", e.notes.len() - 2))
+    let count = e.notes.len() + issues.len();
+    if count > 2 {
+        CollapsingHeader::new(trf!("And {0} more issues", count - 2))
             .id_salt("lighting-notes")
             .show(ui, |ui| {
                 for note in notes {
-                    ui.colored_label(warning, notice(note));
+                    ui.colored_label(warning, note);
                 }
             });
     }
@@ -205,9 +213,11 @@ impl Transfer {
             animation: animation::Picker::new(export.as_ref().and_then(|s| s.first().cloned())),
             exports: export,
             phase: Phase::Choose,
+            issues: None,
         })
     }
     fn read(&mut self, paths: Vec<PathBuf>) {
+        self.issues = None;
         self.animation = animation::Picker::default();
         self.path = match paths.as_slice() {
             [path] => path.display().to_string(),
@@ -335,6 +345,9 @@ impl Transfer {
                 })
             }),
             Phase::Reading(job) => job.poll(ctx).map(|r| r.map(Phase::Review)),
+            Phase::Rendering(job) => job
+                .poll(ctx)
+                .map(|r| r.and_then(animation::Rendered::checked)),
             Phase::Writing(job) => job.poll(ctx).map(|r| {
                 r.map(|path| {
                     if self.animation.enabled {
@@ -426,6 +439,25 @@ impl App {
                     ui.label(tr("Reading lighting file…"));
                     close = command(ui, tr("Cancel")).clicked();
                 }
+                Phase::Rendering(_) => {
+                    ui.spinner();
+                    ui.label(tr("Saving…"));
+                    close = command(ui, tr("Cancel")).clicked();
+                }
+                Phase::LargeClip(rendered) => {
+                    ui.colored_label(
+                        Color32::from_rgb(243, 185, 101),
+                        crate::ui::game_lighting::native_limit(&rendered.clip),
+                    );
+                    if primary(ui, tr("Export"), true) {
+                        x.phase = rendered.write().unwrap_or_else(|e| {
+                            x.error = Some(format!("{e:#}"));
+                            Phase::Choose
+                        });
+                    } else {
+                        close = command(ui, tr("Cancel")).clicked();
+                    }
+                }
                 Phase::Writing(_) => {
                     ui.spinner();
                     ui.label(if x.animation.enabled {tr("Saving…")} else {tr("Saving lighting backup…")});
@@ -443,6 +475,9 @@ impl App {
                         ui.label(tr("Synapse effects start at 35% brightness. Adjust the level in Studio after importing."));
                     }
                     caption(ui, tr("This saves locally. It won't start playback or change the devices."));
+                    // Snapshot the current editor once. Never undo a deliberate
+                    // offline selection on a later repaint or inventory change.
+                    let issues = x.issues.get_or_insert_with(|| targets::review(entries, |t, out| self.import_target(t, out)));
                     pack_selection(ui, entries);
                     let remaining = ctx.content_rect().height() - ui.min_rect().height();
                     ScrollArea::vertical()
@@ -453,7 +488,7 @@ impl App {
                                     ui.add_space(6.);
                                     ui.add(Label::new(RichText::new(file.as_str()).strong()).wrap());
                                 }
-                                ui.push_id(i, |ui| review_entry(ui, e));
+                                ui.push_id(i, |ui| review_entry(ui, e, &issues[i]));
                             }
                         });
                     ui.horizontal_wrapped(|ui| {
@@ -604,6 +639,15 @@ mod tests {
             ]),
             selected: false,
         };
+        let mut tidal = Entry {
+            title: "Tide".into(),
+            data: None,
+            notes: BTreeSet::from([
+                "Skipped a layer. Studio cannot import Tidal from Synapse 3 XML. Add the layer manually.".into(),
+                "Tidal uses speed 10 for values outside 0–50.".into(),
+            ]),
+            selected: false,
+        };
         let ctx = Context::default();
         for &language in Language::ALL {
             language.activate();
@@ -618,8 +662,9 @@ mod tests {
                 .unwrap()
                 .native_pixels_per_point = Some(1.5);
             let frame = crate::ui::offscreen_frame(&ctx, input, |ui| {
-                review_entry(ui, &mut entry);
+                review_entry(ui, &mut entry, &[]);
                 review_layers(ui, entry.data.as_ref().unwrap());
+                review_entry(ui, &mut tidal, &[]);
             });
             let visible = frame
                 .shapes
@@ -651,6 +696,11 @@ mod tests {
                     "Skipped a layer. {0}",
                     trf!("Unsupported Studio effect “{0}”.", "Save")
                 ),
+                trf!(
+                    "Skipped a layer. {0}",
+                    tr("Studio cannot import Tidal from Synapse 3 XML. Add the layer manually.")
+                ),
+                tr("Tidal uses speed 10 for values outside 0–50.").to_owned(),
                 format!("{} · Settings · {}", tr("Folder"), tr("Disabled")),
                 format!(
                     "Basilisk Ultimate · {} · {} 40%",
@@ -664,7 +714,7 @@ mod tests {
                     "{language:?} {expected} {visible:?}"
                 );
             }
-            assert!(!entry.selected);
+            assert!(!entry.selected && !tidal.selected);
         }
         Language::English.activate();
     }

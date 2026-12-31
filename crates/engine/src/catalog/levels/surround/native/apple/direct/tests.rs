@@ -250,7 +250,7 @@ fn reject_reversed_empty_stale_or_self_referential_process_filters() {
 
 #[test]
 fn process_blocks_never_split_multichannel_frames() {
-    for n in 2..=8 {
+    for n in (2..=8).chain([12]) {
         let gate = Gate::new(n);
         gate.switch(true, || Ok(())).unwrap();
         let data: Vec<_> = (0..(541 * n)).map(|v| v as f32).collect();
@@ -270,7 +270,7 @@ fn process_blocks_never_split_multichannel_frames() {
 
 #[test]
 fn a_full_multichannel_slice_can_overlap_the_previous_verification() {
-    for n in 2..=8 {
+    for n in (2..=8).chain([12]) {
         let gate = Gate::new(n);
         gate.switch(true, || Ok(())).unwrap();
         let count = io::MAX_FRAMES as usize * n;

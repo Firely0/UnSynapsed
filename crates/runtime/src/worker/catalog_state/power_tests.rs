@@ -64,6 +64,7 @@ fn blade_key_keeps_power_and_idle_rules_without_restoring_stored_brightness() ->
                 pid,
                 action: backlight::Action::Up,
                 expected: None,
+                identity: None,
             };
             s.before_lighting_change(&Job::Backlight(key))?;
             // A following rule must use its verified editor, never open a fresh link.

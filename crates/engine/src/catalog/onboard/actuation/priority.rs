@@ -42,6 +42,7 @@ impl Feature {
                 Self::Dual => "dualKeypressPriority",
             },
         ) || self.single(pid)
+            || (self == Self::Dual && active_table_only(pid))
     }
     fn wire(self, pid: u16) -> Result<(u8, u8)> {
         ensure!(
@@ -82,6 +83,10 @@ impl Feature {
         rule
     }
     fn read(self, l: &mut Link, slot: u8) -> Result<Vec<u8>> {
+        ensure!(
+            self != Self::Dual || !active_table_only(l.pid) || slot == 1,
+            ACTIVE_TABLE
+        );
         let (op, len) = self.wire(l.pid)?;
         let data = l.request(tx(l, slot)?, 2, op | 128, len, &[slot])?;
         ensure!(

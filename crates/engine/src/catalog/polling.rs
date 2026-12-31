@@ -254,6 +254,17 @@ pub(super) fn shared_minimum(pid: u16) -> Option<[u8; 4]> {
 // These mouse receivers have isDongleHyperpollingDevice enabled in
 // products 158, 192 and 194. Their high-speed list starts at a 4 kHz cap.
 // 00C3 is the factory HyperPolling edition, distinct from 00B7 via 00B3.
+pub(crate) fn shared_2k_firmware(pid: u16, firmware: Option<[u8; 4]>) -> bool {
+    let minimum = match pid {
+        crate::model::DONGLE => [1, 2, 0, 0], // Naga V3 Pro uses the dedicated mouse editor.
+        _ => match shared_minimum(pid) {
+            Some(v) => v,
+            None => return false,
+        },
+    };
+    firmware.is_some_and(|v| v[0] != 0 && !v.contains(&255) && v >= minimum)
+}
+
 fn bundled_threshold(pid: u16) -> Option<[u8; 4]> {
     match pid {
         0x9f => Some([1, 3, 1, 0]),
@@ -261,6 +272,29 @@ fn bundled_threshold(pid: u16) -> Option<[u8; 4]> {
         0xc3 => Some([2, 0, 0, 0]),
         _ => None,
     }
+}
+
+/// The mouse firmware floor for a specific polling route. A zero floor
+/// means there is no version to advertise. Eligibility still depends on
+/// a live read, pairing and the available rate selectors.
+pub fn mouse_requirement(
+    pid: u16,
+    via: Option<u16>,
+    shared_dock: bool,
+) -> Option<(u16, super::firmware::Version)> {
+    let (hz, raw) = match via {
+        None => (8000, bundled_threshold(pid)?),
+        Some(receiver) => {
+            let shared = receiver == DOCK && shared_dock;
+            paired_mouse(pid, receiver, shared, None)?;
+            if shared {
+                (2000, shared_minimum(pid)?)
+            } else {
+                (8000, mouse_rates(pid)?.1)
+            }
+        }
+    };
+    Some((hz, super::firmware::Version::reported(raw)?))
 }
 
 pub(crate) fn mouse_firmware(link: &mut Link) -> Option<[u8; 4]> {
@@ -283,10 +317,7 @@ pub fn paired_mouse(
     }
     let (base, required) = mouse_rates(pid)?;
     let max = if shared {
-        if receiver == DOCK
-            && let Some(minimum) = shared_minimum(pid)
-            && firmware.is_some_and(|v| v[0] != 0 && !v.contains(&255) && v >= minimum)
-        {
+        if receiver == DOCK && shared_2k_firmware(pid, firmware) {
             2000
         } else {
             1000
@@ -507,6 +538,11 @@ fn mouse_limit_hint(
         if control_limit(pid, via, shared_dock, Some(control)) == 2000 {
             return Some("Up to 2,000 Hz while two devices are paired to the dock.".into());
         }
+        if let Some((2000, required)) = mouse_requirement(pid, via, shared_dock) {
+            return Some(format!(
+                "With two devices paired, 2,000 Hz requires a live rate reading and mouse firmware {required} or later."
+            ));
+        }
         return Some("Up to 1,000 Hz while two devices are paired to the dock.".into());
     }
     if !matches!(control, Control::FastPolling { .. }) {
@@ -543,8 +579,10 @@ fn mouse_limit_hint(
 /// On these wireless keyboards the bundled radio has a different cap
 /// from a keyboard paired by itself to an 8 kHz multi-device dock.
 pub fn limit(pid: u16, via: Option<u16>, shared_dock: bool) -> u16 {
-    if shared_dock && (pid == DOCK || via == Some(DOCK))
-        || matches!(pid, 0x2c9 | 0x2d2 | 0x2d5) && via != Some(DOCK)
+    if via.is_some_and(crate::pairing::original::host)
+        || shared_dock && (pid == DOCK || via == Some(DOCK))
+        || matches!(pid, 0x2c9 | 0x2d2 | 0x2d5)
+            && !matches!(via, Some(DOCK | crate::pairing::HYPERPOLLING))
         || via == Some(0xcf) && mouse_rates(pid).is_some()
     {
         1000
@@ -1044,6 +1082,12 @@ pub fn preference(pid: u16) -> String {
         "Polling Rate",
         &format!("Full-Screen Polling Rate ({pid:04X})"),
     )
+}
+
+/// Informational source state shared by the two rates in a Synapse
+/// profile. This key is deliberately separate from runtime rule approval.
+pub fn imported_switch() -> String {
+    crate::product::preference_key("Performance", "Polling Rate", "Imported in-game switching")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3217,6 +3261,45 @@ mod tests {
         }
     }
     #[test]
+    fn feature_minimum_is_specific_to_the_mouse_and_current_receiver() {
+        use super::super::firmware::Version;
+        let v = |raw| Version::reported(raw).unwrap();
+        assert_eq!(mouse_requirement(0xa5, None, false), None);
+        assert_eq!(mouse_requirement(0xa6, None, false), None);
+        assert_eq!(mouse_requirement(0xa6, Some(0xcf), false), None);
+        assert_eq!(mouse_requirement(0xa6, Some(0xa4), false), None);
+        assert_eq!(
+            mouse_requirement(0xa6, Some(0xb3), false),
+            Some((8000, v([2, 0, 2, 0])))
+        );
+        assert_eq!(mouse_requirement(0xa6, Some(DOCK), true), None);
+        assert_eq!(
+            mouse_requirement(0xab, Some(DOCK), true),
+            Some((2000, v([3, 0, 1, 0])))
+        );
+        assert_eq!(
+            mouse_requirement(0xab, Some(DOCK), false),
+            Some((8000, v([2, 0, 2, 0])))
+        );
+        assert_eq!(
+            mouse_requirement(0xc3, None, false),
+            Some((8000, v([2, 0, 0, 0])))
+        );
+        for &pid in PRODUCTS.keys() {
+            for &(receiver, _) in crate::pairing::RECEIVERS {
+                for shared in [false, true] {
+                    if let Some((hz, _)) = mouse_requirement(pid, Some(receiver), shared) {
+                        let control =
+                            paired_mouse(pid, receiver, shared && receiver == DOCK, Some([9; 4]))
+                                .unwrap();
+                        assert!(control.rates_for(pid).contains(&hz));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_dock_uses_only_the_reviewed_mouse_firmware_thresholds() -> Result<()> {
         let thresholds = [
             (0xab, [3, 0, 1, 0]),
@@ -3274,6 +3357,11 @@ mod tests {
                 d.borrow_mut().firmware = firmware;
                 let slow = for_link(&mut link, control(pid));
                 assert_eq!(slow.rates_for(pid), [125, 500, 1000]);
+                let requirement = super::super::firmware::Version::reported(required).unwrap();
+                assert!(
+                    mouse_hint(pid, Some(DOCK), true, slow)
+                        .is_some_and(|hint| hint.contains(&requirement.to_string()))
+                );
                 assert!(fast.change(&mut link, old, Value::Polling(2000)).is_err());
             }
             d.borrow_mut().firmware = required;

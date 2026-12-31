@@ -5,7 +5,7 @@
 //! must not be reinterpreted as editable distances.
 use crate::link::Link;
 use anyhow::{Context, Result, bail, ensure};
-pub mod mat;
+pub mod focus;
 pub mod surfaces;
 const PROXIMITY: u8 = 11;
 const SENSOR: [u8; 2] = [0, 4];
@@ -69,6 +69,10 @@ impl Family {
             && match v {
                 Distances::Standard(n) => self.levels().iter().any(|&(id, _)| id == n),
                 Distances::Asymmetric { lift, .. } => self.maximum().is_some_and(|max| lift <= max),
+                Distances::Surface(v) => {
+                    matches!(self, Self::Pixart | Self::PixartHeight)
+                        && v.fits(self == Self::Pixart, self == Self::Pixart)
+                }
             }
     }
     fn encode(self, v: Distances) -> Result<[u8; 2]> {
@@ -92,6 +96,7 @@ impl Family {
                     .context("Unknown distance pair")? as u8,
             ],
             Distances::Asymmetric { .. } => [4, 0],
+            Distances::Surface(v) => [v.mode(), 0],
         })
     }
 }
@@ -101,9 +106,20 @@ impl Family {
 pub enum Distances {
     Standard(u8),
     Asymmetric { lift: u8, land: u8 },
+    Surface(focus::Profile),
 }
 
 impl Distances {
+    pub fn accepts(self, pid: u16) -> bool {
+        let Some(family) = Family::for_pid(pid) else {
+            return false;
+        };
+        family.supports(self)
+            && match self {
+                Self::Surface(v) => surfaces::Setting::Focus(v).accepts(pid),
+                _ => true,
+            }
+    }
     pub fn label(self) -> String {
         match self {
             Self::Standard(1) => "Low".into(),
@@ -111,12 +127,14 @@ impl Distances {
             Self::Standard(3) => "High".into(),
             Self::Standard(_) => "Invalid tracking distance".into(),
             Self::Asymmetric { lift, land } => format!("Lift-off {lift} · Landing {land}"),
+            Self::Surface(_) => "Calibrated surface".into(),
         }
     }
 
     pub fn validate(self) -> Result<()> {
         match self {
             Self::Standard(1..=3) => Ok(()),
+            Self::Surface(v) if v.valid() => Ok(()),
             Self::Asymmetric {
                 lift: lift @ 2..=26,
                 land: land @ 1..=25,
@@ -197,6 +215,13 @@ impl SensorLink {
                 Distances::Asymmetric { lift, land }
             }
             [4, 0] if self.family == Family::Orca => self.pair(l)?,
+            [mode @ 3..=6, 0]
+                if active && matches!(self.family, Family::Pixart | Family::PixartHeight) =>
+            {
+                let value = Distances::Surface(self.read_surface(l, mode)?);
+                ensure!(value.accepts(l.pid), "Unsupported calibration mode");
+                value
+            }
             _ => bail!("Custom or unknown lift mode. Smart Tracking was left unchanged."),
         };
         Ok((active, distance))
@@ -208,6 +233,9 @@ pub fn read(l: &mut Link) -> Result<Distances> {
 }
 pub fn change(l: &mut Link, old: Distances, new: Distances) -> Result<()> {
     let s = SensorLink::new(l)?;
+    if matches!(old, Distances::Surface(_)) || matches!(new, Distances::Surface(_)) {
+        return s.change_surface(l, old, new);
+    }
     let [mode, height] = s.family.encode(new)?;
     ensure!(
         old != new && s.family.supports(old),

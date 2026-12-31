@@ -4,6 +4,7 @@ use crate::catalog::PRODUCTS;
 use std::collections::BTreeSet;
 pub(super) mod menu;
 pub(super) mod names;
+pub(super) mod pending;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
@@ -11,7 +12,32 @@ pub(super) enum Group {
     Catalog(u16),
 }
 
+pub(super) use games::device_name as editor_name;
+
 impl Group {
+    pub(super) fn editor_pid(self) -> u16 {
+        match self {
+            Self::Catalog(model) => crate::profile_file::backup::catalog_pid(model),
+            Self::Dedicated(_) => self.model(),
+        }
+    }
+
+    // Stored links name the editor, independently from the model key in the
+    // profile collection. Older dedicated V2 profiles have no active editor.
+    pub(super) fn link_id(self) -> Option<u16> {
+        match self {
+            Self::Dedicated(Target::V2) => None,
+            Self::Dedicated(_) => Some(self.model()),
+            Self::Catalog(model) => crate::catalog::Product::catalog_editor(model).map(|p| p.pid),
+        }
+    }
+
+    pub(super) fn owns_connection(self, pid: u16) -> bool {
+        PRODUCTS.get(&pid).is_some_and(|p| {
+            p.model == self.model() && p.dedicated() == matches!(self, Self::Dedicated(_))
+        })
+    }
+
     fn remove(self, library: &mut Library, name: &str) -> bool {
         match self {
             Self::Catalog(model) => library.remove_product_profile(model, name),
@@ -130,6 +156,7 @@ impl App {
         snapshot.previous_names = self.snap.previous_names.clone();
         self.snap = snapshot;
         self.online = true;
+        self.remember_mouse_read();
         self.following_slot = true;
         self.preview_mouse = false;
         self.verified_keys = Default::default();
@@ -441,6 +468,33 @@ impl App {
 }
 
 impl App {
+    fn dedicated_profile_option(&self, p: &Profile) -> String {
+        let id = (p.target == Target::Mouse)
+            .then(|| self.mouse_profile_slot(&p.name))
+            .flatten();
+        let available = self.online && self.inventory_available();
+        let pid = if p.target == Target::Dock {
+            DOCK
+        } else {
+            WIRED
+        };
+        match id {
+            Some(slot)
+                if available
+                    && !self.switching.local.contains_key(&WIRED)
+                    && slot == self.snap.slot
+                    && self.stored_active() =>
+            {
+                trf!("{0}   • Active", p.name)
+            }
+            Some(slot) => trf!("{0}   · Slot {1}", p.name, slot),
+            None if available && self.switching.local.get(&pid) == Some(&p.name) => {
+                trf!("{0}   • Active", p.name)
+            }
+            None => p.name.clone(),
+        }
+    }
+
     pub(super) fn selector(&mut self, ui: &mut Ui, o: Pos2, target: Target) {
         let mut sub = child(ui, rect(o, 44., 87., 230., 30.), "profile");
         if self.rename_in_selector(
@@ -460,13 +514,15 @@ impl App {
         ComboBox::from_id_salt(("profiles", target as u8))
             .width(230.)
             .truncate()
-            .selected_text(if target == Target::Mouse && self.live_mouse() {
-                trf!("{0} · Local", label)
-            } else if target == Target::Mouse && self.online && self.mouse_preview() {
-                trf!("{0} · Preview", label)
-            } else {
-                label.to_owned()
-            })
+            .selected_text(
+                if target == Target::Mouse && self.inventory_available() && self.live_mouse() {
+                    trf!("{0} · Local", label)
+                } else if target == Target::Mouse && self.online && self.mouse_preview() {
+                    trf!("{0} · Preview", label)
+                } else {
+                    label.to_owned()
+                },
+            )
             .show_ui(&mut sub, |ui| {
                 ui.set_min_width(218.);
                 if ui
@@ -489,34 +545,7 @@ impl App {
                     .enumerate()
                     .filter(|(_, p)| p.target == target)
                 {
-                    let id = (target == Target::Mouse)
-                        .then(|| {
-                            self.library
-                                .onboard
-                                .iter()
-                                .find_map(|(&id, n)| (n == &p.name).then_some(id))
-                        })
-                        .flatten();
-                    let text = match id {
-                        Some(slot)
-                            if self.online
-                                && !self.switching.local.contains_key(&WIRED)
-                                && slot == self.snap.slot
-                                && self.stored_active() =>
-                        {
-                            trf!("{0}   • Active", p.name)
-                        }
-                        Some(slot) => trf!("{0}   · Slot {1}", p.name, slot),
-                        None if self.switching.local.get(&if target == Target::Dock {
-                            DOCK
-                        } else {
-                            WIRED
-                        }) == Some(&p.name) =>
-                        {
-                            trf!("{0}   • Active", p.name)
-                        }
-                        None => p.name.clone(),
-                    };
+                    let text = self.dedicated_profile_option(p);
                     if ui
                         .selectable_label(selected == Some(p.name.as_str()), text)
                         .clicked()
@@ -776,7 +805,8 @@ impl App {
                                 self.artwork
                                     .device_symbol(ui, p.family, bounds.center(), 26.);
                             }
-                            product_heading(ui, p.name);
+                            let owner = Group::Catalog(model);
+                            product_heading(ui, &editor_name(owner.editor_pid()));
                         });
                     } else {
                         heading(ui, &trf!("Device {0}", format_args!("{model:04X}")));
@@ -874,22 +904,14 @@ impl App {
 
     // A replacement with the same name has never been activated. Keep
     // other devices' active selections, including same-named profiles.
-    fn forget_local_activation(&mut self, model: u16, name: &str) {
-        self.switching.local.retain(|pid, selected| {
-            selected != name || PRODUCTS.get(pid).is_none_or(|p| p.model != model)
-        });
+    fn forget_local_activation(&mut self, group: Group, name: &str) {
+        self.switching
+            .local
+            .retain(|pid, selected| selected != name || !group.owns_connection(*pid));
     }
 
-    fn profile_removed(&mut self, group: Group, name: &str, active: bool) {
-        self.forget_local_activation(group.model(), name);
-        if let Group::Dedicated(target) = group {
-            self.follow_mouse_settings(target, name, None);
-        }
-        if group == Group::Dedicated(Target::Mouse) {
-            self.follow_key_link(WIRED, name, None);
-        } else if group == Group::Dedicated(Target::Dock) {
-            self.follow_key_link(DOCK, name, None);
-        }
+    pub(super) fn profile_removed(&mut self, group: Group, name: &str, active: bool) {
+        self.forget_local_activation(group, name);
         if let Group::Dedicated(target) = group
             && active
         {
@@ -897,7 +919,6 @@ impl App {
         }
         if let Group::Catalog(model) = group {
             self.product.forget_profile(model, name, active);
-            self.follow_key_link(model, name, None);
             self.hardware.forget_profile(model, name);
         } else if let Some(draft) = self.removal_draft(group, name) {
             self.set_editor(self.live_profile(draft.target));
@@ -917,8 +938,8 @@ impl App {
             return;
         };
         let device = match group {
-            Group::Dedicated(target) => self.profile_device_name(*target),
-            Group::Catalog(model) => PRODUCTS.get(model).map_or(tr("this device"), |p| p.name),
+            Group::Dedicated(target) => self.profile_device_name(*target).to_owned(),
+            Group::Catalog(_) => editor_name(group.editor_pid()),
         };
         let legacy = *group == Group::Catalog(NAGA_V2)
             && self
@@ -945,7 +966,7 @@ impl App {
             heading(ui, tr("Remove local profile?"));
             ui.label(format!("{device}  ·  {name}"));
             if let Some(reason)=used{ ui.label(notice(reason));return (command(ui,tr("Close")).clicked(),false); }
-            caption(ui, tr("This removes the profile and its assignments from this computer. Your macros, other devices and onboard settings stay unchanged."));
+            caption(ui, tr("This removes the profile and its assignments from this computer. Onboard settings stay unchanged. Review affected shortcuts and macros before removal."));
             if legacy {
                 caption(ui, tr("This also removes the older preview copy of this profile."));
             }
@@ -969,8 +990,10 @@ impl App {
                     .selected_profile(target)
                     .is_some_and(|p| p.name == name),
             };
-            if group.remove(&mut next, &name) && self.update_library(next) {
-                self.profile_removed(group, &name, active);
+            if group.remove(&mut next, &name)
+                && let Err(error) = self.save_profile_links(next, group, &name, None, active)
+            {
+                self.info(format!("Could not save profiles. {error:#}"));
             }
         }
     }
@@ -978,6 +1001,7 @@ impl App {
     pub(super) fn profiles(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             heading(ui, tr("Local profiles"));
+            self.interrupted_workspace(ui);
             ui.horizontal_wrapped(|ui| {
                 if command(ui, tr("Import Razer profiles")).clicked() {
                     self.import_profiles();
@@ -997,6 +1021,7 @@ impl App {
             }
         });
         let mut load = None;
+        self.pending_profile_switches(ui);
         compact_card(ui, |ui| {
             heading(ui, tr("Devices"));
             let mut groups = std::collections::BTreeMap::<DeviceCategory, Vec<u16>>::new();

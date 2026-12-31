@@ -1,4 +1,4 @@
-//! Built-in display switches. These affect the computer across profiles,
+//! Built-in display, startup and touchpad switches. These affect the computer across profiles,
 //! survive a restart and must never be replayed on reconnect or import.
 use super::{
     Link, TX, Value,
@@ -14,8 +14,24 @@ pub(super) fn system_sku() -> Option<String> {
         .flatten()
 }
 
+/// Validate the whole product number before interpreting any position.
+/// SystemSKU may omit the regional suffix. Never match a partial SKU.
+pub(super) fn part(sku: &str) -> Option<&str> {
+    let part = sku.trim().strip_prefix("RZ09-")?;
+    let valid = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    };
+    let part = match part.split_once('-') {
+        Some((part, region)) if region.len() == 4 && valid(region) => part,
+        Some(_) => return None,
+        None => part,
+    };
+    (part.len() == 8 && valid(part)).then_some(part)
+}
+
 /// Only standard product fields. Never read board or chassis serials.
-pub(super) fn model_labels() -> impl Iterator<Item = String> {
+pub(in crate::catalog) fn model_labels() -> impl Iterator<Item = String> {
     ["SystemProductName", "BaseBoardProduct", "BaseBoardVersion"]
         .into_iter()
         .filter(|_| !crate::TEST_SUPPORT)
@@ -26,14 +42,32 @@ pub(super) fn model_labels() -> impl Iterator<Item = String> {
 pub enum Field {
     Gpu,
     Resolution,
+    LocalDimming,
     Trackpad,
+    Startup,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Setting {
-    Gpu { mode: u8, path: Path },
-    Resolution { high: bool, fast: bool },
+    Gpu {
+        mode: u8,
+        path: Path,
+    },
+    Resolution {
+        high: bool,
+        fast: bool,
+    },
     Trackpad(Pad),
     SingleResolution,
+    // None means a successful SKU read without the Mini LED capability.
+    // A failed SKU or power register read remains an error.
+    LocalDimming(Option<bool>),
+    StartupUnavailable,
+    // Bind review to the exact controller version and response shape.
+    Startup {
+        firmware: [u8; 4],
+        selector: bool,
+        enabled: bool,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pad {
@@ -60,6 +94,7 @@ impl Field {
             Self::Gpu => {
                 matches!(pid,564|587|588|595|598|621|622|630|633|634|650..=652|669..=672|694..=696|709..=711|736|737)
             }
+            Self::Startup => startup_minimum(pid).is_some(),
             Self::Trackpad => {
                 matches!(pid,650..=652|669..=672|694..=696|709..=711|736|737)
                     && cfg!(any(windows, target_os = "linux"))
@@ -67,17 +102,23 @@ impl Field {
             // Blade 18 (2024, 02B8) uses the Mini LED bit for local
             // dimming only. Its two panel options are separate SKUs.
             Self::Resolution => matches!(pid, 671 | 672 | 695 | 709..=711 | 736 | 737),
+            // Final Display panels only. The shared feature flag also
+            // appears on 02E1, whose panel explicitly omits this switch.
+            Self::LocalDimming => matches!(pid, 0x02b7 | 0x02b8 | 0x02c5 | 0x02c6 | 0x02e0),
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Gpu => "GPU Mode",
             Self::Resolution => "Native Display Mode",
+            Self::LocalDimming => "Local Dimming",
+            Self::Startup => "Startup animation",
             Self::Trackpad => "Trackpad",
         }
     }
     pub fn tab(self, pid: u16) -> &'static str {
         match self {
+            Self::Startup => "Lighting",
             Self::Trackpad => "Customize",
             Self::Gpu if pid < 669 => "Performance",
             _ => "Display",
@@ -89,6 +130,8 @@ impl Field {
                 "Read the laptop to check whether the firmware or graphics driver controls switching."
             }
             Self::Resolution => "Read the laptop to check for a dual-mode panel.",
+            Self::LocalDimming => "Read the laptop to check for Mini LED local dimming.",
+            Self::Startup => "Read the laptop to check for startup animation support.",
             Self::Trackpad => "Read the laptop to see the current touchpad setting.",
         }
     }
@@ -99,6 +142,12 @@ impl Field {
             }
             Self::Resolution => {
                 "The built-in display will switch to this resolution after your next restart. Keep power connected and restart the computer yourself after saving your work."
+            }
+            Self::LocalDimming => {
+                "Connect AC power. Local dimming affects the built-in display across all profiles."
+            }
+            Self::Startup => {
+                "Connect AC power. This changes the lighting animation at startup across all profiles."
             }
             Self::Trackpad => {
                 "This changes your system touchpad immediately, across all profiles. Have a mouse or keyboard available to turn it back on."
@@ -122,11 +171,26 @@ impl Field {
         Ok(Value::Laptop(match self {
             Self::Gpu => read_gpu(link, id(link.pid))?,
             Self::Resolution => read_resolution(link)?,
+            Self::LocalDimming => Setting::LocalDimming(
+                mini_led(link)?
+                    .then(|| super::get_byte(link, 15).map(|v| v & DIMMING != 0))
+                    .transpose()?,
+            ),
+            Self::Startup => startup(link)?,
             Self::Trackpad => Setting::Trackpad(pad()?),
         }))
     }
 
     pub fn change(self, link: &mut Link, old: Value, new: Value) -> Result<()> {
+        self.change_with(link, old, new, Supply::sample)
+    }
+    fn change_with(
+        self,
+        link: &mut Link,
+        old: Value,
+        new: Value,
+        supply: impl FnOnce() -> Supply,
+    ) -> Result<()> {
         ensure!(
             self.available(link.pid) && old != new,
             "Unavailable system change"
@@ -146,7 +210,7 @@ impl Field {
             return platform::set_pad(before, after);
         }
         ensure!(
-            Supply::sample().source == Some(Source::Plugged),
+            supply().source == Some(Source::Plugged),
             "Plug the laptop into AC power first."
         );
         commit(link, self, a, b)
@@ -160,6 +224,10 @@ impl Setting {
             Self::Gpu { mode: 1, .. } => "Dedicated GPU Only",
             Self::Gpu { .. } => "Dynamic Display Switch",
             Self::SingleResolution => "This laptop has a single native display mode",
+            Self::LocalDimming(None) => "This display does not support local dimming",
+            Self::StartupUnavailable => "Startup animation is unavailable with this firmware.",
+            Self::Startup { enabled: true, .. } | Self::LocalDimming(Some(true)) => "Enabled",
+            Self::Startup { enabled: false, .. } | Self::LocalDimming(Some(false)) => "Disabled",
             Self::Resolution {
                 high: true,
                 fast: true,
@@ -190,13 +258,62 @@ impl Setting {
                 mode,
                 path: Path::Firmware,
             })),
-            Self::Gpu { .. } | Self::SingleResolution => None,
+            Self::StartupUnavailable
+            | Self::Gpu { .. }
+            | Self::SingleResolution
+            | Self::LocalDimming(None) => None,
+            Self::Startup {
+                firmware, selector, ..
+            } => Some([true, false].map(|enabled| Self::Startup {
+                firmware,
+                selector,
+                enabled,
+            })),
+            Self::LocalDimming(Some(_)) => Some([Some(true), Some(false)].map(Self::LocalDimming)),
             Self::Resolution { fast, .. } => {
                 Some([true, false].map(|high| Self::Resolution { fast, high }))
             }
             Self::Trackpad(_) => Some([Pad::Enabled, Pad::Disabled].map(Self::Trackpad)),
         }
     }
+}
+
+// Synapse startupAnimationControlFWVersion on products whose Lighting
+// tab includes the conditional switch. The 2026 "0" floor still requires
+// both a valid installed version and a separate positive setting read.
+fn startup_minimum(pid: u16) -> Option<[u8; 4]> {
+    Some(match pid {
+        0x02c5 => [1, 3, 0, 0],
+        0x02c6 => [1, 8, 0, 0],
+        0x02c7 => [1, 6, 0, 0],
+        0x02e0 | 0x02e1 => [0; 4],
+        _ => return None,
+    })
+}
+
+fn startup(link: &mut Link) -> Result<Setting> {
+    let minimum = startup_minimum(link.pid).context("Unavailable system setting")?;
+    let firmware = crate::catalog::firmware::standard(link, TX, 0x87)?;
+    ensure!(
+        firmware != [0; 4] && !firmware.contains(&255),
+        "Incomplete firmware version"
+    );
+    if firmware < minimum {
+        return Ok(Setting::StartupUnavailable);
+    }
+    // rzDevice25 returns disableAnimation, optionally prefixed by a
+    // profile selector. Only selector zero is used for this switch.
+    let bytes = link.request(TX, 15, 0x98, 1, &[])?;
+    let (selector, disabled) = match bytes.as_slice() {
+        [v @ 0..=1] => (false, *v),
+        [0, v @ 0..=1] => (true, *v),
+        _ => bail!("Could not verify the startup animation setting."),
+    };
+    Ok(Setting::Startup {
+        firmware,
+        selector,
+        enabled: disabled == 0,
+    })
 }
 
 fn pair(link: &mut Link, id: u8) -> Result<[u8; 2]> {
@@ -236,12 +353,24 @@ fn read_gpu(link: &mut Link, id: SystemId) -> Result<Setting> {
     };
     Ok(Setting::Gpu { mode, path })
 }
+// Only models with both system power and SKU configuration handling.
+// rzDevice25 returns DDS (1), Mini LED (2) and a battery warning (4).
+// An unknown layout is no basis for a warning or for blocking a verified
+// charge reading. Never use the similarly numbered shared power byte.
+pub(super) fn battery_warning(link: &mut Link) -> bool {
+    matches!(link.pid, 0x029f | 0x02a0 | 0x02b6..=0x02b8 | 0x02c5..=0x02c7 | 0x02e0 | 0x02e1)
+        && matches!(byte(link, 0x8f), Ok(4..=7))
+}
+
+fn mini_led(link: &mut Link) -> Result<bool> {
+    Ok(byte(link, 0x8f)? & 2 != 0)
+}
 fn read_resolution(link: &mut Link) -> Result<Setting> {
     // Only the 2025 18-inch model explicitly bypasses the SKU capability
     // bit. Other sizes may have a single fixed panel under the same PID.
     // A valid single-mode SKU is a successful capability read. Never send
     // the mode query or offer a switch on it. A missing SKU still fails.
-    if link.pid != 711 && byte(link, 0x8f)? & 2 == 0 {
+    if link.pid != 711 && !mini_led(link)? {
         return Ok(Setting::SingleResolution);
     }
     let high = match byte(link, 0x8e)? {
@@ -254,6 +383,24 @@ fn read_resolution(link: &mut Link) -> Result<Setting> {
         fast: matches!(link.pid, 711 | 737),
     })
 }
+// Series 10–12 taskRunnerEnableLocalDimming uses the same register as
+// CPU boost, Max fan and one full charge. The firmware accepts a byte,
+// so check the whole value twice. Never reinstate a consumed charge.
+const DIMMING: u8 = 1 << 3;
+fn set_dimming(link: &mut Link, enabled: bool) -> Result<()> {
+    let flags = super::get_byte(link, 15)?;
+    ensure!(
+        (flags & DIMMING != 0) != enabled && mini_led(link)? && super::get_byte(link, 15)? == flags,
+        "System setting changed. Read the laptop again."
+    );
+    let updated = flags ^ DIMMING;
+    link.request(TX, 7, 15, 1, &[updated])?;
+    ensure!(
+        super::get_byte(link, 15)? == updated,
+        "Power mode was not confirmed. Refresh the system."
+    );
+    Ok(())
+}
 fn commit(link: &mut Link, field: Field, old: Setting, new: Setting) -> Result<()> {
     ensure!(
         field.available(link.pid) && old != new && old.choices().is_some_and(|c| c.contains(&new)),
@@ -263,6 +410,13 @@ fn commit(link: &mut Link, field: Field, old: Setting, new: Setting) -> Result<(
         (Field::Gpu, Setting::Gpu { mode, .. }) => {
             link.request(TX, 13, 9, 2, &[0, mode])?;
             pair(link, 0x89)?[1] == mode
+        }
+        (Field::Startup, Setting::Startup { enabled, .. }) => {
+            link.request(TX, 15, 0x18, 2, &[0, u8::from(!enabled)])?;
+            startup(link)? == new
+        }
+        (Field::LocalDimming, Setting::LocalDimming(Some(enabled))) => {
+            return set_dimming(link, enabled);
         }
         (Field::Resolution, Setting::Resolution { high, .. }) => {
             let value = u8::from(!high);

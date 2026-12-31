@@ -27,14 +27,20 @@ pub(crate) mod dpi;
 mod linux_input;
 mod listener;
 pub use diagnostic::special_input_diagnostic;
+pub(in crate::catalog) use listener::BladeInput;
+pub mod map_light;
 mod maps;
 pub mod mouse_shift;
 pub mod record_switch;
+mod travel;
 pub use listener::{
-    MagneticInput, SpeakerInput, StandEvent, StandInput, SurfaceEvent, SurfaceInput, TravelInput,
+    MagneticInput, SpeakerInput, StandEvent, StandInput, SurfaceEvent, SurfaceInput, TapGesture,
+    TapInput, TravelInput,
 };
 mod player;
 pub use player::desktop;
+#[cfg(windows)]
+pub mod mouse_buttons;
 #[cfg(windows)]
 pub mod raw_wheel;
 mod replacement;
@@ -49,9 +55,9 @@ use player::{Player, Program};
 use replacement::Plan;
 #[cfg(windows)]
 pub(crate) use replacement::check_desktop;
-#[cfg(windows)]
-pub use replacement::windows_support;
 use replacement::{Capture, Selection};
+#[cfg(windows)]
+pub use replacement::{WindowsSupport, windows_support};
 
 /// Only the Windows desktop check raises this interruption. A driver or
 /// output failure with similar diagnostic text must never grant a retry.
@@ -97,6 +103,7 @@ enum Trigger {
 /// break or the name of a built-in action in any language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Caption {
+    Travel(crate::game_keys::depth::Rule, Option<Box<Caption>>),
     Assignment(Assignment),
     Pad(crate::game_keys::pad::Destination),
     Default(Option<u8>),
@@ -143,14 +150,16 @@ fn compile_layer(
     use crate::bindings::ActionKind;
     if a.binding.kind == ActionKind::HyperShift {
         ensure!(
-            !shift && route.local_layers(model) && !route.pulse() && a.name.is_none(),
-            "Choose a keypad button for this switch."
+            !shift && route.local_modifier(model) && a.name.is_none(),
+            "Choose an action supported by local playback"
         );
         a.binding.encode()?;
         return Ok(Program::Modifier);
     }
     ensure!(
-        !shift || route.local_layers(model) && a.binding.kind != ActionKind::LocalKeymap,
+        (!shift || route.local_layers(model))
+            && (a.binding.kind != ActionKind::LocalKeymap
+                || !shift && crate::product::keymaps::isolated(model)),
         "Choose an action supported by local playback"
     );
     compile(route, a, macros)
@@ -184,7 +193,11 @@ fn profile_rules(
     let Some(set) = lib.products.get(&p.model) else {
         return Default::default();
     };
-    let (mut rules, mut warnings) = rules_for(p, set, &set.selected, &lib.macros, eight, auto);
+    let name = playback_profile(set, auto);
+    if !set.entries.contains_key(name) {
+        return Default::default();
+    }
+    let (mut rules, mut warnings) = rules_for(p, set, name, &lib.macros, eight, auto);
     rules.retain(|r| {
         if let Program::Navigate(action) = r.program.standard() {
             warnings.push(format!(
@@ -197,6 +210,7 @@ fn profile_rules(
             true
         }
     });
+    maps::omit_unused_modifiers(std::slice::from_mut(&mut rules), auto.is_some());
     (rules, warnings)
 }
 fn trigger(
@@ -210,8 +224,7 @@ fn trigger(
             up: b.input == "ScrollUp",
             increment,
         },
-        Route::Special => {
-            let code = reports::code(p.model, &b.id).expect("verified code");
+        Route::Special(code) => {
             if crate::catalog::switchblade::supported(p.pid) {
                 Trigger::Dynamic(code)
             } else {
@@ -239,12 +252,15 @@ fn rules_for(
     // The modifier may be local or linked. Each shifted key still needs
     // its own approval, independent of the source of the modifier.
     if rules.iter().any(|r| r.program == Program::Modifier)
-        || auto.is_some_and(Automatic::linked) && crate::product::keymaps::supported(p.model)
+        || auto.is_some_and(Automatic::linked) && inputs::layer_target(p.model)
     {
         let (secondary, errors) = rules_for_layer(p, set, name, macros, eight, auto, true);
         issues.extend(errors);
         for alt in secondary {
-            maps::add_shift(&mut rules, alt);
+            let label = alt.input;
+            if let Err(e) = maps::add_shift(p.model, &mut rules, alt) {
+                issues.push(format!("{label} · {e}"));
+            }
         }
     }
     (rules, issues)
@@ -328,15 +344,27 @@ fn rules_for_layer(
 pub fn playback_rules(p: &Product, lib: &Library, eight: bool) -> (Vec<Rule>, Vec<String>, u32) {
     selected_rules(p, lib, eight, None)
 }
+fn playback_profile<'a>(set: &'a crate::product::Profiles, auto: Option<&'a Automatic>) -> &'a str {
+    auto.map_or(set.selected.as_str(), |a| a.target(set))
+}
 fn selected_rules(
     p: &Product,
     lib: &Library,
     eight: bool,
     auto: Option<&Automatic>,
 ) -> (Vec<Rule>, Vec<String>, u32) {
-    if crate::product::keymaps::supported(p.model)
+    if let Some(a) = auto
+        && (a.paused
+            || !lib
+                .products
+                .get(&p.model)
+                .is_some_and(|set| set.entries.contains_key(a.target(set))))
+    {
+        return Default::default();
+    }
+    if crate::product::keymaps::isolated(p.model)
         && let Some(set) = lib.products.get(&p.model)
-        && crate::product::keymaps::member(set, &set.selected).is_some()
+        && crate::product::keymaps::member(set, playback_profile(set, auto)).is_some()
     {
         return match maps::build(p, set, eight, &lib.macros, auto) {
             Ok(rules) => (rules, Vec::new(), 0),
@@ -442,6 +470,7 @@ struct Control {
     inactive: std::sync::OnceLock<Vec<(u32, &'static str)>>,
     identifying: AtomicBool,
     active_map: AtomicU32,
+    steps: Option<maps::Steps>,
     seen: AtomicU32,
     pulses: AtomicU32,
     media: AtomicU32,
@@ -456,6 +485,7 @@ struct Control {
 pub struct Session {
     model: u16,
     name: String,
+    approval: Option<Automatic>,
     assignments: crate::product::Layers,
     bank: Option<Box<crate::product::Profiles>>,
     switches: Option<Mappings>,
@@ -463,6 +493,7 @@ pub struct Session {
     pub rules: Vec<Rule>,
     pub eight: bool,
     pub checked: u32,
+    travel: u32,
     pub defaults: u32,
     pub keep_native: bool,
     pub checked_native: bool,
@@ -475,8 +506,9 @@ impl Session {
         lib: &Library,
         eight: bool,
         mode: crate::input_mode::Host,
+        arrival: Option<crate::catalog::units::Unit>,
     ) -> Result<Self> {
-        Self::open(pid, lib, eight, mode, None)?
+        Self::open(pid, lib, eight, mode, arrival, None)?
             .context("Save a supported Standard assignment first")
     }
     pub fn resume(
@@ -484,18 +516,20 @@ impl Session {
         lib: &Library,
         eight: bool,
         mode: crate::input_mode::Host,
+        arrival: Option<crate::catalog::units::Unit>,
         approved: &Automatic,
     ) -> Result<Option<Self>> {
         if approved.paused {
             return Ok(None);
         }
-        Self::open(pid, lib, eight, mode, Some(approved))
+        Self::open(pid, lib, eight, mode, arrival, Some(approved))
     }
     fn open(
         pid: u16,
         lib: &Library,
         eight: bool,
         mode: crate::input_mode::Host,
+        arrival: Option<crate::catalog::units::Unit>,
         auto: Option<&Automatic>,
     ) -> Result<Option<Self>> {
         let p = PRODUCTS.get(&pid).context("Unknown input device")?;
@@ -516,8 +550,9 @@ impl Session {
         if rules.is_empty() {
             return Ok(None);
         }
-        let bank = if crate::product::keymaps::supported(p.model)
-            && crate::product::keymaps::member(set, &set.selected).is_some()
+        let name = playback_profile(set, auto);
+        let bank = if crate::product::keymaps::isolated(p.model)
+            && crate::product::keymaps::member(set, name).is_some()
         {
             Some(Box::new(set.clone()))
         } else {
@@ -535,11 +570,24 @@ impl Session {
         } else {
             0
         };
-        let checked = checked | automatic;
+        let travel = travel::required(&rules);
+        ensure!(
+            travel == 0
+                || (arrival.is_some_and(|u| u.pid == pid && !u.bluetooth)
+                    && pid == travel::PID
+                    && auto.is_none()),
+            "Connect this keyboard directly by USB"
+        );
+        let checked = checked | automatic | travel;
         let mut control = Control::automatic(automatic);
+        if bank.is_some()
+            && let Some(unit) = arrival.filter(|u| u.pid == pid && !u.bluetooth)
+        {
+            control.steps = Some(maps::Steps::new(unit));
+        }
         if let Some(plan) = auto
             && plan.linked()
-            && crate::product::keymaps::supported(p.model)
+            && inputs::layer_target(p.model)
         {
             control.links = Some(ShiftLinks::new(plan));
         }
@@ -551,13 +599,15 @@ impl Session {
         )?;
         Ok(Some(Self {
             model: p.model,
-            name: set.selected.clone(),
-            assignments: set.entries[&set.selected].clone(),
+            name: name.to_owned(),
+            approval: auto.cloned(),
+            assignments: set.entries[name].clone(),
             bank,
-            switches: Mappings::from_set(set).cloned(),
+            switches: set.preferences.get(name).and_then(Mappings::get).cloned(),
             macros: lib.macros.clone(),
             eight,
             checked,
+            travel,
             defaults,
             keep_native: false,
             checked_native: false,
@@ -584,6 +634,14 @@ impl Session {
     pub fn automatic(&self) -> bool {
         self.state.automatic != 0
     }
+    pub fn still_approved(&self, plan: &Automatic) -> bool {
+        self.approval
+            .as_ref()
+            .is_some_and(|a| a.same_approval(plan))
+    }
+    pub fn profile(&self) -> &str {
+        &self.name
+    }
     /// Masks use the original rule indices. A skipped source is still
     /// saved, but was never enabled for this session.
     pub fn inactive(&self) -> &[(u32, &'static str)] {
@@ -594,21 +652,21 @@ impl Session {
     }
     pub fn keymap(&self) -> Option<u8> {
         let p = self.bank.as_ref()?;
-        let initial = crate::product::keymaps::member(p, &p.selected)?;
+        let initial = crate::product::keymaps::member(p, &self.name)?;
         let active = self.state.active_map.load(Ordering::Acquire) as u8;
         Some(if active == 0 { initial.id } else { active })
     }
     pub fn current(&self, lib: &Library) -> bool {
         lib.products.get(&self.model).is_some_and(|p| {
-            p.selected == self.name
-                && (!crate::product::keymaps::supported(self.model)
-                    || self.bank.as_deref()
-                        == crate::product::keymaps::member(p, &p.selected).map(|_| p))
-                && p.entries[&p.selected][0] == self.assignments[0]
-                && (!crate::product::keymaps::supported(self.model)
-                    || p.entries[&p.selected][1] == self.assignments[1])
-                && Mappings::from_set(p) == self.switches.as_ref()
-                && inputs::stick_preference(&PRODUCTS[&self.model], p)
+            let name = playback_profile(p, self.approval.as_ref());
+            name == self.name
+                && p.entries.contains_key(name)
+                && (!crate::product::keymaps::isolated(self.model)
+                    || self.bank.as_deref() == crate::product::keymaps::member(p, name).map(|_| p))
+                && p.entries[name][0] == self.assignments[0]
+                && (!inputs::layer_target(self.model) || p.entries[name][1] == self.assignments[1])
+                && p.preferences.get(name).and_then(Mappings::get) == self.switches.as_ref()
+                && inputs::stick_preference_for(&PRODUCTS[&self.model], p, name)
                     .is_none_or(|mode| mode == self.eight)
         }) && self.macros == lib.macros
     }
@@ -617,7 +675,9 @@ impl Session {
         self.worker.as_ref()?.is_finished().then(|| self.stop())
     }
     pub fn stop(&mut self) -> Result<()> {
-        self.state.cancel.store(true, Ordering::Release);
+        if !self.state.cancel.swap(true, Ordering::AcqRel) {
+            self.state.wake_map();
+        }
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
@@ -636,7 +696,7 @@ impl Session {
     }
     /// A listener can test or replace only a subset of the saved controls.
     /// Match the device's report code, never its translated button label.
-    pub fn playing_special(&self, lib: &Library, id: &str) -> bool {
+    pub fn playing_special(&self, lib: &Library, id: &str, shift: bool) -> bool {
         let Some(code) = reports::code(self.model, id) else {
             return false;
         };
@@ -644,11 +704,16 @@ impl Session {
         self.playing()
             && !self.state.cancel.load(Ordering::Acquire)
             && self.worker.as_ref().is_some_and(|w| !w.is_finished())
-            && self
-                .rules
-                .iter()
-                .enumerate()
-                .any(|(i, rule)| armed & (1 << i) != 0 && rule.trigger == Trigger::Special(code))
+            && self.rules.iter().enumerate().any(|(i, rule)| {
+                armed & (1 << i) != 0
+                    && rule.trigger == Trigger::Special(code)
+                    && match &rule.caption {
+                        Caption::Layers(layers) => {
+                            !matches!(layers[usize::from(shift)], Caption::Default(_))
+                        }
+                        _ => !shift,
+                    }
+            })
             && self.current(lib)
     }
     pub fn wheels(&self) -> u32 {
@@ -684,11 +749,15 @@ impl Session {
         // A key can have no vendor report until the switch. In particular,
         // don't make a user trigger Screen Lock to select a replacement.
         self.checked != 0
+            && self.checked & self.travel == self.travel
             && !self.missing_modifier()
             && self.checked & self.wheels() & !self.seen() == 0
             && !self.keep_native
             && self.armed() == 0
             && self.replacing() == 0
+    }
+    pub fn required_travel(&self) -> u32 {
+        self.travel
     }
     pub fn permits_native(&self) -> bool {
         !keypad::supported(self.model)
@@ -782,13 +851,13 @@ fn dispatch<S: player::Sink>(
     let enabled = ctl.armed.load(Ordering::Acquire);
     let replacing = ctl.replace.load(Ordering::Acquire);
     let isolated = ctl.isolated.load(Ordering::Acquire);
-    // Process releases first, then modifiers before ordinary presses from
-    // the same physical report. Preserve input order within each group.
-    let mut presses = [0u32; 2];
+    // One stick sample can include two axes. Process releases, then
+    // Hypershift before a layered switch and switches before their targets.
+    // Preserve input order within each group.
+    let mut presses = [0u32; 3];
     for down in [false, true] {
         for (i, rule) in rules.iter().enumerate() {
             let bit = 1 << i;
-            #[cfg(any(test, not(windows)))]
             let Some((kind, sample)) = sample.for_input(kind, rule.trigger) else {
                 continue;
             };
@@ -857,16 +926,19 @@ fn dispatch<S: player::Sink>(
                 && let Some(p) = player.as_deref_mut()
             {
                 if down {
-                    let modifier = match &rule.program {
-                        Program::Modifier => true,
-                        Program::Bank(bank) => bank.is_modifier(p.active_map())?,
-                        _ => false,
+                    let command = match &rule.program {
+                        Program::Bank(bank) => bank.active_command(p.active_map())?,
+                        command => command,
                     };
-                    presses[usize::from(!modifier)] |= bit;
+                    let group = match command.layer(p.shifted()) {
+                        Program::Modifier => 0,
+                        Program::Navigate(_) => 1,
+                        _ => 2,
+                    };
+                    presses[group] |= bit;
                 } else {
                     p.event(i, &rule.program, false)?;
-                    ctl.active_map
-                        .store(p.active_map().into(), Ordering::Release);
+                    ctl.set_active_map(p.active_map());
                 }
             }
         }
@@ -885,8 +957,7 @@ fn dispatch<S: player::Sink>(
                 ) {
                     p.event(i, program, false)?;
                 }
-                ctl.active_map
-                    .store(p.active_map().into(), Ordering::Release);
+                ctl.set_active_map(p.active_map());
             }
         }
     }
@@ -895,6 +966,7 @@ fn dispatch<S: player::Sink>(
 
 #[derive(Default)]
 struct Playback {
+    travel: Option<travel::Input>,
     capture: Option<Capture>,
     player: Option<Player<player::Devices>>,
 }
@@ -918,9 +990,15 @@ fn run(
     let mut device = Listener::open(pid, rules.iter().map(|r| r.trigger))?;
     let mut playback = Playback::default();
     let result = listen(pid, rules, eight, ctl, &mode, &mut device, &mut playback);
+    ctl.playing.store(false, Ordering::Release);
+    ctl.wake_map();
     // Release playback keys before returning the device to normal use.
     let released = playback.player.as_mut().map_or(Ok(()), Player::release_all);
-    let restored = playback.capture.map_or(Ok(()), Capture::finish);
+    ctl.active_map.store(0, Ordering::Release);
+    let restored = playback
+        .travel
+        .map_or(Ok(()), travel::Input::finish)
+        .and(playback.capture.map_or(Ok(()), Capture::finish));
     finish_playback(ctl.automatic != 0, result, released, restored)
 }
 
@@ -1008,7 +1086,11 @@ fn listen(
     device: &mut Listener,
     playback: &mut Playback,
 ) -> Result<()> {
-    let Playback { capture, player } = playback;
+    let Playback {
+        capture,
+        player,
+        travel,
+    } = playback;
     let media_keys = rules.iter().any(
         |rule| matches!(rule.trigger, Trigger::Special(code) if reports::media(code).is_some()),
     );
@@ -1049,11 +1131,19 @@ fn listen(
             }
         }
         let replace = ctl.replace.load(Ordering::Acquire);
-        if replace != 0 && capture.is_none() {
-            let selection = Selection::new(rules, replace, ctl, eight)?;
+        if replace != 0 && capture.is_none() && travel.is_none() {
+            let (digital, positions) = travel::split(rules, replace)?;
+            let selection = (digital != 0)
+                .then(|| Selection::new(rules, digital, ctl, eight))
+                .transpose()?;
             for (i, rule) in rules.iter().enumerate() {
                 if replace & (1 << i) != 0 {
                     device.require_vendor(rule.trigger)?;
+                    if matches!(rule.trigger, Trigger::Special(_))
+                        && rule.program == Program::Modifier
+                    {
+                        device.require_simultaneous_keys()?;
+                    }
                 }
             }
             prepared = Some(player::prepare(rules, replace)?);
@@ -1063,17 +1153,29 @@ fn listen(
             if ctl.cancel.load(Ordering::Acquire) {
                 break;
             }
-            let filter = capture.insert(Capture::open(pid, selection, device, mode)?);
-            if ctl.cancel.load(Ordering::Acquire) {
-                break;
+            if let Some(selection) = selection {
+                let _filter = capture.insert(Capture::open(pid, selection, device, mode)?);
+                if ctl.cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                #[cfg(windows)]
+                _filter.route_keypad(mode)?;
+            }
+            if let Some(positions) = positions {
+                ensure!(
+                    pid == travel::PID && ctl.automatic == 0,
+                    "Unknown keypad switch"
+                );
+                let unit = ctl.steps.as_ref().context("Input connection changed")?.unit;
+                *travel = Some(travel::Input::open(mode, positions, unit)?);
+            }
+            device.drain(eight, |_, _| Ok(()))?;
+            if let Some(filter) = capture.as_mut() {
+                filter.drain(|_, _| Ok(()))?;
+                filter.discard_pending();
             }
             #[cfg(windows)]
-            filter.route_keypad(mode)?;
-            device.drain(eight, |_, _| Ok(()))?;
-            filter.drain(|_, _| Ok(()))?;
-            #[cfg(windows)]
             replacement::check_desktop()?;
-            filter.discard_pending();
             for (i, g) in gates.iter_mut().enumerate() {
                 if replace & (1 << i) != 0 {
                     *g = Gate::default();
@@ -1108,9 +1210,19 @@ fn listen(
                 Some(o) => o,
                 None => player::prepare(rules, ctl.armed.load(Ordering::Acquire))?,
             };
+            if let Some(input) = travel.as_mut() {
+                input.begin()?;
+            }
             *player = Some(Player::new(output, rules.len()));
             deadline = None;
+            if let Some(steps) = &ctl.steps {
+                steps.activate();
+            }
             ctl.playing.store(true, Ordering::Release);
+            ctl.wake_map();
+        }
+        if let Some(p) = player.as_mut() {
+            ctl.advance_keymap(rules, p)?;
         }
         if let (Some(links), Some(p)) = (&ctl.links, player.as_mut()) {
             p.external_shift(links.shifted())?;
@@ -1118,6 +1230,9 @@ fn listen(
         drain_events(device, capture, eight, media_keys, |kind, sample| {
             dispatch(rules, &mut gates, ctl, player.as_mut(), kind, sample)
         })?;
+        if let Some(input) = travel.as_mut() {
+            input.drain(rules, &mut gates, ctl, player.as_mut())?;
+        }
         if let Some(p) = player.as_mut()
             && !ctl.cancel.load(Ordering::Acquire)
         {

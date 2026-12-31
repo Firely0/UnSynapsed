@@ -79,7 +79,15 @@ fn check_problem(ui: &mut Ui, problem: Problem) {
 
 impl App {
     pub(in crate::ui::product_page) fn keypad_shift_hint(&self, p: &Product) -> &'static str {
-        if crate::product::keymaps::supported(p.model)
+        if (p.model == 0x2eb && self.local_stick_mode(p))
+            || !p.layout().buttons.iter().any(|b| {
+                crate::catalog::onboard::inputs::route(p, b)
+                    .is_some_and(|r| r.local_modifier(p.model))
+            })
+        {
+            return "To hold this layer, assign Hold Hypershift in App Shortcuts or link a mouse in Local playback.";
+        }
+        if crate::catalog::onboard::inputs::layer_target(p.model)
             && !self.hardware.radios.contains_key(&p.pid)
             && self.hardware.arrivals.contains_key(&p.pid)
             && (self
@@ -88,7 +96,7 @@ impl App {
                 .is_some_and(|a| a.mouse_shift.is_some())
                 || !self.shift_sources().is_empty())
         {
-            "Hold Hypershift on the keypad or a linked mouse. Manage links under Local playback."
+            "Hold Hypershift on this device or a linked mouse. Manage links under Local playback."
         } else {
             "Hold a Standard key mapped to Hypershift to use this layer."
         }
@@ -112,7 +120,7 @@ impl App {
 
     fn shift_target(&self, pid: u16) -> Option<(&local::Automatic, &str)> {
         let p = PRODUCTS.get(&pid)?;
-        if !crate::product::keymaps::supported(p.model)
+        if !crate::catalog::onboard::inputs::layer_target(p.model)
             || self.hardware.radios.contains_key(&pid)
             || !self.hardware.connected.contains(&pid)
         {
@@ -120,7 +128,7 @@ impl App {
         }
         let plan = self.local_approvals().get(&pid)?;
         let set = self.library.products.get(&p.model)?;
-        plan.has_shift(set).then_some((plan, &set.selected))
+        plan.has_shift(set).then_some((plan, plan.target(set)))
     }
 
     pub(in crate::ui::product_page) fn mouse_hold(&self, pid: u16) -> Option<Hold> {
@@ -201,7 +209,7 @@ impl App {
                 && !plan.paused
                 && self.shift_target(pid).is_some()
                 && !self.foreground_inputs(pid)
-                && !self.catalog_inactive(pid, false)
+                && !self.local_playback_inactive(pid)
                 && self.playback_error(&PRODUCTS[&pid]).is_none()
                 && !(self.product.opened(pid) && self.product.preview && self.product.edit_locally)
                 && self
@@ -240,7 +248,15 @@ impl App {
         };
         let candidates = self.shift_sources();
         let link = plan.mouse_shift;
-        if candidates.is_empty() && link.is_none() {
+        let asleep =
+            self.hardware.inventory_current
+                && self.hardware.receiver_slots.iter().any(|(&id, slots)| {
+                    self.hardware.connected.contains(&id)
+                        && self.hardware.arrivals.get(&id).is_some_and(|&unit| {
+                            unit.pid == id && Source::asleep(unit, slots, link)
+                        })
+                });
+        if candidates.is_empty() && link.is_none() && !asleep {
             return;
         }
         if link.is_none()
@@ -254,6 +270,9 @@ impl App {
         }
         let (mut plan, profile) = (plan.clone(), name.to_owned());
         overline(ui, tr("Mouse Hypershift"));
+        if asleep && !plan.paused {
+            caption(ui, tr("Wake the mouse and refresh the device list."));
+        }
         if let Some(link) = link {
             let row = self
                 .mouse_shifts
@@ -262,6 +281,7 @@ impl App {
                 .find(|(s, _)| s.matches(link));
             let status = match row.map(|(_, w)| w.status()) {
                 _ if plan.paused => "Paused",
+                _ if asleep => "Asleep",
                 None if candidates.iter().any(|s| s.matches(link)) => "Unavailable",
                 None => "Disconnected",
                 Some(Status::Opening) => "Reading…",
@@ -334,11 +354,13 @@ impl App {
             if command(ui, tr("Cancel")).clicked() {
                 self.mouse_shifts.check = None;
             }
-        } else if let Some(&target) = self.hardware.arrivals.get(&pid) {
+        } else if !candidates.is_empty()
+            && let Some(&target) = self.hardware.arrivals.get(&pid)
+        {
             caption(
                 ui,
                 tr(
-                    "Check whether this keypad can follow the mouse’s Hypershift button without remapping it.",
+                    "Check whether this device can follow the mouse’s Hypershift button without remapping it.",
                 ),
             );
             for mouse in candidates {
@@ -486,6 +508,30 @@ mod tests {
         assert!(app.mouse_shifts.check.is_some());
         assert!(app.mouse_shifts.watching.is_empty());
         assert!(labels(&ctx, &mut app, pid).contains("no special button reports"));
+        let slots = |awake| {
+            crate::pairing::Inventory::read(&mut unsynapsed_engine::simulation::receiver(
+                mouse,
+                [2, awake, 0, 0xe8, 0, 2, 0xd5],
+            ))
+        };
+        app.hardware.receiver_slots.insert(mouse, slots(0)?);
+        app.poll_mouse_shifts(&ctx);
+        assert!(app.mouse_shifts.check.is_none() && app.mouse_shifts.watching.is_empty());
+        assert!(app.shift_sources().is_empty());
+        let shown = labels(&ctx, &mut app, pid);
+        assert!(shown.contains("Wake the mouse and refresh the device list."));
+        assert!(!shown.contains("Check Naga") && !shown.contains("Link Hypershift"));
+        app.hardware.receiver_slots.insert(mouse, slots(1)?);
+        assert_eq!(app.shift_sources().len(), 1);
+        let shown = labels(&ctx, &mut app, pid);
+        assert!(shown.contains("Naga V3 Pro") && !shown.contains("Wake the mouse"));
+        app.mouse_shifts.check = Some(Check {
+            target,
+            profile: "Default".into(),
+            mouse: app.shift_sources()[0],
+            started: Instant::now(),
+            progress: Progress::Failed(Problem::Silent),
+        });
         app.hardware
             .arrivals
             .insert(mouse, Unit::new(mouse, b"receiver", 3));

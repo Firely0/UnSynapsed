@@ -166,7 +166,9 @@ impl App {
     fn standalone_dock_cards(&mut self, ui: &mut Ui) {
         let Some(unit) = self.hardware.arrival(DOCK) else {
             self.dock_light = None;
-            caption(ui, tr("Refresh the device before changing this setting."));
+            card(ui, |ui| {
+                caption(ui, tr("Refresh the device before changing this setting."));
+            });
             return;
         };
         if self.dock_light.is_some_and(|(old, _, _)| old != unit) {

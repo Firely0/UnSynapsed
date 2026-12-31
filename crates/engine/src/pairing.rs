@@ -16,8 +16,11 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::time::{Duration, Instant};
 mod inventory;
+pub mod original;
 pub mod radio;
+pub(crate) mod turret;
 pub use inventory::{Inventory, Review};
+pub use turret::{fixed_children, fixed_receiver};
 
 pub const DOCK_PRO: u16 = 0xa4;
 pub const HYPERPOLLING: u16 = 0xb3;
@@ -34,6 +37,13 @@ pub const RECEIVERS: &[(u16, &str)] = &[
 // and the explicitly classified MOUSE entries in the compatibility table.
 // https://apps.razer.com/synapse/dashboard/DualDongleCompatibleDevices.json
 pub const MICE: &[(u16, &str)] = &[
+    (0x007d, "DeathAdder V2 Pro"),
+    (0x0090, "Naga Pro"),
+    (0x00b4, "Naga V2 HyperSpeed"),
+    (0x0094, "Orochi V2"),
+    (0x009a, "Pro Click Mini"),
+    (0x00b9, "Basilisk V3 X HyperSpeed"),
+    (0x00d4, "Basilisk Mobile"),
     (DONGLE, "Naga V3 Pro"),
     (0x00a8, "Naga V2 Pro"),
     (0x00ab, "Basilisk V3 Pro"),
@@ -59,6 +69,8 @@ pub const MICE: &[(u16, &str)] = &[
 // Only keyboards explicitly named by both the radio table and a receiver
 // with canPairMultipleDevices enabled. The Single Linkers have no second slot.
 pub const KEYBOARDS: &[(u16, &str)] = &[
+    (0x027b, "Pro Type Ultra"),
+    (0x02f5, "Reclusa Mini 65%"),
     (0x25c, "BlackWidow V3 Pro"),
     (0x271, "BlackWidow V3 Mini HyperSpeed"),
     (0x2ba, "BlackWidow V4 Mini HyperSpeed"),
@@ -71,6 +83,18 @@ pub const KEYBOARDS: &[(u16, &str)] = &[
 ];
 pub fn keyboard(pid: u16) -> bool {
     KEYBOARDS.iter().any(|p| p.0 == pid)
+}
+
+/// Standalone accessories plus bundled multi-device receivers. Retain
+/// RECEIVERS for code specific to a physically separate accessory.
+pub fn receivers() -> impl Iterator<Item = &'static (u16, &'static str)> + Clone {
+    RECEIVERS
+        .iter()
+        .chain(MICE.iter().chain(KEYBOARDS).filter(|r| original::host(r.0)))
+}
+
+pub fn is_receiver(pid: u16) -> bool {
+    original::host(pid) || RECEIVERS.iter().any(|r| r.0 == pid)
 }
 // The radio PID is learned from the scan-end notification, never guessed
 // from a model. Use the class the user chose for the scan.
@@ -105,6 +129,9 @@ impl Kind {
     // OpenRazer also uses 1F for both UMA steps and FF for unpair:
     // https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c#L5665-L5715
     fn pairing_tx(self, receiver: u16) -> u8 {
+        if original::host(receiver) {
+            return original::address(receiver, true);
+        }
         // Synapse 164 uses rzDevice25Linker.8535b1af33e79c8180e1.js.
         // Its sendCommand clears the upper three transaction bits for
         // exactly 00/46 and 00/41 (6120 modules 25444 and 30580).
@@ -116,18 +143,31 @@ impl Kind {
         if tx == BASE { BASE } else { tx ^ 0x80 }
     }
     fn tx(self, receiver: u16) -> u8 {
+        if original::host(receiver) {
+            return original::address(receiver, false);
+        }
         // UMA has a single slot, but its category-specific mouse scan and
         // bind use getRzDevice("MOUSE", true) just like dual-link receivers.
         match (receiver, self) {
             (DOCK | HYPERFLUX | HYPERPOLLING, Self::Mouse) => 0x9f,
-            (DOCK | HYPERFLUX, Self::Keyboard) => MOUSE,
+            (DOCK | HYPERFLUX | HYPERPOLLING, Self::Keyboard) => MOUSE,
             _ => BASE,
         }
     }
 }
+/// Include factory-fixed routes for existing devices, never for pairing.
+pub fn carries(receiver: u16, pid: u16) -> bool {
+    fixed_children(receiver).is_some_and(|children| children.contains(&pid))
+        || supports(receiver, pid)
+}
+
 pub fn supports(receiver: u16, pid: u16) -> bool {
+    if original::host(receiver) {
+        return original::compatible(receiver, pid);
+    }
     if keyboard(pid) {
-        return matches!(receiver, DOCK | HYPERFLUX);
+        return !matches!(pid, 0x027b | 0x02f5) && matches!(receiver, DOCK | HYPERFLUX)
+            || receiver == HYPERPOLLING && matches!(pid, 0x2c9 | 0x2d2 | 0x2d5);
     }
     match pid {
         DONGLE | 0xab | 0xcd | 0xd7 | 0xb00b | 0xe3 | 0xea | 0xb0 | 0xdb | 0xdf => {
@@ -143,6 +183,13 @@ pub fn supports(receiver: u16, pid: u16) -> bool {
 }
 
 fn open_receiver(receiver: u16) -> Result<Link> {
+    if original::host(receiver) {
+        return if receiver == DONGLE {
+            Link::connect(receiver)
+        } else {
+            PRODUCTS[&receiver].open_controls()
+        };
+    }
     ensure!(
         RECEIVERS.iter().any(|r| r.0 == receiver),
         "Unknown receiver"
@@ -564,7 +611,9 @@ impl Pairing {
                     Ok(current)
                 };
                 let current = check()?;
-                if current.receiver == DOCK && current.devices().next().is_some() {
+                if (current.receiver == DOCK || original::host(current.receiver))
+                    && current.devices().next().is_some()
+                {
                     release(current)?;
                     // Restoration can take time. A competing scan, replug,
                     // cable or change in occupancy cancels the pending bind.
@@ -668,7 +717,7 @@ mod tests {
             let product = &PRODUCTS[&pid];
             assert_eq!(product.family, "Mouse");
             assert!(seen.insert(pid));
-            assert!(RECEIVERS.iter().any(|&(r, _)| supports(r, pid)));
+            assert!(original::host(pid) || receivers().any(|&(r, _)| supports(r, pid)));
             for &(r, _) in RECEIVERS {
                 assert_eq!(check_connections(r, pid, &[r]).is_ok(), supports(r, pid));
                 assert!(check_connections(r, pid, &[r, pid]).is_err());
@@ -813,6 +862,7 @@ mod tests {
     // enumerate, open or alter a physically connected device.
     struct Rig {
         slots: Cell<[u8; 7]>,
+        chips: Cell<[u8; 8]>,
         writes: RefCell<Vec<Vec<u8>>>,
         reports: RefCell<Vec<Vec<u8>>>,
         bad_ack: Cell<bool>,
@@ -823,6 +873,7 @@ mod tests {
         fn new() -> Rc<Self> {
             Rc::new(Self {
                 slots: Cell::new(EMPTY),
+                chips: Cell::new([2, 1, 0, 0, 2, 1, 0, 0]),
                 writes: RefCell::default(),
                 reports: RefCell::default(),
                 bad_ack: Cell::new(false),
@@ -859,6 +910,7 @@ mod tests {
         fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
             let mut reply = *packet;
             match (packet[1], packet[6], packet[7], packet[5]) {
+                (BASE, 0, 0x87, 4) => reply[8..16].copy_from_slice(&self.0.chips.get()),
                 (BASE, 0, 0xbf, 80) => reply[8..15].copy_from_slice(&self.0.slots.get()),
                 (0x9f | MOUSE | BASE, 0, 0x46, 1)
                 | (0x9f | MOUSE | BASE, 0, 0x41, 3)
@@ -911,6 +963,11 @@ mod tests {
     #[test]
     fn keyboards_have_a_separate_slot_only_on_multi_device_receivers() -> Result<()> {
         for &(k, _) in KEYBOARDS {
+            if matches!(k, 0x027b | 0x02f5) {
+                assert!(original::host(k));
+                assert!(RECEIVERS.iter().all(|r| !supports(r.0, k)));
+                continue;
+            }
             for receiver in [DOCK, HYPERFLUX] {
                 assert!(supports(receiver, k));
                 assert_eq!(slots(receiver, &SLEEP, k)?, Status::Empty);
@@ -920,9 +977,11 @@ mod tests {
                 );
                 assert!(check_connections(receiver, k, &[receiver, k]).is_err());
             }
-            for receiver in [DOCK_PRO, HYPERPOLLING] {
-                assert!(!supports(receiver, k));
-            }
+            assert!(!supports(DOCK_PRO, k));
+            assert_eq!(
+                supports(HYPERPOLLING, k),
+                matches!(k, 0x2c9 | 0x2d2 | 0x2d5)
+            );
         }
         assert_eq!(slots(DOCK, &BOTH, DONGLE)?, Status::Awake);
         assert_eq!(slots(DOCK, &BOTH, 0x25c)?, Status::Awake);
@@ -938,12 +997,69 @@ mod tests {
         }
         // Single-device receivers route mouse discovery and binding
         // separately from inventory and removal. They have no keyboard slot.
-        for receiver in [DOCK_PRO, HYPERPOLLING] {
-            assert_eq!(Kind::Mouse.pairing_tx(receiver), 0x1f);
-            assert_eq!(Kind::Keyboard.pairing_tx(receiver), BASE);
-        }
+        assert_eq!(Kind::Mouse.pairing_tx(DOCK_PRO), 0x1f);
+        assert_eq!(Kind::Keyboard.pairing_tx(DOCK_PRO), BASE);
+        assert_eq!(Kind::Mouse.pairing_tx(HYPERPOLLING), 0x1f);
+        assert_eq!(Kind::Keyboard.pairing_tx(HYPERPOLLING), 0x9f);
         Ok(())
     }
+    #[test]
+    fn hyperpolling_checks_both_chips_and_keeps_a_single_guest_even_with_two_records() -> Result<()>
+    {
+        let rig = Rig::new();
+        let read = || {
+            Review::from_link(Link {
+                pid: HYPERPOLLING,
+                io: Box::new(Feature(rig.clone(), [0; 90])),
+            })
+        };
+        for bad in [
+            [0; 8],
+            [4, 1, 0, 0, 4, 1, 0, 0],
+            [3, 2, 0, 0, 3, 1, 0, 0],
+            [3, 2, 0, 0, 0, 0, 0, 0],
+        ] {
+            rig.chips.set(bad);
+            assert!(read().is_err());
+        }
+        for major in [0, 1, 2] {
+            rig.chips.set([major, 1, 0, 0, major, 1, 0, 0]);
+            let inventory = read()?.inventory;
+            assert!(inventory.available(Kind::Mouse) && !inventory.available(Kind::Keyboard));
+            assert_eq!(inventory.status(0x02d5), Status::Occupied);
+        }
+        let before = read()?;
+        rig.chips.set([3, 2, 0, 0, 3, 2, 0, 0]);
+        assert!(before.claim(HYPERPOLLING).is_err());
+        let inventory = read()?.inventory;
+        assert!(!inventory.available(Kind::Mouse) && inventory.available(Kind::Keyboard));
+        assert_eq!(inventory.status(0x02d5), Status::Empty);
+        assert_eq!(inventory.status(DONGLE), Status::Occupied);
+        rig.slots.set([2, 0, 255, 255, 0, 2, 0xd5]);
+        let inventory = read()?.inventory;
+        assert_eq!(inventory.status(0x02d5), Status::Asleep);
+        assert!(!inventory.available(Kind::Mouse) && !inventory.available(Kind::Keyboard));
+        for bad in [
+            [2, 1, 0, 0xcd, 0, 255, 255],
+            [2, 1, 0, 0xcd, 0, 2, 0xd5],
+            [2, 1, 2, 0x90, 0, 255, 255],
+        ] {
+            rig.slots.set(bad);
+            assert!(!read()?.inventory.known());
+            assert!(rig.start_for(HYPERPOLLING, Kind::Keyboard).is_err());
+        }
+        assert!(rig.writes.borrow().is_empty());
+        rig.slots.set(EMPTY);
+        let mut session = rig.start_for(HYPERPOLLING, Kind::Keyboard)?;
+        rig.notify(&[5, 0x37, 2, 1, 2, 0xd5, 0, 0]);
+        session.advance(|| Ok(vec![HYPERPOLLING]))?;
+        session.confirm(HYPERPOLLING, 0x2d5)?;
+        rig.chips.set([2, 1, 0, 0, 2, 1, 0, 0]);
+        assert!(session.advance(|| Ok(vec![HYPERPOLLING])).is_err());
+        assert_eq!(*rig.writes.borrow(), [vec![0x46, 1]]);
+        Ok(())
+    }
+
     #[test]
     fn discovery_alone_never_binds_and_a_sleeping_neighbor_must_survive() -> Result<()> {
         let rig = Rig::new();
@@ -1121,12 +1237,18 @@ mod tests {
             (HYPERFLUX, 0xb007, 0x1f, 0x9f),
             (HYPERFLUX, 0x0290, 0x9f, 0x1f),
             (HYPERPOLLING, 0xb005, 0x1f, 0xff),
+            (HYPERPOLLING, 0x02c9, 0x9f, 0xff),
+            (HYPERPOLLING, 0x02d2, 0x9f, 0xff),
+            (HYPERPOLLING, 0x02d5, 0x9f, 0xff),
             (DOCK_PRO, 0x00a8, 0x1f, 0xff),
             (DOCK_PRO, 0xb00b, 0x1f, 0xff),
         ] {
             let rig = Rig::new();
             let [hi, lo] = pid.to_be_bytes();
             let single = matches!(receiver, DOCK_PRO | HYPERPOLLING);
+            if receiver == HYPERPOLLING && keyboard(pid) {
+                rig.chips.set([3, 2, 0, 0, 3, 2, 0, 0]);
+            }
             if single {
                 rig.slots.set([1, 0, 255, 255, 0, 0, 0]);
             }

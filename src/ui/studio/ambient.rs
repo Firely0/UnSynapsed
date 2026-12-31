@@ -3,6 +3,8 @@
 //! memory only while it is open and never saves it.
 use super::*;
 mod displays;
+mod room;
+pub(in crate::ui) use room::{RoomDisplay, region_summary};
 mod entry;
 mod preview_pane;
 use crate::studio::{
@@ -218,6 +220,57 @@ impl State {
     }
 }
 
+fn adjust_tone(ui: &mut Ui, tone: &mut Tuning) {
+    // Advanced labels have their own line. Size each rail for the value
+    // independently rather than shrinking every following control.
+    fn adjust_value(ui: &mut Ui, label: &str, slider: Slider<'_>) -> Response {
+        let caption = ui.label(tr(label));
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = ui
+                .spacing()
+                .slider_width
+                .min((ui.available_width() - 88.).max(24.));
+            ui.add(slider).labelled_by(caption.id)
+        })
+        .inner
+    }
+    for (label, field) in [
+        ("Brightness", &mut tone.brightness),
+        ("Saturation", &mut tone.saturation),
+    ] {
+        adjust_value(ui, label, Slider::new(field, 0..=200).suffix("%"));
+    }
+    let mut gamma = f32::from(tone.gamma) / 100.;
+    if adjust_value(
+        ui,
+        "Gamma",
+        Slider::new(&mut gamma, 0.5..=2.5).fixed_decimals(2),
+    )
+    .changed()
+    {
+        tone.gamma = (gamma * 100.).round() as u16;
+    }
+    adjust_value(
+        ui,
+        "Smoothing",
+        Slider::new(&mut tone.smoothing_ms, 0..=2000).suffix(" ms"),
+    );
+    ui.checkbox(&mut tone.linear, tr("Average tile colors in linear light"));
+    let mut threshold = tone.black.is_some();
+    if ui
+        .checkbox(&mut threshold, tr("Use black for dark areas"))
+        .changed()
+    {
+        tone.black = threshold.then_some(8);
+    }
+    if let Some(level) = &mut tone.black {
+        adjust_value(ui, "Black threshold", Slider::new(level, 0..=64));
+    }
+    if ui.button(tr("Reset")).clicked() {
+        *tone = Tuning::default();
+    }
+}
+
 fn slider_rail(ui: &Ui, label: &str, value: &str) -> f32 {
     let font = TextStyle::Body.resolve(ui.style());
     let text_width = |text: &str| {
@@ -237,16 +290,20 @@ pub(in crate::ui) fn ambient_rate(
     label: &str,
     selected: Option<Rate>,
 ) -> Option<Rate> {
+    limited_rate(ui, label, selected, FPS_MAX)
+}
+
+fn limited_rate(ui: &mut Ui, label: &str, selected: Option<Rate>, max: u8) -> Option<Rate> {
     let mut picked = None;
     let mut fps = selected.unwrap_or_default().fps() as u8;
     // Leave room for the label and the value so the rail still fits narrow
     // windows and every translation.
-    let rail = slider_rail(ui, label, &format!("{FPS_MAX} fps"));
+    let rail = slider_rail(ui, label, &format!("{max} fps"));
     let changed = ui
         .scope(|ui| {
             ui.spacing_mut().slider_width = rail;
             ui.add(
-                Slider::new(&mut fps, FPS_MIN..=FPS_MAX)
+                Slider::new(&mut fps, FPS_MIN..=max)
                     .clamping(SliderClamping::Edits)
                     .text(tr(label))
                     .suffix(" fps"),
@@ -357,57 +414,7 @@ impl Controls {
     }
 
     fn adjust(&mut self, ui: &mut Ui) {
-        {
-            // Advanced labels have their own line. Size each rail for the value
-            // independently rather than shrinking every following control.
-            fn adjust_value(ui: &mut Ui, label: &str, slider: Slider<'_>) -> Response {
-                let caption = ui.label(tr(label));
-                ui.scope(|ui| {
-                    ui.spacing_mut().slider_width = ui
-                        .spacing()
-                        .slider_width
-                        .min((ui.available_width() - 88.).max(24.));
-                    ui.add(slider).labelled_by(caption.id)
-                })
-                .inner
-            }
-            let tone = &mut self.tuning;
-            for (label, field) in [
-                ("Brightness", &mut tone.brightness),
-                ("Saturation", &mut tone.saturation),
-            ] {
-                adjust_value(ui, label, Slider::new(field, 0..=200).suffix("%"));
-            }
-            let mut gamma = f32::from(tone.gamma) / 100.;
-            if adjust_value(
-                ui,
-                "Gamma",
-                Slider::new(&mut gamma, 0.5..=2.5).fixed_decimals(2),
-            )
-            .changed()
-            {
-                tone.gamma = (gamma * 100.).round() as u16;
-            }
-            adjust_value(
-                ui,
-                "Smoothing",
-                Slider::new(&mut tone.smoothing_ms, 0..=2000).suffix(" ms"),
-            );
-            ui.checkbox(&mut tone.linear, tr("Average tile colors in linear light"));
-            let mut threshold = tone.black.is_some();
-            if ui
-                .checkbox(&mut threshold, tr("Use black for dark areas"))
-                .changed()
-            {
-                tone.black = threshold.then_some(8);
-            }
-            if let Some(level) = &mut tone.black {
-                adjust_value(ui, "Black threshold", Slider::new(level, 0..=64));
-            }
-            if ui.button(tr("Reset")).clicked() {
-                *tone = Tuning::default();
-            }
-        }
+        adjust_tone(ui, &mut self.tuning);
         if let Some(rate) = ambient_rate(ui, "Refresh Rate", Some(self.rate)) {
             self.rate = rate;
         }
@@ -716,6 +723,7 @@ impl App {
         }
         compact_card(ui, |ui| {
             heading(ui, tr("Ambient"));
+            self.wifi.room_screen_status(ui);
             self.ambient_controls(ui, positions);
         });
     }
@@ -788,6 +796,7 @@ impl App {
         let scope = self.scene_command_scope(choices.keys().copied()).with((
             positions,
             &self.ambient_draft().extents,
+            &self.ambient_draft().orientations,
             self.snap.slot,
             self.pid,
         ));
@@ -824,6 +833,11 @@ impl App {
             spatial: controls.spatial,
             display: controls.displays.choice(wayland),
             tuning: controls.tuning,
+            orientations: draft
+                .orientations
+                .iter()
+                .filter_map(|(k, &v)| controls.checked.contains_key(k).then_some((*k, v)))
+                .collect(),
             extents: draft
                 .extents
                 .iter()

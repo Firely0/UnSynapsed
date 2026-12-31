@@ -6,7 +6,195 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-fn sample() -> Library {
+#[test]
+fn naga_sharing_selects_one_editor_and_never_includes_the_other_ones_macros() -> Result<()> {
+    let ble = 0x00e9;
+    let mut source = sample();
+    let catalog = source.products.entry(WIRED).or_default();
+    catalog
+        .entries
+        .insert("Tournament".into(), Default::default());
+    catalog.settings.insert(
+        "Tournament".into(),
+        [(
+            ble,
+            [("ble-sleep".into(), crate::catalog::Value::Sleep(300))].into(),
+        )]
+        .into(),
+    );
+    let dir = tempfile::tempdir()?;
+    let mut file = File::library(&source, ble)?;
+    assert_eq!(file.editor(), ble);
+    assert_eq!(file.options.model, WIRED);
+    for row in &mut file.options.rows {
+        row.select(row.name == "Tournament");
+        assert!(row.assignments.is_empty());
+    }
+    let path = file.export(dir.path())?;
+    let mut data: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(data["profiles"][0]["Controls"]["name"], "Tournament");
+    assert_eq!(data["macros"], json!([]));
+    for pid in [WIRED, DONGLE] {
+        assert!(File::open(&path, Some(pid)).is_err());
+    }
+    let file = File::open(&path, Some(ble))?;
+    let (copy, report) = file.merge(&Library::default(), route(WIRED).model)?;
+    assert!(report.contains("Tournament"));
+    assert!(copy.profiles.is_empty() && copy.macros.is_empty());
+    assert!(copy.products[&WIRED].entries.contains_key("Tournament"));
+    assert!(!copy.products.contains_key(&ble));
+    assert_eq!(
+        copy.products[&WIRED].settings["Tournament"],
+        source.products[&WIRED].settings["Tournament"]
+    );
+
+    let path = File::library(&source, DONGLE)?.export(dir.path())?;
+    assert_eq!(File::open(&path, Some(WIRED))?.editor(), WIRED);
+    assert!(File::open(&path, Some(ble)).is_err());
+    let dedicated: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(!dedicated["macros"].as_array().unwrap().is_empty());
+    data["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(dedicated["profiles"][1].clone());
+    fs::write(&path, serde_json::to_vec(&data)?)?;
+    assert!(File::open(&path, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_numbered_alias_must_leave_room_for_an_equivalent_original() -> Result<()> {
+    let ble = 0x00e9;
+    let model = route(WIRED).model;
+    let mut source = Library::default();
+    let mut saved = Library::default();
+    let mut catalog = Profiles {
+        selected: "Desk".into(),
+        entries: Default::default(),
+        ..Default::default()
+    };
+    for name in ["Desk", "Desk (2)"] {
+        source.profiles.push(Profile {
+            name: name.into(),
+            ..Default::default()
+        });
+        catalog.entries.insert(name.into(), Default::default());
+    }
+    source.products.insert(WIRED, catalog.clone());
+    catalog.entries.remove("Desk (2)");
+    catalog.settings.insert(
+        "Desk".into(),
+        [(
+            ble,
+            [("ble-sleep".into(), crate::catalog::Value::Sleep(300))].into(),
+        )]
+        .into(),
+    );
+    saved.products.insert(WIRED, catalog);
+    saved.profiles.push(Profile {
+        name: "Desk".into(),
+        maps: [(4, Binding::default())].into(),
+        ..Default::default()
+    });
+    for editor in [WIRED, ble] {
+        let dir = tempfile::tempdir()?;
+        let path = File::library(&source, editor)?.export(dir.path())?;
+        let apply = |before| File::open(&path, Some(editor))?.merge(before, model);
+        let (result, _) = apply(&saved)?;
+        let names: BTreeSet<_> = if editor == WIRED {
+            assert_eq!(result.products, saved.products);
+            assert_eq!(result.profiles[0], saved.profiles[0]);
+            result.profiles.iter().map(|p| p.name.as_str()).collect()
+        } else {
+            assert_eq!(result.profiles, saved.profiles);
+            let set = &result.products[&WIRED];
+            assert_eq!(set.selected, "Desk");
+            assert_eq!(set.settings, saved.products[&WIRED].settings);
+            set.entries.keys().map(String::as_str).collect()
+        };
+        assert_eq!(names, ["Desk", "Desk (2)", "Desk (3)"].into());
+        assert_eq!(apply(&result)?.0, result);
+    }
+    Ok(())
+}
+
+#[test]
+fn plain_profile_copies_stay_separate_from_pending_switches_in_the_same_editor() -> Result<()> {
+    use crate::model::switches::{Button, Hint, Local, Reference};
+    const BLE: u16 = 0x00e9;
+    let mut lib = Library::default();
+    lib.profiles.push(Profile {
+        name: "Desk".into(),
+        ..Default::default()
+    });
+    lib.products.insert(
+        WIRED,
+        Profiles {
+            selected: "Desk".into(),
+            entries: [("Desk".into(), Default::default())].into(),
+            ..Default::default()
+        },
+    );
+    for owner in [WIRED, BLE] {
+        lib.pending_switches = vec![Hint {
+            source: Local {
+                model: owner,
+                name: "Desk".into(),
+            },
+            source_id: Some("private-guid".into()),
+            button: if owner == BLE {
+                Button::Catalog {
+                    input: "ScrollButton".into(),
+                    shift: false,
+                }
+            } else {
+                Button::Mouse(3)
+            },
+            target: Reference {
+                model: owner,
+                id: "target".into(),
+                lighting: None,
+            },
+            suggestion: None,
+        }];
+        for editor in [WIRED, BLE] {
+            let dir = tempfile::tempdir()?;
+            let export = File::library(&lib, editor)?;
+            assert_eq!(
+                export
+                    .options
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("Pending profile switches")),
+                editor == owner
+            );
+            let path = export.export(dir.path())?;
+            assert!(!fs::read_to_string(&path)?.contains("private-guid"));
+            let import = |old| File::open(&path, Some(editor))?.merge(old, route(WIRED).model);
+            let (after, _) = import(&lib)?;
+            assert_eq!(after.pending_switches, lib.pending_switches);
+            assert_eq!(import(&after)?.0, after);
+            if editor != owner {
+                assert_eq!(after, lib);
+                continue;
+            }
+            let added = Local {
+                model: editor,
+                name: "Desk (2)".into(),
+            };
+            assert!(added.exists(&after));
+            assert!(after.pending_switches[0].vacant(&after));
+            if editor == BLE {
+                assert_eq!(after.profiles, lib.profiles);
+            } else {
+                assert_eq!(after.products, lib.products);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sample() -> Library {
     let mut p = Profile {
         name: "Tournament".into(),
         ..Profile::default()
@@ -45,6 +233,252 @@ fn sample() -> Library {
     let folder = lib.folders.add(&[], "Favorites").unwrap();
     lib.folders.place("Tap", &folder).unwrap();
     lib
+}
+
+#[test]
+fn dense_action_lists_round_trip_through_the_writer_and_older_folderless_files() -> Result<()> {
+    let mut lib = sample();
+    lib.macros[1].steps = (0..2048)
+        .flat_map(|_| [Step::Down(4), Step::Delay(1), Step::Up(4)])
+        .collect();
+    let dir = tempfile::tempdir()?;
+    let path = File::library(&lib, DONGLE)?.export(dir.path())?;
+    let mut bytes: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(bytes.get("folders").is_some());
+    for legacy in [false, true] {
+        if legacy {
+            bytes.as_object_mut().unwrap().remove("folders");
+            fs::write(&path, serde_json::to_vec(&bytes)?)?;
+        }
+        let file = File::open(&path, Some(DONGLE))?;
+        assert_eq!(file.editor(), WIRED);
+        let (imported, _) = file.merge(&Library::default(), route(WIRED).model)?;
+        assert_eq!(
+            imported.macros.iter().find(|m| m.name == "Tap"),
+            Some(&lib.macros[1])
+        );
+        assert_eq!(imported.folders.is_empty(), legacy);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_desktop_profile_action_never_transfers_its_program_or_device_approval() -> Result<()> {
+    use crate::bindings::switch::{Action, Local, Scene};
+    let dir = tempfile::tempdir()?;
+    let mut source = sample();
+    let local = Step::Switch(Box::new(Action::Local(Box::new(Local {
+        model: NAGA_V2,
+        name: "Alternate".into(),
+        program: [3; 32],
+        approval: [5; 32],
+        scene: Some(Scene {
+            target: unsynapsed_engine::studio::Output::Mouse,
+            name: "Green".into(),
+            revision: [4; 32],
+        }),
+    }))));
+    source.macros[1].steps = vec![local.clone()];
+    let export = File::library(&source, WIRED)?;
+    assert_eq!(
+        export.options.warnings,
+        [crate::bindings::switch::REVIEW_LOCAL]
+    );
+    let path = export.export(dir.path())?;
+    let mut bytes: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for word in ["program", "approval", "revision"] {
+        assert!(!bytes["macros"].to_string().contains(word));
+    }
+    let expected = Step::Switch(Box::new(Action::Choose {
+        lighting: false,
+        source: json!({
+            "targetModel": NAGA_V2, "localProfile": "Alternate", "localLighting": "Green",
+        }),
+    }));
+    for explicit in [false, true] {
+        if explicit {
+            let tap = bytes["macros"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["name"] == "Tap")
+                .unwrap();
+            tap["steps"] = json!([local]);
+            fs::write(&path, serde_json::to_vec(&bytes)?)?;
+        }
+        let file = File::open(&path, None)?;
+        assert_eq!(
+            file.options.warnings,
+            [crate::bindings::switch::REVIEW_LOCAL]
+        );
+        let (copy, _) = file.merge(&Library::default(), route(WIRED).model)?;
+        assert_eq!(
+            copy.macros.iter().find(|m| m.name == "Tap").unwrap().steps,
+            std::slice::from_ref(&expected)
+        );
+        let (again, _) = File::open(&path, None)?.merge(&copy, route(WIRED).model)?;
+        assert_eq!(again, copy);
+    }
+    assert_eq!(source.macros[1].steps, [local]);
+    Ok(())
+}
+
+#[test]
+fn transfer_counts_are_checked_before_decoding_any_profile_or_action() -> Result<()> {
+    let file = tempfile::NamedTempFile::with_suffix(".unsynapsed")?;
+    let doc = json!({"profiles":[0], "macros":vec![json!({"steps":[]});4097]});
+    fs::write(file.path(), serde_json::to_vec(&doc)?)?;
+    let error = File::open(file.path(), None).err().unwrap();
+    assert_eq!(error.to_string(), "Too many macros");
+    Ok(())
+}
+
+#[test]
+fn the_profile_limit_applies_to_the_selected_file_and_never_to_the_library() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut source = Library::default();
+    let set = source.products.entry(NAGA_V2).or_default();
+    for n in 1..=MAX_PROFILES {
+        set.entries.insert(format!("Work {n}"), Default::default());
+    }
+    let mut picker = File::library(&source, NAGA_V2)?;
+    assert_eq!(picker.options.rows.len(), MAX_PROFILES + 1);
+    for row in &mut picker.options.rows {
+        row.select(row.name == "Work 512");
+    }
+    let path = picker.export(dir.path())?;
+    let one = File::open(&path, None)?;
+    assert_eq!(one.options.rows.len(), 1);
+    assert_eq!(one.options.rows[0].name, "Work 512");
+    let mut picker = File::library(&source, NAGA_V2)?;
+    picker.options.rows[0].select(false);
+    let path = picker.export(dir.path())?;
+    assert_eq!(File::open(&path, None)?.options.rows.len(), MAX_PROFILES);
+    let over = File::library(&source, NAGA_V2)?
+        .export(dir.path())
+        .unwrap_err();
+    assert!(over.to_string().contains("512"));
+    let mut data: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let profiles = data["profiles"].as_array_mut().unwrap();
+    let mut extra = profiles[0].clone();
+    extra["Controls"]["name"] = json!("Extra");
+    profiles.push(extra);
+    fs::write(&path, serde_json::to_vec(&data)?)?;
+    assert!(
+        File::open(&path, None)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("512")
+    );
+    Ok(())
+}
+
+#[test]
+fn turn_paths_are_opt_in_and_source_approval_never_changes_local_identity() -> Result<()> {
+    use crate::{
+        catalog::turn::{Game, Program},
+        product::{Assignment as Button, Preference},
+    };
+    let dir = tempfile::tempdir()?;
+    let model = PRODUCTS[&235].model;
+    let path = dir.path().join("private-path").join("game.exe");
+    let key = Game::field("Button4", false);
+    let source = |program: Program, approved_for, value| {
+        let mut library = Library::default();
+        let set = library.products.entry(model).or_default();
+        set.entries.get_mut("Default").unwrap()[0].insert(
+            "Button4".into(),
+            Button {
+                binding: Binding {
+                    value,
+                    ..Binding::new(ActionKind::Perfect180)
+                },
+                name: None,
+            },
+        );
+        Game::save(
+            set,
+            "Button4",
+            false,
+            Some(Game {
+                program,
+                approved_for,
+            }),
+        );
+        library
+    };
+    let approved = source(Program::File(path.clone()), Some(model), 2050);
+    for with_path in [false, true] {
+        for approval in [None, Some(model)] {
+            let folder = tempfile::tempdir()?;
+            let original = source(Program::File(path.clone()), approval, 2050);
+            let mut share = File::library(&original, model)?;
+            assert_eq!(
+                share.options.rows[0].turn_paths,
+                std::slice::from_ref(&path)
+            );
+            assert!(!share.options.include_turn_paths);
+            share.options.include_turn_paths = with_path;
+            let file = share.export(folder.path())?;
+            let text = fs::read_to_string(&file)?;
+            assert_eq!(text.contains("private-path"), with_path);
+            assert!(!text.contains("approved_for"));
+            if with_path {
+                // A file made by an older version could include a source PID.
+                let mut old: Value = serde_json::from_str(&text)?;
+                old["profiles"][0]["Controls"]["preferences"][&key]["Turn"]["approved_for"] =
+                    json!(model);
+                fs::write(&file, serde_json::to_vec(&old)?)?;
+            }
+            let import = |destination: &Library, include| -> Result<Library> {
+                let mut incoming = File::open(&file, Some(model))?;
+                assert!(!incoming.options.include_turn_paths);
+                incoming.options.include_turn_paths = include;
+                Ok(incoming.merge(destination, route(DOCK).model)?.0)
+            };
+            for include in [false, true] {
+                let new = import(&Library::default(), include)?;
+                assert_eq!(import(&new, include)?, new);
+                assert_eq!(import(&approved, include)?, approved);
+                let set = &new.products[&model];
+                let game = set.preferences.get("Default (2)").and_then(|s| s.get(&key));
+                if with_path && include {
+                    assert_eq!(
+                        game,
+                        Some(&Preference::Turn(Game {
+                            program: Program::File(path.clone()),
+                            approved_for: None,
+                        }))
+                    );
+                } else {
+                    assert!(game.is_none());
+                }
+                let different = source(Program::File(path.clone()), Some(model), 1900);
+                let changed = import(&different, include)?;
+                assert_eq!(changed.products[&model].entries.len(), 2);
+                assert_eq!(import(&changed, include)?, changed);
+                assert_eq!(
+                    Game::saved(&changed.products[&model], "Button4", false)
+                        .unwrap()
+                        .approved_for,
+                    Some(model)
+                );
+            }
+        }
+    }
+    // Built-in game IDs have no private path, but also never confer approval.
+    let preset = source(Program::Preset("valorant".into()), Some(model), 2050);
+    let file = File::library(&preset, model)?.export(dir.path())?;
+    let text = fs::read_to_string(&file)?;
+    assert!(text.contains("valorant") && !text.contains("approved_for"));
+    assert_eq!(
+        File::open(&file, None)?
+            .merge(&preset, route(DOCK).model)?
+            .0,
+        preset
+    );
+    Ok(())
 }
 
 #[test]
@@ -282,6 +716,66 @@ fn switchblade_profile_keeps_icons_and_bindings_together_only_on_matching_models
         data["profiles"][0]["Controls"]["buttons"] = json!([{}, {}]);
         fs::write(&path, serde_json::to_vec(&data)?)?;
         assert!(File::open(&path, None).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn mouse_button_sessions_are_inactive_and_connection_specific_after_sharing() -> Result<()> {
+    use crate::product::Assignment;
+    use unsynapsed_engine::game_keys::{assignments, mouse_ports};
+    for pid in [0x15, 0x1f, 0x25, 0x2e, 0x36, 0x3e, 0x3f, 0x40, 0x45] {
+        let other = if pid == mouse_ports::EPIC_DOCK {
+            mouse_ports::EPIC_WIRED
+        } else {
+            mouse_ports::EPIC_DOCK
+        };
+        let temp = tempfile::tempdir()?;
+        let p = &crate::catalog::PRODUCTS[&pid];
+        let mut source = Library::default();
+        let set = source.products.entry(pid).or_default();
+        set.copy_active("Thumbs".into(), false);
+        let layer = &mut set.entries.get_mut("Thumbs").unwrap()[0];
+        for b in &p.layout().buttons {
+            if mouse_ports::physical_only(p, b) && b.editable(p) {
+                layer.insert(
+                    b.id.clone(),
+                    Assignment {
+                        binding: Binding {
+                            value: 9,
+                            ..Binding::new(ActionKind::Shortcut)
+                        },
+                        name: None,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            layer.len(),
+            match pid {
+                0x25 | 0x36 | 0x45 => 6,
+                0x3f => 18,
+                _ => 12,
+            }
+        );
+        let path = File::library(&source, pid)?.export(temp.path())?;
+        assert!(File::open(&path, Some(other)).is_err());
+        let import = |lib: &Library| File::open(&path, Some(pid))?.merge(lib, route(DOCK).model);
+        let (copy, _) = import(&Library::default())?;
+        let back = &copy.products[&pid];
+        assert_eq!(
+            back.entries["Thumbs"],
+            source.products[&pid].entries["Thumbs"]
+        );
+        assert_eq!(back.selected, "Default");
+        assert!(back.onboard.is_empty());
+        // Only the ordinary wired pointer remains available to game links.
+        assert_eq!(
+            assignments::linkable_profile(p, true, back, "Thumbs"),
+            !mouse_ports::dock(pid)
+        );
+        assert!(!copy.products.contains_key(&other));
+        assert_eq!(import(&copy)?.0, copy);
     }
     Ok(())
 }

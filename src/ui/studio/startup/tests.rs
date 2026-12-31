@@ -326,7 +326,7 @@ fn a_dimmer_or_manual_profile_switch_disarms_delayed_playback() {
         name: "Default".into(),
         slot: key(1),
         from: None,
-        origin: crate::ui::switching::Origin::Reopen,
+        origin: crate::ui::switching::Origin::Reopen(Unit::new(PID, b"keyboard", 2)),
     };
     app.request_switch(selection.clone());
     assert!(app.studio.startup.contains_key(&KEYBOARD));

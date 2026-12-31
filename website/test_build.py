@@ -23,6 +23,7 @@ class SnapTapTests(unittest.TestCase):
         old = ["Lighting", "Snap Tap"]
         self.assertEqual(build.snap_tap(old, "controls"), (old, "controls"))
         self.assertEqual(build.snap_tap(old, "controls", None), (["Lighting"], "controls"))
+        self.assertEqual(build.snap_tap([], "id", "edit-only"), (["Snap Tap (editing only)"], "local"))
         self.assertEqual(build.snap_tap(old, "controls", "firmware"),
                          (["Lighting", "Snap Tap (on device)"], "controls"))
         for access, expected in [("id", "local"), ("read", "read"), ("controls", "controls")]:
@@ -100,6 +101,66 @@ class SnapTapTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.legacy(legacy_software_snap_tap=invalid)
 
+    def test_connection_assignment_counts_never_give_an_offline_layout_device_access(self):
+        c = dict(pid="0A72", editable_inputs=7, writable=False)
+        names = []
+        self.assertEqual(build.assignment_features(c, names, "id"), "id")
+        counts = dict(inputs=7, device=0, local=0, linked=0, offline=7)
+        c["assignment_support"] = counts
+        self.assertEqual(build.assignment_features(c, names, "id"), "local")
+        self.assertEqual(names, ["Offline editing only (7)"])
+        for bad in (dict(device=7, offline=0), dict(local=7), dict(offline=8)):
+            with self.assertRaises(ValueError):
+                build.assignment_features(c | dict(assignment_support=counts | bad), [], "id")
+
+    def test_bluetooth_lighting_alone_never_promises_slot_switching_or_uploads(self):
+        c = dict(pid="02F6", connection="Bluetooth 02F6", transport="BLE", writable=True,
+                 wifi=False, hue_bridge=False, profile_route="ble-selection", requires_paired_id=None,
+                 controls=["Backlight effect"], read_only=[], separate_actions=[], dedicated=False,
+                 pairing_receiver=False, naga_v2_wheel=False, automatic_polling=False,
+                 keymap_selection=False, local_playback={}, resizable_dpi_stages=False,
+                 polling_rates=[], dpi_limit=None, windows_filter_inputs=[], acknowledgment_only=[])
+        c["import"] = False
+        for slots in (1, 5):
+            route = build.route(c, {"onboard": {"slots": slots}}, {})
+            self.assertIn("Backlight effect", route["features"])
+            self.assertEqual("Profile switching" in route["features"], slots > 1)
+            self.assertEqual("Profile inventory (read only)" in route["features"], slots == 1)
+            self.assertNotIn("storage", route)
+
+    def test_shared_bluetooth_address_is_never_a_usb_control(self):
+        desc = "Identification only"
+        record = dict(transport="Shared", connection="Bluetooth 0A65", reports=desc,
+                      input_test=False, has_controls=False, desktop_inputs=[])
+        self.assertEqual(build.extra_route("0A65", True, desc, record),
+                         dict(kind="Bluetooth", pid="0A65", features=[], access="id"))
+        with self.assertRaises(ValueError):
+            build.extra_route("0A66", True, desc, record)
+        with self.assertRaises(ValueError):
+            build.extra_route("0A65", True, desc, record | dict(has_controls=True))
+
+    def test_fixed_receiver_links_to_both_editors_without_claiming_controls(self):
+        record = dict(transport="Shared", connection="USB 1532:0904", reports="Identification only",
+                      input_test=False, has_controls=False, desktop_inputs=[], fixed_children=["0075", "023E"])
+
+        def kit(ids):
+            route = build.extra_route("0904", True, record["reports"], record | dict(fixed_children=ids))
+            models = [dict(id=i, name=f, family=f, paths=[dict(pid=i)]) for i, f in
+                      [("0075", "Mouse"), ("023E", "Keyboard")]]
+            build.link_fixed_receivers(models + [dict(paths=[route])])
+            return route, models
+
+        receiver, models = kit(record["fixed_children"])
+        self.assertEqual(receiver["access"], "id")
+        self.assertEqual([c["pid"] for c in receiver["children"]], ["0075", "023E"])
+        for model in models:
+            self.assertEqual(model["paths"][0]["fixedReceiver"], "0904")
+        for bad in [[], ["023E", "0075"], ["0075", "0075"], ["0075", "9999"]]:
+            with self.assertRaises(ValueError):
+                kit(bad)
+        with self.assertRaises(ValueError):
+            build.extra_route("0A65", True, record["reports"], record | dict(connection="Bluetooth 0A65"))
+
     def test_legacy_bluetooth_keeps_its_transport_and_software_only_access(self):
         records = [["0206", "0206", "BLE", "Keyboard", "Turret Keyboard"],
                    ["0014", "0013", "Bluetooth", "Mouse", "Orochi 2011"]]
@@ -165,14 +226,78 @@ class SnapTapTests(unittest.TestCase):
 
 
 class DisplayTests(unittest.TestCase):
+    def test_wayland_bluetooth_is_explicit_and_connection_specific(self):
+        current = dict(connection="Bluetooth 02D6", transport="BLE", wayland_bluetooth_game_input=True)
+        for platform in build.SYSTEMS:
+            path = dict(pid="02D6")
+            build.game_input(path, platform, current, True)
+            self.assertEqual(path.get("gameInput"), "bluetooth-or-x11" if platform == "linux" else None)
+        for wrong in [dict(connection="Bluetooth 02D7"), dict(transport="Shared"),
+                      dict(wayland_usb_game_input=True)]:
+            with self.assertRaises(ValueError):
+                build.game_input(dict(pid="02D6"), "linux", current | wrong, True)
+        # A previous release inventory can have the Bluetooth connection but no evdev route.
+        path = dict(pid="02D6")
+        build.game_input(path, "linux", dict(connection="Bluetooth 02D6", transport="BLE"), True)
+        self.assertEqual(path["gameInput"], "x11")
+
+    def test_docked_mouse_buttons_do_not_advertise_global_desktop_playback(self):
+        desc = "Polling · Local button playback · Local macros"
+        dock = dict(connection="USB 1532:003F", reports=desc, transport="Other",
+                    desktop_inputs=["RightClick", "1"], has_controls=True, input_test=False,
+                    mouse_session=dict(inputs=["RightClick", "1"], wayland=True, switch_123=False))
+        for platform, label in [("windows", "Extra button actions and macros (2)"),
+                                ("linux", "Button remapping and macros on Wayland (2)"),
+                                ("macos", "Offline button editing only (2)")]:
+            path = build.extra_route("003F", False, desc, dock)
+            build.game_input(path, platform, dock | dict(wayland_usb_game_input=platform == "linux"), False)
+            self.assertEqual(path["features"], ["Polling", label])
+            self.assertEqual(path["mouseInputs"], 2)
+            self.assertNotIn("desktop", path)
+            self.assertNotIn("gameInput", path)
+        for bad in [[], ["1", "1"], ["2"]]:
+            with self.assertRaises(ValueError):
+                build.game_input(build.extra_route("003F", False, desc, dock), "windows",
+                                 dock | dict(mouse_session=dock["mouse_session"] | dict(inputs=bad)), False)
+        with self.assertRaises(ValueError):
+            build.game_input(build.extra_route("003F", False, desc, dock), "linux", dock, False)
+
+    def test_wired_pointer_and_windows_only_thumb_bindings_remain_separate(self):
+        desc = "Polling · Local button playback · Local macros"
+        mouse = dict(connection="USB 1532:0036", reports=desc, transport="Other",
+                     desktop_inputs=["RightClick", "1"], has_controls=True, input_test=False,
+                     mouse_session=dict(inputs=["1"], wayland=False, switch_123=True),
+                     wayland_usb_game_input=True)
+        path = build.extra_route("0036", False, desc, mouse)
+        build.game_input(path, "linux", mouse, False)
+        self.assertEqual(path["desktop"], 1)
+        self.assertEqual(path["mouseInputs"], 1)
+        self.assertTrue(path["switch123"])
+        self.assertNotIn("mouseWayland", path)
+        self.assertIn("Offline button editing only (1)", path["features"])
+        self.assertEqual(path["gameInput"], "usb-or-x11")
+
+    def test_cable_audio_requires_the_reported_direction(self):
+        names = []
+        build.media_features(names, dict(installed_cable_app_audio=["microphone"]))
+        self.assertEqual(names, ["Mic effects for apps (requires a virtual audio cable)"])
+        build.media_features(names, dict(installed_cable_app_audio=["playback"]))
+        self.assertEqual(names[-1], "Playback effects for apps (requires a virtual audio cable)")
+
     def test_keyboard_pairing_requires_an_explicit_receiver_capability(self):
         receiver = dict(pairing_receiver=True)
         self.assertEqual(build.pairing_features(receiver), ["Mouse pairing"])
+        self.assertEqual(build.pairing_features(dict(receiver, pairing_by_firmware=True,
+                                                     mouse_pairing=True, keyboard_pairing=True)),
+                         ["Mouse or keyboard pairing (firmware dependent)"])
         self.assertEqual(build.pairing_features(dict(receiver, keyboard_pairing=False)),
                          ["Mouse pairing"])
         self.assertEqual(build.pairing_features(dict(receiver, keyboard_pairing=True)),
                          ["Mouse pairing", "Keyboard pairing"])
         self.assertEqual(build.pairing_features(dict(pairing_receiver=False, keyboard_pairing=True)), [])
+        self.assertEqual(build.pairing_features(dict(receiver, mouse_pairing=False, keyboard_pairing=True)),
+                         ["Keyboard pairing"])
+        self.assertEqual(build.pairing_features(dict(receiver, mouse_pairing=False)), [])
 
     def test_display_stands_retain_the_usb_address_from_the_native_audit(self):
         for pid in ["0F12", "0F28"]:
@@ -201,6 +326,19 @@ class DisplayTests(unittest.TestCase):
 
     def test_input_tests_are_separate_from_desktop_mappings(self):
         test = "USB ID · Optional input test"
+        console = dict(pid="0A72", connection="USB 1532:0A72", transport="Xbox",
+                       wifi=False, hue_bridge=False, profile_route="none", controls=[],
+                       read_only=[], writable=False, hardware=False, separate_actions=[],
+                       reports=test, dedicated=False, pairing_receiver=False, naga_v2_wheel=False,
+                       automatic_polling=False, keymap_selection=False, local_playback={},
+                       resizable_dpi_stages=False, requires_paired_id=None, polling_rates=[],
+                       dpi_limit=None, windows_filter_inputs=[], acknowledgment_only=[])
+        console["import"] = False
+        model = dict(onboard=dict(slots=0))
+        for flag in [True, False]:
+            path = build.route(console | dict(input_test=flag), model, {})
+            self.assertEqual(path["access"], "read" if flag else "id")
+            self.assertEqual(path["features"], ["Optional input test (read only)"] if flag else [])
         pad = dict(transport="Other", reports=test, input_test=True,
                    has_controls=False, desktop_inputs=[])
         self.assertEqual(build.extra_route("0900", False, test, pad)["access"], "read")

@@ -1,6 +1,9 @@
 use super::{Area, Bridge};
-use crate::studio::{Kind, Timeline, layout::Layout};
-use crate::wifi::GameLink;
+use crate::studio::{Timeline, layout::Layout};
+use crate::wifi::{
+    GameLink,
+    scenes::{Show, Track},
+};
 use anyhow::{Context, Result, bail, ensure};
 use dtls::{cipher_suite::CipherSuiteId, config::Config, conn::DTLSConn};
 use std::{
@@ -27,21 +30,23 @@ fn config(app: &str, client: Arc<Zeroizing<[u8; 16]>>) -> Config {
     }
 }
 
+#[derive(Default)]
 struct State {
     stop: AtomicBool,
     active: AtomicBool,
     level: AtomicU8,
     link: GameLink,
-    effect: Mutex<Option<Timeline>>,
+    effect: Mutex<Option<Show>>,
+    playing: Mutex<Option<Track>>,
 }
 pub struct Session {
     task: Option<JoinHandle<Result<()>>>,
     state: Arc<State>,
 }
 impl Session {
-    pub fn begin(b: Bridge, area: Area, t: Timeline, level: u8) -> Result<Self> {
+    pub fn begin(b: Bridge, area: Area, show: Show, level: u8) -> Result<Self> {
         ensure!(
-            level <= 100 && Area::supports(&t),
+            level <= 100 && show.fits(None) && Area::supports(show.timeline()),
             "Choose a compatible Hue scene"
         );
         ensure!(
@@ -49,24 +54,22 @@ impl Session {
             "Pair this bridge again to enable Entertainment"
         );
         area.available(&area)?;
+        show.check_meter()?;
         let state = Arc::new(State {
-            stop: false.into(),
-            active: false.into(),
             level: level.into(),
-            link: GameLink::default(),
-            effect: Mutex::default(),
+            ..Default::default()
         });
         let s = state.clone();
         let task = thread::Builder::new()
             .name("Hue area".into())
-            .spawn(move || run(&b, &area, t, s))?;
+            .spawn(move || run(&b, &area, show, s))?;
         Ok(Self {
             task: Some(task),
             state,
         })
     }
     pub fn active(&self) -> bool {
-        self.state.active.load(Ordering::Acquire)
+        self.state.active.load(Ordering::Acquire) && !self.stopping()
     }
     pub fn stopping(&self) -> bool {
         self.state.stopped()
@@ -81,15 +84,22 @@ impl Session {
     pub fn level(&self, value: u8) {
         self.state.level.store(value.min(100), Ordering::Relaxed);
     }
-    pub fn effect(&self, mut t: Timeline) -> Result<()> {
-        ensure!(Area::supports(&t), "Choose a compatible Hue scene");
-        t.positions.clear();
-        t.extents.clear();
+    pub fn playing(&self) -> Option<Track> {
+        let playing = self.state.playing.lock().ok()?;
+        if self.active() { playing.clone() } else { None }
+    }
+    pub fn effect(&self, show: Show) -> Result<()> {
+        ensure!(
+            show.fits(None) && Area::supports(show.timeline()),
+            "Choose a compatible Hue scene"
+        );
+        ensure!(!self.stopping(), "Hue stream stopped");
+        show.check_meter()?;
         *self
             .state
             .effect
             .lock()
-            .map_err(|_| anyhow::anyhow!("Hue stream stopped"))? = Some(t);
+            .map_err(|_| anyhow::anyhow!("Hue stream stopped"))? = Some(show);
         Ok(())
     }
     pub fn take_finished(slot: &mut Option<Self>) -> Option<Result<()>> {
@@ -116,9 +126,11 @@ impl State {
         self.stop.load(Ordering::Acquire)
     }
 }
-fn run(b: &Bridge, area: &Area, mut t: Timeline, state: Arc<State>) -> Result<()> {
-    t.positions.clear();
-    t.extents.clear();
+fn run(b: &Bridge, area: &Area, show: Show, state: Arc<State>) -> Result<()> {
+    if state.stopped() {
+        return Ok(());
+    }
+    let meter = show.meter()?;
     let app = b.application()?;
     let key = b
         .client
@@ -130,6 +142,10 @@ fn run(b: &Bridge, area: &Area, mut t: Timeline, state: Arc<State>) -> Result<()
         .enable_all()
         .build()?;
     area.available(&b.current(area)?)?;
+    if state.stopped() {
+        return Ok(());
+    }
+    show.check_meter()?;
     if state.stopped() {
         return Ok(());
     }
@@ -148,7 +164,7 @@ fn run(b: &Bridge, area: &Area, mut t: Timeline, state: Arc<State>) -> Result<()
         .map_err(|_| {
             anyhow::anyhow!("Hue could not start an authenticated stream. Reconnect or pair again.")
         })?;
-        let sent = play(&connection, b, area, &app, &state, t).await;
+        let sent = play(&connection, b, area, &app, &state, show, meter).await;
         let _ = timeout(Duration::from_secs(1), connection.close()).await;
         sent
     });
@@ -159,13 +175,52 @@ fn run(b: &Bridge, area: &Area, mut t: Timeline, state: Arc<State>) -> Result<()
         (result, other) => result.and(other),
     }
 }
+struct AreaWatch {
+    checked: Instant,
+    pending: Option<tokio::task::JoinHandle<Result<Area>>>,
+}
+
+impl AreaWatch {
+    fn refresh(&mut self, bridge: &Bridge, area: &Area) {
+        if self.pending.is_none() && self.checked.elapsed() >= Duration::from_secs(3) {
+            let bridge = bridge.clone();
+            let area = area.clone();
+            self.pending = Some(tokio::task::spawn_blocking(move || bridge.current(&area)));
+        }
+    }
+
+    // A completed check must take effect before the next datagram, even
+    // when its result arrived during audio capture or frame rendering.
+    async fn ready(&mut self, area: &Area, app: &str, state: &State) -> Result<bool> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            let current = self
+                .pending
+                .take()
+                .unwrap()
+                .await
+                .context("Hue state check stopped")??;
+            ensure!(
+                current.owns(app) && area.same_layout(&current),
+                "The active Hue controller or area has changed."
+            );
+            self.checked = Instant::now();
+        }
+        Ok(!state.stopped())
+    }
+}
+
 async fn play(
     connection: &DTLSConn,
     b: &Bridge,
     area: &Area,
     app: &str,
     state: &State,
-    mut t: Timeline,
+    mut show: Show,
+    mut meter: Option<crate::meter::Meter>,
 ) -> Result<()> {
     if state.stopped() {
         return Ok(());
@@ -175,13 +230,15 @@ async fn play(
         current.owns(app) && area.same_layout(&current),
         "The bridge did not confirm this area for UnSynapsed."
     );
-    let mut watch = None;
-    let mut checked = Instant::now();
-    let mut meter = None;
+    let mut watch = AreaWatch {
+        checked: Instant::now(),
+        pending: None,
+    };
     let layout = area.layout();
     let mut packet = Vec::with_capacity(52 + 7 * area.points.len());
     let mut seq = 0u8;
     let mut start = Instant::now();
+    let mut changed = true;
     let mut tick = tokio::time::interval(Duration::from_millis(40));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !state.stopped() {
@@ -189,68 +246,58 @@ async fn play(
         if state.stopped() {
             break;
         }
-        if let Some(next) = state
+        watch.refresh(b, area);
+        let queued = state
             .effect
             .lock()
             .map_err(|_| anyhow::anyhow!("Hue stream stopped"))?
-            .take()
-        {
-            t = next;
+            .take();
+        if let Some(next) = queued {
+            meter = next.meter()?;
+            show = next;
             start = Instant::now();
+            changed = true;
         }
-        if t.layers
-            .iter()
-            .any(|l| l.enabled() && l.kind == Kind::Audio)
-        {
-            if meter.is_none() {
-                meter = Some(crate::meter::open()?);
-            }
-        } else {
-            meter = None;
-        }
+        let t = show.timeline();
         let peak = meter
             .as_mut()
-            .map(crate::meter::Meter::peak)
+            .map(crate::meter::Meter::frame)
             .transpose()?
             .unwrap_or_default();
-        let ms = (start.elapsed().as_millis() % u128::from(t.length)) as u32;
+        let ms = show.time(start, Instant::now());
         let level = state.level.load(Ordering::Relaxed);
         let game = state.link.frame();
         frame(
             &mut packet,
             area,
             &layout,
-            &t,
+            t,
             game.as_deref(),
             (ms, seq, level, peak),
         )?;
+        if let Some(meter) = &meter {
+            meter.check_network_frame()?;
+        }
+        if !watch.ready(area, app, state).await? {
+            break;
+        }
         let len = connection
             .write(&packet, Some(Duration::from_millis(650)))
             .await
             .map_err(|_| anyhow::anyhow!("The Hue stream was interrupted"))?;
         ensure!(len == packet.len(), "Hue frame was incomplete");
+        if !watch.ready(area, app, state).await? {
+            break;
+        }
+        if changed {
+            *state
+                .playing
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Hue stream stopped"))? = show.track();
+            changed = false;
+        }
         state.active.store(true, Ordering::Release);
         seq = seq.wrapping_add(1);
-        if watch
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
-            let current: Area = watch
-                .take()
-                .unwrap()
-                .await
-                .context("Hue state check stopped")??;
-            ensure!(
-                current.owns(app) && area.same_layout(&current),
-                "The active Hue controller or area has changed."
-            );
-            checked = Instant::now();
-        }
-        if watch.is_none() && checked.elapsed() >= Duration::from_secs(3) {
-            let b = b.clone();
-            let area = area.clone();
-            watch = Some(tokio::task::spawn_blocking(move || b.current(&area)));
-        }
     }
     Ok(())
 }
@@ -261,7 +308,7 @@ fn frame(
     layout: &Layout,
     t: &Timeline,
     game: Option<&Frame>,
-    (ms, seq, level, peak): (u32, u8, u8, f32),
+    (ms, seq, level, peak): (u32, u8, u8, impl Into<crate::meter::Signal> + Copy),
 ) -> Result<()> {
     packet.clear();
     packet.extend_from_slice(b"HueStream");
@@ -286,7 +333,7 @@ fn frame(
 mod tests {
     use super::super::{Resource, area};
     use super::*;
-    use crate::studio::Layer;
+    use crate::studio::{Kind, Layer};
     const AREA_ID: &str = "1d6bfe4d-2100-4aaa-b3fe-fab000000003";
     const APP_ID: &str = "c23000d3-120b-4fd1-8dbc-2aa000000010";
 
@@ -326,6 +373,28 @@ mod tests {
     }
 
     #[test]
+    fn spectrum_follows_entertainment_positions_and_keeps_channel_ids() -> Result<()> {
+        use crate::meter::{Mode, Signal};
+        let a = area(room(), [1; 32])?;
+        let t = Timeline {
+            level: 100,
+            layers: vec![Layer::new(Kind::Audio, 4000)],
+            ..Default::default()
+        };
+        let mut packet = vec![];
+        for low in [true, false] {
+            let bars = std::array::from_fn(|i| if (i < 8) == low { 60 } else { 0 });
+            let signal = Signal::synthetic(Mode::Spectrum, 1., bars);
+            frame(&mut packet, &a, &a.layout(), &t, None, (0, 0, 100, signal))?;
+            assert_eq!(packet.len(), 66);
+            assert_eq!((packet[52], packet[59]), (3, 11));
+            assert_eq!(packet[53..59] != [0; 6], low);
+            assert_eq!(packet[60..66] == [0; 6], low);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn room_scene_honors_masks_channels_geometry_and_both_brightness_controls() {
         let a = area(room(), [1; 32]).unwrap();
         let mut t = Timeline {
@@ -357,16 +426,53 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_area_check_or_stop_cancels_the_frame_before_send_and_publish() -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        rt.block_on(async {
+            let state = State::default();
+            let selected = area(room(), [1; 32])?;
+            let active = Area {
+                owner: Some(APP_ID.into()),
+                busy: true,
+                ..selected.clone()
+            };
+            let mut watch = AreaWatch {
+                checked: Instant::now(),
+                pending: None,
+            };
+            for case in 0..4 {
+                let mut current = active.clone();
+                match case {
+                    1 => current.owner = Some(AREA_ID.into()),
+                    2 => current.points[0].1[0] += 1,
+                    3 => state.stop.store(true, Ordering::Release),
+                    _ => {}
+                }
+                let next = tokio::spawn(async move { Ok(current) });
+                while !next.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+                watch.pending = Some(next);
+                let ready = watch.ready(&selected, APP_ID, &state).await;
+                match case {
+                    0 => assert!(ready?),
+                    3 => assert!(!ready?),
+                    _ => assert!(ready.is_err()),
+                }
+                assert!(watch.pending.is_none());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn an_area_can_grant_link_only_while_live_and_releases_it_on_stop() {
         use unsynapsed_engine::chroma::testing::{send, with_server};
         let session = Session {
             task: None,
             state: Arc::new(State {
-                stop: false.into(),
-                active: false.into(),
                 level: 100.into(),
-                link: GameLink::default(),
-                effect: Mutex::default(),
+                ..Default::default()
             }),
         };
         assert!(session.game_link().is_none());
@@ -378,6 +484,7 @@ mod tests {
             grant.follow(Some(feed));
             assert!(grant.enabled());
             session.stop();
+            assert!(!session.active() && session.playing().is_none());
             assert!(!grant.enabled() && session.game_link().is_none());
         });
     }

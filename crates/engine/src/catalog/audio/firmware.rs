@@ -24,6 +24,10 @@ pub(in crate::catalog) fn receiver_listing(pid: u16) -> bool {
     modern::model(pid).is_some_and(modern::Model::receiver_listing)
 }
 
+pub(in crate::catalog) fn local_only(pid: u16) -> bool {
+    modern::model(pid).is_some_and(|m| m.receiver_listing() || m.firmware_command().is_some())
+}
+
 pub(in crate::catalog) fn supported(pid: u16) -> bool {
     numbered_device(pid)
         || receiver_listing(pid)
@@ -69,11 +73,11 @@ fn version(link: &mut Link, command: u8) -> Result<[u8; 4]> {
 
 pub(in crate::catalog) fn read(link: &mut Link) -> Result<[u8; 4]> {
     ensure!(supported(link.pid), "Unsupported audio firmware query");
+    ensure!(
+        !local_only(link.pid) || link.io.paired_receiver().is_none(),
+        "Unsupported connection"
+    );
     if receiver_listing(link.pid) {
-        ensure!(
-            link.io.paired_receiver().is_none(),
-            "Connect the USB receiver directly to check its firmware"
-        );
         return version(link, 0x93);
     }
     if headset_receiver(link.pid) || clio(link.pid) {
@@ -92,7 +96,7 @@ pub(in crate::catalog) fn read(link: &mut Link) -> Result<[u8; 4]> {
 
 pub(in crate::catalog) fn read_dongle(link: &mut Link) -> Result<[u8; 4]> {
     ensure!(
-        dongle_supported(link.pid),
+        dongle_supported(link.pid) && link.io.paired_receiver().is_none(),
         "Unsupported audio receiver query"
     );
     version(link, 0x93)
@@ -192,7 +196,7 @@ mod tests {
 
     #[test]
     fn unsupported_offline_or_incomplete_audio_versions_stay_unknown() {
-        for pid in [0x577, 0x56b, 0x588] {
+        for pid in [0x577, 0x56c, 0x588] {
             assert!(read(&mut link(pid, &[])).is_err());
         }
         for data in [&[0][..], &[2], &[], &[1, 0]] {

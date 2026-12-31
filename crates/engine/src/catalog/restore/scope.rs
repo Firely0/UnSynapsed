@@ -81,7 +81,7 @@ pub fn firmware_setting(model: u16, c: Control) -> bool {
         BladeBrightness | FunctionRow { .. } | System(catalog::system::Field::Lid) => {
             matches!(model, 0x2e0 | 0x2e1)
         }
-        Sleep(_) | Timer(catalog::timers::Field::SleepTime(_), _) => {
+        Sleep(_) | BluetoothMouseSleep | Timer(catalog::timers::Field::SleepTime(_), _) => {
             catalog::power::device_sleep_timer(model)
         }
         SilenceDetection | SilenceTimeout | MicEq | Listening(L::Call) => bank || model == 0x593,
@@ -138,7 +138,10 @@ pub fn eligible(pid: u16, c: Control) -> bool {
                     View | Pan
                         | Tilt
                         | Zoom
-                        | Isp(Feature::Tracking | Feature::ViewAngle | Feature::Lens)
+                        | Isp(Feature::Tracking
+                            | Feature::ViewAngle
+                            | Feature::Lens
+                            | Feature::ExposureLimit)
                 )
         }
         // Smart Tracking on Orca sends a sensor command from the user's
@@ -149,7 +152,9 @@ pub fn eligible(pid: u16, c: Control) -> bool {
         ),
         Seiren(f) => !matches!(
             f,
-            catalog::seiren::Field::Gain | catalog::seiren::Field::Tap
+            catalog::seiren::Field::Gain
+                | catalog::seiren::Field::Tap
+                | catalog::seiren::Field::HighPass
         ),
         Processor(f) => !matches!(
             f,
@@ -186,10 +191,13 @@ pub fn eligible(pid: u16, c: Control) -> bool {
         | Acceleration
         | SmartReel
         | Sleep(_)
+        | BluetoothMouseSleep
         | Timer(..)
         | Handedness(_)
+        | BluetoothThreshold
         | Threshold(_)
         | BluetoothLight
+        | BluetoothEffect { .. }
         | Indicator(_)
         | FluxIndicator(_)
         | FluxColor
@@ -214,10 +222,31 @@ pub fn eligible(pid: u16, c: Control) -> bool {
         BoardLeds => false,
         // Keep explicit confirmation for fan/performance modes, source
         // changes, privacy, host mixer controls and write-only commands.
-        System(_) | Laptop(_) | PerformanceMode | SystemFans | MicMute | StreamFirmware
-        | SmartDimming | StreamBrightness | PodBattery | EarbudLevels | MicrophoneMute
-        | MicrophoneVolume | Pump | Ports | Radiator | Cooler(_) | Fan(_) | Vent(_)
-        | DischargeCurve | Battery(_) => false,
+        System(_)
+        | Laptop(_)
+        | PerformanceMode
+        | SystemFans
+        | MicMute
+        | KeyboardMode
+        | ReceiverQuality
+        | StreamFirmware
+        | SmartDimming
+        | StreamBrightness
+        | PodBattery
+        | EarbudLevels
+        | MicrophoneMute
+        | MicrophoneVolume
+        | Pump
+        | Ports
+        | Radiator
+        | Cooler(_)
+        | Fan(_)
+        | Vent(_)
+        | DischargeCurve
+        | BluetoothBattery
+        | BluetoothStages { .. }
+        | BluetoothEq(_)
+        | Battery(_) => false,
     }
 }
 
@@ -242,8 +271,10 @@ pub fn device_setting(pid: u16, c: Control) -> bool {
         Tracking | Surface | SurfaceTracking | Oled(_) => true,
         // dimLighting, powerSaving and powerSavingValue are read from the
         // outer object. Device-owned sleep timers are excluded by eligible.
-        Sleep(_) | Timer(..) | BluetoothSleep => true,
-        Threshold(_) => matches!(model, 0x59 | 0x70 | 0xaa | 0xcc | 0xd6 | 0xb00a),
+        Sleep(_) | BluetoothMouseSleep | Timer(..) | BluetoothSleep => true,
+        Threshold(_) | BluetoothThreshold => {
+            matches!(model, 0x59 | 0x70 | 0xaa | 0xcc | 0xd6 | 0xb00a)
+        }
         Sound(S::Power | S::Timeout) => model == 0x52d,
         Sound(S::Idle) | SilenceDetection | SilenceTimeout => {
             !matches!(model, 0x548 | 0x54a | 0x57c | 0x1022)

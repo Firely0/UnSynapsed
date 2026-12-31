@@ -80,8 +80,10 @@ pub(super) async fn listen(
         }));
         events.wake.now();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut check = tokio::time::interval(Duration::from_millis(250));
         loop {
             tokio::select! {
+                _=check.tick()=>ensure!(source.current(), ENDED),
                 _=tick.tick(), if watch=>{
                     // Warm up the trusted focus feed. The output path must
                     // still match the window captured on this exact press.

@@ -8,6 +8,10 @@ type Approvals = BTreeMap<String, BTreeMap<String, [u8; 32]>>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Automatic {
+    // The selected editor tab can be a preview. Remember only a deliberate
+    // activation or a saved assignment here, outside portable profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<String>,
     // Profile -> physical input ID -> compiled output, including nested macros.
     buttons: Approvals,
     // Saving one layer must not authorize a different or imported command
@@ -42,6 +46,45 @@ fn stamp(p: &Product, id: &str, shift: bool, program: &Program) -> Result<[u8; 3
 }
 
 impl Automatic {
+    pub fn selection(&self) -> Option<&str> {
+        self.selection.as_deref()
+    }
+    /// Reserve even paused or unavailable sources when restoring a backup.
+    pub fn references(&self, name: &str) -> bool {
+        self.selection() == Some(name)
+            || self.buttons.contains_key(name)
+            || self.shifted.contains_key(name)
+    }
+    /// An activation never grants permissions or clears an explicit pause.
+    pub fn select(&mut self, name: &str) {
+        self.selection = Some(name.to_owned());
+    }
+    pub fn target<'a>(&'a self, set: &'a Profiles) -> &'a str {
+        // Older desktop preferences did not distinguish the two choices.
+        // The UI preserves their original selection before changing editors.
+        self.selection().unwrap_or(&set.selected)
+    }
+    pub fn stick_mode(&self, p: &Product, set: &Profiles) -> bool {
+        inputs::stick_preference_for(p, set, self.target(set)).unwrap_or(false)
+    }
+    /// A startup choice must still have at least one independently
+    /// approved action. This is a pure check and does not open an input.
+    pub fn can_resume(&self, p: &Product, lib: &Library) -> bool {
+        !self.paused
+            && lib.products.get(&p.model).is_some_and(|set| {
+                self.requested(set)
+                    && !selected_rules(p, lib, self.stick_mode(p, set), Some(self))
+                        .0
+                        .is_empty()
+            })
+    }
+    pub(super) fn same_approval(&self, other: &Self) -> bool {
+        self.selection == other.selection
+            && self.buttons == other.buttons
+            && self.shifted == other.shifted
+            && self.mouse_shift == other.mouse_shift
+            && !other.paused
+    }
     pub fn empty(&self) -> bool {
         self.buttons.is_empty() && self.shifted.is_empty()
     }
@@ -56,6 +99,12 @@ impl Automatic {
         }
     }
     pub fn follow(&mut self, old: &str, new: Option<&str>) {
+        if self.selection() == Some(old) {
+            // None is a legacy choice that follows the editor. Remember a
+            // deletion explicitly, even if a new map later reuses this name
+            // in a bank with independently approved controls.
+            self.select(new.unwrap_or_default());
+        }
         for map in [&mut self.buttons, &mut self.shifted] {
             let previous = map.remove(old);
             if let Some(name) = new {
@@ -96,27 +145,85 @@ impl Automatic {
     pub fn requested(&self, set: &Profiles) -> bool {
         self.requested_with(set, self.linked())
     }
-    fn active(map: &Approvals, set: &Profiles) -> bool {
-        map.contains_key(&set.selected)
-            || keymaps::member(set, &set.selected).is_some_and(|current| {
-                map.keys()
-                    .any(|n| keymaps::member(set, n).is_some_and(|m| m.bank == current.bank))
-            })
+    fn active(&self, map: &Approvals, set: &Profiles) -> bool {
+        self.active_where(map, set, |_| true)
+    }
+    fn active_where(
+        &self,
+        map: &Approvals,
+        set: &Profiles,
+        matches: impl Fn(&str) -> bool,
+    ) -> bool {
+        let name = self.target(set);
+        !name.is_empty()
+            && set.entries.contains_key(name)
+            && (map.contains_key(name) && matches(name)
+                || keymaps::member(set, name).is_some_and(|current| {
+                    map.keys().any(|n| {
+                        n != name
+                            && keymaps::member(set, n).is_some_and(|m| m.bank == current.bank)
+                            && matches(n)
+                    })
+                }))
     }
     pub fn has_shift(&self, set: &Profiles) -> bool {
-        Self::active(&self.shifted, set)
+        self.active(&self.shifted, set)
     }
     pub fn requested_with(&self, set: &Profiles, linked: bool) -> bool {
-        Self::active(&self.buttons, set) || (linked && self.has_shift(set))
+        self.active(&self.buttons, set) || (linked && self.has_shift(set))
+    }
+    /// A saved modifier by itself waits for a target. Don't turn this into
+    /// a playback error that blocks a cross-map link when it returns.
+    pub fn awaits_target(&self, p: &Product, set: &Profiles, linked: bool) -> bool {
+        if !self.active(&self.buttons, set) {
+            return false;
+        }
+        let modifier = |name: &str, id: &str| {
+            set.entries
+                .get(name)
+                .and_then(|layers| layers[0].get(id))
+                .is_some_and(|a| a.binding.kind == crate::bindings::ActionKind::HyperShift)
+        };
+        if self.active_where(&self.buttons, set, |name| {
+            self.buttons[name].keys().any(|id| {
+                !modifier(name, id) || !self.matches(p, name, id, false, &Program::Modifier)
+            })
+        }) {
+            return false;
+        }
+        !self.active_where(&self.shifted, set, |name| {
+            (linked || self.buttons.contains_key(name))
+                && self.shifted[name].keys().any(|id| !modifier(name, id))
+        })
+    }
+    pub fn awaits_standard(&self, p: &Product, lib: &Library, ids: &[&str]) -> bool {
+        let Some(set) = lib.products.get(&p.model) else {
+            return false;
+        };
+        let name = self.target(set);
+        if !set.entries.contains_key(name) {
+            return false;
+        }
+        // These private keys do not depend on the thumbstick direction mode.
+        let approved =
+            |shift| rules_for_layer(p, set, name, &lib.macros, false, Some(self), shift).0;
+        let standard = approved(false);
+        approved(true).iter().any(|r| {
+            matches!(r.trigger, Trigger::Special(code)
+                if ids.iter().any(|id| reports::code(p.model,id) == Some(code)))
+                && !standard.iter().any(|s| s.trigger == r.trigger)
+                && maps::standard(p.model, r.trigger).is_none()
+        })
     }
     pub fn awaits_modifier(&self, p: &Product, lib: &Library, eight: bool) -> bool {
         !self.linked()
-            && keymaps::supported(p.model)
+            && inputs::layer_target(p.model)
             && lib.products.get(&p.model).is_some_and(|set| {
-                let active = |shift| {
-                    rules_for_layer(p, set, &set.selected, &lib.macros, eight, Some(self), shift).0
-                };
-                self.shifted.contains_key(&set.selected)
+                let name = self.target(set);
+                let active =
+                    |shift| rules_for_layer(p, set, name, &lib.macros, eight, Some(self), shift).0;
+                set.entries.contains_key(name)
+                    && self.shifted.contains_key(name)
                     && !active(true).is_empty()
                     && !active(false).iter().any(|r| r.program == Program::Modifier)
             })
@@ -179,6 +286,7 @@ impl Automatic {
         }
         map.retain(|_, rows| !rows.is_empty());
         if approved {
+            self.select(name);
             self.paused = false;
         }
         Ok(())
@@ -268,6 +376,15 @@ impl Control {
                 }
                 selected &= !bit;
             }
+        }
+        // Removing a modifier or its last target changes the meaning of
+        // other keys. Do not arm half of a layer after a failed preflight.
+        if rules.iter().enumerate().any(|(i, r)| {
+            self.automatic & (1 << i) != 0
+                && selected & (1 << i) == 0
+                && matches!(r.program, Program::Modifier | Program::Layers(_))
+        }) {
+            anyhow::bail!("{}", summary(&inactive));
         }
         ensure!(selected != 0, "{}", summary(&inactive));
         ensure!(

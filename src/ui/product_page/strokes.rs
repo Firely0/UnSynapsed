@@ -4,13 +4,14 @@ use super::*;
 use crate::catalog::onboard::actuation::{TENTH, maximum};
 use crate::game_keys::depth::{self, Edge, Mappings, Row, Travel, Trigger};
 use depth::Stroke as Rule;
+mod dual;
 
-pub(super) fn existing<'a>(lib: &'a Library, p: &Product, b: &Input) -> Option<&'a Rule> {
+pub(super) fn existing<'a>(lib: &'a Library, p: &Product, b: &Input) -> Option<&'a depth::Action> {
     let profiles = lib.products.get(&p.model)?;
     Mappings::get(profiles.preferences.get(&profiles.selected)?)?
         .0
-        .get(&b.id)?
-        .keys()
+        .get(&b.id)
+        .filter(|a| a.mapping().is_none())
 }
 pub(super) fn replace(set: &mut Profiles, id: &str, rule: Option<depth::Action>) {
     if rule.is_none()
@@ -37,15 +38,23 @@ pub(super) fn replace(set: &mut Profiles, id: &str, rule: Option<depth::Action>)
 
 pub(super) struct Editor {
     rule: Rule,
+    pair: Option<dual::Editor>,
+    use_pair: bool,
     drag: Option<(usize, usize)>,
     selected: Option<usize>,
     travel: Travel,
     last: Vec<String>,
 }
 impl Editor {
-    pub fn new(model: u16, saved: Option<&Rule>) -> Self {
+    pub fn new(p: &Product, b: &Input, saved: Option<&depth::Action>) -> Self {
+        let stages = saved.and_then(depth::Action::stages);
         Self {
-            rule: saved.cloned().unwrap_or_else(|| Rule::new(model)),
+            rule: saved
+                .and_then(depth::Action::keys)
+                .cloned()
+                .unwrap_or_else(|| Rule::new(p.model)),
+            pair: dual::Editor::new(p, b, stages),
+            use_pair: stages.is_some() || !depth::available(p, b),
             drag: None,
             selected: None,
             travel: Travel::default(),
@@ -309,9 +318,20 @@ impl App {
         let saved = existing(&self.library, p, input).is_some();
         let dialog = Modal::new(Id::new(("depth", p.pid, &input.id))).show(ctx, |ui| {
             ui.set_width(620.);
-            heading(ui, &format!("{}    ·    {}", tr(depth::TITLE), input_caption(&input.label)));
+            heading(ui, &format!("{}    ·    {}", tr(if ed.use_pair {depth::stages::TITLE} else {depth::TITLE}), input_caption(&input.label)));
             ScrollArea::vertical().max_height((ctx.content_rect().height() - 150.).max(205.)).show(ui, |ui| {
-                ed.body(ui, p.model);
+                if ed.pair.is_some() && depth::available(p,input) {
+                    ui.horizontal_wrapped(|ui| {
+                        radio_value(ui,&mut ed.use_pair,false,tr(depth::TITLE));
+                        radio_value(ui,&mut ed.use_pair,true,tr(depth::stages::TITLE));
+                    });
+                    ui.separator();
+                }
+                if ed.use_pair && let Some(pair) = &mut ed.pair {
+                    pair.body(ui,p,input);
+                } else {
+                    ed.body(ui, p.model);
+                }
                 ui.add_space(8.);
                 caption(
                     ui,
@@ -319,7 +339,15 @@ impl App {
                 );
             });
             ui.separator();
-            let valid = ed.rule.validate(p.model);
+            let action = if ed.use_pair && let Some(pair) = &ed.pair {
+                depth::Action::Stages(pair.rule.clone())
+            } else {
+                depth::Action::Keys(ed.rule.clone())
+            };
+            let mut checked = self.library.products.get(&p.model)
+                .and_then(Mappings::from_set).cloned().unwrap_or_default();
+            checked.0.insert(input.id.clone(),action.clone());
+            let valid = checked.validate(p);
             if let Err(e) = &valid {
                 caption(ui, notice(e.to_string()));
             }
@@ -327,22 +355,27 @@ impl App {
                 if command(ui, tr("Cancel")).clicked() {
                     cancel = true;
                 }
-                if saved && command(ui, tr("Remove dynamic action")).clicked() {
+                if saved && command(ui, tr("Remove local action")).clicked() {
                     save = Some(None);
                 }
-                if primary(ui, tr("SAVE"), valid.is_ok()) {
-                    save = Some(Some(ed.rule.clone()));
+                if primary(ui, tr("SAVE LOCALLY"), valid.is_ok() && self.pending.is_none()) {
+                    save = Some(Some(action));
                 }
             });
         });
         if let Some(rule) = save {
             let mut next = self.library.clone();
             let set = next.products.entry(p.model).or_default();
-            replace(set, &input.id, rule.map(depth::Action::Keys));
+            replace(set, &input.id, rule);
             if self.update_library(next) {
                 self.product.close_assignment();
                 self.reset_assignment_link();
-                self.hardware.message = "Dynamic keystroke settings saved locally.".into();
+                self.hardware.message = if ed.use_pair {
+                    "Analogue assignments saved locally."
+                } else {
+                    "Dynamic keystroke settings saved locally."
+                }
+                .into();
                 return;
             }
         }

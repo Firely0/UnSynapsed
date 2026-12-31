@@ -72,7 +72,7 @@
 005E	005E	Other	Mouse	0	2000	FF	FF	-	-	-	Abyssus 2000
 005F	005F	Other	Mouse	0	2000	FF	FF	-	-	led=SFF04,led=SFF01	DeathAdder 2000
 0060	0060	Main	Mouse	0	16000	3F	3F	-	1F	stages=FF,led=E3F04,led=E3F01,led=E3F11,led=E3F10,hand=FF	Lancehead TE
-0061	0062	BLE	Mouse	-	0	-	-	-	-	-	Atheris
+0061	0062	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Atheris
 0062	0062	Main	Mouse	0	7200	1F	1F	1F	-	stages=FF,sleep=FF,threshold=FF,hand=FF	Atheris
 0063	0063	Main	Mouse	0	7200	00	00	-	1F	-	Jugan
 0064	0064	Main	Mouse	0	16000	3F	3F	-	1F	led=E3F04,led=E3F01,stages=00	Basilisk
@@ -91,7 +91,7 @@
 0073	0073	Main	Mouse	0	16000	3F	P3F	3F	1F	sleep=FF,threshold=FF,led=E3F04,led=E3F01,stages=00	Mamba Wireless
 0074	0074	Main	Mouse	0	6400	00	00	-	1F	-	Abyssus Lite
 0075	0075	Main	Mouse	0	16000	00	P00	00	1F	stages=00,timers=00,threshold=00	Turret Mouse Xbox One Edition
-0076	0080	BLE	Mouse	-	0	-	-	-	-	-	Pro Click
+0076	0080	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-stages	Pro Click
 0077	0080	Receiver	Mouse	0	16000	1F	1F	1F	-	stages=1F,sleep=FF,threshold=FF	Pro Click
 0078	0078	Main	Mouse	0	16000	FF	FF	-	1F	stages=FF,led=E3F04,hand=FF	Viper
 007A	007A	Main	Mouse	0	20000	FF	FF	FF	1F	stages=FF,sleep=FF,threshold=FF,led=E3F04,hand=FF	Viper Ultimate
@@ -100,7 +100,7 @@
 007D	007C	Receiver	Mouse	0	20000	3F	P3F	3F	1F	stages=FF,sleep=FF,threshold=FF,led=E3F04	Deathadder V2 Pro
 007E	007E	Main	Accessory	0	0	-	-	-	1F	-	Mouse Dock Chroma
 0080	0080	Main	Mouse	0	16000	1F	1F	1F	-	stages=1F,sleep=FF,threshold=FF	Pro Click
-0082	0083	BLE	Mouse	-	0	-	-	-	-	-	Basilisk X HyperSpeed
+0082	0083	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-stages	Basilisk X HyperSpeed
 0083	0083	Main	Mouse	0	16000	FF	FF	FF	-	stages=FF,sleep=FF,threshold=FF	Basilisk X HyperSpeed
 0084	0084	Main	Mouse	0	20000	3F	P3F	-	1F	led=E3F04,led=E3F01,stages=00	Deathadder V2
 0085	0085	Main	Mouse	0	20000	1F	P1F	-	1F	led=E1F04,led=E1F01,stages=00	Basilisk V2
@@ -109,21 +109,21 @@
 008A	008A	Main	Mouse	0	8500	FF	FF	-	1F	stages=FF,led=E3F04	Viper Mini
 008C	008C	Main	Mouse	0	8500	3F	3F	-	1F	stages=FF,led=E3F04	Deathadder V2 Mini
 008D	008D	Main	Mouse	0	20000	1F	P1F	-	1F	led=E1F04,led=E1F01,led=E1F10,stages=00	Naga Left-Handed Edition
-008E	007C	BLE	Mouse	-	0	-	-	-	-	-	Deathadder V2 Pro
+008E	007C	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Deathadder V2 Pro
 008F	008F	Main	Mouse	0	20000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F04,led=E1F01	Naga Pro
 0090	008F	Receiver	Mouse	0	20000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F04,led=E1F01	Naga Pro
 0091	0091	Main	Mouse	0	20000	FF	1F/8000/FF	-	1F	stages=FF,led=E1F04,hand=FF	Viper 8Khz
-0092	008F	BLE	Mouse	-	0	-	-	-	-	-	Naga Pro
+0092	008F	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Naga Pro
 0093	0093	Main	Mouse	0	16000	00	00	-	1F	stages=00	Naga Classic Edition
 0094	0094	Main	Mouse	0	18000	1F	1F	1F	-	stages=1F,sleep=FF,threshold=FF	Orochi V2
-0095	0094	BLE	Mouse	-	0	-	-	-	-	-	Orochi V2
+0095	0094	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Orochi V2
 0096	0096	Main	Mouse	3	18000	1F	1F	-	1F	stages=FF,led=E1F01,led=E1F11	Naga X
 0098	0098	Main	Mouse	0	6400	FF	FF	-	-	led=E3F04,stages=00	DeathAdder Essential
 0099	0099	Main	Mouse	3	26000	1F	P1F	-	1F	stages=FF,scroll,led=E1F00,led=E1F04,led=E1F01	Basilisk V3
 009A	009A	Main	Mouse	0	12000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F	Pro Click Mini
-009B	009A	BLE	Mouse	-	0	-	-	-	-	-	Pro Click Mini
+009B	009A	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-stages	Pro Click Mini
 009C	009C	Main	Mouse	0	14000	1F	1F	1F	-	stages=1F,sleep=1F,threshold=FF	DeathAdder V2 X Hyperspeed
-009D	009C	BLE	Mouse	-	0	-	-	-	-	-	DeathAdder V2 X Hyperspeed
+009D	009C	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-stages	DeathAdder V2 X Hyperspeed
 009E	009E	Main	Mouse	0	30000	1F	1F/1000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper Mini Signature Edition
 009F	009E	Receiver	Mouse	0	30000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F,indicator=1F	Viper Mini Signature Edition
 00A1	00A1	Main	Mouse	0	8500	1F	1F	-	1F	stages=FF,led=E1F04	Deathadder V2 Lite
@@ -133,22 +133,22 @@
 00A6	00A5	Receiver	Mouse	0	30000	1F	1F	1F	-	stages=1F,sleep=1F,threshold=FF	Viper V2 Pro
 00A7	00A7	Main	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F04	Naga V2 Pro
 00A8	00A7	Receiver	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F04	Naga V2 Pro
-00A9	00A7	BLE	Mouse	-	0	-	-	-	-	-	Naga V2 Pro
+00A9	00A7	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Naga V2 Pro
 00AA	00AA	Main	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01,smart-dim	Basilisk V3 Pro
 00AB	00AA	Receiver	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01,smart-dim	Basilisk V3 Pro
-00AC	00AA	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 Pro
+00AC	00AA	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Basilisk V3 Pro
 00AF	00AF	Main	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04,led=E1F01,smart-dim	Cobra Pro
 00B0	00AF	Receiver	Mouse	0	30000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04,led=E1F01,smart-dim	Cobra Pro
-00B1	00AF	BLE	Mouse	-	0	-	-	-	-	-	Cobra Pro
+00B1	00AF	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Cobra Pro
 00B2	00B2	Main	Mouse	0	30000	1F	1F/8000/1F	-	-	stages=1F	DeathAdder V3
 00B3	00B3	Main	Accessory	0	0	-	-	-	-	indicator=FF	HyperPolling Wireless Dongle
 00B4	00B4	Main	Mouse	0	30000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F	Naga V2 Hyperspeed
-00B5	00B4	BLE	Mouse	-	0	-	-	-	-	-	Naga V2 Hyperspeed
+00B5	00B4	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Naga V2 Hyperspeed
 00B6	00B6	Main	Mouse	0	30000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F	Deathadder V3 Pro
 00B7	00B6	Receiver	Mouse	0	30000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F	Deathadder V3 Pro
 00B8	00B8	Main	Mouse	0	30000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F,cell	Viper V3 HyperSpeed
 00B9	00B9	Main	Mouse	0	18000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F01	Basilisk V3 X HyperSpeed
-00BA	00B9	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 X HyperSpeed
+00BA	00B9	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Basilisk V3 X HyperSpeed
 00BE	00BE	Main	Mouse	0	45000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 Pro
 00BF	00BE	Receiver	Mouse	0	45000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F,receiver-leds	DeathAdder V4 Pro
 00C0	00C0	Main	Mouse	0	35000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V3 Pro
@@ -159,42 +159,42 @@
 00C5	00C4	Receiver	Mouse	0	26000	1F	P1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V3 HyperSpeed
 00C7	00C7	Main	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,smart-dim	Pro Click V2 Vertical Edition
 00C8	00C7	Receiver	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,smart-dim	Pro Click V2 Vertical Edition
-00C9	00C7	BLE	Mouse	-	0	-	-	-	-	-	Pro Click V2 Vertical Edition
+00C9	00C7	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-stages	Pro Click V2 Vertical Edition
 00CB	00CB	Main	Mouse	3	35000	1F	P1F	-	1F	stages=1F,scroll,led=E1F00,led=E1F04,led=E1F01	Basilisk V3 35K
 00CC	00CC	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01,smart-dim	Basilisk V3 Pro 35K
 00CD	00CC	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F04,led=E1F01,smart-dim	Basilisk V3 Pro 35K
-00CE	00CC	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 Pro 35K
+00CE	00CC	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Basilisk V3 Pro 35K
 00CF	00CF	Main	Mouse mat	0	0	-	-	-	-	-	HyperFlux V2 Hard Edition
 00D0	00D0	Main	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,smart-dim	Pro Click V2
 00D1	00D0	Receiver	Mouse	0	30000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,smart-dim	Pro Click V2
-00D2	00D0	BLE	Mouse	-	0	-	-	-	-	-	Pro Click V2
+00D2	00D0	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-stages	Pro Click V2
 00D3	00D3	Main	Mouse	0	18000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,smart-dim	Basilisk Mobile
 00D4	00D3	Receiver	Mouse	0	18000	1F	1F	1F	1F	stages=1F,sleep=1F,threshold=1F,smart-dim	Basilisk Mobile
-00D5	00D3	BLE	Mouse	-	0	-	-	-	-	-	Basilisk Mobile
+00D5	00D3	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Basilisk Mobile
 00D6	00D6	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F01,smart-dim	Basilisk V3 Pro 35K Phantom Green Edition
 00D7	00D6	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,scroll,led=E1F00,led=E1F01,smart-dim	Basilisk V3 Pro 35K Phantom Green Edition
-00D8	00D6	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 Pro 35K Phantom Green Edition
+00D8	00D6	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Basilisk V3 Pro 35K Phantom Green Edition
 00DA	00DA	Main	Mouse	0	26000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=FF,led=E1F00,led=E1F04,smart-dim	Cobra HyperSpeed
 00DB	00DA	Receiver	Mouse	0	26000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,led=E1F00,led=E1F04,smart-dim	Cobra HyperSpeed
-00DC	00DA	BLE	Mouse	-	0	-	-	-	-	-	Cobra HyperSpeed
+00DC	00DA	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Cobra HyperSpeed
 00DD	00DD	Main	Mouse	3	45000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,hand=1F,smart-dim	Boomslang 20th Anniversary Edition
 00DE	00DE	Main	Mouse	0	35000	1F	1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V3 Pro SE
 00DF	00DE	Receiver	Mouse	0	35000	1F	1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V3 Pro SE
 00E0	00E0	Main	Mouse	0	18000	1F	1F	1F	-	stages=1F,sleep=FF,threshold=FF,cell	Orochi V2
-00E1	00E0	BLE	Mouse	-	0	-	-	-	-	-	Orochi V2
+00E1	00E0	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Orochi V2
 00E2	00E2	Main	Mouse	3	50000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V4 Pro
 00E3	00E2	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V4 Pro
-00E4	00E2	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V4 Pro
+00E4	00E2	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Basilisk V4 Pro
 00E5	00E5	Main	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V4 Pro
-00E6	00E5	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V4 Pro
+00E6	00E5	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F,receiver-leds	Viper V4 Pro
 00E7	00E7	Main	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
 00E8	00E7	Receiver	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
-00E9	00E7	BLE	Mouse	-	0	-	-	-	-	-	Naga V3 Pro
+00E9	00E7	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Naga V3 Pro
 00EA	00EB	Receiver	Mouse	3	33000	1F	P1F	1F	1F	stages=1F,sleep=1F,smart-dim	Basilisk V4 HyperSpeed
 00EB	00EB	Main	Mouse	3	33000	1F	1F/8000/1F	1F	1F	stages=1F,sleep=1F,smart-dim	Basilisk V4 HyperSpeed
-00EC	00EB	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V4 HyperSpeed
+00EC	00EB	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-stages	Basilisk V4 HyperSpeed
 00EF	00EF	Main	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 Pro Carbon Fiber Edition
-00F0	00EF	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 Pro Carbon Fiber Edition
+00F0	00EF	Receiver	Mouse	3	50000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F,receiver-leds	DeathAdder V4 Pro Carbon Fiber Edition
 00F1	00F1	Main	Accessory	-	0	-	-	-	-	-	Mouse Dock V2 Pro
 00FD	00FD	Shared	Receiver	-	0	-	-	-	-	-	Unify Dongle
 0101	0101	Other	Mouse	-	0	-	-	-	-	-	Copperhead
@@ -272,7 +272,7 @@
 0244	0244	Main	Keypad	2	0	E1F00	-	-	1F	-	Tartarus Pro
 0245	0245	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 15 Advanced Model
 0246	0246	Main	Laptop	1/2	0	-	-	-	1F	blade	Blade 15 Base Model
-0248	0249	BLE	Keyboard	-	0	-	-	-	-	-	Pro Type
+0248	0249	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	Pro Type
 0249	0249	Main	Keyboard	0	0	E1F05	-	1F	-	timers=1F	Pro Type
 024A	024A	Main	Laptop	1/2	0	-	-	-	1F	blade	Blade Stealth 13
 024B	024B	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 15 Advanced Model
@@ -290,7 +290,7 @@
 0258	0258	Main	Keyboard	3	0	E1F05	-	1F	1F	game,timers=1F	BlackWidow V3 Mini Hyperspeed
 0259	0259	Main	Laptop	1/2	0	-	-	-	1F	blade	Blade Stealth 13 Base Model
 025A	025A	Main	Keyboard	2	0	E3F05	-	3F	1F	game,threshold=FF,timers=1F	BlackWidow V3 Pro
-025B	025A	BLE	Keyboard	-	0	-	-	-	-	-	BlackWidow V3 Pro
+025B	025A	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	BlackWidow V3 Pro
 025C	025A	Receiver	Keyboard	2	0	E9F05	-	9F	9F	game,threshold=FF,timers=9F	BlackWidow V3 Pro
 025D	025D	Main	Keyboard	2	0	E1F05	-	-	1F	game	Ornata V2
 025E	025E	Main	Keyboard	1/2	0	E1F05	-	-	1F	game	Cynosa V2
@@ -305,10 +305,10 @@
 026F	026F	Main	Laptop	1/2	0	-	-	-	1F	blade	Blade 15 Base Model
 0270	0270	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 14
 0271	0258	Receiver	Keyboard	3	0	E9F05	-	9F	9F	game,timers=9F	BlackWidow V3 Mini Hyperspeed
-0272	0258	BLE	Keyboard	-	0	-	-	-	-	-	BlackWidow V3 Mini Hyperspeed
+0272	0258	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	BlackWidow V3 Mini Hyperspeed
 0276	0276	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 15 Advanced Model
 0277	0277	Main	Keyboard	2	0	E1F05	-	1F	-	timers=1F	Pro Type Ultra
-0278	0277	BLE	Keyboard	-	0	-	-	-	-	-	Pro Type Ultra
+0278	0277	BLE	Keyboard	-	0	-	-	-	-	ble-battery	Pro Type Ultra
 0279	0279	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 17
 027A	027A	Main	Laptop	1/2	0	-	-	-	1F	blade	Blade 15 Base Model
 027B	0277	Receiver	Keyboard	2	0	E9F05	-	9F	-	timers=9F	Pro Type Ultra
@@ -321,13 +321,13 @@
 028E	028E	Main	Keyboard	2	0	S1F05	-	-	-	game-live	Cynosa Pro
 028F	028F	Main	Keyboard	2	0	E1F05	-	-	1F	game	Ornata V3
 0290	0292	Receiver	Keyboard	2	0	E9F05	-	9F	9F	game,timers=9F	DeathStalker V2 Pro
-0291	0292	BLE	Keyboard	-	0	-	-	-	-	-	DeathStalker V2 Pro
+0291	0292	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	DeathStalker V2 Pro
 0292	0292	Main	Keyboard	3	0	E3F05	-	1F	1F	game,timers=1F	DeathStalker V2 Pro
 0293	0293	Main	Keyboard	2	0	E1F05	-	-	1F	game	BlackWidow V4 X
 0294	0294	Main	Keyboard	1/2	0	E1F05	-	-	1F	game	Ornata V3 X
 0295	0295	Main	Keyboard	3	0	E3F05	-	-	1F	game	DeathStalker V2
 0296	0298	Receiver	Keyboard	2	0	E9F05	-	9F	9F	game,timers=9F	DeathStalker V2 Pro Tenkeyless
-0297	0298	BLE	Keyboard	-	0	-	-	-	-	-	DeathStalker V2 Pro Tenkeyless
+0297	0298	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	DeathStalker V2 Pro Tenkeyless
 0298	0298	Main	Keyboard	3	0	E3F05	-	1F	1F	game,timers=1F	DeathStalker V2 Pro Tenkeyless
 029D	029D	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 14
 029E	029E	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 15
@@ -344,32 +344,32 @@
 02B1	02B1	Main	Keyboard	2	0	-	-	-	1F	-	Huntsman V3 X Tenkeyless
 02B3	02B3	Main	Keyboard	3	0	E1F00	P1F	1F	1F	game-live,timers=1F	BlackWidow V4 Pro 75%
 02B4	02B3	Receiver	Keyboard	2	0	E1F00	1F/4000	1F	1F	game-live,timers=1F	BlackWidow V4 Pro 75%
-02B5	02B3	BLE	Keyboard	-	0	-	-	-	-	-	BlackWidow V4 Pro 75%
+02B5	02B3	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	BlackWidow V4 Pro 75%
 02B6	02B6	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 14
 02B7	02B7	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 16
 02B8	02B8	Main	Laptop	1/2	0	-	-	-	1F	blade,logo	Blade 18
 02B9	02B9	Main	Keyboard	3	0	E1F05	-	1F	1F	game,timers=1F	BlackWidow V4 Mini Hyperspeed
 02BA	02B9	Receiver	Keyboard	3	0	E9F05	-	9F	9F	game,timers=9F	BlackWidow V4 Mini Hyperspeed
-02BB	02B9	BLE	Keyboard	-	0	-	-	-	-	-	BlackWidow V4 Mini Hyperspeed
+02BB	02B9	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	BlackWidow V4 Mini Hyperspeed
 02C2	02C4	Receiver	Keyboard	2	0	E9F00	-	9F	9F	fn-swap,timers=9F	Pro Type Ergo
-02C3	02C4	BLE	Keyboard	-	0	-	-	-	-	-	Pro Type Ergo
+02C3	02C4	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	Pro Type Ergo
 02C4	02C4	Main	Keyboard	3	0	E1F00	-	1F	1F	fn-swap,timers=1F	Pro Type Ergo
 02C5	02C5	Main	Laptop	1/2	0	-	-	-	1F	blade,logo,fn-state	Blade 14
 02C6	02C6	Main	Laptop	1/2	0	-	-	-	1F	blade,logo,fn-state,blade-game	Blade 16
 02C7	02C7	Main	Laptop	1/2	0	-	-	-	1F	blade,logo,fn-state,blade-game	Blade 18
 02C9	02CC	Receiver	Keyboard	2	0	-	9F/4000	80	9F	switches,timers=9F	BlackWidow V4 Low-profile HyperSpeed
-02CA	02CC	BLE	Keyboard	-	0	-	-	-	-	-	BlackWidow V4 Low-profile HyperSpeed
+02CA	02CC	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	BlackWidow V4 Low-profile HyperSpeed
 02CC	02CC	Main	Keyboard	3	0	-	1F/1000	00	1F	switches,timers=1F	BlackWidow V4 Low-profile HyperSpeed
 02CD	02CD	Main	Keyboard	3	0	E1F05	-	1F	1F	game,fn-swap,timers=1F	Joro
-02CE	02CD	BLE	Keyboard	-	0	-	-	-	-	-	Joro
+02CE	02CD	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	Joro
 02CF	02CF	Main	Keyboard	3	0	-	1F/8000	-	1F	game	Huntsman V3 Pro 8KHz
 02D0	02D0	Main	Keyboard	3	0	-	1F/8000	-	1F	-	Huntsman V3 Pro Tenkeyless 8KHZ
 02D1	02D1	Main	Keyboard	3	0	E1F00	1F/8000	-	1F	game-live	Huntsman V3 Pro Mini 8KHz
 02D2	02D4	Receiver	Keyboard	2	0	E9F05	9F/4000	9F	9F	game,switches,timers=9F	BlackWidow V4 Low-profile Tenkeyless HyperSpeed
-02D3	02D4	BLE	Keyboard	-	0	-	-	-	-	-	BlackWidow V4 Low-profile Tenkeyless HyperSpeed
+02D3	02D4	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	BlackWidow V4 Low-profile Tenkeyless HyperSpeed
 02D4	02D4	Main	Keyboard	3	0	E1F05	1F/1000	1F	1F	game,switches,timers=1F	BlackWidow V4 Low-profile Tenkeyless HyperSpeed
 02D5	02D7	Receiver	Keyboard	2	0	E9F05	9F/4000	9F	9F	game,switches,timers=9F	BlackWidow V4 Tenkeyless Hyperspeed
-02D6	02D7	BLE	Keyboard	-	0	-	-	-	-	-	BlackWidow V4 Tenkeyless Hyperspeed
+02D6	02D7	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	BlackWidow V4 Tenkeyless Hyperspeed
 02D7	02D7	Main	Keyboard	3	0	E1F05	1F/1000	1F	1F	game,switches,timers=1F	BlackWidow V4 Tenkeyless Hyperspeed
 02D8	02D8	Main	Keyboard	3	0	-	1F/8000	-	1F	-	Huntsman Signature Edition
 02DA	02CD	Receiver	Keyboard	2	0	-	-	80	9F	fn-swap,timers=9F	Joro
@@ -384,7 +384,7 @@
 02F0	02F0	Main	Keyboard	3	0	E1F00	1F/8000	-	1F	game-live	BlackWidow V4 75% XBOX 25 Anniversary Edition
 02F4	02F4	Main	Keyboard	3	0	E1F00	1F/8000	1F	1F	game-live,timers=1F	Reclusa Mini 65%
 02F5	02F4	Receiver	Keyboard	3	0	E9F00	9F/1000	9F	9F	timers=9F	Reclusa Mini 65%
-02F6	02F4	BLE	Keyboard	-	0	-	-	-	-	-	Reclusa Mini 65%
+02F6	02F4	BLE	Keyboard	-	0	-	-	-	-	ble-battery,ble-presets	Reclusa Mini 65%
 0300	0300	Other	Gamepad	-	0	-	-	-	-	-	Hydra
 0301	0301	Main	Hue	-	0	-	-	-	-	-	Philips Hue
 0309	0309	Main	Audio	-	0	-	-	-	-	kitty-ble	Kraken BT Sanrio Limited Edition
@@ -503,7 +503,7 @@
 05A3	05A3	Main	Speaker	0	0	E1F00	-	-	1F	-	Leviathan V2
 05A4	05A4	Main	Audio	0	0	-	-	1F	-	valkyrie	Kraken Kitty V3 BT
 05A6	05A6	Main	Microphone	3	0	-	-	-	1F	-	Seiren V3 Chroma 32-Bit DSP
-05AA	05A4	BLE	Audio	-	0	-	-	-	-	-	Kraken Kitty V3 BT
+05AA	05A4	BLE	Audio	-	0	-	-	-	-	kitty-v3-ble	Kraken Kitty V3 BT
 05AB	05AB	Main	Speaker	0	0	E1F00	-	-	-	-	Mako
 05AD	05AD	Main	Speaker	0	0	E1F00	-	-	-	-	Mako X
 05B2	05B3	Receiver	Audio	0	0	-	-	1F	-	valkyrie	Barracuda V2 X
@@ -607,7 +607,7 @@
 0F28	0F28	Main	Monitor	0	0	-	-	-	1F	-	Raptor 27 (165Hz)
 0F2B	0F2B	Main	Accessory	0	0	-	-	-	1F	-	Laptop Stand Chroma V2
 0F2C	0F2C	Main	Argb controller	0	0	-	-	-	1F	-	Chroma Wireless ARGB Controller
-0F2D	0F2C	BLE	Argb controller	-	0	-	-	-	-	-	Chroma Wireless ARGB Controller
+0F2D	0F2C	BLE	Argb controller	-	0	-	-	-	-	ble-presets	Chroma Wireless ARGB Controller
 0F35	0F35	Main	Liquid controller	0	0	-	-	-	-	hanbo	Hanbo AIO 240MM
 0F36	0F36	Main	Accessory	-	0	-	-	-	-	ble-accessory	Head Cushion Chroma
 0F3C	0F3C	Main	Fan controller	0	0	-	-	-	-	pwm-rpm	PWM PC Fan Controller
@@ -659,10 +659,10 @@
 1406	0F28	Monitor	Monitor	-	0	-	-	-	-	-	Raptor 27 (165Hz)
 1407	0F28	Monitor	Monitor	-	0	-	-	-	-	-	Raptor 27 (165Hz)
 1507	1507	Other	Earbuds	-	0	-	-	-	-	microphone	Hammerhead Pro HyperSpeed 2.4
-B005	B005	Main	Mouse	3	33000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	Viper V4 HyperSpeed
-B006	B005	BLE	Mouse	-	0	-	-	-	-	-	Viper V4 HyperSpeed
+B005	B005	Main	Mouse	3	33000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F,receiver-leds	Viper V4 HyperSpeed
+B006	B005	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Viper V4 HyperSpeed
 B007	B007	Main	Mouse	3	33000	1F	1F/8000/1F	1F	-	stages=1F,sleep=1F,threshold=1F	DeathAdder V4 HyperSpeed
-B008	B007	BLE	Mouse	-	0	-	-	-	-	-	DeathAdder V4 HyperSpeed
+B008	B007	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	DeathAdder V4 HyperSpeed
 B00A	B00A	Main	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition
 B00B	B00A	Receiver	Mouse	0	35000	1F	P1F	1F	1F	stages=1F,sleep=1F,threshold=1F,scroll,smart-dim	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition
-B00C	B00A	BLE	Mouse	-	0	-	-	-	-	-	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition
+B00C	B00A	BLE	Mouse	-	0	-	-	-	-	ble-battery,ble-sleep,ble-threshold,ble-stages	Basilisk V3 Pro 35K - Xbox 25 Anniversary Edition

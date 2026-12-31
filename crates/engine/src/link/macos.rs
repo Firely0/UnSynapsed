@@ -1,5 +1,54 @@
 //! Decisions shared by IOHID and hardware-free tests. No device I/O here.
 use anyhow::{Result, bail};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+/// Only for a seized input collection. Vendor control and ordinary
+/// discovery do not require global event permissions. IOHID still decides
+/// whether to grant exclusivity. A revoked grant ends the current lease.
+#[derive(Clone, Copy)]
+pub(crate) struct Grants {
+    pub listen: bool,
+    pub post: bool,
+}
+
+pub(crate) struct Exclusive {
+    initial: Grants,
+    checked: Cell<Instant>,
+    revoked: Cell<bool>,
+}
+
+impl Exclusive {
+    pub(crate) fn new(initial: Grants, now: Instant) -> Self {
+        Self {
+            initial,
+            checked: Cell::new(now),
+            revoked: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn check(&self, now: Instant, read: impl FnOnce() -> Grants) -> Result<()> {
+        if self.revoked.get() {
+            bail!("Input device changed");
+        }
+        if now.saturating_duration_since(self.checked.get()) < Duration::from_millis(250) {
+            return Ok(());
+        }
+        let current = read();
+        if self.initial.listen && !current.listen {
+            self.revoked.set(true);
+            bail!("Allow Input Monitoring to use game controls.");
+        }
+        if self.initial.post && !current.post {
+            self.revoked.set(true);
+            bail!("To send local shortcuts, request Accessibility in Settings → Devices.");
+        }
+        self.checked.set(now);
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
@@ -47,6 +96,52 @@ pub(crate) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revocation_ends_an_exclusive_lease_without_adding_a_grant_requirement_for_other_io() {
+        let granted = Grants {
+            listen: true,
+            post: true,
+        };
+        let denied = Grants {
+            listen: false,
+            post: false,
+        };
+        let now = Instant::now();
+        let later = now + Duration::from_millis(250);
+        let native = Exclusive::new(denied, now);
+        native.check(later, || denied).unwrap();
+        for (current, hint) in [
+            (
+                Grants {
+                    listen: false,
+                    ..granted
+                },
+                "Input Monitoring",
+            ),
+            (
+                Grants {
+                    post: false,
+                    ..granted
+                },
+                "Accessibility",
+            ),
+        ] {
+            let lease = Exclusive::new(granted, now);
+            lease.check(now, || panic!("rate limited")).unwrap();
+            assert!(
+                lease
+                    .check(later, || current)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(hint)
+            );
+            assert!(lease.check(later, || granted).is_err());
+            Exclusive::new(granted, later)
+                .check(later, || granted)
+                .unwrap();
+        }
+    }
 
     #[test]
     fn failed_hid_calls_retain_the_code_and_only_check_monitoring_when_relevant() {

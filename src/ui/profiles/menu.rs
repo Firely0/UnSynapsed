@@ -2,9 +2,10 @@
 //! A deferred click must not follow a physical slot switch or a replacement unit.
 use super::names::Action;
 use super::*;
-use crate::catalog::units::Unit;
+use crate::ui::games::Source;
 use crate::ui::navigation::Workspace;
 mod reset;
+mod status;
 #[cfg(test)]
 mod tests;
 
@@ -12,10 +13,13 @@ mod tests;
 pub(in crate::ui) struct State {
     rename: Option<Rename>,
     reset: Option<Owner>,
+    status: Option<status::Panel>,
+    controls: Option<status::Observation>,
+    dedicated: Option<status::MouseRead>,
 }
 impl State {
     pub(in crate::ui) fn busy(&self) -> bool {
-        self.rename.is_some() || self.reset.is_some()
+        self.rename.is_some() || self.reset.is_some() || self.status.is_some()
     }
 }
 
@@ -23,7 +27,7 @@ impl State {
 struct Owner {
     group: Group,
     pid: u16,
-    unit: Option<Unit>,
+    source: Source,
     slot_id: Option<u8>,
     slot: Option<Slot>,
     name: String,
@@ -34,6 +38,7 @@ enum Item {
     Add,
     Import,
     Games,
+    Status,
     Rename,
     Duplicate,
     Export,
@@ -56,7 +61,7 @@ struct Rename {
 }
 
 impl Group {
-    pub(super) fn model(self) -> u16 {
+    pub(in crate::ui) fn model(self) -> u16 {
         match self {
             Self::Dedicated(Target::Mouse) => WIRED,
             Self::Dedicated(Target::Dock) => DOCK,
@@ -148,29 +153,12 @@ impl Owner {
         self.count_links(&app.library, app.game_links())
     }
     fn count_links(&self, library: &Library, games: &crate::games::Games) -> usize {
-        let m = self.group.model();
-        let output = crate::studio::Output::model(m);
+        let Some(m) = self.group.link_id() else {
+            return 0;
+        };
         games
             .values()
-            .filter(|g| {
-                !g.removed
-                    && (g
-                        .local_inputs()
-                        .any(|key| key.model == m && key.profile == self.name)
-                        || g.profile_lighting.get(&output) == Some(&self.name)
-                        || !g.direct_slots.contains(&m)
-                            && g.devices.get(&m).is_some_and(|slot| {
-                                let saved = if m == WIRED {
-                                    library.onboard.get(&slot.id)
-                                } else {
-                                    library
-                                        .products
-                                        .get(&m)
-                                        .and_then(|set| set.onboard.get(&slot.id))
-                                };
-                                saved == Some(&self.name)
-                            }))
-            })
+            .filter(|g| !g.removed && crate::ui::games::profile_linked(g, library, m, &self.name))
             .count()
     }
 }
@@ -208,7 +196,7 @@ impl App {
         Some(Owner {
             group,
             pid,
-            unit: self.hardware.arrival(endpoint),
+            source: Source::capture(self, group.editor_pid(), endpoint),
             slot_id,
             slot,
             name: name.into(),
@@ -240,7 +228,7 @@ impl App {
         };
         let id = response.id.with((
             &owner.name,
-            owner.unit,
+            owner.source,
             owner.slot_id,
             owner.slot.as_ref().map(|s| (s.id, &s.identity, &s.label)),
         ));
@@ -270,12 +258,15 @@ impl App {
             button(ui, Item::Add, tr("Add"), true);
             button(ui, Item::Import, tr("Import"), true);
             ui.separator();
-            let title = if count == 0 {
+            let title = if group.link_id().is_none() {
+                tr("Linked Games").into()
+            } else if count == 0 {
                 tr("Link Games").into()
             } else {
                 trf!("Linked Games ({0})", count)
             };
             button(ui, Item::Games, &title, true);
+            button(ui, Item::Status, tr("Profile status"), true);
             ui.separator();
             button(ui, Item::Rename, tr("Rename"), saved || implicit);
             button(ui, Item::Duplicate, tr("Duplicate"), saved || implicit);
@@ -319,7 +310,9 @@ impl App {
         });
         if let Some(item) = picked {
             let action = Request { owner, item };
-            if !self.defer_assignment(assignment::Leave::ProfileAction(action.clone())) {
+            if item == Item::Status
+                || !self.defer_assignment(assignment::Leave::ProfileAction(action.clone()))
+            {
                 self.profile_action(action);
             }
         }
@@ -331,13 +324,16 @@ impl App {
             self.info("The device or profile changed. Open the menu again.");
             return;
         }
-        if !self.save_profile_edits() {
-            return;
+        if item != Item::Status {
+            if !self.save_profile_edits() {
+                return;
+            }
+            self.close_binding();
         }
         let group = owner.group;
         let pid = owner.pid;
-        self.close_binding();
         match item {
+            Item::Status => self.profile_menu.status = Some(status::Panel::new(self, owner)),
             Item::Add | Item::Duplicate => {
                 let copy = item == Item::Duplicate;
                 let name = group.suggested(&self.library, copy.then_some(owner.name.as_str()));
@@ -360,7 +356,17 @@ impl App {
                 Group::Dedicated(_) => self.import_profiles(),
             },
             Item::Export => self.export_profile_file(pid, &owner.name),
-            Item::Games => self.go(Screen::Games),
+            Item::Games if group.link_id().is_some() => {
+                self.open_profile_games(group.editor_pid(), owner.source, owner.name);
+            }
+            Item::Games => {
+                // The Bluetooth editor cannot add links for a dedicated
+                // Naga profile just because the two names are equal.
+                self.go(Screen::LinkedDevices);
+                if self.page == Screen::LinkedDevices {
+                    self.leave_profile_games();
+                }
+            }
             Item::Rename => {
                 self.profile_menu.rename = Some(Rename {
                     text: owner.name.clone(),

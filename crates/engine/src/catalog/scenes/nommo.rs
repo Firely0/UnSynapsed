@@ -212,7 +212,7 @@ pub(super) fn render(
     pid: u16,
     program: &Program,
     now: Duration,
-    peak: f32,
+    peak: impl Into<crate::meter::Signal> + Copy,
     scale: u8,
 ) -> Result<[u8; 36]> {
     let map = lights(pid)?;
@@ -270,6 +270,26 @@ mod tests {
         let p = player(l, &p, None)?;
         assert!(s.borrow().writes().is_empty());
         Ok((p, s))
+    }
+
+    #[test]
+    fn speaker_display_rules_leave_both_stored_levels_unchanged() -> Result<()> {
+        for pid in [PRO, V2] {
+            let unit = Unit::new(pid, b"speakers", 1);
+            let (mut p, s) = Scope::Device(unit).run(|| fixture(pid))?;
+            p.frame()?;
+            s.borrow_mut().log.clear();
+            let mut bank = Bank::default();
+            bank.0.insert(Output::Product(pid), p);
+            adaptive::exercise_playback(unit, &mut bank)?;
+            let writes = s.borrow().writes();
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[0][8..], [0; 36]);
+            assert_eq!(writes[1][8..], [255, 0, 0].repeat(12));
+            bank.stop(None, None, None)?;
+            assert_eq!(s.borrow().brightness, 177);
+        }
+        Ok(())
     }
 
     #[test]

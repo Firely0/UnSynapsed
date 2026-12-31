@@ -264,6 +264,7 @@ mod tests {
             key: [n; 32],
             label: format!("Device {n}"),
             pid,
+            blade: None,
         }
     }
     fn list(active: u8) -> List {

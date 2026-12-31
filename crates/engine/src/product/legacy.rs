@@ -20,26 +20,35 @@ const BUTTONS: [(&str, &str, u16); 7] = [
 enum Mouse {
     Wheel,
     Navigation,
+    Thumb,
+    Hex,
 }
 
 impl Mouse {
     fn inputs(self) -> impl Iterator<Item = (&'static str, &'static str, u16)> {
         BUTTONS
             .into_iter()
-            .filter(move |&(_, _, code)| matches!(self, Self::Navigation) || !matches!(code, 4 | 5))
+            .filter(move |&(_, _, code)| !matches!(self, Self::Wheel) || !matches!(code, 4 | 5))
     }
 }
 
 fn pointer(model: u16) -> Option<Mouse> {
+    if let Some(pad) = crate::game_keys::mouse_ports::thumb(model) {
+        return match pad.buttons {
+            6 => Some(Mouse::Hex),
+            12 => Some(Mouse::Thumb),
+            _ => None,
+        };
+    }
     match model {
         0x0001 | 0x0002 | 0x0003 | 0x0009 | 0x0012 | 0x001c | 0x0020 | 0x0032 | 0x0035 | 0x0038
         | 0x003c | 0x0041 | 0x0042 | 0x004e | 0x004f | 0x0054 | 0x005b | 0x005e => {
             Some(Mouse::Wheel)
         }
-        0x0005 | 0x0007 | 0x000a | 0x000c | 0x000d | 0x0013 | 0x0015 | 0x0016 | 0x0017 | 0x001a
-        | 0x001e | 0x001f | 0x0022 | 0x0024 | 0x0029 | 0x002a | 0x002e | 0x002f | 0x0034
-        | 0x0036 | 0x0037 | 0x0039 | 0x003e | 0x0040 | 0x0043 | 0x0044 | 0x0048 | 0x004c
-        | 0x004d | 0x005f | 0x0101 => Some(Mouse::Navigation),
+        0x0005 | 0x0007 | 0x000a | 0x000c | 0x000d | 0x0013 | 0x0016 | 0x0017 | 0x001a | 0x001e
+        | 0x0022 | 0x0024 | 0x0029 | 0x002a | 0x002f | 0x0034 | 0x0037 | 0x0039 | 0x0043
+        | 0x0044 | 0x0048 | 0x004c | 0x004d | 0x005f | 0x0101 => Some(Mouse::Navigation),
+        pid if crate::game_keys::mouse_ports::dock(pid) => Some(Mouse::Navigation),
         _ => None,
     }
 }
@@ -55,7 +64,7 @@ pub(super) fn mouse_button(model: u16, id: &str) -> Option<u16> {
 }
 
 fn pointer_layout(mouse: Mouse) -> Layout {
-    let buttons = mouse
+    let mut buttons: Vec<_> = mouse
         .inputs()
         .map(|(id, label, code)| Input {
             id: id.into(),
@@ -75,6 +84,28 @@ fn pointer_layout(mouse: Mouse) -> Layout {
             h: None,
         })
         .collect();
+    if matches!(mouse, Mouse::Thumb | Mouse::Hex) {
+        // Reuse only the ordinary number-row legends, never a later
+        // Naga's switch addresses or a different thumb layout.
+        let count = if matches!(mouse, Mouse::Hex) { 6 } else { 12 };
+        for (i, &(id, ..)) in crate::catalog::onboard::keypad::NUMBERS[..count]
+            .iter()
+            .enumerate()
+        {
+            buttons.push(Input {
+                id: id.into(),
+                input: id.into(),
+                label: format!("Side button {}", i + 1),
+                side: if i % 3 == 2 { "right" } else { "left" }.into(),
+                enabled: true,
+                view: crate::game_keys::mouse_ports::SIDE.into(),
+                x: None,
+                y: None,
+                w: None,
+                h: None,
+            });
+        }
+    }
     Layout {
         tabs: vec!["Customize".into()],
         buttons,
@@ -167,6 +198,8 @@ pub(super) fn layout(model: u16) -> Option<&'static Layout> {
     }
     static WHEEL: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Wheel));
     static NAVIGATION: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Navigation));
+    static THUMB: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Thumb));
+    static HEX: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Hex));
     static CLASSIC: LazyLock<Layout> = LazyLock::new(|| {
         let mut buttons = LAYOUTS[&0x0216].buttons.clone();
         // These boards have a second Windows key in the locked Fn position.
@@ -203,6 +236,8 @@ pub(super) fn layout(model: u16) -> Option<&'static Layout> {
         _ => Some(match pointer(model)? {
             Mouse::Wheel => &WHEEL,
             Mouse::Navigation => &NAVIGATION,
+            Mouse::Thumb => &THUMB,
+            Mouse::Hex => &HEX,
         }),
     }
 }
@@ -303,7 +338,13 @@ mod tests {
     fn standard_mappings_keep_their_own_controls_and_leave_docks_alone() {
         for pid in [0x0025, 0x003f, 0x0045] {
             let p = &PRODUCTS[&pid];
-            assert!(!mouse(pid) && !assignments::linkable(p, true));
+            assert!(mouse(pid) && !assignments::linkable(p, true));
+            assert!(
+                p.layout()
+                    .buttons
+                    .iter()
+                    .all(|b| crate::game_keys::mouse_ports::physical_only(p, b))
+            );
             assert!(p.has_hardware());
         }
         for pid in [

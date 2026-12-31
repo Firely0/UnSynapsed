@@ -2,6 +2,16 @@
 use super::*;
 use serde_json::json;
 
+pub fn envelope(name: &str, data: Value) -> Result<Value> {
+    use base64::prelude::*;
+    let body = BASE64_URL_SAFE_NO_PAD.encode(serde_json::to_vec(&data)?);
+    let hash = format!(
+        "{:x}",
+        md5::compute(serde_json_canonicalizer::to_vec(&data)?)
+    );
+    Ok(json!({"name":name,"payload":body,"hash":hash}))
+}
+
 pub fn doc(path: &str, body: Value) -> Value {
     json!({"path":path,"common":{"body":json!({"payload":body.to_string()}).to_string()}})
 }
@@ -52,4 +62,23 @@ pub fn convert(lib: &Library, docs: &[Value], macros: &[Value]) -> Result<(Libra
 pub fn imported_mouse() -> Result<Library> {
     let (docs, ms) = mouse_records();
     convert(&Library::default(), &docs, &ms).map(|v| v.0)
+}
+
+/// The same three immutable stores used by the interactive database review.
+pub fn installed(docs: Vec<Value>, macros: Vec<Value>, folders: Vec<Value>) -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    for (name, rows) in [
+        ("nodes", docs),
+        ("macros", macros),
+        ("editorProfiles", folders),
+    ] {
+        snapshot.stores.insert(
+            name.into(),
+            Store {
+                rows: Ok(rows),
+                warnings: vec![],
+            },
+        );
+    }
+    snapshot
 }

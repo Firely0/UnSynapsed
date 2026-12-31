@@ -580,6 +580,7 @@ fn a_failed_switch_cannot_present_the_previous_bank_as_current() {
                 Some(WriteEvidence::Sent),
             ] {
                 app.send(Job::Switch(Switch {
+                    overlay: None,
                     pid,
                     mouse,
                     from: Some(from.clone()),

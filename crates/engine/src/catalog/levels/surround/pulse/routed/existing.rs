@@ -331,11 +331,13 @@ pub(in super::super) fn start(
         source: input,
         output,
     };
-    let layout = layout::Layout::select(&Source::Monitor(source), &bus, &input.map)?;
+    let source = Source::Monitor(source);
+    let layout = layout::Layout::select(&source, &bus, &input.map)?;
     ensure!(layout.map == input.map, MONITOR);
 
     let ready = PlaybackState::for_system(&bus);
     let tap = Tap::new(RATE);
+    tap.offer(&source, &bus);
     let group = CString::new(group_name()?)?;
     let speaker = server
         .request(playback(
@@ -387,7 +389,7 @@ pub(in super::super) fn start(
         return Ok(());
     }
     if let Some(meters) = &bus.meters {
-        meters.set_channels(input.map.num_channels());
+        meters.set_map(layout::Layout::present(&input.map).context(MONITOR)?);
     }
     let mut guard = DefaultGuard::new(&server, &sink);
     let result = guard.take(previous, &headphones, &bus).and_then(|()| {

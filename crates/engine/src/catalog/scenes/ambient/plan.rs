@@ -157,6 +157,7 @@ pub struct Options<'a> {
     pub dedicated: BTreeMap<Output, [i16; 2]>,
     pub tuning: Tuning,
     pub extents: Extents,
+    pub orientations: BTreeMap<Output, crate::studio::Orientation>,
     pub canvas_count: Option<usize>,
     pub overlay: Option<(&'a Timeline, Blend, u8)>,
 }
@@ -168,6 +169,7 @@ impl Default for Options<'_> {
             display: super::Display::default(),
             tuning: Tuning::default(),
             extents: Extents::new(),
+            orientations: BTreeMap::new(),
             dedicated: BTreeMap::new(),
             canvas_count: None,
             overlay: None,
@@ -231,7 +233,13 @@ pub fn configured_plan(
             ),
         );
     }
-    let views = if options.extents.is_empty() && options.canvas_count.is_none() {
+    for (output, turn) in &options.orientations {
+        let (_, size) = items
+            .get_mut(output)
+            .context("Invalid Studio device position")?;
+        *size = turn.size(*size);
+    }
+    let mut views = if options.extents.is_empty() && options.canvas_count.is_none() {
         View::arrange(&items)?
     } else {
         View::arrange_sized(
@@ -240,6 +248,12 @@ pub fn configured_plan(
             options.canvas_count.unwrap_or(items.len()),
         )?
     };
+    for (&output, &turn) in &options.orientations {
+        views
+            .get_mut(&output)
+            .context("Invalid Studio device position")?
+            .turn = turn;
+    }
     #[cfg(target_os = "linux")]
     let scanlines = crate::studio::ambient::native::Scanlines::arranged(layouts.iter().filter_map(
         |(&output, (_, surface))| {

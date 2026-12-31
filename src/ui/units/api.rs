@@ -4,7 +4,7 @@ use super::*;
 use crate::local_api::{Config, Server};
 use std::time::Instant;
 
-type InventoryEntry = (u16, usize, Option<Unit>, Option<(u8, bool)>);
+type InventoryEntry = (u16, usize, Option<Unit>, Option<crate::catalog::Battery>);
 
 const API_RETRY_DELAY: Duration = Duration::from_secs(5);
 
@@ -218,7 +218,7 @@ impl Window {
                     "pid": format!("{pid:04X}"), "instance": number,
                     "name": p.name, "family": p.family, "variant": p.variant,
                     "battery_percent": charge.map(|(level, _)| level),
-                    "charging": charge.map(|(_, charging)| charging),
+                    "charging": charge.and_then(|(_, charging)| charging.active()),
                     "polling_hz": rate, "dpi": dpi,
                 }))
             })
@@ -313,9 +313,12 @@ mod tests {
         app.snap.hz = Some(8000);
         app.snap.dpi = [3200, 3200];
         app.snap.battery = Some(78);
-        app.snap.charging = true;
+        app.snap.charging = crate::catalog::Charge::Known(true);
         assert_eq!(Window::cached_charge(app, DOCK), None);
-        assert_eq!(Window::cached_charge(app, pid), Some((78, true)));
+        assert_eq!(
+            Window::cached_charge(app, pid),
+            Some((78, crate::catalog::Charge::Known(true)))
+        );
         assert_eq!(
             window.cached_performance(pid, None),
             (Some(8000), Some([3200; 2]))

@@ -2,6 +2,8 @@
 //! right-column controls so each Kind keeps its timing semantics.
 use super::panel;
 use super::*;
+mod trigger;
+pub(super) use trigger::controls as triggers;
 
 pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
     let k = l.kind;
@@ -19,8 +21,10 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
             }
         });
         ui.checkbox(&mut l.motion.random_color, tr("Random color"));
-        ui.weak(tr("Hover over a key to preview. For device playback, use one visible layer with a fixed color across a whole zone."));
-        ui.weak(tr("Layered effects sample selected keys while playing."));
+        if !l.button_trigger() {
+            ui.weak(tr("Hover over a key to preview. For device playback, use one visible layer with a fixed color across a whole zone."));
+            ui.weak(tr("Layered effects sample selected keys while playing."));
+        }
         return;
     }
     if let Some(range) = k.speed() {
@@ -64,7 +68,20 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
                 .on_hover_text(tr("Select a point on the device canvas"));
             if small(ui, tr("Recenter")).clicked() {
                 l.motion.center = [500; 2];
+                l.motion.canvas_center = None;
                 *center = false;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut shared = l.motion.canvas_center.is_some();
+            if ui.checkbox(&mut shared, tr("Canvas center")).changed() {
+                l.motion.canvas_center = shared.then_some([0; 2]);
+            }
+            if let Some(at) = &mut l.motion.canvas_center {
+                for (key, value) in ["X", "Y"].into_iter().zip(at) {
+                    ui.label(key);
+                    ui.add(DragValue::new(value).range(-1000..=1000));
+                }
             }
         });
     }
@@ -92,17 +109,26 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
     }
 }
 
+const LOCK_HINT: &str = "Follows the lock indicator when available. Otherwise the layer starts off and toggles on detected presses.";
+
 pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
     let k = l.kind;
     let spec = panel::spec(k);
-    if l.motion.toggle_on_keys || l.can_toggle_keys() {
+    if l.motion.trigger.is_none() && (l.motion.toggle_on_keys || l.can_toggle_keys()) {
+        let lock = l.lock_key().is_some();
+        let hint = if lock {
+            tr(LOCK_HINT)
+        } else {
+            tr("Starts off. Press any selected key to toggle the whole layer during playback.")
+        };
         ui.checkbox(
             &mut l.motion.toggle_on_keys,
             tr("Toggle layer on selected keys"),
         )
-        .on_hover_text(tr(
-            "Starts off. Press any selected key to toggle the whole layer during playback.",
-        ));
+        .on_hover_text(hint);
+        if lock && l.motion.toggle_on_keys {
+            ui.weak(hint);
+        }
     }
     if spec.timed {
         ui.horizontal_wrapped(|ui| {
@@ -111,7 +137,7 @@ pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
             if ui
                 .add(
                     DragValue::new(&mut p)
-                        .range(1..=300000)
+                        .range(1..=crate::studio::MAX_LENGTH)
                         .speed(10)
                         .suffix(" ms"),
                 )
@@ -126,6 +152,15 @@ pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
             }
         });
 
+        if matches!(
+            l.motion.trigger,
+            Some(crate::studio::Trigger::Input {
+                stop: crate::studio::trigger::Stop::Toggle,
+                ..
+            })
+        ) {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Playback"));
             let mut repeat = l.motion.cycles == 0;
@@ -140,5 +175,67 @@ pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singleton_lock_disclosure_fits_and_changes_back_when_adding_another_key() {
+        let old = Language::current();
+        let map = crate::studio::layout::find(0x26c, 1).unwrap();
+        let key = |usage| map.visible().find(|c| c.key == Some(usage)).unwrap().id;
+        for &language in Language::ALL {
+            language.activate();
+            if language == Language::German {
+                assert!(tr(LOCK_HINT).starts_with("Folgt der Statusanzeige"));
+            }
+            let ctx = Context::default();
+            crate::ui::style::configure(&ctx);
+            for scale in [1., 2.] {
+                ctx.set_pixels_per_point(scale);
+                let mut l = Layer::new(Kind::Wave, 4000);
+                l.motion.toggle_on_keys = true;
+                l.target = Some(Output::Product(0x26c));
+                l.pixels = Some(crate::studio::layout::Selection {
+                    layout: 1,
+                    cells: [key(0x39)].into(),
+                });
+                let draw = |l: &mut Layer| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(258., 600.))),
+                            ..Default::default()
+                        },
+                        |ui| playback(ui, l),
+                    )
+                };
+                draw(&mut l);
+                for lock in [true, false] {
+                    if !lock {
+                        l.pixels.as_mut().unwrap().cells.insert(key(4));
+                    }
+                    let before = l.clone();
+                    let frame = draw(&mut l);
+                    assert_eq!(before, l);
+                    assert_eq!(
+                        frame
+                            .shapes
+                            .iter()
+                            .any(|s| matches!(&s.shape, Shape::Text(t)
+                                if t.galley.text() == tr(LOCK_HINT)
+                                && !t.galley.elided
+                                && s.clip_rect.expand(1.).contains_rect(t.visual_bounding_rect())
+                            )),
+                        lock,
+                        "{language:?} at {scale}"
+                    );
+                }
+            }
+        }
+        old.activate();
     }
 }

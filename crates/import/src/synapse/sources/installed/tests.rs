@@ -82,6 +82,127 @@ fn windows_discovery_separates_accounts_versions_and_installed_apps() -> Result<
 }
 
 #[test]
+fn dashboard_cache_and_database_are_checked_independently_for_both_origins() -> Result<()> {
+    for mac in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = root.join(if mac {
+            crate::synapse::MAC_STORE_PATH
+        } else {
+            crate::synapse::STORE_PATH
+        });
+        let cache = db
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Service Worker/CacheStorage");
+        fs::create_dir_all(&cache)?;
+        assert_eq!(app_cache(root, mac), Some(cache));
+        assert!(app_cache(root, !mac).is_none());
+        assert!(app_engine(root, mac).is_none());
+        fs::create_dir_all(&db)?;
+        assert!(app_engine(root, mac).is_none());
+        make(&db, &["CURRENT"])?;
+        assert_eq!(app_engine(root, mac), Some(db));
+        assert!(app_engine(root, !mac).is_none());
+        assert!(app_engine(Path::new("relative"), mac).is_none());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn both_app_engine_origins_skip_redirected_default_profiles() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    for mac in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let db = root.join(if mac {
+            crate::synapse::MAC_STORE_PATH
+        } else {
+            crate::synapse::STORE_PATH
+        });
+        let profile = db.parent().unwrap().parent().unwrap();
+        let other = root.join("elsewhere");
+        fs::create_dir_all(profile.parent().unwrap())?;
+        fs::create_dir_all(other.join("Service Worker/CacheStorage"))?;
+        make(&other.join(db.strip_prefix(profile)?), &["CURRENT"])?;
+        symlink(&other, profile)?;
+        assert!(app_engine(root, mac).is_none());
+        assert!(app_cache(root, mac).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn mac_and_windows_app_engine_discovery_use_different_exact_origins() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let browser = "Razer/RazerAppEngine/User Data/Default/IndexedDB";
+    let native = root.join("Library/Application Support").join(browser);
+    let mac = native.join("https_apps-mac.razer.com_0.indexeddb.leveldb");
+    let windows = root
+        .join(browser)
+        .join("https_apps.razer.com_0.indexeddb.leveldb");
+    assert_eq!(crate::synapse::app_engine_label(&mac), "Synapse 4 · macOS");
+    assert_eq!(
+        crate::synapse::app_engine_label(&windows),
+        "Synapse 4 · Windows"
+    );
+    assert_eq!(
+        crate::synapse::app_engine_label(&root.join("Copy")),
+        "Synapse 4"
+    );
+    fs::create_dir_all(&mac)?;
+    fs::create_dir_all(&windows)?;
+    make(
+        &native,
+        &[
+            "https_apps.razer.com_0.indexeddb.leveldb/CURRENT",
+            "https_apps-mac.razer.com_0.indexeddb.blob/CURRENT",
+            "https_apps-mac.razer.com_0.indexeddb.leveldb/LOG",
+        ],
+    )?;
+    let mut sources = Sources::default();
+    sources.synapse4(root, true);
+    sources.synapse4(root, false);
+    assert!(sources.0.is_empty());
+    make(&mac, &["CURRENT"])?;
+    make(&windows, &["CURRENT"])?;
+    sources.synapse4(root, true);
+    sources.synapse4(root, false);
+    sources.synapse4(root, true);
+    assert_eq!(sources.0.len(), 2);
+    assert_eq!(sources.0[0].title, "Synapse 4 · macOS");
+    assert_eq!(sources.0[0].paths, [mac]);
+    assert_eq!(sources.0[1].paths, [windows]);
+    assert!(app_engine(Path::new("relative"), true).is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_engine_skips_linked_account_roots_and_markers() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let db = root.join(crate::synapse::MAC_STORE_PATH);
+    fs::create_dir_all(&db)?;
+    make(root, &["marker"])?;
+    symlink(root.join("marker"), db.join("CURRENT"))?;
+    assert!(app_engine(root, true).is_none());
+    fs::remove_file(db.join("CURRENT"))?;
+    make(&db, &["CURRENT"])?;
+    let other = root.join("other");
+    fs::create_dir(&other)?;
+    symlink(root.join("Library"), other.join("Library"))?;
+    assert!(app_engine(&other, true).is_none());
+    assert_eq!(app_engine(root, true), Some(db));
+    Ok(())
+}
+
+#[test]
 fn mac_libraries_use_their_actual_data_paths() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

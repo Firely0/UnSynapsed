@@ -1,7 +1,11 @@
 //! User-initiated installed-game discovery. Read local store manifests, never
 //! command lines or launch URIs. Opening a result still requires a user choice.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) mod bundle;
 #[cfg(target_os = "linux")]
 mod linux;
+mod package;
+pub use package::PackageApp;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -13,17 +17,35 @@ use std::{
 pub struct Install {
     pub title: String,
     pub store: &'static str,
+    pub identity: Identity,
     pub folder: PathBuf,
     pub executable: Option<PathBuf>,
     pub cover: Option<PathBuf>,
+}
+/// A folder-only Steam discovery retains its app ID. It can share the
+/// directory with another game, or even with a separate executable pick.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Identity {
+    Steam(u32),
+    Program,
+    Windows(PackageApp),
 }
 #[derive(Default)]
 pub struct Results {
     pub games: Vec<Install>,
     pub truncated: bool,
+    pub windows_unavailable: bool,
 }
 const MAX_GAMES: usize = 2048;
 const MAX_BYTES: u64 = 1024 * 1024;
+const EPIC: &str = "Epic Games";
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn helper(stem: &str) -> bool {
+    ["launcher", "helper", "bootstrapper", "updater"]
+        .iter()
+        .any(|kind| stem.contains(kind))
+}
 
 fn clean(p: &Path) -> bool {
     crate::storage::local(p)
@@ -150,7 +172,7 @@ fn manifest(path: &Path, common: &Path, cache: &Path) -> Option<Install> {
         .to_str()?
         .strip_prefix("appmanifest_")?
         .strip_suffix(".acf")?;
-    id.parse::<u32>().ok()?;
+    let app = id.parse::<u32>().ok().filter(|&v| v != 0)?;
     let data = read(path)?;
     let fields: BTreeMap<_, _> = kv(&data)
         .filter(|(d, k, _)| {
@@ -177,6 +199,7 @@ fn manifest(path: &Path, common: &Path, cache: &Path) -> Option<Install> {
     Some(Install {
         title: title(fields.get("name")?)?,
         store: "Steam",
+        identity: Identity::Steam(app),
         folder: dir,
         executable: None,
         cover: art(cache, id),
@@ -230,20 +253,48 @@ impl Results {
         }
     }
     fn finish(&mut self) {
-        let mut seen = BTreeSet::new();
-        self.games.retain(|g| {
-            #[cfg(target_os = "linux")]
-            let id = g.executable.as_ref().unwrap_or(&g.folder).to_string_lossy();
-            #[cfg(not(target_os = "linux"))]
-            let id = g.folder.to_string_lossy();
-            seen.insert(if cfg!(windows) {
-                id.replace('/', "\\").to_ascii_lowercase()
+        let location = |g: &Install| {
+            let path = g.executable.as_ref().unwrap_or(&g.folder).to_string_lossy();
+            if cfg!(windows) {
+                path.replace('/', "\\").to_ascii_lowercase()
             } else {
-                id.into_owned()
-            })
+                path.into_owned()
+            }
+        };
+        // Different titles under one wrapper are separate folder choices.
+        // Re-reading the same listing alone must not make it ambiguous.
+        let mut listings = BTreeMap::<_, BTreeSet<_>>::new();
+        for game in self
+            .games
+            .iter()
+            .filter(|g| g.store == EPIC && g.executable.is_some())
+        {
+            listings
+                .entry(location(game))
+                .or_default()
+                .insert(game.title.clone());
+        }
+        let mut seen = BTreeSet::new();
+        self.games.retain_mut(|g| {
+            if g.store == EPIC
+                && listings
+                    .get(&location(g))
+                    .is_some_and(|titles| titles.len() > 1)
+            {
+                g.executable = None;
+            }
+            let manual = (g.store == EPIC && g.executable.is_none()).then(|| g.title.clone());
+            seen.insert((location(g), g.identity.clone(), manual))
         });
-        self.games
-            .sort_by_cached_key(|i| (i.title.to_lowercase(), i.store, i.folder.clone()));
+        self.games.sort_by_cached_key(|i| {
+            (
+                i.title.to_lowercase(),
+                i.store,
+                i.folder.clone(),
+                i.executable.clone(),
+                i.identity.clone(),
+            )
+        });
     }
 }
 #[cfg(any(windows, target_os = "macos", test))]
@@ -268,14 +319,25 @@ fn epic_manifest(s: &str) -> Option<Install> {
         return None;
     }
     let file = dir.join(exe);
+    #[cfg(target_os = "macos")]
+    let file = if file
+        .extension()
+        .is_some_and(|v| v.eq_ignore_ascii_case("app"))
+    {
+        bundle::binary(&file)?
+    } else {
+        file
+    };
     if !clean(&file) || !folder(file.parent()?) || !ordinary(&file) || !file.is_file() {
         return None;
     }
+    let stem = file.file_stem()?.to_str()?.to_ascii_lowercase();
     Some(Install {
         title: title(&item.display_name)?,
-        store: "Epic Games",
+        store: EPIC,
+        identity: Identity::Program,
         folder: dir,
-        executable: Some(file),
+        executable: (!helper(&stem)).then_some(file),
         cover: None,
     })
 }
@@ -316,6 +378,9 @@ pub fn discover() -> Results {
         if let Some(data) = env::var_os("ProgramData") {
             results.epic(&PathBuf::from(data).join("Epic/EpicGamesLauncher/Data/Manifests"));
         }
+        if results.games.len() < MAX_GAMES {
+            results.windows_unavailable = package::scan(&mut results).is_err();
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
@@ -345,7 +410,7 @@ pub fn discover() -> Results {
 mod tests {
     use super::*;
     use anyhow::Result;
-    fn temp() -> Result<(tempfile::TempDir, PathBuf)> {
+    pub(super) fn temp() -> Result<(tempfile::TempDir, PathBuf)> {
         let d = tempfile::tempdir()?;
         #[cfg(windows)]
         let p = d.path().to_owned();
@@ -392,6 +457,7 @@ mod tests {
             let mut same = Install {
                 title: "Alternate path".into(),
                 store: "Steam",
+                identity: Identity::Steam(55),
                 folder: r.games[0].folder.clone(),
                 executable: None,
                 cover: None,
@@ -424,6 +490,80 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn two_steam_titles_and_two_programs_in_one_folder_remain_distinct() -> Result<()> {
+        let (_d, root) = temp()?;
+        let apps = root.join("steamapps");
+        let dir = apps.join("common/Shared");
+        fs::create_dir_all(&dir)?;
+        for id in [11, 12] {
+            let manifest = format!(
+                r#""AppState"
+{{
+    "appid" "{id}"
+    "name" "Collection"
+    "StateFlags" "4"
+    "installdir" "Shared"
+}}"#
+            );
+            fs::write(apps.join(format!("appmanifest_{id}.acf")), manifest)?;
+        }
+        for exe in ["one.exe", "two.exe"] {
+            fs::write(dir.join(exe), b"MZfixture")?;
+            let item = serde_json::json!({
+                "DisplayName":"Collection","InstallLocation":dir,"LaunchExecutable":exe
+            });
+            fs::write(root.join(format!("{exe}.item")), item.to_string())?;
+        }
+        let mut results = Results::default();
+        for _ in 0..2 {
+            results.steam(&root);
+            results.epic(&root);
+        }
+        results.finish();
+        let games = results.games;
+        assert_eq!(games.len(), 4);
+        assert_eq!(games[0].executable, Some(dir.join("one.exe")));
+        assert_eq!(games[1].executable, Some(dir.join("two.exe")));
+        assert_eq!(games[2].identity, Identity::Steam(11));
+        assert_eq!(games[3].identity, Identity::Steam(12));
+        assert!(games[2..].iter().all(|g| g.executable.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn epic_shared_programs_and_helpers_leave_each_title_for_review() -> Result<()> {
+        let (_d, root) = temp()?;
+        let dir = root.join("Collection");
+        fs::create_dir_all(&dir)?;
+        for (title, exe) in [
+            ("First", "common.exe"),
+            ("Second", "common.exe"),
+            ("Third", "Launcher.exe"),
+            ("Fourth", "Helper.exe"),
+            ("Fifth", "main.exe"),
+        ] {
+            fs::write(dir.join(exe), b"MZfixture")?;
+            let item = serde_json::json!({
+                "DisplayName":title,"InstallLocation":dir,"LaunchExecutable":exe
+            });
+            fs::write(root.join(format!("{title}.item")), item.to_string())?;
+        }
+        let mut results = Results::default();
+        results.epic(&root);
+        results.epic(&root);
+        results.finish();
+        assert_eq!(results.games.len(), 5);
+        for item in results.games {
+            assert_eq!(item.folder, dir);
+            assert_eq!(
+                item.executable,
+                (item.title == "Fifth").then(|| dir.join("main.exe"))
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn epic_uses_only_the_relative_program_under_its_game_directory() -> Result<()> {
         let (_d, root) = temp()?;

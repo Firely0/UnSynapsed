@@ -88,6 +88,231 @@ fn inspect(
     app.replies();
 }
 
+fn tkl_lighting(tx: u8, mask: u16, reading: Result<Value, String>) -> Readings {
+    vec![
+        (
+            Control::Brightness {
+                tx,
+                zone: 5,
+                extended: true,
+            },
+            Ok(Value::Brightness(128)),
+        ),
+        (Control::Zone { tx, zone: 5 }, Ok(Value::Brightness(128))),
+        (Control::Effect { tx, zone: 5, mask }, reading),
+    ]
+}
+
+#[test]
+fn tkl_lighting_retry_checks_only_this_connection_and_never_applies_the_profile() {
+    for (pid, tx) in [
+        (0x02d7, 0x1f),
+        (0x02d5, 0x9f),
+        (0x02d4, 0x1f),
+        (0x02d2, 0x9f),
+    ] {
+        for (mask, reason) in [
+            (0, "0F/81: Invalid effect list"),
+            (0x10b, "0F/82: Incomplete effect response"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            with_library_root(dir.path(), || {
+                let ctx = Context::default();
+                let unit = Unit::new(pid, b"tkl", 1);
+                let (mut app, script) = editor(&ctx, &dir, unit);
+                app.open_product(pid);
+                let slot = Slot::named(1, "Default");
+                inspect(
+                    &ctx,
+                    &mut app,
+                    &script,
+                    unit,
+                    Some(slot.clone()),
+                    tkl_lighting(tx, mask, Err(reason.into())),
+                );
+                let model = PRODUCTS[&pid].model;
+                let mut library = app.library.clone();
+                let book = library.products.entry(model).or_default();
+                let prefs = book.preferences.entry(book.selected.clone()).or_default();
+                prefs.insert(effects("Quick Effect"), Preference::Choice("Static".into()));
+                prefs.insert(effects("Color"), Preference::Color([13, 11, 8]));
+                app.commit_library(library).unwrap();
+                let before = app.library.clone();
+                let labels = |output: &FullOutput| {
+                    output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Text(t) => Some((
+                                t.galley.text().to_string(),
+                                t.visual_bounding_rect().center(),
+                            )),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let draw = |app: &mut App| labels(&lighting(&ctx, app, pid, vec![]));
+                draw(&mut app);
+                let frame = draw(&mut app);
+                let has = |text: &str| frame.iter().any(|(label, _)| label.contains(text));
+                assert!(has(reason), "{pid:04X} {frame:?}");
+                assert_eq!(has("Fn + Ctrl + 2"), tx == 0x1f);
+                assert_eq!(has("Fn + F12"), tx == 0x1f);
+                let read = frame
+                    .iter()
+                    .filter(|(label, _)| label == "Read controls")
+                    .map(|(_, pos)| *pos)
+                    .collect::<Vec<_>>();
+                assert_eq!(read.len(), 1);
+                let live = Live::read(pid, &app.live_rows(pid)).unwrap();
+                assert!(
+                    live.common_mask.is_none() && live.effect.is_none() && !live.levels.is_empty()
+                );
+                assert_eq!(app.library, before);
+                assert!(script.next_request().is_none() && app.confirmation.is_none());
+                click_lighting(&ctx, &mut app, pid, read[0]);
+                let Some((id, Job::Inspect(target), arrival)) = script.next_request() else {
+                    panic!("Expected one read for {pid:04X}");
+                };
+                assert_eq!((target, arrival), (pid, Some(unit)));
+                assert!(app.live_rows(pid).is_empty());
+                let active = Value::Effect(1, [111, 55, 22]);
+                script.deliver(None, Reply::CatalogSlot(pid, slot.id, Some(slot)));
+                script.deliver(
+                    Some(id),
+                    Reply::Controls(pid, Ok(tkl_lighting(tx, 0x10b, Ok(active)))),
+                );
+                app.replies();
+                let frame = draw(&mut app);
+                assert!(frame.iter().all(|(label, _)| !label.contains(reason)
+                    && !label.contains("Fn + Ctrl + 2")
+                    && label != "Read controls"));
+                assert_eq!(
+                    Live::read(pid, &app.live_rows(pid)).unwrap().effect,
+                    Some(active)
+                );
+                assert_eq!(app.library, before);
+                assert!(script.next_request().is_none() && app.confirmation.is_none());
+            });
+        }
+    }
+}
+
+#[test]
+fn pressing_read_controls_does_not_inspect_a_replacement_or_disabled_keyboard() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        with_library_root(dir.path(), || {
+            let ctx = Context::default();
+            let pid = 0x02d7;
+            let unit = Unit::new(pid, b"tkl", 1);
+            let (mut app, script) = editor(&ctx, &dir, unit);
+            app.open_product(pid);
+            inspect(
+                &ctx,
+                &mut app,
+                &script,
+                unit,
+                Some(Slot::named(1, "Default")),
+                tkl_lighting(0x1f, 0, Err("0F/81 unsupported".into())),
+            );
+            let before = app.library.clone();
+            lighting(&ctx, &mut app, pid, vec![]);
+            let pos = lighting(&ctx, &mut app, pid, vec![])
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "Read controls" => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let edge = |pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::default(),
+                    },
+                ]
+            };
+            lighting(&ctx, &mut app, pid, edge(true));
+            if replace {
+                app.hardware.arrivals.insert(pid, Unit::new(pid, b"tkl", 2));
+            } else {
+                app.hardware.lighting_disabled = true;
+            }
+            lighting(&ctx, &mut app, pid, edge(false));
+            assert!(script.next_request().is_none() && app.confirmation.is_none());
+            assert_eq!(app.library, before);
+        });
+    }
+}
+
+#[test]
+fn tkl_shortcuts_and_the_failed_stage_fit_the_narrow_translated_card() {
+    use crate::i18n::Language;
+    let old = Language::current();
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    let p = &PRODUCTS[&0x02d7];
+    app.hardware.select(p.pid);
+    app.hardware.connected.push(p.pid);
+    let reason = "0F/81: Invalid effect list";
+    app.hardware
+        .received(p.pid, Ok(tkl_lighting(0x1f, 0, Err(reason.into()))));
+    for &lang in Language::ALL {
+        lang.activate();
+        crate::ui::style::configure(&ctx);
+        for scale in [1., 2.] {
+            ctx.set_pixels_per_point(scale);
+            let draw = || {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280., 900.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.add_space(4.);
+                        app.effect_read_problem(ui, p, false, false);
+                    },
+                )
+            };
+            draw();
+            let frame = draw();
+            let label = format!(
+                "{} · 0F/81: {}",
+                tr("Backlight effect"),
+                tr("Invalid effect list")
+            );
+            if lang != Language::English {
+                assert!(!wired_tkl_hint().starts_with("Close other RGB apps."));
+            }
+            for wanted in [
+                tr("Color changes stay in this profile until the device confirms its effects."),
+                &wired_tkl_hint(),
+                &label,
+            ] {
+                assert!(
+                    frame
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape, Shape::Text(t)
+                            if t.galley.text()==wanted && !t.galley.elided
+                            && s.clip_rect.expand(1.).contains_rect(t.visual_bounding_rect())
+                        )),
+                    "{lang:?} {scale} {wanted}"
+                );
+            }
+        }
+    }
+    old.activate();
+}
+
 #[test]
 fn blade_quick_effect_edits_only_the_verified_keyboard_and_keeps_static_review() {
     for (mode, choice) in [(3, "Breathing"), (3, "Static"), (8, "Breathing")] {
@@ -533,4 +758,98 @@ fn lighting_handoff_survives_a_keyboard_reconnect_and_restart() {
         if t.galley.text() == tr("BRIGHTNESS")))
     );
     assert!(script.next_request().is_none());
+}
+
+#[test]
+fn controller_led_only_applies_after_reviewing_the_same_saved_value_and_attachment() {
+    use crate::catalog::gamepad::lighting::{PID, sample};
+    let ctx = Context::default();
+    let mut app = Box::new(App::workspace(&ctx));
+    let (worker, script) = Worker::scripted();
+    app.worker = worker;
+    let unit = Unit::new(PID, b"controller", 1);
+    let (control, value, view) = sample(unit);
+    app.page = Screen::Product;
+    let product = &PRODUCTS[&PID];
+    app.product.select(product);
+    app.product.switch(
+        product
+            .tabs()
+            .iter()
+            .position(|s| *s == "Lighting")
+            .unwrap(),
+    );
+    app.hardware.connected = vec![PID];
+    app.hardware.arrivals.insert(PID, unit);
+    app.hardware.selected = Some(PID);
+    app.hardware.readings = vec![(control, Ok(value), Some(value))];
+    let prefs = |app: &mut App, rgb| {
+        let set = app.library.products.entry(PID).or_default();
+        let fields = set.preferences.entry(set.selected.clone()).or_default();
+        fields.insert(effects("Quick Effect"), Preference::Choice("Static".into()));
+        fields.insert(effects("Color"), Preference::Color(rgb));
+        fields.insert(brightness("Enabled"), Preference::Toggle(true));
+        fields.insert(brightness("Brightness"), Preference::Number(75));
+    };
+    prefs(&mut app, [1, 2, 3]);
+    let click = |app: &mut App, label: &str| {
+        let pos = lighting(&ctx, app, PID, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        click_lighting(&ctx, app, PID, pos);
+    };
+    let before = app.library.clone();
+    lighting(&ctx, &mut app, PID, vec![]);
+    assert!(script.next_request().is_none());
+    click(&mut app, tr("Read controller lighting"));
+    let Some((id, Job::ControllerLed(request), arrival)) = script.next_request() else {
+        panic!("missing lighting read")
+    };
+    assert!(!request.writing());
+    assert_eq!((request.unit(), arrival), (unit, Some(unit)));
+    script.deliver(Some(id), Reply::ControllerLed(unit, false, Ok(view)));
+    app.replies();
+    assert!(app.product.controller_led.is_some());
+    let label = trf!("Apply saved {0}", format!("{} #010203", tr("Static")));
+    click(&mut app, &label);
+    let Some(Job::ControllerLed(request)) = &app.confirmation else {
+        panic!("missing slot review")
+    };
+    assert!(!app.online);
+    assert!(app.controller_confirmation_ready(app.confirmation.as_ref().unwrap()));
+    app.hardware.lighting_disabled = true;
+    assert!(!app.controller_confirmation_ready(app.confirmation.as_ref().unwrap()));
+    app.hardware.lighting_disabled = false;
+    let summary = App::controller_led_confirmation(request);
+    assert!(summary.contains("#44D7B6") && summary.contains("#010203") && summary.contains('2'));
+    app.resolve_confirmation(false);
+    assert!(script.next_request().is_none());
+    click(&mut app, &label);
+    prefs(&mut app, [4, 5, 6]);
+    app.resolve_confirmation(true);
+    assert!(script.next_request().is_none());
+    prefs(&mut app, [1, 2, 3]);
+    click(&mut app, &trf!("Apply saved {0}", "75%"));
+    app.hardware
+        .arrivals
+        .insert(PID, Unit::new(PID, b"controller", 2));
+    app.resolve_confirmation(true);
+    assert!(script.next_request().is_none());
+    app.hardware.arrivals.insert(PID, unit);
+    app.product.controller_led = Some(view);
+    click(&mut app, &label);
+    app.resolve_confirmation(true);
+    let Some((_, Job::ControllerLed(request), arrival)) = script.next_request() else {
+        panic!("missing reviewed setting")
+    };
+    assert_eq!((request.unit(), arrival), (unit, Some(unit)));
+    assert!(request.writing() && app.product.controller_led.is_none());
+    assert_eq!(app.library, before);
 }

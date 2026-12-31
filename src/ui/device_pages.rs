@@ -166,6 +166,21 @@ fn device_heading(ui: &mut Ui, title: &str, tip: &str) {
 }
 
 impl App {
+    pub(super) fn mouse_rates(&self) -> &'static [u16] {
+        if self.pid == DOCK
+            && self.online
+            && self.hardware.shared_dock
+            && let Some(peer) = self.snap.shared_2k_peer
+            && let Some(list) = self.hardware.receiver_slots.get(&DOCK)
+            && list.status(DONGLE) == crate::pairing::Status::Awake
+            && list.devices().any(|d| d.pid == peer)
+        {
+            let rates = route(DOCK).rates;
+            return &rates[..rates.partition_point(|n| *n <= 2000)];
+        }
+        self.hardware.mouse_rates(self.pid)
+    }
+
     fn shared_polling_read_only(&self) -> bool {
         self.online
             && self.pid == DOCK
@@ -216,8 +231,10 @@ impl App {
             caption(ui, self.reported_rate());
             return;
         }
-        let supported = self.hardware.mouse_rates(self.pid);
-        ui.label(if self.hardware.rate_limit(self.pid) == 1000 {
+        let supported = self.mouse_rates();
+        ui.label(if supported.last() == Some(&2000) {
+            tr("Two devices share this dock. The limit is 2,000 Hz.")
+        } else if self.hardware.rate_limit(self.pid) == 1000 {
             tr("Two devices share this dock. The limit is 1,000 Hz.")
         } else {
             tr("The frequency (Hz) of data updates in a second.")
@@ -361,10 +378,11 @@ impl App {
                             "Reduce polling at the low battery threshold while on battery.",
                         ));
                         if self.p.eco {
+                            let supported = self.mouse_rates();
                             hardware::profile_rate_choices(
                                 ui,
                                 &mut self.p.eco_hz,
-                                self.hardware.mouse_rates(self.pid),
+                                supported,
                                 false,
                             );
                         }
@@ -734,6 +752,7 @@ impl App {
                     };
                     hardware::tracking_editor_body(ui, family, &mut distances);
                     match distances {
+                        crate::catalog::calibration::Distances::Surface(_) => {}
                         crate::catalog::calibration::Distances::Standard(distance) => {
                             v.lift = (distance.saturating_sub(1)) * 50;
                             v.land = 0;
@@ -805,7 +824,7 @@ impl App {
                 if shared && matches!(self.page, Screen::Performance | Screen::Power) {
                     ui.label(self.reported_rate());
                 } else if self.page == Screen::Performance {
-                    let supported = self.hardware.mouse_rates(self.pid);
+                    let supported = self.mouse_rates();
                     for (label, game) in [(tr("Base"), false), (tr("Game"), true)] {
                         ui.label(label);
                         let selected = self.p.edit_rate(self.pid, game);
@@ -818,7 +837,8 @@ impl App {
                 }
                 if self.page == Screen::Power && !shared {
                     check_option(ui, &mut self.p.eco, tr("Cap polling at the low battery threshold"));
-                    hz_menu(ui, "cap", &mut self.p.eco_hz, self.hardware.mouse_rates(self.pid));
+                    let supported = self.mouse_rates();
+                    hz_menu(ui, "cap", &mut self.p.eco_hz, supported);
                 }
                 if !self.hardware.lighting_paused(route(self.pid).pid) && self.page == Screen::Lighting {
                     ui.horizontal(|ui| {
@@ -1067,6 +1087,7 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
     let mut app = App::workspace(&ctx);
     app.pid = DOCK;
     app.page = Screen::Lighting;
+    app.p.options.minutes = 7;
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         app.hardware.desktop_power_capabilities = unsynapsed_base::power_events::Capabilities {
@@ -1124,10 +1145,31 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
                     }
                 }
             }
-            if !app.online
-                && let Some(label) = app.session_power_label()
-            {
-                assert!(labels.contains(&tr(label)), "{} {label}", language.code());
+            if !app.online {
+                let bounds_for = |value: &str| {
+                    frame
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(t) if t.galley.text() == value => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{} missing {value:?}", language.code()))
+                };
+                let display = bounds_for(tr("When display is turned off"));
+                let idle = bounds_for(tr("When idle for (minutes)"));
+                if let Some(label) = app.session_power_label() {
+                    let sleep = bounds_for(tr(label));
+                    assert!(sleep.bottom() <= display.top(), "{language:?}");
+                }
+                assert!(display.bottom() <= idle.top(), "{language:?}");
+                // The shared slider localizes its endpoints and value badge.
+                for minutes in [1, 7, 15] {
+                    let label = trf!("{0} min", minutes);
+                    assert!(idle.bottom() <= bounds_for(&label).top(), "{language:?}");
+                }
             }
             if app.online || app.desk.advanced {
                 for &(_, name) in route(DOCK).model.zones {

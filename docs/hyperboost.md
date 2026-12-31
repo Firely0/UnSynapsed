@@ -15,6 +15,8 @@ If the app or a device stops unexpectedly, read both devices again. Check that t
 
 ## Compatibility checks
 
+Expand **HyperBoost checks** in Performance to see the laptop power, fan mode and USB connections. **Unverified** means the app still needs a reading. Opening the list leaves both devices alone. After confirmation the worker checks the firmware and GPU, pad power, speed and accessory list. It verifies the cooling target and registration before changing the laptop mode. If a check fails, review the last verified step and the reason. A pad already managed elsewhere remains with its current controller.
+
 The app checks the live system controller, laptop GPU, adapter, fan mode, pad power and pad identity. Disconnecting either device cancels a pending confirmation, even if you reconnect it to the same port. The firmware minimum below is the four-byte extended controller version reported by the device. BIOS and installer versions use different numbering.
 
 | Blade 16 | Model prefix | USB PID | Laptop GPU family | Minimum controller version |
@@ -32,6 +34,8 @@ The combinations follow [Razer’s HyperBoost requirements](https://www.razer.co
 
 The pad uses its live fan target. Its saved presets stay unchanged. The app verifies external power, the physical switch and the current target before changing it. It registers the pad with the laptop only after verifying cooling. It rejects unknown accessory lists. The laptop keeps automatic control of its own fans. UnSynapsed does not program clock offsets or flash firmware.
 
-The sensor that requests the higher speed determines the pad target. Both sensors must cool below their return thresholds to drop a level. UnSynapsed uses 2,400 RPM when either temperature is missing or invalid. If the pad already has a higher target, it keeps that target until both sensors allow a lower step. This can happen on Windows without a CPU temperature provider. Disconnecting power, a prolonged interruption in monitoring or a conflicting change ends the session.
+UnSynapsed checks the temperatures once a second. The hotter request determines the pad target. Both sensors must cool below their return thresholds to drop a level. A gap of five seconds or more, loss of power or a conflicting change ends the session.
+
+**2,400 RPM is the app’s highest automatic target.** The pad accepts up to 2,700 RPM. The [pad middleware](https://apps.razer.com/synapse/products/3907/mw/manifest.json) can request that eighth step on a hot system. UnSynapsed keeps its seven steps while the physical return and sensor-loss behavior are unverified. If either temperature is missing or invalid, the app requests 2,400 RPM. It preserves any higher target already in effect until both sensors allow a lower step. On Windows, a missing CPU temperature provider can keep the pad at this target.
 
 Simulated controller tests cover the protocol and recovery. They cannot establish performance gains or validate a modified laptop.

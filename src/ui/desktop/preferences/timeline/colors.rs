@@ -200,13 +200,19 @@ impl Stops {
             .unwrap_or_else(|| ui.id())
             .with(("stop-hex", layer, key));
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Shade"));
+            let label = ui.label(tr("Shade"));
+            // available_width() inside a wrapping row includes the space
+            // already used by the label. Keep the value beside its track.
+            if ui.available_size_before_wrap().x < 110. {
+                ui.end_row();
+            }
             ui.spacing_mut().slider_width = ui
                 .spacing()
                 .slider_width
-                .min((ui.available_width() - 50.).max(40.));
+                .min((ui.available_size_before_wrap().x - 64.).max(40.));
             if ui
                 .add(Slider::new(&mut value, 0..=100))
+                .labelled_by(label.id)
                 .on_hover_text(tr(
                     "Drag to darken or lighten the active color. 50 keeps the selected color.",
                 ))

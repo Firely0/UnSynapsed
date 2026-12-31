@@ -14,17 +14,18 @@ use serde_json::{Value, json};
 
 fn session_actions(p: &Product) -> Vec<&'static str> {
     let mut actions = p.separate_actions().to_vec();
-    if p.family != "Laptop" {
-        return actions;
-    }
-    if catalog::system::cooling::hyperboost::host_supported(p.pid) {
+    if p.family == "Laptop" && catalog::system::cooling::hyperboost::host_supported(p.pid) {
         actions.push(
             "HyperBoost (requires a compatible GPU, firmware, AC power and Laptop Cooling Pad)",
         );
     }
     #[cfg(any(windows, target_os = "linux"))]
     if crate::product::function_row::software_media(p) {
-        actions.push("Multimedia keys (F1–F11 shortcuts while UnSynapsed runs)");
+        actions.push(if p.family == "Keyboard" {
+            "Multimedia keys (F1–F10 shortcuts while UnSynapsed runs)"
+        } else {
+            "Multimedia keys (F1–F11 shortcuts while UnSynapsed runs)"
+        });
     }
     actions
 }
@@ -36,13 +37,26 @@ fn connection(p: &Product) -> Value {
     let mut empty = vec![];
     let fast = p.switching();
     let mut unreachable = vec![];
+    let mut unavailable = vec![];
     let tabs = p.tabs();
-    for tab in &p.layout().tabs {
+    // Keep the captured field total even when a connection has no
+    // editor. Its PC-only fields are neither controls nor preferences.
+    let source = LAYOUTS.get(&p.model).unwrap_or_else(|| p.layout());
+    for tab in &source.tabs {
         let list = panels::for_tab(p.model, tab);
         if !tabs.contains(&tab.as_str()) && !matches!(tab.as_str(), "Help" | "Overview") {
             unreachable.push(tab);
         }
         for panel in list {
+            if p.panel_unavailable(&panel.title) {
+                unavailable.extend(
+                    panel
+                        .fields
+                        .iter()
+                        .map(|f| format!("{tab} / {} / {}", panel.title, f.label)),
+                );
+                continue;
+            }
             if panel.fields.is_empty() {
                 empty.push(format!("{tab} / {}", panel.title));
             }
@@ -51,6 +65,13 @@ fn connection(p: &Product) -> Value {
             }
             for field in &panel.fields {
                 let label = format!("{tab} / {} / {}", panel.title, field.label);
+                if panel.title == "Effects"
+                    && p.bluetooth_presets().is_some()
+                    && field.label != "Quick Effect"
+                {
+                    unavailable.push(label);
+                    continue;
+                }
                 let hw = p.controls.iter().any(|&c| {
                     let g = control_group(c);
                     c.tab_for(p.pid) == tab
@@ -87,7 +108,7 @@ fn connection(p: &Product) -> Value {
             let control = match catalog::onboard::inputs::route(p, b)? {
                 Route::Stick(false) => "stick-4",
                 Route::Stick(true) => "stick-8",
-                Route::Special => "special",
+                Route::Special(_) => "special",
                 Route::Cooling(_) => "cooling-button",
                 Route::Pod(_) => "pod-gesture",
                 r @ Route::Keypad(_) if r.pulse() => "keypad-wheel",
@@ -176,8 +197,6 @@ fn connection(p: &Product) -> Value {
         "import": crate::synapse::profiles::can_import(p) || dedicated.is_some(),
         "wifi": crate::catalog::room_lights::supported(p.pid),
         "hue_bridge": p.pid == 0x301,
-        "pairing_receiver": crate::pairing::RECEIVERS.iter().any(|x| x.0 == p.pid),
-        "keyboard_pairing": p.keyboard_pairing(),
         "controls": p.controls.iter().map(|c| c.label()).collect::<Vec<_>>(),
         "reports": p.support(),
         "editable_inputs": inputs.len(),
@@ -201,16 +220,20 @@ fn connection(p: &Product) -> Value {
         "polling_rates": rates,
         "dpi_limit": limit
     });
+    result["unavailable_fields"] = json!(unavailable);
     result["snap_tap"] = json!(if catalog::onboard::actuation::priority::Feature::Tap
         .available(p.pid)
     {
         Some("firmware")
+    } else if crate::game_keys::snap_tap_edit_only(p) {
+        Some("edit-only")
     } else if crate::game_keys::software_snap_tap(p) {
         Some("software")
     } else {
         None
     });
-    add_wayland_game_input(p, &mut result);
+    add_connection_details(p, &mut result);
+    add_blade_capabilities(p, &mut result);
     if p.controls.contains(&catalog::Control::SmartDimming)
         && let Some(route) = catalog::smart_dimming::experimental_route(p.pid)
     {
@@ -251,36 +274,117 @@ fn connection(p: &Product) -> Value {
     result["profile_restore"] = json!(profile.into_iter().map(|c| c.label()).collect::<Vec<_>>());
     result["device_restore"] = json!(device.into_iter().map(|c| c.label()).collect::<Vec<_>>());
     result["device_sleep_timer"] = catalog::power::device_sleep_timer(p.model).into();
+    if p.controller_mode_only() {
+        result["input_test"] = catalog::gamepad::input::supported(p.pid).into();
+    }
     add_media_features(p, &mut result);
     result
 }
 
 fn add_media_features(p: &Product, result: &mut Value) {
-    #[cfg(target_os = "linux")]
     let app_audio = crate::ui::product_page::settings::app_audio_routes(p, &p.tabs());
-    #[cfg(not(target_os = "linux"))]
-    let app_audio: [&str; 0] = [];
-    result["pipewire_app_audio"] = json!(app_audio);
+    result["pipewire_app_audio"] = if cfg!(target_os = "linux") {
+        json!(app_audio)
+    } else {
+        json!([])
+    };
+    result["installed_cable_app_audio"] = if cfg!(any(windows, target_os = "macos")) {
+        json!(app_audio)
+    } else {
+        json!([])
+    };
     result["chroma_game_candidate"] =
         (ROUTES.iter().any(|r| r.pid == p.pid) || catalog::scenes::game_candidate(p.pid)).into();
+    if let Some(guid) = crate::chroma::model_guid(p.model) {
+        result["chroma_model_guid"] = guid.into();
+        result["chroma_model_route"] = if catalog::scenes::game_candidate(p.pid) {
+            "candidate"
+        } else if catalog::quick_lighting::matrix::supported(p.pid) {
+            "preset-only"
+        } else {
+            "unavailable"
+        }
+        .into();
+    }
     result["chroma_link_stream"] =
         (p.pid == catalog::emote::PID || catalog::room_lights::supports_stream(p.pid)).into();
 }
 
-// Advertise the compiled Linux route, never a live permission. A Bluetooth
-// connection or a shared catalog ID cannot identify the selected USB input.
-fn add_wayland_game_input(p: &Product, result: &mut Value) {
+fn add_connection_details(p: &Product, result: &mut Value) {
+    if let Some(children) = crate::pairing::fixed_children(p.pid) {
+        result["fixed_children"] = json!(children.map(|id| format!("{id:04X}")));
+    }
+    result["pairing_receiver"] = crate::pairing::is_receiver(p.pid).into();
+    result["keyboard_pairing"] = p.keyboard_pairing().into();
+    result["pairing_by_firmware"] = (p.pid == crate::pairing::HYPERPOLLING).into();
+    result["mouse_pairing"] = crate::pairing::MICE
+        .iter()
+        .any(|m| crate::pairing::supports(p.pid, m.0))
+        .into();
+    let a = p.assignment_support();
+    if a.inputs > 0 {
+        result["assignment_support"] = json!({
+            "inputs": a.inputs, "device": a.device,
+            "local": a.local, "linked": a.linked, "offline": a.offline
+        });
+    }
+    let pc = p
+        .pc_routes()
+        .map(|q| format!("{:04X}", q.pid))
+        .collect::<Vec<_>>();
+    if !pc.is_empty() {
+        result["pc_connections"] = json!(pc);
+    }
+    // Compiled Linux support. Focus and input permissions are checked at activation.
     if crate::game_keys::wayland_usb_game_input(p) {
         result["wayland_usb_game_input"] = true.into();
     }
+    #[cfg(target_os = "linux")]
+    if catalog::ble::wayland_input(p.pid)
+        && (a.linked > 0 || crate::game_keys::software_snap_tap(p))
+    {
+        result["wayland_bluetooth_game_input"] = true.into();
+    }
 }
 
-fn desktop_inputs(p: &Product) -> impl Iterator<Item = &str> {
+// Derived from the same per-controller rows as the editor. No machine
+// identity, sensor values, permissions or eligibility checks in the audit.
+fn add_blade_capabilities(p: &Product, result: &mut Value) {
+    use catalog::system::{self, cooling};
+    let rows = cooling::modes(p.pid);
+    if rows.is_empty() {
+        return;
+    }
+    let modes = rows
+        .iter()
+        .map(|m| {
+            let mut row = json!({
+                "name":m.name, "plugged_in":m.shown(false), "on_battery":m.shown(true),
+                "fixed_fan_on_ac":m.fixed && m.shown(false) && !m.pad,
+                "fan_curve_on_ac":cooling::profile::factory(p.pid,m.code(false)).is_some(),
+                "requires_cooling_pad":m.pad,
+            });
+            if m.levels {
+                row["cpu_presets"] = json!(m.level_names(0));
+                row["gpu_presets"] = json!(m.level_names(1));
+                row["single_high"] = json!(!m.allows_levels([2, 2]));
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut blade = json!({"modes":modes});
+    if p.controls.contains(&Control::System(system::Field::Charge)) {
+        blade["charge_limits_percent"] = json!(system::CHARGE_LIMITS);
+        blade["one_full_charge"] = json!(system::one_full_charge(p.pid));
+    }
+    result["blade"] = blade;
+}
+
+fn desktop_inputs(p: &Product) -> impl Iterator<Item = &crate::product::Input> {
     p.layout()
         .buttons
         .iter()
         .filter(|b| crate::game_keys::assignments::available(p, b))
-        .map(|b| b.id.as_str())
 }
 
 // Classic layouts include protected keys and the primary mouse button.
@@ -303,7 +407,14 @@ fn additional_connection(p: &Product) -> bool {
 // Keep these separate from the vendor dashboard totals and the per-model
 // onboard table, neither of which covers all historical connections.
 fn additional(p: &Product) -> Value {
-    let local = desktop_inputs(p).collect::<Vec<_>>();
+    use crate::game_keys::mouse_ports;
+    // Keep the complete editable list for older readers. A separate subset
+    // requires an explicit session tied to this mouse, never a desktop hook.
+    let local = desktop_inputs(p).map(|b| b.id.as_str()).collect::<Vec<_>>();
+    let scoped = desktop_inputs(p)
+        .filter(|b| mouse_ports::physical_only(p, b))
+        .map(|b| b.id.as_str())
+        .collect::<Vec<_>>();
     let mut result = json!({
         "pid": format!("{:04X}", p.pid),
         "name": p.name,
@@ -318,9 +429,45 @@ fn additional(p: &Product) -> Value {
         "input_test": p.controller_test_only(),
         "system_audio": catalog::levels::standalone(p.pid),
     });
-    add_wayland_game_input(p, &mut result);
+    if crate::game_keys::snap_tap_edit_only(p) {
+        result["snap_tap"] = "edit-only".into();
+    }
+    if !scoped.is_empty() {
+        result["mouse_session"] = json!({
+            "inputs": scoped,
+            "wayland": mouse_ports::wayland(p.pid),
+            "switch_123": mouse_ports::basic_switch(p.pid),
+        });
+    }
+    add_connection_details(p, &mut result);
     add_media_features(p, &mut result);
     result
+}
+
+/// Count transports once each, even when they share a dashboard entry.
+/// Separate session actions may change a device without saving a setting.
+#[derive(Default, serde::Serialize)]
+struct ConnectionCounts {
+    total: usize,
+    writable: usize,
+    separate_actions_only: usize,
+    readings_only: usize,
+    without_hardware: usize,
+}
+
+impl ConnectionCounts {
+    fn record(&mut self, p: &Product) {
+        self.total += 1;
+        if p.can_write() {
+            self.writable += 1;
+        } else if !session_actions(p).is_empty() {
+            self.separate_actions_only += 1;
+        } else if p.has_hardware() {
+            self.readings_only += 1;
+        } else {
+            self.without_hardware += 1;
+        }
+    }
 }
 
 pub fn report() -> Value {
@@ -328,6 +475,7 @@ pub fn report() -> Value {
     let mut devices = 0;
     let mut writable = 0;
     let mut actions = 0;
+    let mut connections = ConnectionCounts::default();
     for (&model, layout) in LAYOUTS.iter() {
         let variants = PRODUCTS
             .values()
@@ -346,6 +494,9 @@ pub fn report() -> Value {
         writable += usize::from(can_write);
         actions +=
             usize::from(can_write || variants.iter().any(|p| !session_actions(p).is_empty()));
+        for p in &variants {
+            connections.record(p);
+        }
         let memory = catalog::onboard::MODELS[&model];
         let mut addresses = std::collections::BTreeMap::new();
         let mut excluded = vec![];
@@ -417,7 +568,11 @@ pub fn report() -> Value {
     // Publish their software capability without changing their hardware scope.
     let legacy_software_snap_tap = PRODUCTS
         .values()
-        .filter(|p| additional_connection(p) && crate::game_keys::software_snap_tap(p))
+        .filter(|p| {
+            additional_connection(p)
+                && crate::game_keys::software_snap_tap(p)
+                && !crate::game_keys::snap_tap_edit_only(p)
+        })
         .map(|p| format!("{:04X}", p.pid))
         .collect::<Vec<_>>();
     json!({
@@ -427,6 +582,7 @@ pub fn report() -> Value {
         "read_only_models": devices - writable,
         "hardware_paths": devices,
         "models_with_commands_including_sessions": actions,
+        "dashboard_connections": connections,
         "without_hardware": rows.len() - devices,
         "shared_ids": shared_ids,
         "legacy_software_snap_tap": legacy_software_snap_tap,
@@ -482,11 +638,23 @@ mod tests {
                 match backend {
                     Value::Null => {}
                     Value::String(value) => {
-                        assert!(matches!(value.as_str(), "firmware" | "software"));
+                        assert!(matches!(
+                            value.as_str(),
+                            "firmware" | "software" | "edit-only"
+                        ));
                         assert!(routes.insert(pid, value.as_str()).is_none());
                     }
                     _ => panic!("Invalid Snap Tap capability for {pid}"),
                 }
+            }
+        }
+        for c in audit["additional_connections"].as_array().unwrap() {
+            if c["snap_tap"] == "edit-only" {
+                assert!(
+                    routes
+                        .insert(c["pid"].as_str().unwrap(), "edit-only")
+                        .is_none()
+                );
             }
         }
         for pid in legacy {
@@ -498,6 +666,8 @@ mod tests {
         for p in PRODUCTS.values() {
             let expected = if catalog::onboard::actuation::priority::Feature::Tap.available(p.pid) {
                 Some("firmware")
+            } else if cfg!(windows) && p.pid == 0x0206 {
+                Some("edit-only")
             } else if crate::game_keys::software_keyboard(p) && p.variant != "Shared" {
                 Some("software")
             } else {
@@ -513,11 +683,71 @@ mod tests {
         assert_eq!(routes["02D6"], "software");
         assert_eq!(routes["02E3"], "firmware");
         assert_eq!(routes["0113"], "software");
-        assert_eq!(routes["0206"], "software");
+        assert_eq!(
+            routes["0206"],
+            if cfg!(windows) {
+                "edit-only"
+            } else {
+                "software"
+            }
+        );
     }
 
     #[test]
-    fn blade_sessions_describe_the_host_without_promising_hardware_fn_writes() {
+    fn blade_audit_uses_both_power_banks_and_excludes_legacy_entries() {
+        let mut counts = [0; 8];
+        for p in PRODUCTS.values() {
+            let mut info = json!({});
+            add_blade_capabilities(p, &mut info);
+            let Some(blade) = info.get("blade") else {
+                assert!(!p.controls.contains(&Control::PerformanceMode));
+                continue;
+            };
+            assert_eq!((p.family, p.variant), ("Laptop", "Main"));
+            let modes = blade["modes"].as_array().unwrap();
+            for bank in ["plugged_in", "on_battery"] {
+                assert!(
+                    modes
+                        .iter()
+                        .any(|row| row["name"] == "Balanced" && row[bank] == true)
+                );
+            }
+            counts[0] += 1;
+            counts[1] += modes.len();
+            for row in modes {
+                if row["cpu_presets"][3] == "Boost" {
+                    counts[2] += 1;
+                }
+                if row["gpu_presets"][3] == "Max" {
+                    assert_eq!(row["cpu_presets"][3], "Max");
+                    counts[3] += 1;
+                }
+                if row["single_high"] == true {
+                    counts[4] += 1;
+                }
+                if row["fan_curve_on_ac"] == true {
+                    counts[5] += 1;
+                }
+                if row.get("cpu_presets").is_some() {
+                    assert_eq!(row["name"], "Custom");
+                    assert_eq!(row["on_battery"], false);
+                }
+            }
+            if let Some(limits) = blade.get("charge_limits_percent") {
+                counts[6] += 1;
+                assert_eq!(*limits, json!([50, 55, 60, 65, 70, 75, 80]));
+                counts[7] += usize::from(blade["one_full_charge"] == true);
+            }
+        }
+        assert_eq!(counts, [41, 127, 16, 2, 3, 22, 15, 8]);
+        assert_eq!(
+            connection(&PRODUCTS[&0x02b7])["blade"]["one_full_charge"],
+            true
+        );
+    }
+
+    #[test]
+    fn desktop_sessions_describe_the_host_without_promising_hardware_fn_writes() {
         let mut boost = Vec::new();
         let mut media = 0;
         for p in PRODUCTS.values() {
@@ -526,7 +756,15 @@ mod tests {
                 boost.push(p.pid);
             }
             if actions.iter().any(|a| a.starts_with("Multimedia keys (")) {
-                assert_eq!(p.family, "Laptop");
+                if matches!(p.pid, 0x0277 | 0x027b) {
+                    assert!(
+                        actions
+                            .iter()
+                            .any(|a| a.starts_with("Multimedia keys (F1–F10"))
+                    );
+                } else {
+                    assert_eq!(p.family, "Laptop");
+                }
                 assert!(
                     p.controls
                         .iter()
@@ -538,7 +776,7 @@ mod tests {
         if cfg!(any(windows, target_os = "linux")) {
             boost.sort_unstable();
             assert_eq!(boost, [0x29f, 0x2b7, 0x2c6, 0x2e0]);
-            assert_eq!(media, 36);
+            assert_eq!(media, 38);
         } else {
             assert!(boost.is_empty() && media == 0);
         }
@@ -553,7 +791,16 @@ mod tests {
             .iter()
             .flat_map(|m| m["connections"].as_array().unwrap());
         let mut ids = std::collections::BTreeSet::new();
+        let mut bluetooth = std::collections::BTreeSet::new();
         for route in current.chain(audit["additional_connections"].as_array().unwrap()) {
+            if let Some(supported) = route.get("wayland_bluetooth_game_input") {
+                let pid = route["pid"].as_str().unwrap();
+                assert_eq!(supported.as_bool(), Some(true));
+                assert_eq!(route["connection"], format!("Bluetooth {pid}"));
+                assert_eq!(route["transport"], "BLE");
+                assert!(route.get("wayland_usb_game_input").is_none());
+                bluetooth.insert(pid);
+            }
             if let Some(supported) = route.get("wayland_usb_game_input") {
                 assert_eq!(supported.as_bool(), Some(true));
                 let pid = route["pid"].as_str().unwrap();
@@ -565,8 +812,10 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(ids.contains("010D") && ids.contains("0113"));
             assert!(!ids.contains("02D6"));
+            assert!(bluetooth.contains("02D6") && bluetooth.contains("00B5"));
+            assert!(!bluetooth.contains("0A65"));
         } else {
-            assert!(ids.is_empty());
+            assert!(ids.is_empty() && bluetooth.is_empty());
         }
     }
 
@@ -583,6 +832,10 @@ mod tests {
             let pid = c["pid"].as_str().unwrap();
             assert!(ids.insert(pid), "{pid}");
             let inputs = c["desktop_inputs"].as_array().unwrap().len();
+            if pid == "0A65" {
+                assert_eq!(c["connection"], "Bluetooth 0A65");
+                assert_eq!(c["transport"], "Shared");
+            }
             if c["transport"] == "Shared" || c["input_test"] == true {
                 assert_eq!(c["has_controls"], false, "{pid}");
                 assert_eq!(inputs, 0);
@@ -618,22 +871,65 @@ mod tests {
     }
 
     #[test]
+    fn mouse_session_inputs_are_a_subset_of_each_editable_layout() {
+        let mut scoped = std::collections::BTreeMap::new();
+        for p in PRODUCTS.values().filter(|p| additional_connection(p)) {
+            let row = additional(p);
+            if let Some(session) = row.get("mouse_session") {
+                let inputs = row["desktop_inputs"].as_array().unwrap();
+                let selected = session["inputs"].as_array().unwrap();
+                assert!(selected.iter().all(|b| inputs.contains(b)));
+                scoped.insert(
+                    p.pid,
+                    (
+                        inputs.len(),
+                        selected.len(),
+                        session["wayland"].as_bool().unwrap(),
+                        session["switch_123"].as_bool().unwrap(),
+                    ),
+                );
+            }
+        }
+        assert_eq!(scoped[&0x003e], (18, 12, true, false));
+        assert_eq!(scoped[&0x003f], (18, 18, true, false));
+        assert_eq!(scoped[&0x0025], (6, 6, true, false));
+        assert_eq!(scoped[&0x002e], (18, 12, false, true));
+        assert_eq!(scoped[&0x0036], (12, 6, false, true));
+    }
+    #[test]
     fn receiver_pairing_labels_follow_the_compatible_radio_classes() {
         for (pid, keyboard) in [
             (0x00f1, true),
             (0x00cf, true),
             (0x00a4, false),
-            (0x00b3, false),
+            (0x00b3, true),
         ] {
             let receiver = connection(&PRODUCTS[&pid]);
             assert_eq!(receiver["pairing_receiver"], true);
             assert_eq!(receiver["keyboard_pairing"], keyboard);
             let labels = receiver["reports"].as_str().unwrap();
+            assert_eq!(receiver["pairing_by_firmware"], pid == 0x00b3);
+            if pid == 0x00b3 {
+                assert!(labels.contains("Mouse or keyboard pairing"));
+                assert!(!labels.contains("Multi-Device Pairing"));
+                continue;
+            }
             assert_eq!(labels.contains("Keyboard + mouse"), keyboard);
             assert_eq!(labels.contains("Multi-Device Pairing"), keyboard);
             assert_eq!(labels.contains("Mouse pairing"), !keyboard);
         }
-        for pid in [0x00e8, 0x025c] {
+        for (pid, keyboard) in [
+            (0x00e8, true),
+            (0x025c, false),
+            (0x009a, true),
+            (0x027b, false),
+        ] {
+            let receiver = connection(&PRODUCTS[&pid]);
+            assert_eq!(receiver["pairing_receiver"], true);
+            assert_eq!(receiver["keyboard_pairing"], keyboard);
+            assert_eq!(receiver["mouse_pairing"], !keyboard);
+        }
+        for pid in [0x00c1, 0x025a] {
             let child = connection(&PRODUCTS[&pid]);
             assert_eq!(child["pairing_receiver"], false);
             assert_eq!(child["keyboard_pairing"], false);
@@ -698,6 +994,7 @@ mod tests {
                 "{pid:04X}"
             );
             assert!(c["pipewire_app_audio"].is_array(), "{pid:04X}");
+            assert!(c["installed_cable_app_audio"].is_array(), "{pid:04X}");
         }
         for pid in [
             0x005c, 0x00e8, 0x00f1, 0x0504, 0x0510, 0x0527, 0x052c, 0x052d, 0x055a, 0x055c, 0x0560,
@@ -712,9 +1009,29 @@ mod tests {
             let c = routes[&pid];
             assert_eq!(c["chroma_game_candidate"], false, "{pid:04X}");
             assert_eq!(c["pipewire_app_audio"], json!([]));
+            assert_eq!(c["installed_cable_app_audio"], json!([]));
         }
         let headset = routes[&0x0555];
         assert_eq!(headset["chroma_game_candidate"], false);
+        assert_eq!(routes[&0x005c]["chroma_model_route"], "candidate");
+        assert_eq!(routes[&0x0203]["chroma_model_route"], "preset-only");
+        assert_eq!(routes[&0x0056]["chroma_model_route"], "unavailable");
+        assert_eq!(
+            routes[&0x0056]["chroma_model_guid"],
+            "52C15681-4ECE-4DD9-8A52-A1418459EB34"
+        );
+        assert_eq!(
+            routes[&0x0056]["chroma_model_guid"],
+            routes[&0x0048]["chroma_model_guid"]
+        );
+        assert!(routes[&0x00e8].get("chroma_model_guid").is_none());
+        assert_eq!(
+            routes
+                .values()
+                .filter(|route| route.get("chroma_model_guid").is_some())
+                .count(),
+            43
+        );
         #[cfg(target_os = "linux")]
         assert_eq!(
             headset["pipewire_app_audio"],
@@ -722,6 +1039,13 @@ mod tests {
         );
         #[cfg(not(target_os = "linux"))]
         assert_eq!(headset["pipewire_app_audio"], json!([]));
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(
+            headset["installed_cable_app_audio"],
+            json!(["playback", "microphone"])
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(headset["installed_cable_app_audio"], json!([]));
     }
 
     #[test]
@@ -754,6 +1078,84 @@ mod tests {
         assert!(!models.contains("00E7") && !models.contains("00F1"));
     }
     #[test]
+    fn bluetooth_inputs_never_inherit_wired_polling_or_the_usb_studio_controls() {
+        let mut inputs = 0;
+        let mut batteries = 0;
+        let mut presets = 0;
+        for p in PRODUCTS.values().filter(|p| p.bluetooth) {
+            let row = connection(p);
+            if matches!(p.family, "Mouse" | "Keyboard") {
+                inputs += 1;
+                batteries += usize::from(p.battery_control().is_some());
+                assert_eq!(row["polling_rates"], json!([]), "{:04X}", p.pid);
+                for key in ["registered_fields", "profile_fields"] {
+                    assert!(
+                        !row[key].to_string().contains("Polling Rate"),
+                        "{:04X}",
+                        p.pid
+                    );
+                }
+                assert!(!p.matches_setting("polling rate"), "{:04X}", p.pid);
+            }
+            if p.bluetooth_presets().is_some() {
+                presets += 1;
+                let live = row["registered_fields"].to_string();
+                assert!(live.contains("Effects / Quick Effect"), "{:04X}", p.pid);
+                assert!(
+                    !row["profile_fields"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|f| f.as_str().unwrap().starts_with("Lighting / ")),
+                    "{:04X}",
+                    p.pid
+                );
+                assert!(p.matches_setting("breathing"));
+                // The BlackWidow V4 Pro 75% has an unrelated OLED preference.
+                assert_eq!(
+                    p.matches_setting("audio meter"),
+                    p.model == 0x02b3,
+                    "{:04X}",
+                    p.pid
+                );
+            }
+        }
+        assert_eq!((inputs, batteries, presets), (44, 40, 14));
+    }
+
+    #[test]
+    fn controller_modes_account_for_unavailable_fields_without_publishing_pc_settings() {
+        for p in PRODUCTS.values().filter(|p| p.controller_mode_only()) {
+            let row = connection(p);
+            for field in [
+                "registered_fields",
+                "profile_fields",
+                "polling_rates",
+                "separate_actions",
+            ] {
+                assert_eq!(row[field], json!([]));
+            }
+            assert_eq!(row["input_test"], !p.bluetooth);
+            assert_eq!(row["profile_route"], "none");
+            assert_eq!(row["editable_inputs"], 0);
+            assert_eq!(row["import"], false);
+            assert!(!row["unavailable_fields"].as_array().unwrap().is_empty());
+        }
+        for pid in [0xa59, 0xa78, 0xa79, 0x1027, 0x1032] {
+            let row = connection(&PRODUCTS[&pid]);
+            assert_eq!(
+                row["unavailable_fields"].as_array().unwrap().len(),
+                if matches!(pid, 0xa78 | 0xa79) { 2 } else { 1 }
+            );
+            assert!(
+                !row["profile_fields"]
+                    .to_string()
+                    .contains("Wireless Power Saving")
+            );
+        }
+    }
+
+    #[test]
     fn audit_covers_every_model_and_distinguishes_connections() {
         let v = report();
         let rows = v["models"].as_array().unwrap();
@@ -782,6 +1184,27 @@ mod tests {
             v["hardware_paths"].as_u64().unwrap(),
             v["writable_models"].as_u64().unwrap() + v["read_only_models"].as_u64().unwrap()
         );
+        let counts = &v["dashboard_connections"];
+        let routes = rows
+            .iter()
+            .flat_map(|r| r["connections"].as_array().unwrap());
+        assert_eq!(counts["total"], routes.clone().count());
+        assert_eq!(
+            counts["writable"],
+            routes.clone().filter(|c| c["writable"] == true).count()
+        );
+        assert_eq!(
+            counts["without_hardware"],
+            routes.filter(|c| c["hardware"] == false).count()
+        );
+        #[cfg(any(windows, target_os = "linux"))]
+        assert_eq!(
+            counts,
+            &json!({
+                "total": 489, "writable": 440, "separate_actions_only": 3,
+                "readings_only": 2, "without_hardware": 44
+            })
+        );
         for x in rows {
             let connections = x["connections"].as_array().unwrap();
             assert_eq!(
@@ -795,7 +1218,8 @@ mod tests {
                 if c["dedicated"] == false {
                     assert_eq!(
                         c["registered_fields"].as_array().unwrap().len()
-                            + c["profile_fields"].as_array().unwrap().len(),
+                            + c["profile_fields"].as_array().unwrap().len()
+                            + c["unavailable_fields"].as_array().unwrap().len(),
                         x["captured_fields"].as_u64().unwrap() as usize
                     );
                 }

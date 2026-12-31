@@ -20,12 +20,22 @@ pub(super) fn apply(l: &mut Layer, r: Xml<'_>, notes: &mut Notes) -> Result<()> 
         }
     }
     if l.kind.speed().is_some() || l.kind == Kind::Breathing {
-        let start = text(r, "Start")?.unwrap_or("auto");
-        let end = text(r, "End")?.unwrap_or("never");
-        if start != "auto" || !matches!(end, "never" | "Never" | "after 1 cycle") {
-            notes.insert("An input-triggered animation will run on the timeline clock.".into());
-        }
-        if end == "after 1 cycle" {
+        let start = match text(r, "Start")? {
+            Some("onkeypress") => Some("onPress"),
+            Some("onselectedkeypress") => Some("onSelectedKeys"),
+            Some("onkeyrelease") => Some("onRelease"),
+            Some("onselectedkeyrelease") => Some("onSelectedKeysRelease"),
+            other => other,
+        };
+        let end = match text(r, "End")? {
+            Some("Never") => Some("never"),
+            Some("after 1 cycle") => Some("after"),
+            Some("Toggle") => Some("toggle"),
+            Some("onkeyrelease") => Some("onRelease"),
+            other => other,
+        };
+        playback(l, start, end, notes)?;
+        if end == Some("after") {
             l.motion.cycles = field(r, "Cycle")?.unwrap_or(1);
             ensure!(
                 (1..=100).contains(&l.motion.cycles),

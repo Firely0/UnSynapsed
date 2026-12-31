@@ -204,7 +204,9 @@ impl Product {
                             let Value::Optics(mut dial) = prop.draft(self.pid)? else {
                                 return None;
                             };
-                            let group = if tab == "Customize" {
+                            let group = if tab == "Customize"
+                                || prop == Property::Isp(Feature::ExposureLimit)
+                            {
                                 "Camera"
                             } else {
                                 prop.group()
@@ -213,6 +215,7 @@ impl Product {
                                 Property::Isp(Feature::Hdr) if tab != "Customize" => "Enabled",
                                 Property::Isp(Feature::HdrMode | Feature::FocusMode) => "Mode",
                                 Property::Isp(Feature::Lighting) => "Lighting",
+                                Property::Isp(Feature::ExposureLimit) => "Shutter Guard",
                                 Property::Isp(Feature::Compression) => match get(group, "Auto")? {
                                     Preference::Toggle(false) => "Quality",
                                     Preference::Toggle(true) => "Mode",
@@ -292,7 +295,7 @@ impl Product {
                             let value = choice(s.group(), "Function")?;
                             s.options().iter().position(|&v| v == value)? as u8
                         }
-                        Field::Radio | Field::Gate | Field::Gain => {
+                        Field::Radio | Field::Gate | Field::Gain | Field::HighPass => {
                             match get(s.group(), s.label())? {
                                 Preference::Toggle(false) => 0,
                                 Preference::Toggle(true) if s != Field::Gain => 1,
@@ -323,6 +326,10 @@ impl Product {
                         let level = number(s.group(), s.label())?;
                         (level <= 100).then_some(Value::Monitor(level))?
                     }
+                    sound::Setting::Mute(_) => match get(s.group(), s.label())? {
+                        Preference::Toggle(muted) => Value::Toggle(*muted),
+                        _ => return None,
+                    },
                     sound::Setting::Power => {
                         Value::Toggle(toggle("Power Saving").or_else(|| toggle(s.group()))?)
                     }
@@ -354,9 +361,16 @@ impl Product {
                         crate::catalog::power::valid_silence_timeout(self.pid, seconds)
                             .then_some(Value::Sleep(seconds))?
                     }
-                    sound::Setting::SideLevel => Value::MonitorLevel(
-                        crate::catalog::sidetone::raw(self.pid, number(s.group(), s.group())?)?,
-                    ),
+                    sound::Setting::SideLevel => {
+                        use crate::catalog::sidetone;
+                        Value::MonitorLevel(
+                            if sidetone::avnera_steps(self.pid).is_some() && !toggle(s.group())? {
+                                0
+                            } else {
+                                sidetone::raw(self.pid, number(s.group(), s.group())?)?
+                            },
+                        )
+                    }
                     sound::Setting::Haptic => {
                         let enabled = toggle(s.group())?;
                         let level = number(s.group(), s.group())?;
@@ -387,10 +401,10 @@ impl Product {
                     }
                     sound::Setting::Light | sound::Setting::Cosplay => return None,
                 },
-                Control::MicrophoneVolume if !control.live_only_for(self.pid) => {
-                    let level = number("Microphone", "Microphone Volume")?;
-                    (level <= 100).then_some(Value::MicrophoneVolume(level))?
-                }
+                // Mic volume preferences name the system capture endpoint.
+                // A separate USB gain or mute can only come from this
+                // connection's saved hardware settings.
+                Control::MicrophoneVolume | Control::MicrophoneMute => return None,
                 Control::Gamepad(s) => match s.group() {
                     "Haptic Intensity" => {
                         let n = if toggle(s.group())? {

@@ -1,5 +1,7 @@
 use super::*;
 
+mod shortcut;
+
 #[test]
 fn curves_retain_their_own_selectors_and_use_the_correct_units() {
     for pid in [CORE, PAD, PWM] {
@@ -38,6 +40,9 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct State {
+    blade_modes: [u8; 2],
+    listing: Option<[u8; 5]>,
+    edition: u8,
     mode: [u8; 8],
     level: [u8; 8],
     out: Vec<(u8, Vec<u8>)>,
@@ -90,6 +95,10 @@ impl Transport for Sim {
             s.power = power;
         }
         let data = match (p[6], p[7], b) {
+            (0, 0x86, [0, 0, 0]) => vec![0, s.edition, 0],
+            (0, 0xd8, _) => s.listing.unwrap_or_default().to_vec(),
+            (13, 0x80, _) => vec![2, 1, 2],
+            (13, 0x82, [1, n @ 1..=2, 0, 0]) => vec![1, *n, s.blade_modes[usize::from(*n - 1)], 0],
             (0, 0xb7, [0]) => vec![s.power[0]],
             (0, 0xd7, [0]) => vec![s.power[1]],
             (0, 0xb5, _) => {
@@ -303,6 +312,58 @@ fn enclosure_session_checks_sensor_before_claiming_manual_and_limits_actual_rpm(
         }
     }
 }
+#[test]
+fn label_only_drafts_and_missing_pad_speeds_cannot_start_a_fan_request() -> Result<()> {
+    let mut labels = Plans::default();
+    labels.names.insert(3, "Front intake".into());
+    labels.validate_saved(PWM)?;
+    assert!(labels.validate(PWM).is_err());
+    assert!(labels.validate_saved(CORE).is_err());
+    let (mut s, mut request, shared) = board(PWM, &[], Program::default_for(PWM));
+    request.start.as_mut().unwrap().0 = labels.clone();
+    assert!(session::Rule::begin(&mut s, request).is_err());
+    assert!(shared.lock().unwrap().out.is_empty());
+    labels.linked = true;
+    assert!(labels.validate_saved(PWM).is_err());
+
+    let mut p = Program::default_for(PAD);
+    let json = serde_json::to_value(&p)?;
+    assert!(json.get("unset").is_none());
+    assert_eq!(serde_json::from_value::<Program>(json)?, p);
+    p.levels[1] = 0;
+    assert!(p.validate_saved(PAD).is_err());
+    p.unset[1] = true;
+    p.validate_saved(PAD)?;
+    assert!(p.validate(PAD).is_err());
+    assert_eq!(p.fixed_speed(), None);
+    let (mut s, r, shared) = board(PAD, &[1], p.clone());
+    let (plans, expected) = r.start.as_ref().unwrap();
+    plans.validate_saved(PAD)?;
+    assert_eq!(
+        serde_json::from_slice::<Plans>(&serde_json::to_vec(plans)?)?,
+        *plans
+    );
+    assert!(expected[&1].target(&p, None).is_err());
+    assert!(session::Rule::begin(&mut s, r).is_err());
+    assert!(shared.lock().unwrap().out.is_empty());
+    p.fixed = 2;
+    p.validate(PAD)?;
+    // A complete three-speed selector has no missing-level markers.
+    assert!(
+        Program {
+            levels: p.levels,
+            ..Program::default_for(PAD)
+        }
+        .validate(PAD)
+        .is_err()
+    );
+    p.mode = Mode::Curve;
+    p.validate(PAD)?;
+    p.levels[1] = 1900;
+    assert!(p.validate_saved(PAD).is_err());
+    Ok(())
+}
+
 #[test]
 fn pad_uses_steps_and_native_mode_without_installing_a_background_job() {
     let (mut s, r, v) = board(PAD, &[1], Program::default_for(PAD));

@@ -1,4 +1,50 @@
 use super::*;
+use crate::recorder::{End, Outcome};
+
+fn reason(end: &End) -> String {
+    match end {
+        End::Manual => tr("Stop"),
+        End::Escape => "Esc",
+        End::Shortcut => tr("Shortcut"),
+        End::Focus => tr("Window lost focus."),
+        End::Display => tr("Display configuration changed"),
+        End::Capacity => tr("8,192-event limit reached."),
+        End::Overflow => tr("Input buffer full."),
+        End::Timeout => tr("Two-minute limit reached."),
+        End::Failed(message) => return notice(message),
+    }
+    .to_owned()
+}
+
+pub(super) fn status(report: &Outcome, count: usize) -> String {
+    let summary = if count == 0 {
+        tr("Recording stopped. No new events.").to_owned()
+    } else {
+        trf!(
+            "Recorded {0} events · Save to keep this take locally",
+            count
+        )
+    };
+    if report.complete() {
+        return format!(
+            "{summary} · {} · {} ms",
+            reason(&report.reason),
+            report.elapsed
+        );
+    }
+    let mut lines = vec![
+        tr("Incomplete recording. Check the timeline before assigning.").to_owned(),
+        format!("{} · {} ms", reason(&report.reason), report.elapsed),
+    ];
+    if report.released {
+        lines.push(tr("Held inputs were released at the end.").to_owned());
+    }
+    if report.shortened {
+        lines.push(tr("Long pauses were shortened to 60 seconds.").to_owned());
+    }
+    lines.push(summary);
+    lines.join("\n")
+}
 
 impl Editor {
     pub(in crate::ui) fn record_frame(
@@ -12,13 +58,16 @@ impl Editor {
         };
         let remaining = at - ctx.input(|i| i.time);
         let stop = ctx.input(|i| {
-            !i.focused
-                || i.events.contains(&Event::WindowFocused(false))
-                || i.key_pressed(Key::Escape)
-                || record_pressed(i, recorder.shortcut())
+            if !i.focused || i.events.contains(&Event::WindowFocused(false)) {
+                Some(End::Focus)
+            } else if i.key_pressed(Key::Escape) {
+                Some(End::Escape)
+            } else {
+                record_pressed(i, recorder.shortcut()).then_some(End::Shortcut)
+            }
         });
-        if stop {
-            return (remaining, recorder.stop(steps));
+        if let Some(reason) = stop {
+            return (remaining, recorder.end(steps, reason));
         }
         if remaining > 0. {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -27,6 +76,7 @@ impl Editor {
             // Arm the native recorder at the end of this frame, so both input
             // sources start with the next batch even if the UI was stalled.
             self.record_at = None;
+            recorder.clock((ctx.input(|i| i.time) * 1000.).round() as u64);
             ctx.request_repaint();
         }
         (remaining, true)
@@ -121,11 +171,15 @@ impl App {
             self.editor.record_start = self.seq.steps.len();
             self.editor.record_at =
                 (record.start > 0).then(|| ui.input(|i| i.time) + record.start as f64);
-            self.recorder = Some(Recorder::new(record.timing).with_shortcut(
+            let mut recorder = Recorder::new(record.timing).with_shortcut(
                 record.shortcut,
                 self.editor.record_start,
                 ui.input(|i| record_pressed(i, record.shortcut)),
-            ));
+            );
+            if self.editor.record_at.is_none() {
+                recorder.clock((ui.input(|i| i.time) * 1000.).round() as u64);
+            }
+            self.recorder = Some(recorder);
             ui.ctx().request_repaint();
         }
     }
@@ -170,8 +224,8 @@ impl App {
     }
     #[cfg(target_os = "linux")]
     fn record_inputs_ready(&self, take: &crate::recorder::game::Take) -> bool {
-        take.sources_ready(|u| {
-            self.hardware.inventory_current
+        take.sources_ready(|u, mouse| {
+            self.usb_input_available(&u, mouse)
                 && (self.hardware.arrivals.get(&u.pid) == Some(&u)
                     || self.hardware.units.contains(&u))
         })
@@ -200,9 +254,11 @@ impl App {
             take.status()
         };
         let mut end = root.input(|i| {
-            i.viewport().close_requested()
-                || i.viewport().minimized == Some(true)
-                || i.key_pressed(Key::Escape)
+            if i.viewport().close_requested() || i.viewport().minimized == Some(true) {
+                Some(End::Focus)
+            } else {
+                i.key_pressed(Key::Escape).then_some(End::Escape)
+            }
         });
         CentralPanel::default().show(root, |ui| {
             ui.vertical_centered(|ui| {
@@ -229,14 +285,14 @@ impl App {
                 )
                 .clicked()
                 {
-                    end = true;
+                    end = Some(End::Manual);
                 }
             });
         });
         // The indicator is a non-activating viewport. It is present for the
         // entire take and is destroyed as soon as the take finishes.
         if ctx.embed_viewports() {
-            end = true;
+            end = Some(End::Display);
         } else {
             ctx.show_viewport_immediate(
                 ViewportId::from_hash_of("game-take"),
@@ -275,12 +331,13 @@ impl App {
                             ui.add(Label::new(&status).truncate());
                         });
                     if ui.input(|i| i.viewport().close_requested()) {
-                        end = true;
+                        end = Some(End::Manual);
                     }
                 },
             );
         }
-        let result = if end {
+        let result = if let Some(end) = end {
+            r.outcome.reason = end;
             Ok(false)
         } else if !available {
             Err(anyhow::anyhow!(
@@ -295,12 +352,10 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(if take.active() { 4 } else { 100 }));
             self.editor.game_take = Some(take);
         } else {
-            r.stop(&mut self.seq.steps);
-            self.recorder = None;
-            self.finish_recording();
             if let Err(e) = result {
-                self.info(e.to_string());
+                r.outcome.reason = End::Failed(e.to_string());
             }
+            self.finish_recording();
             ctx.request_repaint();
         }
     }
@@ -310,6 +365,36 @@ impl App {
 mod tests {
     use super::*;
     use Step::*;
+
+    #[test]
+    fn incomplete_drafts_stay_visible_and_never_offer_assignment() {
+        for reason in [
+            End::Capacity,
+            End::Focus,
+            End::Overflow,
+            End::Timeout,
+            End::Display,
+            End::Failed("The game window changed.".into()),
+        ] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.editor.record.bind_after_record = true;
+            app.seq.steps = vec![Down(4), Up(4)];
+            let mut recorder = Recorder::new(0);
+            recorder.clock(1000);
+            recorder.clock(1234);
+            recorder.end(&mut app.seq.steps, reason);
+            app.recorder = Some(recorder);
+            assert!(!app.finish_recording());
+            assert!(app.recorder.is_none() && app.editor.pending.is_none());
+            assert_eq!(app.seq.steps, [Down(4), Up(4)]);
+            assert!(app.msg.contains("234 ms"));
+            assert!(app.msg.contains(tr(
+                "Incomplete recording. Check the timeline before assigning."
+            )));
+            assert!(app.library.macros.is_empty());
+        }
+    }
 
     #[test]
     fn countdown_boundary_never_records_keystrokes_or_pointer_events_from_the_wait() {

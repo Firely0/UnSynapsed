@@ -14,6 +14,7 @@ pub mod gaming;
 mod legacy;
 pub mod magnetic;
 pub mod modtap;
+pub mod presets;
 pub mod priority;
 pub mod travel;
 use legacy::ASSIGNMENT;
@@ -88,6 +89,13 @@ pub fn priority_on_customize(pid: u16) -> bool {
 pub fn configurable(pid: u16) -> bool {
     supported(pid) || priority_on_customize(pid)
 }
+/// These two Huntsman dispatchers edit table 1 for Dual-Keypress Priority
+/// and custom Gaming Mode keys. Neither feature is in their slot export.
+/// Keep this separate from the ordinary PC shortcut and Snap Tap flags.
+pub fn active_table_only(pid: u16) -> bool {
+    matches!(pid, 0x02e5 | 0x02e6)
+}
+const ACTIVE_TABLE: &str = "Switch to onboard slot 1 to edit this setting.";
 pub fn supported(pid: u16) -> bool {
     rapid(pid) || legacy(pid)
 }
@@ -542,6 +550,15 @@ enum CommitIntent {
 
 impl Plan {
     pub fn review(l: &mut Link, slot: u8, desired: &Tuning) -> Result<Self> {
+        ensure!(
+            !active_table_only(l.pid)
+                || (desired.gaming.combos.is_none()
+                    && !desired.priority.contains_key(&priority::Feature::Dual)),
+            "This setting is available only in the live editor."
+        );
+        Self::prepare(l, slot, desired)
+    }
+    fn prepare(l: &mut Link, slot: u8, desired: &Tuning) -> Result<Self> {
         let mut plan = Self {
             pid: l.pid,
             slot,
@@ -698,6 +715,7 @@ pub struct Snapshot {
     pub snap_tap_gated: bool,
     driver: bool,
     map: Option<keymap::Address>,
+    edition: Option<u8>,
     pub values: Tuning,
     pub unavailable: BTreeMap<priority::Feature, String>,
     pub gaming_error: Option<String>,
@@ -758,6 +776,7 @@ impl Snapshot {
             snap_tap_gated: false,
             driver,
             map,
+            edition: presets::edition(l, id),
             values: Tuning::default(),
             unavailable: Default::default(),
             gaming_error: None,
@@ -801,7 +820,13 @@ impl Snapshot {
     }
     fn update(&self, l: &mut Link, delta: Tuning) -> Result<Self> {
         self.check(l)?;
-        let plan = Plan::review(l, self.slot.id, &delta)?;
+        if !delta.keys.is_empty() && self.edition.is_some() {
+            ensure!(
+                self.edition == presets::edition(l, self.slot.id),
+                "The keyboard changed"
+            );
+        }
+        let plan = Plan::prepare(l, self.slot.id, &delta)?;
         let stale = "Another editor changed these switches. Read actuation again.";
         for packet in &plan.packets {
             if packet.op == ASSIGNMENT {

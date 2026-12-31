@@ -19,7 +19,7 @@ pub(crate) use windows::check_desktop;
 #[cfg(windows)]
 pub(super) use windows::missing_wheel_filter;
 #[cfg(windows)]
-pub use windows::windows_support;
+pub use windows::{WindowsSupport, windows_support};
 
 #[cfg(any(not(windows), test))]
 mod pad;
@@ -37,6 +37,23 @@ use linux::{Capture as Wheel, Pad};
 mod macos;
 #[cfg(target_os = "macos")]
 use macos::{Capture as Wheel, Pad};
+
+// A relative packet can contain several detents. Bound a malformed
+// delta just like the desktop pointer path, including i32::MIN.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn detents(delta: i32) -> impl ExactSizeIterator<Item = i8> {
+    std::iter::repeat_n(delta.signum() as i8, delta.unsigned_abs().min(32) as usize)
+}
+
+#[test]
+fn replacement_detents_preserve_sign_and_limit_extreme_reports() {
+    for (delta, count) in [(-2, 2), (3, 3), (0, 0), (i32::MIN, 32), (i32::MAX, 32)] {
+        assert_eq!(
+            detents(delta).collect::<Vec<_>>(),
+            vec![delta.signum() as i8; count]
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Plan {
@@ -300,6 +317,10 @@ impl Capture {
     }
 
     pub(super) fn discard_pending(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(wheel) = &mut self.wheel {
+            wheel.discard_pending();
+        }
         if let Some(filter) = &mut self.diagonal {
             filter.reset();
         }

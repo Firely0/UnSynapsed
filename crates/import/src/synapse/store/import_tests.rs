@@ -27,6 +27,41 @@ fn key(store: u8, path: &str) -> Vec<u8> {
     k
 }
 
+#[test]
+fn running_out_of_slots_does_not_return_a_partial_selection() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let rows = Rows::from([
+        (vec![0, 1, 0, 0, 50, 2, 0], (1, utf16("macros"))),
+        (key(2, "a"), (2, b"\x01\xff\x0fT".to_vec())),
+        (key(2, "b"), (3, b"\x01\xff\x0fA\x02FT$\x00\x02".to_vec())),
+    ]);
+    let read = |mut budget| {
+        documents(
+            tmp.path(),
+            &rows,
+            "macros",
+            &mut external::Blobs::new(0),
+            &mut budget,
+            &mut Vec::new(),
+        )
+    };
+    assert_eq!(read(4 * 32)?, vec![json!(true), json!([false, true])]);
+    assert!(
+        read(4 * 32 - 1)
+            .unwrap_err()
+            .is::<crate::synapse::json::TooLarge>()
+    );
+    let dir = tmp.path().join("test.indexeddb.leveldb");
+    database(&dir, false)?;
+    let err = capture(&dir, |reader| {
+        reader.blobs = external::Blobs::new(0);
+        reader.read("macros", &mut Vec::new())
+    })
+    .unwrap_err();
+    assert!(err.is::<crate::synapse::json::TooLarge>());
+    Ok(())
+}
+
 fn log(data: &[u8]) -> Vec<u8> {
     assert!(data.len() < 32768 - 7);
     let crc = crc32c::crc32c_append(crc32c::crc32c(&[1]), data)
@@ -117,6 +152,102 @@ fn write_log(dir: &Path, name: &str, seq: u64, rows: Vec<(Vec<u8>, Vec<u8>)>) ->
         bytes(&mut batch, &v);
     }
     fs::write(dir.join(name), log(&batch))?;
+    Ok(())
+}
+
+#[test]
+fn a_new_log_between_profiles_and_macros_restarts_the_entire_snapshot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join(crate::synapse::MAC_STORE_PATH);
+    fs::create_dir_all(dir.parent().unwrap())?;
+    database(&dir, false)?;
+    let mut attempts = 0;
+    let (observed, name) = capture(&dir, |reader| {
+        attempts += 1;
+        let profiles = reader.read("nodes", &mut vec![])?;
+        if attempts == 1 {
+            let mut added = b"\x01\xff\x14\xff\x0foS\x04pathS".to_vec();
+            let path = "/other/devices/167/profiles/new";
+            bytes(&mut added, path.as_bytes());
+            added.extend(b"{\x01");
+            let updated = b"\x01\xff\x14\xff\x0foS\x04guidS\x01gS\x04nameS\x05After{\x02".to_vec();
+            write_log(
+                &dir,
+                "000003.log",
+                100,
+                vec![(key(1, path), added), (key(2, "g"), updated)],
+            )?;
+        }
+        let macros = reader.read("macros", &mut vec![])?;
+        let found = profiles
+            .iter()
+            .any(|v| v["path"] == "/other/devices/167/profiles/new");
+        Ok((found, macros[0]["name"].clone()))
+    })?;
+    assert_eq!(attempts, 2);
+    assert!(observed);
+    assert_eq!(name, "After");
+    Ok(())
+}
+
+#[test]
+fn linked_blob_replacement_after_the_first_read_invalidates_its_macros() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("copy.indexeddb.leveldb");
+    database(&dir, false)?;
+    let mut attempts = 0;
+    let result = capture(&dir, |reader| {
+        attempts += 1;
+        let macros = reader.read("macros", &mut vec![])?;
+        if attempts == 1 {
+            fs::write(dir.with_extension("blob").join("1/01/123"), [0])?;
+        }
+        reader.read("editorProfiles", &mut vec![])?;
+        Ok(macros)
+    });
+    assert_eq!(attempts, 2);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Incorrect Synapse blob size")
+    );
+    Ok(())
+}
+
+#[test]
+fn mac_preview_reuses_its_records_after_the_database_and_blobs_are_gone() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join(crate::synapse::MAC_STORE_PATH);
+    fs::create_dir_all(dir.parent().unwrap())?;
+    database(&dir, false)?;
+    let lib = Library::default();
+    let mut preview = profiles::Snapshot::default();
+    let (first, _) = preview.preview(Some(&dir), &lib, None, true, true, &Default::default())?;
+    assert_eq!(first.macros[0].name, "Named");
+    temp.close()?;
+    preview
+        .installed
+        .row_mut(167, 0)
+        .unwrap()
+        .choice
+        .assignments[0]
+        .enabled = false;
+    let (copy, _) = preview.preview(Some(&dir), &lib, None, true, false, &Default::default())?;
+    assert!(copy.macros.is_empty());
+    preview
+        .installed
+        .row_mut(167, 0)
+        .unwrap()
+        .choice
+        .assignments[0]
+        .enabled = true;
+    assert_eq!(
+        preview
+            .preview(None, &lib, None, true, true, &Default::default())?
+            .0,
+        first
+    );
     Ok(())
 }
 

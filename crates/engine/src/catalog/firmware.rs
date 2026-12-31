@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use std::fmt;
 
 pub mod publication;
+mod seat;
 
 const PRODUCT_HOST: &str = "https://apps.razer.com/synapse/products";
 
@@ -36,6 +37,15 @@ pub struct Target {
     pub via: Option<u16>,
 }
 
+/// Components the selected route can actually ask for. These match the
+/// fields in Installed. A physical receiver need not have a receiver GET.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fields {
+    pub device: bool,
+    pub receiver: bool,
+    pub stream: bool,
+}
+
 #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Installed {
@@ -56,8 +66,10 @@ pub(super) enum Component {
 // Direct USB devices with their own interrupt, serial or camera transport.
 // Each reads only the component already available.
 enum Direct {
+    KittyBluetooth,
     Cooler,
     Headset,
+    Capture,
     Kraken(u16),
     Camera(u16),
     Stream(u16),
@@ -67,7 +79,9 @@ impl Direct {
     fn for_pid(pid: u16) -> Option<Self> {
         match pid {
             hanbo::PID => Some(Self::Cooler),
+            super::ble::KITTY_V3 => Some(Self::KittyBluetooth),
             sound::MXIC_FIRMWARE_PID => Some(Self::Headset),
+            sound::RIPSAW_HD => Some(Self::Capture),
             _ if sound::wired::registered(pid) => Some(Self::Kraken(pid)),
             _ if camera::firmware_supported(pid) => Some(Self::Camera(pid)),
             _ if stream::known(pid) => Some(Self::Stream(pid)),
@@ -78,7 +92,9 @@ impl Direct {
     fn read(self) -> Result<Component> {
         match self {
             Self::Cooler => hanbo::firmware().map(Component::Device),
+            Self::KittyBluetooth => super::ble::kitty_v3_firmware().map(Component::Device),
             Self::Headset => sound::firmware(),
+            Self::Capture => sound::ripsaw_firmware().map(Component::Device),
             Self::Kraken(pid) => sound::wired::firmware(pid).map(Component::Device),
             Self::Camera(pid) => camera::firmware(pid).map(Component::Device),
             Self::Stream(pid) => stream::firmware(pid).map(Component::Stream),
@@ -93,6 +109,7 @@ enum Protocol {
     Audio,
     Controller,
     Mixer,
+    Seat,
 }
 
 // Reuse the catalog's transaction addresses. A receiver can have a
@@ -109,6 +126,9 @@ fn protocol(p: &Product) -> Option<Protocol> {
     }
     if p.pid == mixer::PID {
         return Some(Protocol::Mixer);
+    }
+    if seat::supported(p.pid) && p.variant == "Main" && p.interface == Some(0) {
+        return Some(Protocol::Seat);
     }
     if p.interface.is_none() && !p.dedicated() {
         return None;
@@ -206,6 +226,10 @@ fn query(link: &mut Link, protocol: Protocol, via: Option<u16>) -> Result<Instal
         }
     };
     match protocol {
+        Protocol::Seat => {
+            ensure!(!remote, "Unsupported connection");
+            return seat::read(link);
+        }
         Protocol::Usb25(tx) => {
             ensure!(
                 !remote && link.io.paired_receiver().is_none(),
@@ -226,8 +250,8 @@ fn query(link: &mut Link, protocol: Protocol, via: Option<u16>) -> Result<Instal
         }
         Protocol::Audio => {
             ensure!(
-                !remote || !audio::firmware::receiver_listing(pid),
-                "Connect the USB receiver directly."
+                !remote || !audio::firmware::local_only(pid),
+                "Unsupported connection"
             );
             if audio::firmware::supported(pid) {
                 installed.device = read(audio::firmware::read(link));
@@ -268,6 +292,15 @@ pub(crate) fn diagnostic_versions(link: &mut Link) -> Installed {
 }
 
 impl Target {
+    pub fn accepts_unit(self, unit: super::units::Unit) -> bool {
+        unit.pid == self.transport()
+            && if self.pid == super::ble::KITTY_V3 {
+                self.via.is_none() && unit.bluetooth
+            } else {
+                !unit.bluetooth
+            }
+    }
+
     /// A receiver child has no USB arrival of its own. This also covers
     /// dedicated mouse routes that aren't part of the catalog radio map.
     pub fn transport(self) -> u16 {
@@ -275,7 +308,10 @@ impl Target {
     }
 
     pub fn device_label(self) -> &'static str {
-        if audio::firmware::receiver_listing(self.pid) {
+        // The listing belongs to the base model even when viewed from a
+        // Bluetooth entry that cannot read the USB receiver itself.
+        let model = PRODUCTS.get(&self.pid).map_or(self.pid, |p| p.model);
+        if audio::firmware::receiver_listing(model) {
             "USB receiver"
         } else {
             "Device"
@@ -285,6 +321,7 @@ impl Target {
     pub fn has_receiver(self) -> bool {
         self.via.is_none()
             && (matches!(self.pid, sound::MXIC_FIRMWARE_PID | 0x570 | 0xf66)
+                || seat::supported(self.pid)
                 || audio::firmware::dongle_supported(self.pid)
                 || PRODUCTS
                     .get(&self.pid)
@@ -292,16 +329,34 @@ impl Target {
     }
 
     pub fn readable(self) -> bool {
-        if Direct::for_pid(self.pid).is_some() {
-            return self.via.is_none();
+        let fields = self.fields();
+        fields.device || fields.receiver || fields.stream
+    }
+
+    pub fn fields(self) -> Fields {
+        let local = self.via.is_none();
+        if let Some(direct) = Direct::for_pid(self.pid) {
+            return Fields {
+                device: local && !matches!(direct, Direct::Stream(_)),
+                receiver: local && matches!(direct, Direct::Headset),
+                stream: local && matches!(direct, Direct::Stream(_)),
+            };
         }
-        match PRODUCTS.get(&self.pid).and_then(protocol) {
-            None => false,
-            Some(Protocol::Mixer | Protocol::Controller | Protocol::Usb25(_)) => self.via.is_none(),
-            Some(Protocol::Audio) if audio::firmware::receiver_listing(self.pid) => {
-                self.via.is_none()
-            }
-            Some(_) => true,
+        let (device, receiver) = match PRODUCTS.get(&self.pid).and_then(protocol) {
+            None => (false, false),
+            Some(Protocol::Mixer | Protocol::Controller | Protocol::Usb25(_)) => (local, false),
+            Some(Protocol::Seat) => (local, local),
+            Some(Protocol::Audio) => (
+                (local || !audio::firmware::local_only(self.pid))
+                    && audio::firmware::supported(self.pid),
+                local && audio::firmware::dongle_supported(self.pid),
+            ),
+            Some(Protocol::Standard { receiver, .. }) => (true, local && receiver),
+        };
+        Fields {
+            device,
+            receiver,
+            stream: false,
         }
     }
 
@@ -520,6 +575,7 @@ mod tests {
             mixer::PID,
             hanbo::PID,
             sound::MXIC_FIRMWARE_PID,
+            sound::RIPSAW_HD,
             0x520,
             0x521,
             0x526,
@@ -555,7 +611,7 @@ mod tests {
 
     #[test]
     fn camera_firmware_requires_a_registered_direct_video_connection() {
-        for pid in [0xe08, 0xe0b, 0xe0c] {
+        for pid in [0xe08, 0xe0a, 0xe0b, 0xe0c] {
             let direct = Target { pid, via: None };
             assert_eq!(direct.readable(), cfg!(any(windows, target_os = "linux")));
             assert!(!direct.has_receiver());
@@ -566,7 +622,7 @@ mod tests {
             };
             assert!(!via.readable());
         }
-        for pid in [0xe05, 0xe0a] {
+        for pid in [0xe03, 0xe05, 0xe06] {
             assert!(!Target { pid, via: None }.readable());
         }
     }
@@ -591,6 +647,54 @@ mod tests {
     }
 
     #[test]
+    fn catalog_component_flags_follow_the_actual_reader_and_never_borrow_a_dock() {
+        use std::collections::BTreeSet;
+        let mut models = BTreeSet::new();
+        let mut physical = BTreeSet::new();
+        let mut rows = 0;
+        let mut receiver_rows = 0;
+        for p in PRODUCTS.values() {
+            let direct = Target {
+                pid: p.pid,
+                via: None,
+            };
+            let fields = direct.fields();
+            assert_eq!(direct.readable(), fields != Fields::default());
+            assert!(!fields.stream || (!fields.device && !fields.receiver));
+            assert!(!fields.receiver || direct.has_receiver(), "{:04X}", p.pid);
+            let paired = Target {
+                via: Some(0x00a4),
+                ..direct
+            };
+            assert!(!paired.fields().receiver && !paired.fields().stream);
+            if direct.readable() {
+                rows += 1;
+                receiver_rows += usize::from(fields.receiver);
+                models.insert(p.model);
+                if fields.device && direct.device_label() == "Device" {
+                    physical.insert(p.model);
+                }
+            }
+        }
+        let cameras = if cfg!(any(windows, target_os = "linux")) {
+            4
+        } else {
+            0
+        };
+        assert_eq!(
+            (models.len(), physical.len(), rows, receiver_rows),
+            (284 + cameras, 277 + cameras, 342 + cameras, 60)
+        );
+        for pid in [0x0a61, 0x0a62, 0x0a64, 0x0a68, 0x0a6c] {
+            assert_eq!(Target { pid, via: None }.device_label(), "USB receiver");
+        }
+        for pid in [0x0570, 0x0f66] {
+            let direct = Target { pid, via: None };
+            assert!(direct.has_receiver() && !direct.fields().receiver);
+        }
+    }
+
+    #[test]
     fn targets_respect_connection_roles_and_reject_stale_routes_before_opening() {
         for product in PRODUCTS.values() {
             let target = Target {
@@ -598,7 +702,10 @@ mod tests {
                 via: None,
             };
             if product.bluetooth || product.variant == "Shared" {
-                assert!(!target.readable());
+                assert_eq!(
+                    target.readable(),
+                    product.pid == super::super::ble::KITTY_V3
+                );
             }
             assert!(target.read(&[], &Default::default()).is_err());
         }

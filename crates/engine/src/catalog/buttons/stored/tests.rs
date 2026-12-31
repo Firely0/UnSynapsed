@@ -639,6 +639,49 @@ fn edit(key: &str, kind: ActionKind, value: u16) -> Layers {
 }
 
 #[test]
+fn controller_outputs_use_the_keypads_key_report_and_preserve_both_layers() -> Result<()> {
+    let pid = crate::catalog::onboard::joystick::PID;
+    let (mut link, state) = device(pid);
+    let p = &PRODUCTS[&pid];
+    let mut layers = edit("KEY_A", ActionKind::Controller, 32);
+    layers[1] = edit("KEY_A", ActionKind::Controller, 134)[0].clone();
+    let plan = review_stored(&mut link, 0, 3, &layers)?;
+    assert!(state.borrow().writes.is_empty());
+    plan.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+    assert_eq!(
+        state.borrow().writes,
+        [
+            [3, 31, 0, 16, 1, 32, 0, 0, 0, 0],
+            [3, 31, 1, 16, 1, 134, 0, 0, 0, 0],
+        ]
+    );
+    let exported = snapshot_keys(&mut link, 3, &mut vec![])?;
+    for i in 0..=1 {
+        assert_eq!(exported[i]["KEY_A"], layers[i]["KEY_A"]);
+    }
+    let outputs: Vec<_> = crate::bindings::input::CONTROLLER
+        .iter()
+        .filter_map(|&(id, _)| crate::product::defaults::controller_name(p, id).map(|_| id))
+        .collect();
+    assert_eq!(outputs.len(), 24);
+    for id in outputs {
+        validate_stored(pid, &edit("KEY_A", ActionKind::Controller, id))?;
+    }
+    for (model, key, output) in [
+        (pid, "KEY_A", 16),
+        (pid, "KEY_A", 58),
+        (pid, "KEY_A", 59),
+        (pid, "KEY_ID_RIGHT_STICK_BTN", 32),
+        (pid, "DKM_KEYPAD_103", 32),
+        (0x02cf, "KEY_A", 32),
+        (0x0244, "KEY_A", 32),
+    ] {
+        assert!(validate_stored(model, &edit(key, ActionKind::Controller, output)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_desktop_macro_cannot_be_written_as_an_onboard_macro() {
     for pid in [0xc0, 0xc1] {
         let layers = edit("Button4", ActionKind::MacroRepeat, 0);

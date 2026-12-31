@@ -23,10 +23,14 @@ impl App {
             .any(|&pid| crate::catalog::levels::surround::broadcast::supported(pid))
     }
     pub(in crate::ui) fn preset_shortcut(&mut self, ui: &mut Ui, action: Destination) {
-        let link = self.global_links().iter().find(|l| l.action == action);
+        let link = self.global_links().iter().find(|l| {
+            l.action == action
+                || matches!((&l.action, &action),
+                (Destination::CameraView(a), Destination::CameraView(b)) if a.same_slot(b))
+        });
         let current = link.map(|l| l.chord);
         let label = match link {
-            Some(l) if !l.enabled => trf!("{0} · Off", l.chord.label()),
+            Some(l) if !l.enabled || l.action != action => trf!("{0} · Off", l.chord.label()),
             Some(l) => l.chord.label(),
             None => tr("Enter shortcut key").into(),
         };
@@ -50,6 +54,7 @@ impl App {
             if let Some(l) = next.iter_mut().find(|l| Some(l.chord) == current) {
                 l.chord = chord;
                 l.enabled = true;
+                l.action = action;
             } else {
                 next.push(Link {
                     chord,

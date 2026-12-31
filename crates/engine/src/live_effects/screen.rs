@@ -162,6 +162,7 @@ fn failed_mouse_brightness_rolls_back_without_sampling_or_stopping_the_dock() ->
         pid: l.pid,
         slot: Some(l.slot()?),
         turns: &turns,
+        origin: Default::default(),
     };
     let e = live
         .brightness(&mut l, Target::Mouse, None, scope, &mut Default::default())
@@ -299,18 +300,26 @@ mod wayland {
         let mut l = LiveEffects::lit_mock()?;
         let slot = l.slot()?;
         let (mut live, mut worker) = pending(&mut l)?;
-        assert!(live.brightness_slot(&mut l, slot + 1).is_err());
+        let turns = crate::brightness::Turns::default();
+        let mut scope = crate::brightness::Scope {
+            pid: l.pid,
+            slot: Some(slot + 1),
+            turns: &turns,
+            origin: Default::default(),
+        };
+        assert!(live.brightness_slot(&mut l, &mut scope).is_err());
         assert!(!worker.stopped());
         // The link is valid, but these older players no longer own its slot.
         for (_, scene) in live.previews.values_mut() {
             scene.slot = slot + 1;
         }
-        assert_eq!(live.brightness_slot(&mut l, slot)?, slot);
+        scope.slot = Some(slot);
+        assert_eq!(live.brightness_slot(&mut l, &mut scope)?, slot);
         assert!(worker.stopped());
 
         let (mut live, mut worker) = pending(&mut l)?;
         let mut lost = crate::simulation::dock([0; 7]);
-        assert!(live.brightness_slot(&mut lost, slot).is_err());
+        assert!(live.brightness_slot(&mut lost, &mut scope).is_err());
         assert!(worker.stopped());
         Ok(())
     }
@@ -345,6 +354,7 @@ mod wayland {
             pid: l.pid,
             slot: Some(l.slot()?),
             turns: &turns,
+            origin: Default::default(),
         };
         let mut memory = Memory::default();
         for (level, rgb) in [(0, [0; 3]), (100, [68; 3])] {

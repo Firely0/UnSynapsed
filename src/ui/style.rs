@@ -42,7 +42,7 @@ pub(super) fn scroll_page(ui: &mut Ui, id: impl AsIdSalt, contents: impl FnOnce(
     scroll_page_mode(ui, id, false, contents);
 }
 
-// Chroma Studio is a workspace, not a fixed-width settings form.
+// The dashboard grid and Chroma Studio use the available window width.
 pub(super) fn scroll_page_mode(
     ui: &mut Ui,
     id: impl AsIdSalt,
@@ -2091,24 +2091,34 @@ impl FeatureDisclosure {
         ui.horizontal_wrapped(|ui| self.show_inline(ui));
     }
 
-    /// For an existing, wrapping header row. Do not allocate a second row
-    /// container for status labels; the current row decides when to wrap.
+    /// Keep the status text and badge together on a wrapping header row.
+    /// At very narrow widths, individual labels can still break normally.
     pub(super) fn show_inline(self, ui: &mut Ui) {
         let labels = self.labels();
-        let beta = self.presentation().2;
-        if labels.is_empty() && !beta {
+        let badge = self.presentation().2.then(|| beta_galley(ui));
+        if labels.is_empty() && badge.is_none() {
             return;
         }
         let spacing = ui.spacing().item_spacing.x;
         ui.spacing_mut().item_spacing.x = 3.;
+        let room = ui.available_size_before_wrap().x;
+        if ui.layout().main_wrap() && room < ui.available_width() {
+            let width = labels
+                .iter()
+                .map(|(key, _)| text_width(ui, tr(key), 11.) + 3.)
+                .sum::<f32>()
+                + badge.as_ref().map_or(0., |b| beta_size(b).x);
+            if width > room {
+                ui.end_row();
+            }
+        }
         for (label, tooltip) in labels {
             let response = ui.label(RichText::new(tr(label)).size(11.).color(SOFT));
             if let Some(tooltip) = tooltip {
                 response.on_hover_text(tr(tooltip));
             }
         }
-        if beta {
-            let galley = beta_galley(ui);
+        if let Some(galley) = badge {
             let (rect, response) = ui.allocate_exact_size(beta_size(&galley), Sense::hover());
             paint_beta(ui, rect, galley);
             response.on_hover_text(tr(BETA_TOOLTIP));

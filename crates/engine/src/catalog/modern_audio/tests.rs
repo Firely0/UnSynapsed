@@ -130,6 +130,88 @@ fn hammerhead_alternate_get_requires_a_verified_unsupported_reply() -> Result<()
 }
 
 #[test]
+fn kraken_v4_reads_only_the_first_version_from_the_selected_local_endpoint() {
+    use crate::catalog::{audio::firmware, firmware::Target};
+    for (pid, receiver, first) in [(0x056b, false, [1, 8, 2, 0]), (0x056c, true, [2, 1, 0, 4])] {
+        let m = model(pid).unwrap();
+        assert_eq!(m.interface, 5);
+        assert_eq!(output_usage(pid), Some((0xff14, 1)));
+        assert!(!m.feature());
+        assert!(firmware::local_only(pid));
+        assert_eq!(firmware::supported(pid), !receiver);
+        assert_eq!(firmware::dongle_supported(pid), receiver);
+        let target = Target { pid, via: None };
+        assert!(target.readable());
+        assert_eq!(target.has_receiver(), receiver);
+        assert!(
+            !Target {
+                pid,
+                via: Some(0xa4)
+            }
+            .readable()
+        );
+        let op = if receiver { 0x93 } else { 0x87 };
+        let request = packet([4, 0, op, 0, 0, 0]);
+        let mut wire = [0; 64];
+        wire[..13].copy_from_slice(&[2, 2, 96, 0, 0, 0, 28, 0, 0, 0, 2, 1, 24]);
+        wire[13..17].copy_from_slice(&first);
+        wire[17..21].copy_from_slice(&[8, 0, 0, 0]);
+        wire[33..37].copy_from_slice(&[9, 9, 9, 9]);
+        wire[62] = xor(&wire[..62]);
+        let result = m
+            .local_firmware(&request, |sent| {
+                let mut expected = [0; 64];
+                expected[..13].copy_from_slice(&[2, 0, 96, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0]);
+                expected[62] = 100;
+                assert_eq!(sent, &expected);
+                m.interrupt_reply(sent, |buf, _| {
+                    *buf = wire;
+                    Ok(buf.len())
+                })
+            })
+            .unwrap();
+        assert_eq!(result[5..8], [4, 0, op]);
+        assert_eq!(result[8..12], first);
+        assert_eq!(result[88], xor(&result[2..88]));
+        for i in 0..90 {
+            let mut other = request;
+            other[i] ^= 1;
+            assert!(
+                m.local_firmware(&other, |_| panic!("unexpected transfer"))
+                    .is_err()
+            );
+        }
+        for i in (0..13).chain([62, 63]) {
+            let mut bad = wire;
+            bad[i] ^= 1;
+            if i != 62 {
+                bad[62] = xor(&bad[..62]);
+            }
+            assert!(m.local_firmware(&request, |_| Ok(bad)).is_err());
+        }
+        for invalid in [0, 255] {
+            let mut bad = wire;
+            bad[13..17].fill(invalid);
+            bad[62] = xor(&bad[..62]);
+            assert!(m.local_firmware(&request, |_| Ok(bad)).is_err());
+        }
+        let mut remote = wire;
+        remote[9] = 128;
+        remote[62] = xor(&remote[..62]);
+        assert!(m.local_firmware(&request, |_| Ok(remote)).is_err());
+        for n in [0, 63] {
+            assert!(
+                m.local_firmware(&request, |sent| m.interrupt_reply(sent, |buf, _| {
+                    *buf = wire;
+                    Ok(n)
+                }))
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn firmware_uses_the_local_usb_target_and_highest_component() {
     use crate::catalog::audio::firmware;
     let mut wire = [0; 64];
@@ -1415,6 +1497,8 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
         model: Model,
         active: [bool; 9],
         mask: [u8; 11],
+        gains: [u8; 10],
+        edited: bool,
         enabled: u8,
         batch: bool,
         reply: Option<[u8; 90]>,
@@ -1431,9 +1515,10 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                     u8::from(i < 5),
                     self.active[i as usize] as u8,
                     order::PRESETS[i as usize].0,
-                    0,
+                    u8::from(i == 1 && self.edited),
                 ],
-                (0x15, &[i @ 0..=1]) => [vec![i], vec![i; 10]].concat(),
+                (0x15, [0]) => vec![0; 11],
+                (0x15, [1]) => [vec![1], self.gains.to_vec()].concat(),
                 (0x1e, []) => vec![self.enabled],
                 (0x6b, []) => self.mask.to_vec(),
                 (0xe1, &[flag @ 1..=2]) => {
@@ -1441,8 +1526,19 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                     self.batch = flag == 1;
                     vec![0]
                 }
-                (0xe0, &[i, voice, 1, active, preset, 0]) if self.batch => {
+                (0x95, [1, gains @ ..]) if self.batch && self.active[1] => {
+                    assert_eq!(gains[0], if self.edited { 6 } else { 0x84 });
+                    assert_eq!(gains[1..], [1; 9]);
+                    self.gains.copy_from_slice(gains);
+                    vec![0]
+                }
+                (0xe0, &[i, voice, 1, active, preset, edited @ 0..=1]) if self.batch => {
                     assert_eq!((voice, preset), (i, i));
+                    if i == 1 {
+                        self.edited = edited == 1;
+                    } else {
+                        assert_eq!(edited, 0);
+                    }
                     self.active[i as usize] = active == 1;
                     vec![0]
                 }
@@ -1450,8 +1546,8 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                     self.mask.copy_from_slice(mask);
                     vec![0]
                 }
-                (0x9e, [1]) if !self.batch => {
-                    self.enabled = 1;
+                (0x9e, &[on @ 0..=1]) if !self.batch => {
+                    self.enabled = on;
                     vec![0]
                 }
                 _ => panic!("Unexpected headset EQ request {:02x} {data:?}", sent[10]),
@@ -1478,6 +1574,8 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                 model: model(pid).unwrap(),
                 active: std::array::from_fn(|i| i == 0),
                 mask: [0; 11],
+                gains: [1; 10],
+                edited: false,
                 enabled: 0,
                 batch: false,
                 reply: None,
@@ -1493,6 +1591,26 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
             (1, Some(true), [1; 10]),
             "{pid:04x}"
         );
+        for (enabled, gain) in [(true, -4), (false, 6)] {
+            if !enabled {
+                let current = eq.read(&mut link)?;
+                eq.change(&mut link, current, Value::StoreEq(Edit::Power(false)))?;
+            }
+            let before = eq.read(&mut link)?;
+            let Value::StoredEq(board) = before else {
+                panic!()
+            };
+            assert_eq!(board.processing, Some(enabled));
+            let mut next = board.gains;
+            next[0] = gain;
+            eq.change(&mut link, before, Value::StoreEq(Edit::Curve(next)))?;
+            let Value::StoredEq(saved) = eq.read(&mut link)? else {
+                panic!()
+            };
+            assert_eq!(saved.gains, next, "{pid:04x}");
+            assert_eq!((saved.active, saved.processing), (1, Some(true)));
+            assert!(saved.edited(1));
+        }
     }
     Ok(())
 }

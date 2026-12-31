@@ -1,5 +1,6 @@
 use super::*;
 use crate::studio::{Kind, Layer};
+use crate::wifi::scenes::{Review, Scenes, Show};
 use serde::{Deserialize, Serialize};
 
 #[derive(PartialEq, Eq, Clone, Serialize, Deserialize)]
@@ -22,11 +23,20 @@ impl Scene {
             Self::Unavailable => tr("Choose an effect"),
         }
     }
-    fn timeline(
+    fn review<'a>(&self, saved: &'a BTreeMap<String, Timeline>) -> Option<Review<'a>> {
+        let Self::Studio(name) = self else {
+            return None;
+        };
+        Review::new(saved.get(name)?)
+    }
+
+    fn prepare(
         &self,
         color: [u8; 3],
         saved: &BTreeMap<String, Timeline>,
-    ) -> anyhow::Result<Timeline> {
+        scenes: &mut Scenes,
+        reviewed: bool,
+    ) -> anyhow::Result<Show> {
         match self {
             Self::Unavailable => anyhow::bail!("Choose an available effect."),
             Self::Effect(kind) => {
@@ -34,19 +44,21 @@ impl Scene {
                 if *kind == Kind::Static {
                     layer.stops = BTreeMap::from([(0, color), (1000, color)]);
                 }
-                Ok(Timeline {
+                Show::temporary(&Timeline {
                     layers: vec![layer],
                     level: 100,
                     ..Default::default()
                 })
             }
-            Self::Studio(name) => saved
-                .get(name)
-                .filter(|t| Area::supports(t))
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Choose a Studio scene without device or key selections.")
-                }),
+            Self::Studio(name) => {
+                if reviewed && let Some(review) = self.review(saved) {
+                    return Ok(scenes.reviewed(name, review));
+                }
+                let timeline = saved
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("Choose an available effect."))?;
+                scenes.play(name, timeline)
+            }
         }
     }
 }
@@ -159,11 +171,34 @@ impl Entertainment {
     }
 }
 impl Preset {
+    fn copy_brightness(&mut self, ui: &mut Ui, profiles: Option<&Profiles>) {
+        let mut levels = imported::levels(profiles).peekable();
+        if levels.peek().is_none() {
+            return;
+        }
+        ComboBox::from_id_salt("hue-import-level")
+            .selected_text(tr("Copy profile brightness"))
+            .width(ui.available_width().min(320.))
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (name, level) in levels {
+                    if ui
+                        .selectable_label(false, level_label(name, level))
+                        .clicked()
+                    {
+                        self.level = level.level();
+                    }
+                }
+            });
+    }
+
     fn choose(
         &mut self,
         ui: &mut Ui,
         saved: &BTreeMap<String, Timeline>,
         session: Option<&Session>,
+        scenes: &mut Scenes,
+        profiles: Option<&Profiles>,
     ) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -174,7 +209,7 @@ impl Preset {
                 .selected_text(self.scene.label())
                 .show_ui(ui, |ui| {
                     for kind in Kind::ALL {
-                        if kind == Kind::Battery || (kind == Kind::Audio && !crate::meter::AVAILABLE) {
+                        if matches!(kind, Kind::Battery | Kind::Reactive) || (kind == Kind::Audio && !crate::meter::AVAILABLE) {
                             continue;
                         }
                         changed |= ui
@@ -186,7 +221,7 @@ impl Preset {
                         caption(ui, tr("Studio"));
                         for (name, t) in saved {
                             let option = Scene::Studio(name.clone());
-                            ui.add_enabled_ui(Area::supports(t), |ui| {
+                            ui.add_enabled_ui(Review::new(t).is_some(), |ui| {
                                 changed |= ui.selectable_value(&mut self.scene, option, name.as_str()).clicked();
                             })
                             .response
@@ -200,21 +235,35 @@ impl Preset {
                 changed |= ui.color_edit_button_srgb(&mut self.color).changed();
             }
         });
-        if let Some(s) = session
-            && changed
-        {
-            match self
-                .scene
-                .timeline(self.color, saved)
-                .and_then(|t| s.effect(t))
+        let preview = self.scene.review(saved);
+        let mixed = preview.is_some_and(Review::mixed);
+        if let Some(track) = session.and_then(Session::playing) {
+            projection::playing(ui, &track);
+        }
+        if let Some(review) = preview.filter(|r| r.mixed()) {
+            projection::review(ui, review);
+        }
+        // Choosing a mixed scene only opens its review. Starting the subset
+        // on an already streaming area requires a second explicit click.
+        if let Some(s) = session {
+            let apply = if mixed {
+                primary(ui, tr("Play global layers"), true)
+            } else {
+                changed
+            };
+            if apply
+                && let Err(e) = self
+                    .scene
+                    .prepare(self.color, saved, scenes, mixed)
+                    .and_then(|show| s.effect(show))
             {
-                Ok(()) => {}
-                Err(e) => {
-                    ui.label(notice(e.to_string()));
-                }
+                ui.label(notice(e.to_string()));
             }
         }
         ui.label(tr("Global brightness"));
+        if session.is_none() {
+            self.copy_brightness(ui, profiles);
+        }
         if amount(ui, "stream-level", &mut self.level, 0..=100, 1, "%", true)
             && let Some(s) = session
         {
@@ -222,7 +271,8 @@ impl Preset {
         }
         let valid = match &self.scene {
             Scene::Unavailable => false,
-            Scene::Studio(name) => saved.get(name).is_some_and(Area::supports),
+            Scene::Studio(_) => preview.is_some(),
+            Scene::Effect(Kind::Battery | Kind::Reactive) => false,
             Scene::Effect(Kind::Audio) => crate::meter::AVAILABLE,
             _ => true,
         };
@@ -241,8 +291,9 @@ impl Entertainment {
         ui: &mut Ui,
         bridge: &Bridge,
         saved: &BTreeMap<String, Timeline>,
-        book: &mut HueSettings,
-        dirty: &mut bool,
+        (book, dirty): (&mut HueSettings, &mut bool),
+        scenes: &mut Scenes,
+        profiles: Option<&Profiles>,
     ) -> anyhow::Result<()> {
         if !bridge.can_stream() {
             caption(
@@ -324,7 +375,8 @@ impl Entertainment {
         let before = self.preset.clone();
         let valid = ui
             .add_enabled_ui(!stopping, |ui| {
-                self.preset.choose(ui, saved, self.session.as_ref())
+                self.preset
+                    .choose(ui, saved, self.session.as_ref(), scenes, profiles)
             })
             .inner;
         if switched || before != self.preset {
@@ -359,7 +411,13 @@ impl Entertainment {
                     size
                 ),
             );
-            if primary(ui, tr("Start streaming"), valid) {
+            let mixed = self.preset.scene.review(saved).is_some_and(Review::mixed);
+            let label = if mixed {
+                tr("Play global layers")
+            } else {
+                tr("Start streaming")
+            };
+            if primary(ui, label, valid) {
                 let Some(area) = self
                     .areas
                     .iter()
@@ -370,7 +428,9 @@ impl Entertainment {
                 self.session = Some(Session::begin(
                     bridge.clone(),
                     area.clone(),
-                    self.preset.scene.timeline(self.preset.color, saved)?,
+                    self.preset
+                        .scene
+                        .prepare(self.preset.color, saved, scenes, mixed)?,
                     self.preset.level,
                 )?);
             }
@@ -382,6 +442,144 @@ impl Entertainment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn levels() -> Profiles {
+        let mut set = Profiles::default();
+        for (enabled, name, value) in [(true, "Dusk", 78), (false, "Night", 36)] {
+            set.entries.insert(name.into(), Default::default());
+            imported::Brightness { enabled, value }
+                .save(set.preferences.entry(name.into()).or_default());
+        }
+        set
+    }
+
+    #[test]
+    fn hue_import_page_keeps_profiles_available_without_discovery_or_area_changes() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.library.products.insert(imported::MODEL, levels());
+        let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.hue_page(ui));
+        let text = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for item in ["Dusk · 78%", "Night", "36%", tr("Import Razer profiles")] {
+            assert!(text.contains(item), "{text}");
+        }
+        let hue = &app.wifi.hue;
+        assert!(hue.bridge.is_none() && !hue.busy() && !hue.streaming());
+        assert!(hue.presets.empty() && !hue.presets_dirty);
+    }
+
+    #[test]
+    fn only_an_explicit_choice_copies_a_level_to_the_stopped_area_draft() {
+        let ctx = Context::default();
+        let set = levels();
+        let mut preset = Preset::default();
+        let mut choose = |text: &str| {
+            let mut frame = |events| {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        events,
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 380., 640.)),
+                        ..Default::default()
+                    },
+                    |ui| preset.copy_brightness(ui, Some(&set)),
+                )
+            };
+            frame(Vec::new());
+            let out = frame(Vec::new());
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().contains(text) => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {text}"));
+            frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            preset.clone()
+        };
+        assert!(choose(tr("Copy profile brightness")) == Preset::default());
+        assert!(
+            choose("Dusk")
+                == Preset {
+                    level: 78,
+                    ..Preset::default()
+                }
+        );
+        assert_eq!(choose(tr("Copy profile brightness")).level, 78);
+        assert!(
+            choose("Night")
+                == Preset {
+                    level: 0,
+                    ..Preset::default()
+                }
+        );
+        assert_eq!(set, levels());
+    }
+
+    #[test]
+    fn a_saved_hue_choice_only_joins_a_lamp_clock_after_reviewing_the_same_copy() {
+        let mut t = Timeline::default();
+        let mut mouse = Layer::new(Kind::Static, 4000);
+        mouse.target = Some(crate::studio::Output::Mouse);
+        mouse.name = "Right button".into();
+        t.layers.push(mouse);
+        let mut saved = BTreeMap::from([("Dusk".into(), t)]);
+        let mut scenes = Scenes::default();
+        let scene = Scene::Studio("Dusk".into());
+        let lamp = scenes.reviewed("Dusk", scene.review(&saved).unwrap());
+        assert!(scene.prepare([0; 3], &saved, &mut scenes, false).is_err());
+        let area = scene.prepare([0; 3], &saved, &mut scenes, true).unwrap();
+        assert_eq!(area.timeline().layers.len(), 1);
+        assert_eq!(area.timeline(), lamp.timeline());
+        assert!(area.track().unwrap().same(&lamp.track().unwrap()));
+        saved.get_mut("Dusk").unwrap().level = 90;
+        scenes.changed(&saved);
+        assert!(!area.track().unwrap().matches("Dusk"));
+        assert_eq!(area.timeline().level, 35);
+        assert!(scene.prepare([0; 3], &saved, &mut scenes, false).is_err());
+        let revision = scene.prepare([0; 3], &saved, &mut scenes, true).unwrap();
+        assert!(!area.track().unwrap().same(&revision.track().unwrap()));
+        assert_eq!(revision.timeline().level, 90);
+
+        let ctx = Context::default();
+        let previous = Language::current();
+        for &lang in Language::ALL {
+            lang.activate();
+            crate::ui::configure_fonts(&ctx);
+            let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(265.);
+                projection::playing(ui, &area.track().unwrap());
+                projection::review(ui, scene.review(&saved).unwrap());
+            });
+            for msg in ["Dusk", "Right button", tr("Skipped"), tr("Play")] {
+                assert!(
+                    output.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Text(t) if t.galley.text().contains(msg))),
+                    "{lang:?}: {msg}"
+                );
+            }
+        }
+        previous.activate();
+    }
 
     #[test]
     fn reconnect_restores_choices_only_for_the_same_bridge_and_current_areas() {
@@ -429,7 +627,12 @@ mod tests {
         assert!(
             studio
                 .scene
-                .timeline(studio.color, &BTreeMap::new())
+                .prepare(
+                    studio.color,
+                    &BTreeMap::new(),
+                    &mut Scenes::default(),
+                    false
+                )
                 .is_err()
         );
     }
@@ -452,7 +655,12 @@ mod tests {
         let saved = BTreeMap::from([("Night".to_owned(), Timeline::default())]);
         let loaded = hue.presets.preset("bridge", "two");
         assert_eq!(loaded.level, 31);
-        assert!(loaded.scene.timeline(loaded.color, &saved).is_err());
+        assert!(
+            loaded
+                .scene
+                .prepare(loaded.color, &saved, &mut Scenes::default(), true)
+                .is_err()
+        );
         assert!(hue.entertainment.preset.scene == Scene::Unavailable);
     }
 

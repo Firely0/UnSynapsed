@@ -6,25 +6,34 @@ use crate::{
     catalog::onboard::local::desktop::assignments::{Actions, OutputBank},
     game_keys::{
         assignments::{Sources, check_source, linkable_profile, supported},
-        pointer,
+        mouse_ports, pointer,
     },
     product::{Assignment, AssignmentLabel, defaults, function_row::Row as FunctionRow},
 };
 use anyhow::Context;
+mod combine;
+mod maps;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 enum Output {
     Original,
     Shift,
     Program(usize),
+    Navigate { id: u8, hold: bool },
+    EndOfBank,
 }
+type Rows = BTreeMap<u8, [Option<Output>; 2]>;
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) struct Table {
     actions: Actions,
     profiles: Vec<(u16, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_macros: Option<(u16, u8)>,
-    routing: BTreeMap<u8, [Option<Output>; 2]>,
+    routing: Rows,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    banks: BTreeMap<u16, maps::Bank>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    interrupts: BTreeMap<u8, Vec<usize>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     layered_actions: Vec<usize>,
     labels: Vec<AssignmentLabel>,
@@ -32,8 +41,48 @@ pub(super) struct Table {
     // Presentation only. Keep the bytes of previously reviewed links intact.
     #[serde(skip)]
     skipped_devices: Vec<(u16, Option<String>)>,
+    #[serde(skip)]
+    label_models: Vec<u16>,
 }
 impl Table {
+    fn interruptible(&mut self, p: &Product, set: &Profiles, c: &Config) -> Result<()> {
+        let Some(prefs) = set.preferences.get(&set.selected) else {
+            return Ok(());
+        };
+        let selected = crate::game_keys::interrupt::selected(p, prefs)?;
+        if selected.is_empty() {
+            return Ok(());
+        }
+        // Each cut list names only programs on this physical profile. Keep
+        // the key's own macro running, including its queue and toggle mode.
+        let mut macros = Vec::new();
+        for (&key, row) in &self.routing {
+            for out in row.iter().flatten() {
+                if let Output::Program(i) = out
+                    && self.actions.is_macro(*i)
+                {
+                    macros.push((key, *i));
+                }
+            }
+        }
+        for (_, usage, _) in selected {
+            let cancel: Vec<_> = macros
+                .iter()
+                .filter(|(key, _)| *key != usage)
+                .map(|(_, i)| *i)
+                .collect();
+            if !cancel.is_empty() {
+                self.interrupts.insert(usage, cancel);
+                // A source with no assignment passes through untouched. Keys
+                // already handled by Snap Tap or switch travel retain their
+                // existing route and do not acquire another platform grab.
+                if !c.sources().any(|&k| k == usage) {
+                    self.routing.entry(usage).or_default();
+                }
+            }
+        }
+        Ok(())
+    }
     fn add(
         &mut self,
         key: u8,
@@ -41,7 +90,7 @@ impl Table {
         label: &str,
         a: &Assignment,
         library: &[Sequence],
-        original: bool,
+        special: Option<Output>,
     ) -> Result<()> {
         let pulse = pointer::Button::pulse(key);
         check_source(pulse, a.binding.kind)?;
@@ -50,8 +99,8 @@ impl Table {
             self.routing.get(&key).is_none_or(|r| r[layer].is_none()),
             "Two actions share the same source key"
         );
-        let out = if original {
-            Output::Original
+        let out = if let Some(out) = special {
+            out
         } else if a.binding.kind == ActionKind::HyperShift {
             ensure!(!shift, "Use Standard for the Hypershift key");
             Output::Shift
@@ -79,8 +128,47 @@ impl Table {
     }
 }
 impl Config {
+    /// These controls are usable only on the explicitly selected mouse or
+    /// dock. The user chooses a single program for this session each time.
+    pub fn physical_buttons(
+        p: &Product,
+        store: Option<&Profiles>,
+        macros: &[Sequence],
+    ) -> Result<Self> {
+        ensure!(
+            mouse_ports::model(p),
+            "No local input assignments on this device"
+        );
+        let mut config = Self {
+            physical_buttons: Some(p.pid),
+            ..Default::default()
+        };
+        let Some(set) = store else {
+            return Ok(config);
+        };
+        let mut table = maps::compile(p, set, |profile| {
+            config.profile_table(p, set, macros, None, true, profile)
+        })?;
+        ensure!(
+            table
+                .sources()
+                .all(|&key| mouse_ports::eligible(p.pid, key)),
+            "Choose a valid action for this input."
+        );
+        table.profiles.push((p.pid, set.selected.clone()));
+        config
+            .owners
+            .extend(table.sources().map(|&key| (key, p.pid)));
+        config.assignments = table;
+        Ok(config)
+    }
+
+    pub fn requires_physical_buttons(&self) -> bool {
+        self.physical_buttons.is_some()
+    }
+
     pub fn reviewed(p: &Product, store: Option<&Profiles>, macros: &[Sequence]) -> Result<Self> {
-        Self::compile(p, store, macros, None)
+        Self::compile(p, store, macros, None, false)
     }
     pub fn linked(
         p: &Product,
@@ -88,36 +176,108 @@ impl Config {
         macros: &[Sequence],
         sources: Sources<'_>,
     ) -> Result<Self> {
+        Self::compile(p, Some(store), macros, Some(sources), false)
+    }
+    /// An explicit desktop shortcut may activate this foreground mapping.
+    /// It is never permission to change a plate, arm legacy M-key mode, enter
+    /// switch travel mode or send a DPI request.
+    pub fn shortcut(
+        p: &Product,
+        store: &Profiles,
+        macros: &[Sequence],
+        sources: Sources<'_>,
+    ) -> Result<Self> {
+        let config = Self::compile(p, Some(store), macros, Some(sources), true)?;
         ensure!(
-            linkable_profile(p, p.family == "Mouse", store, &store.selected),
-            "No local input assignments on this device"
+            config.live_buttons.is_none()
+                && config.live_dpi.is_none()
+                && config.travel.is_none()
+                && config.legacy_macros().is_none(),
+            "Test analogue assignments on the device page"
         );
-        Self::compile(p, Some(store), macros, Some(sources))
+        Ok(config)
     }
     fn compile(
         p: &Product,
         store: Option<&Profiles>,
         macros: &[Sequence],
         sources: Option<Sources<'_>>,
+        software_only: bool,
     ) -> Result<Self> {
+        if let Some(store) = store
+            && sources.is_some()
+        {
+            ensure!(
+                linkable_profile(p, p.family == "Mouse", store, &store.selected),
+                "No local input assignments on this device"
+            );
+        }
         let mut config = Self::saved(p, store)?;
         let Some(set) = store.filter(|_| sources.is_some() || supported(p)) else {
             return Ok(config);
         };
-        let row = FunctionRow::for_profile(p, Some((set, &set.selected)), None);
         let layers = set.entries.get(&set.selected).context("Select a profile")?;
-        if let Some(s) = sources {
+        if let Some(s) = sources
+            && !software_only
+        {
             config.live_buttons = ButtonPlan::for_profile(p, layers, s.plate)?;
         }
-        let mut table = Table::default();
-        let mut details = BTreeMap::new();
         // A mouse accessed through a receiver uses the wired layout but the
         // session still belongs to the actual connection, including in a pair.
         let pid = sources.and_then(|s| s.live).map_or(p.pid, |(pid, _)| pid);
+        let mut table = maps::compile(p, set, |profile| {
+            config.profile_table(p, set, macros, sources, software_only, profile)
+        })?;
         table.profiles.push((pid, set.selected.clone()));
-        let keypad = crate::product::keymaps::supported(p.model);
+        for &key in table.sources() {
+            config.owners.insert(key, pid);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if p.family != "Mouse" && !config.empty() {
+                config.keyboard = Some(pid);
+            }
+        }
+        config.assignments = table;
+        Ok(config)
+    }
+
+    fn profile_table(
+        &self,
+        p: &Product,
+        set: &Profiles,
+        macros: &[Sequence],
+        sources: Option<Sources<'_>>,
+        software_only: bool,
+        profile: maps::Profile<'_>,
+    ) -> Result<Table> {
+        let layers = set.entries.get(profile.name).context("Select a profile")?;
+        let row = FunctionRow::for_profile(p, Some((set, profile.name)), None);
+        let physical_row = p
+            .controls
+            .iter()
+            .any(|c| matches!(c, crate::catalog::Control::FunctionRow { .. }));
+        let mut table = Table::default();
+        let mut details = BTreeMap::new();
+        let keypad = crate::catalog::onboard::keypad::supported(p.model)
+            || crate::product::keymaps::desktop(p.model)
+            || self.requires_physical_buttons();
+        let pad_switch = |key| {
+            keypad
+                && (!crate::catalog::onboard::keypad::side(p.model)
+                    || !pointer::Button::source(key))
+        };
         let mut modifiers = Vec::new();
         for b in &p.layout().buttons {
+            if mouse_ports::physical_only(p, b) != self.requires_physical_buttons() {
+                if sources.is_some() && layers.iter().any(|layer| layer.contains_key(&b.id)) {
+                    table.skipped.push(format!(
+                        "{} · Open Buttons on this mouse in Customize.",
+                        b.label
+                    ));
+                }
+                continue;
+            }
             // A numbered plate switch may already emit another key or
             // nothing at all. Never turn it into a keyboard-wide filter,
             // even when a particular plate or assignment is unavailable.
@@ -132,7 +292,7 @@ impl Config {
                             "Hypershift + {} · Only Standard is available for temporary side buttons",
                             b.label
                         ));
-                    } else if !config
+                    } else if !self
                         .live_buttons
                         .as_ref()
                         .is_some_and(|plan| plan.handles(b))
@@ -153,6 +313,10 @@ impl Config {
                 });
             let Some(key) = sources.unwrap_or_default().source(p, b, assigned)? else {
                 if assigned {
+                    if crate::game_keys::assignments::protected(p, b) {
+                        table.skipped.push(format!("{} is reserved during local playback. Choose another key for a desktop shortcut.", b.label));
+                        continue;
+                    }
                     if p.family == "Keyboard"
                         && defaults::binding(p.model, &b.id, false)
                             .is_some_and(|base| base.kind == ActionKind::Shortcut && base.mods != 0)
@@ -169,7 +333,16 @@ impl Config {
                 }
                 continue;
             };
-            if config.sources().any(|&s| s == key) {
+            if software_only && matches!(p.pid, 0x011a | 0x011b) && (104..=108).contains(&key) {
+                if assigned {
+                    table.skipped.push(format!(
+                        "{} · No matching local input on this device or plate",
+                        b.label
+                    ));
+                }
+                continue;
+            }
+            if self.sources().any(|&s| s == key) {
                 if layers.iter().any(|m| m.contains_key(&b.id)) {
                     table
                         .skipped
@@ -177,51 +350,60 @@ impl Config {
                 }
                 continue;
             }
-            if row.multimedia
-                && let Some(label) = row.media(p, b, false)
-            {
-                // On older boards the media bank is a software mapping.
-                if !p
-                    .controls
-                    .iter()
-                    .any(|c| matches!(c, crate::catalog::Control::FunctionRow { .. }))
-                {
-                    let result = defaults::binding(p.model, &b.id, true)
-                        .map(|binding| Assignment {
-                            binding,
-                            name: None,
-                        })
-                        .filter(|a| {
-                            matches!(a.binding.kind, ActionKind::Shortcut | ActionKind::Media)
-                        })
-                        .is_some_and(|a| {
-                            table.add(key, false, &b.label, &a, macros, false).is_ok()
-                        });
-                    if !result {
-                        table
-                            .skipped
-                            .push(format!("{} · {label} needs a system function", b.label))
-                    }
+            let media = row.media(p, b, false);
+            // On older boards the media bank is a software mapping.
+            if !physical_row && let Some(label) = media {
+                let result = defaults::binding(p.model, &b.id, true)
+                    .map(|binding| Assignment {
+                        binding,
+                        name: None,
+                    })
+                    .filter(|a| matches!(a.binding.kind, ActionKind::Shortcut | ActionKind::Media))
+                    .is_some_and(|a| table.add(key, false, &b.label, &a, macros, None).is_ok());
+                if !result {
+                    table
+                        .skipped
+                        .push(format!("{} · {label} needs a system function", b.label))
                 }
             }
+            // The two legacy mouse pads share the number-key backend.
+            // Keep ordinary pointer buttons on their original route.
             for (i, layer) in layers.iter().enumerate() {
                 let shift = i == 1;
                 let Some(a) = layer.get(&b.id) else { continue };
                 let standard = table.routing.get(&key).and_then(|r| r[0]);
+                if self.requires_physical_buttons() && a.binding.kind == ActionKind::Disabled {
+                    table.skipped.push(format!(
+                        "{} · Choose a valid action for this input.",
+                        b.label
+                    ));
+                    continue;
+                }
                 if !row.editable(p, b, shift)
-                    || (keypad && shift && standard == Some(Output::Shift))
+                    || (pad_switch(key) && shift && standard == Some(Output::Shift))
                 {
                     continue;
                 }
-                // An explicit native key on the secondary layer overrides a
-                // remapped Standard key. An absent assignment inherits it.
-                let pass = keypad
+                // An explicit native switch on the secondary layer overrides
+                // a Standard action, including a keymap hold. An absent
+                // assignment inherits it. Pointer codes are not HID usages.
+                let pass = pad_switch(key)
                     && shift
-                    && matches!(standard, Some(Output::Program(_)))
+                    && matches!(
+                        standard,
+                        Some(Output::Program(_) | Output::Navigate { .. } | Output::EndOfBank)
+                    )
                     && a.name.is_none()
-                    && a.binding.kind == ActionKind::Shortcut
                     && a.binding.mods == 0
-                    && a.binding.value == u16::from(key)
+                    && match a.binding.kind {
+                        ActionKind::Shortcut => a.binding.value == u16::from(key),
+                        ActionKind::Mouse => {
+                            self.requires_physical_buttons()
+                                && pointer::Button::source(key)
+                                && defaults::is_original(p, &b.id, false, a)
+                        }
+                        _ => false,
+                    }
                     && a.binding.encode().is_ok();
                 if !pass && row.original(p, b, shift, a) {
                     continue;
@@ -231,7 +413,22 @@ impl Config {
                 } else {
                     b.label.clone()
                 };
-                if let Err(e) = table.add(key, shift, &label, a, macros, pass) {
+                // Firmware processes Fn before the host receives F1–F12. Use the selected
+                // bank without requiring a second modifier. Never promote a Hypershift key.
+                let firmware_fn =
+                    physical_row && media.is_some() && a.binding.kind != ActionKind::HyperShift;
+                let target = if a.binding.kind == ActionKind::LocalKeymap {
+                    match profile.navigation(shift, a) {
+                        Ok(target) => Some(target),
+                        Err(e) => {
+                            table.skipped.push(format!("{} · {e}", b.label));
+                            continue;
+                        }
+                    }
+                } else {
+                    pass.then_some(Output::Original)
+                };
+                if let Err(e) = table.add(key, shift && !firmware_fn, &label, a, macros, target) {
                     table.skipped.push(format!("{} · {e}", b.label));
                 } else if a.binding.kind == ActionKind::HyperShift {
                     modifiers.push((key, table.labels.len() - 1));
@@ -262,6 +459,9 @@ impl Config {
             // modifier key) for the whole foreground application.
             if !table.routing.values().any(|r| r[1].is_some()) {
                 for (key, label) in modifiers.into_iter().rev() {
+                    if !pad_switch(key) {
+                        continue;
+                    }
                     table.routing.remove(&key);
                     table.labels.remove(label);
                     table.skipped.push(format!(
@@ -270,7 +470,10 @@ impl Config {
                     ));
                 }
             }
-            for outputs in table.routing.values().filter(|r| r[1].is_some()) {
+            for (&key, outputs) in &table.routing {
+                if !pad_switch(key) || outputs[1].is_none() {
+                    continue;
+                }
                 for out in outputs.iter().flatten() {
                     if let Output::Program(i) = out {
                         table.layered_actions.push(*i);
@@ -278,7 +481,7 @@ impl Config {
                 }
             }
         }
-        if let Some(buttons) = &config.live_buttons {
+        if let Some(buttons) = &self.live_buttons {
             table.labels.extend(buttons.review_labels());
         }
         // Record ownership before combining profiles. A mouse emitting an
@@ -289,23 +492,18 @@ impl Config {
                 .fold(0u8, |bits, key| bits | (1 << (key - 104)));
             table.legacy_macros = (mask != 0).then_some((p.pid, mask));
         }
+        table.interruptible(p, set, self)?;
         table.skipped_devices = (0..table.skipped.len())
             .map(|index| (p.model, details.remove(&index)))
             .collect();
-        #[cfg(target_os = "linux")]
-        {
-            for &key in table.sources() {
-                config.owners.insert(key, pid);
-            }
-            if p.family != "Mouse" && !config.empty() {
-                config.keyboard = Some(pid);
-            }
-        }
-        config.assignments = table;
-        Ok(config)
+        table.label_models = vec![p.model; table.labels.len()];
+        Ok(table)
     }
     pub fn legacy_macros(&self) -> Option<(u16, u8)> {
         self.assignments.legacy_macros
+    }
+    pub fn presses(&self, key: u8) -> bool {
+        self.assignments.actions.presses(key)
     }
     pub fn conflicts_with(&self, key: u8) -> bool {
         #[cfg(windows)]
@@ -319,52 +517,10 @@ impl Config {
     pub fn includes(&self, pid: u16) -> bool {
         self.assignments.profiles.iter().any(|&(id, _)| id == pid)
     }
-    pub fn with_mouse(mut self, mut other: Config) -> Result<Self> {
-        ensure!(
-            other.pairs.is_empty() && other.travel.is_none(),
-            "Mouse profile cannot claim keyboard rules"
-        );
-        // An empty profile can still have useful diagnostics. Do not give
-        // the link ownership of that device or suspend its desktop playback.
-        if self.empty() {
-            self.assignments.profiles.clear();
-        }
-        if other.empty() {
-            other.assignments.profiles.clear();
-        }
-        self.live_dpi = other.live_dpi;
-        self.live_buttons = other.live_buttons;
-        #[cfg(target_os = "linux")]
-        self.owners.append(&mut other.owners);
-        let mut table = other.assignments;
-        for &k in table.routing.keys() {
-            ensure!(
-                !self.conflicts_with(k),
-                "Both devices use {}. Choose one source for this key.",
-                key_name(k)
-            );
-        }
-        let target = &mut self.assignments;
-        let offset = target.actions.append(table.actions);
-        for v in table.routing.values_mut().flatten().flatten() {
-            if let Output::Program(index) = v {
-                *index += offset;
-            }
-        }
-        target.layered_actions.extend(
-            table
-                .layered_actions
-                .into_iter()
-                .map(|index| index + offset),
-        );
-        target.profiles.append(&mut table.profiles);
-        target.routing.append(&mut table.routing);
-        target.labels.append(&mut table.labels);
-        target.skipped.append(&mut table.skipped);
-        target.skipped_devices.append(&mut table.skipped_devices);
-        Ok(self)
-    }
     pub fn warning(&self, mouse: bool) -> &'static str {
+        if self.travel.is_some() && !self.needs_filter() {
+            return "Controller output follows this device. Other keyboards stay active.";
+        }
         #[cfg(target_os = "linux")]
         if crate::foreground::LINUX_SESSION.wayland && self.needs_filter() {
             return "Wayland temporarily routes the selected Razer inputs through evdev and /dev/uinput while this program is focused. Other controls pass through.";
@@ -382,6 +538,13 @@ impl Config {
     pub fn assigned(&self) -> &[AssignmentLabel] {
         &self.assignments.labels
     }
+    pub fn assigned_by_device(&self) -> impl Iterator<Item = (u16, &AssignmentLabel)> {
+        self.assignments
+            .label_models
+            .iter()
+            .copied()
+            .zip(self.assigned())
+    }
     pub fn skipped(&self) -> &[String] {
         &self.assignments.skipped
     }
@@ -398,38 +561,80 @@ impl Config {
 }
 #[derive(Default)]
 pub(super) struct Routing {
-    outputs: BTreeMap<u8, [Option<Output>; 2]>,
+    interrupts: BTreeMap<u8, std::sync::Arc<[usize]>>,
+    observed: BTreeSet<u8>,
+    outputs: Rows,
+    maps: BTreeMap<u16, maps::Cursor>,
     held: BTreeMap<u8, Option<Output>>,
-    shifts: u16,
+    owners: BTreeMap<u8, u16>,
+    shifts: BTreeMap<u16, u16>,
     layered: bool,
     playback: Option<OutputBank>,
 }
 impl Routing {
+    fn configured(c: &Config) -> Self {
+        let table = &c.assignments;
+        Self {
+            outputs: table.routing.clone(),
+            maps: table
+                .banks
+                .iter()
+                .map(|(&pid, bank)| (pid, maps::Cursor::new(bank)))
+                .collect(),
+            interrupts: table
+                .interrupts
+                .iter()
+                .map(|(&key, indices)| (key, indices.clone().into()))
+                .collect(),
+            owners: c.owners.clone(),
+            layered: !table.layered_actions.is_empty(),
+            ..Default::default()
+        }
+    }
     pub(super) fn begin(target: &Target, c: &Config) -> Result<Self> {
         let table = &c.assignments;
         Ok(Self {
-            outputs: table.routing.clone(),
-            layered: !table.layered_actions.is_empty(),
             playback: if !table.actions.is_empty() && !table.is_empty() {
-                Some(OutputBank::start(
+                Some(OutputBank::start_with_sources(
                     table.actions.clone(),
                     target.clone(),
                     c.sources().copied().collect(),
-                    table.layered_actions.clone(),
+                    c.layered_sources(),
                 )?)
             } else {
                 None
             },
-            ..Default::default()
+            ..Self::configured(c)
         })
     }
+    fn owner(&self, key: u8) -> u16 {
+        self.owners.get(&key).copied().unwrap_or_default()
+    }
+    fn shifted(&self, key: u8) -> bool {
+        self.shifts.contains_key(&self.owner(key))
+    }
+    fn outputs(&self, key: u8) -> Option<[Option<Output>; 2]> {
+        let row = self.outputs.get(&key)?;
+        Some(
+            self.maps
+                .get(&self.owner(key))
+                .map_or(*row, |bank| bank.outputs(key)),
+        )
+    }
     pub(super) fn applies(&self, u: u8) -> bool {
-        self.outputs
-            .get(&u)
-            .is_some_and(|r| r[0].is_some() || self.shifts > 0 && r[1].is_some())
+        // A repeated key on Wayland still belongs to the page where it
+        // went down. Changing maps cannot seize or expose that key.
+        if !self.maps.is_empty()
+            && self.maps.contains_key(&self.owner(u))
+            && let Some(held) = self.held.get(&u)
+        {
+            return held.is_some();
+        }
+        self.outputs(u)
+            .is_some_and(|r| r[0].is_some() || self.shifted(u) && r[1].is_some())
     }
     fn route(&mut self, usage: u8, down: bool) -> Option<(Change, Option<usize>)> {
-        let outputs = self.outputs.get(&usage)?;
+        let outputs = self.outputs(usage)?;
         let target = if down {
             if let Some(last) = self.held.get(&usage) {
                 return Some((
@@ -441,7 +646,7 @@ impl Routing {
                     None,
                 ));
             }
-            let current = if self.shifts > 0 {
+            let current = if self.shifted(usage) {
                 outputs[1].or(outputs[0])
             } else {
                 outputs[0]
@@ -455,24 +660,46 @@ impl Routing {
         match target {
             None | Some(Output::Original) => Some((Change::Pass, None)),
             Some(Output::Shift) => {
+                let owner = self.owner(usage);
                 if down {
-                    self.shifts += 1
-                } else {
-                    self.shifts = self.shifts.saturating_sub(1)
+                    *self.shifts.entry(owner).or_default() += 1;
+                } else if let Some(count) = self.shifts.get_mut(&owner) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.shifts.remove(&owner);
+                    }
                 }
                 Some((Change::Consume, None))
             }
             Some(Output::Program(index)) => Some((Change::Consume, Some(index))),
+            Some(Output::EndOfBank) => Some((Change::Consume, None)),
+            Some(Output::Navigate { id, hold }) => {
+                let owner = self.owner(usage);
+                self.maps
+                    .get_mut(&owner)?
+                    .navigate(usage, down, id, hold, self.playback.as_mut());
+                Some((Change::Consume, None))
+            }
         }
     }
     pub(super) fn change(&mut self, key: u8, down: bool) -> Option<Change> {
-        let shifted = self.shifts > 0;
+        if let Some(indices) = self.interrupts.get(&key) {
+            if !down {
+                self.observed.remove(&key);
+            } else if self.observed.insert(key)
+                && let Some(bank) = self.playback.as_mut()
+            {
+                bank.interrupt(indices.clone());
+            }
+        }
+        let shifted = self.shifted(key);
         let (change, index) = self.route(key, down)?;
+        let owner = self.owner(key);
         if self.layered
-            && shifted != (self.shifts > 0)
+            && shifted != self.shifted(key)
             && let Some(bank) = self.playback.as_mut()
         {
-            bank.layer_changed();
+            bank.layer_changed_on(owner);
         }
         if let Some(i) = index
             && !self.playback.as_mut().is_some_and(|p| p.send(i, down))
@@ -517,6 +744,156 @@ mod tests {
             name: None,
         }
     }
+    #[test]
+    fn local_interrupts_track_only_the_other_macros_in_the_same_profile() -> Result<()> {
+        use crate::{
+            catalog::onboard::actuation::behavior::Interrupt,
+            game_keys::{depth, interrupt},
+        };
+        let p = &PRODUCTS[&0x2eb];
+        let eligible = p
+            .layout()
+            .buttons
+            .iter()
+            .filter_map(|b| {
+                Some((
+                    b.id.clone(),
+                    depth::sensor(p, b)?,
+                    depth::original(p, b).ok()?,
+                ))
+            })
+            .take(3)
+            .collect::<Vec<_>>();
+        let macros = [Sequence {
+            name: "Local".into(),
+            steps: vec![Step::Down(27), Step::Delay(20), Step::Up(27)],
+        }];
+        let mut store = Profiles::default();
+        let name = store.selected.clone();
+        let compile = |set: &Profiles| Config::linked(p, set, &macros, Sources::default());
+        for (id, _, _) in &eligible[..2] {
+            let mut action = assigned(ActionKind::MacroRepeat, 1);
+            action.name = Some("Local".into());
+            store.entries.get_mut(&name).unwrap()[0].insert(id.to_owned(), action);
+        }
+        let ordinary = compile(&store)?;
+        assert_eq!(ordinary.assignments.routing.len(), 2);
+        assert!(ordinary.assignments.interrupts.is_empty());
+        let (ref _id, scan, watch) = eligible[2];
+        interrupt::save(
+            p,
+            store.preferences.entry(name.clone()).or_default(),
+            Interrupt {
+                enabled: true,
+                dedicated: true,
+                keys: vec![scan],
+            },
+        )?;
+        let selected = compile(&store)?;
+        assert_eq!(selected.assignments.interrupts.len(), 1);
+        assert_eq!(selected.assignments.interrupts[&watch].len(), 2);
+        assert_eq!(selected.assignments.routing[&watch], [None; 2]);
+        let mut state = Routing {
+            outputs: selected.assignments.routing.clone(),
+            ..Default::default()
+        };
+        assert_eq!(state.change(watch, true), Some(Change::Pass));
+        assert_eq!(state.change(watch, false), Some(Change::Pass));
+        interrupt::save(
+            p,
+            store.preferences.entry(name).or_default(),
+            Interrupt {
+                enabled: true,
+                ..Default::default()
+            },
+        )?;
+        let all = compile(&store)?;
+        for (_, _, source) in &eligible[..2] {
+            let blocked = &all.assignments.interrupts[source];
+            let Some(Output::Program(own)) = all.assignments.routing[source][0] else {
+                panic!()
+            };
+            assert_eq!(blocked.len(), 1);
+            assert!(!blocked.contains(&own));
+        }
+        assert_eq!(
+            all.sources().count(),
+            all.sources().collect::<BTreeSet<_>>().len()
+        );
+        let mut together = Table::default();
+        together.add(
+            111,
+            false,
+            "Other device",
+            &assigned(ActionKind::Shortcut, 28),
+            &[],
+            None,
+        )?;
+        let scoped = Config {
+            assignments: together,
+            ..Default::default()
+        }
+        .with_keyboard(all)?;
+        assert!(
+            !scoped
+                .assignments
+                .interrupts
+                .values()
+                .flatten()
+                .any(|i| *i == 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_local_shortcuts_exclude_hardware_changes_and_detect_nested_trigger_cycles()
+    -> Result<()> {
+        let mut store = Profiles::default();
+        let name = &store.selected;
+        let first = &mut store.entries.get_mut(name).unwrap()[0];
+        first.insert("KEY_A".into(), assigned(ActionKind::Shortcut, 5));
+        first.insert("DKM_M_01".into(), assigned(ActionKind::Shortcut, 7));
+        first.insert(
+            "KEY_B".into(),
+            Assignment {
+                name: Some("Outer".into()),
+                binding: Binding {
+                    count: 1,
+                    ..Binding::new(ActionKind::MacroRepeat)
+                },
+            },
+        );
+        let macros = [
+            Sequence {
+                name: "Outer".into(),
+                steps: vec![Step::Macro("Inner".into())],
+            },
+            Sequence {
+                name: "Inner".into(),
+                steps: vec![Step::Down(6), Step::Up(6)],
+            },
+        ];
+        let cfg = Config::shortcut(&PRODUCTS[&0x011a], &store, &macros, Sources::default())?;
+        assert!(cfg.uses(4) && cfg.uses(5) && cfg.presses(5) && cfg.presses(6));
+        assert!(!cfg.uses(104) && !cfg.presses(7) && cfg.legacy_macros().is_none());
+        assert_eq!(cfg.skipped().len(), 1);
+        let mut mouse = Profiles::default();
+        mouse.entries.get_mut(&mouse.selected).unwrap()[0]
+            .insert("side-2-KEY_2".into(), assigned(ActionKind::Shortcut, 33));
+        let ignored = Config::shortcut(
+            &PRODUCTS[&0xa7],
+            &mouse,
+            &[],
+            Sources {
+                plate: Some(6),
+                live: None,
+            },
+        )?;
+        assert!(ignored.empty() && ignored.live_buttons.is_none() && !ignored.uses(31));
+        assert_eq!(ignored.skipped().len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn legacy_blackwidows_use_only_local_keys_and_their_own_macro_column() -> Result<()> {
         let macros = [Sequence {
@@ -718,6 +1095,69 @@ mod tests {
     }
 
     #[test]
+    fn a_mouse_pad_without_a_supported_shift_target_leaves_the_number_key_alone() -> Result<()> {
+        for pid in [0x50, 0x53] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("KEY_1".into(), assigned(ActionKind::HyperShift, 1));
+            layers[1].insert("KEY_2".into(), assigned(ActionKind::ProfileSlot, 1));
+            let config = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(!config.uses(30) && !config.uses(31));
+            assert!(config.empty() && config.assigned().is_empty());
+            assert!(
+                config
+                    .skipped()
+                    .iter()
+                    .any(|reason| reason.ends_with("No linked action uses Hypershift"))
+            );
+
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("KEY_2".into(), assigned(ActionKind::Shortcut, 7));
+            let config = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(!config.uses(30) && config.uses(31));
+            assert_eq!(config.assignments.routing[&31][1], None);
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[1].insert("KEY_2".into(), assigned(ActionKind::Shortcut, 31));
+            let active = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(active.uses(30) && active.uses(31));
+            assert_eq!(active.assignments.routing[&31][1], Some(Output::Original));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shifted_native_dock_button_passes_without_running_its_standard_action() -> Result<()> {
+        use crate::game_keys::pointer::Button;
+        for pid in [0x0025, 0x003f, 0x0045] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut("Default").unwrap();
+            layers[0].insert("Button4".into(), assigned(ActionKind::HyperShift, 1));
+            layers[0].insert("RightClick".into(), assigned(ActionKind::Shortcut, 9));
+            layers[1].insert("RightClick".into(), assigned(ActionKind::Mouse, 2));
+            let c = Config::physical_buttons(p, Some(&set), &[])?;
+            assert!(c.skipped().is_empty(), "{:?}", c.skipped());
+            let mut routing = Routing::configured(&c);
+            let (modifier, key) = (Button::Back as u8, Button::Right as u8);
+            let shift = Some((Change::Consume, None));
+            let native = Some((Change::Pass, None));
+            assert_eq!(routing.route(modifier, true), shift);
+            assert_eq!(routing.route(key, true), native);
+            assert_eq!(routing.route(modifier, false), shift);
+            assert_eq!(routing.route(key, true), native);
+            assert_eq!(routing.route(key, false), native);
+            for down in [true, false] {
+                assert!(matches!(
+                    routing.route(key, down),
+                    Some((Change::Consume, Some(_)))
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn linked_keypad_maps_keep_native_overrides_and_modifier_releases() -> Result<()> {
         for pid in [0x22b, 0x244] {
             let p = &PRODUCTS[&pid];
@@ -784,7 +1224,40 @@ mod tests {
         assert_eq!(r.route(4, true), press(0));
         assert_eq!(r.route(4, false), press(0));
         assert!(r.held.is_empty());
-        assert_eq!(r.shifts, 0)
+        assert!(r.shifts.is_empty())
+    }
+    #[test]
+    fn quote_and_iso_positions_survive_profile_and_layer_changes() -> Result<()> {
+        for (pid, input, usage) in [
+            (0x203, "KEY_QUOTE", 52),
+            (0x24f, "KEY_QUOTE", 52),
+            (0x24a, "KEY_QUOTE", 52),
+            (0x24b, "KEY_QUOTE", 52),
+            (0x256, "KEY_QUOTE", 52),
+            (0x26a, "KEY_QUOTE", 52),
+            (0x28c, "KEY_NON_US_BACKSLASH", 100),
+        ] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("KEY_A".into(), assigned(ActionKind::HyperShift, 0));
+            layers[0].insert(input.into(), assigned(ActionKind::Shortcut, 5));
+            layers[1].insert(input.into(), assigned(ActionKind::Shortcut, 6));
+            let loaded: Profiles = serde_json::from_slice(&serde_json::to_vec(&set)?)?;
+            for cfg in [
+                Config::reviewed(p, Some(&loaded), &[])?,
+                Config::linked(p, &loaded, &[], Sources::default())?,
+            ] {
+                assert!(cfg.uses(usage), "{pid:04X} {:?}", cfg.skipped());
+                assert!(!cfg.uses(49));
+                let outputs = cfg.assignments.routing[&usage];
+                assert!(
+                    matches!(outputs,[Some(Output::Program(a)),Some(Output::Program(b))] if a!=b)
+                );
+                assert!(cfg.skipped().is_empty(), "{pid:04X} {:?}", cfg.skipped());
+            }
+        }
+        Ok(())
     }
     #[test]
     fn local_profiles_cover_standard_inputs_regardless_of_onboard_memory() -> Result<()> {
@@ -861,6 +1334,9 @@ mod tests {
         Ok(())
     }
     fn numbered_plate(output: u16) -> Result<Config> {
+        numbered_plate_for(0xa7, output)
+    }
+    fn numbered_plate_for(pid: u16, output: u16) -> Result<Config> {
         let mut set = Profiles::default();
         let layers = set.entries.get_mut(&set.selected).unwrap();
         layers[0].insert(
@@ -869,7 +1345,7 @@ mod tests {
         );
         layers[1].insert("side-2-KEY_3".into(), assigned(ActionKind::Disabled, 0));
         Config::linked(
-            &PRODUCTS[&0xa7],
+            &PRODUCTS[&pid],
             &set,
             &[],
             Sources {
@@ -918,6 +1394,11 @@ mod tests {
     fn simulated_link(path: &str) -> Result<Session> {
         let mut config = numbered_plate(33)?;
         config.live_dpi = Some((0xa7, [1600; 2]));
+        config.bind_input(
+            0xa7,
+            crate::catalog::units::Unit::new(0xa7, b"mouse", 1),
+            None,
+        )?;
         Ok(Session {
             pid: 0xa7,
             game: "Game".into(),
@@ -945,8 +1426,8 @@ mod tests {
             },
             None,
         ));
-        let (_, buttons) = link.local_buttons().unwrap().focus.unwrap();
-        let crate::catalog::sensitivity::Trigger::Focus(_, dpi) =
+        let (_, buttons, _) = link.local_buttons().unwrap().focus.unwrap();
+        let crate::catalog::sensitivity::Trigger::Focus(_, dpi, _) =
             link.local_sensitivity(None).unwrap().trigger
         else {
             panic!()
@@ -975,7 +1456,7 @@ mod tests {
             },
             Some(super::super::windows::Guard::failed_release()),
         ));
-        let (_, buttons) = link.local_buttons().unwrap().focus.unwrap();
+        let (_, buttons, _) = link.local_buttons().unwrap().focus.unwrap();
         assert_eq!(
             link.suspend_desktop().unwrap_err().to_string(),
             "Failed release"
@@ -1033,8 +1514,8 @@ mod tests {
                 },
                 None,
             ));
-            let (_, buttons) = links[from].local_buttons().unwrap().focus.unwrap();
-            let crate::catalog::sensitivity::Trigger::Focus(_, dpi) =
+            let (_, buttons, _) = links[from].local_buttons().unwrap().focus.unwrap();
+            let crate::catalog::sensitivity::Trigger::Focus(_, dpi, _) =
                 links[from].local_sensitivity(None).unwrap().trigger
             else {
                 panic!()
@@ -1065,7 +1546,7 @@ mod tests {
                 },
                 None,
             ));
-            let (_, previous) = links[0].local_buttons().unwrap().focus.unwrap();
+            let (_, previous, _) = links[0].local_buttons().unwrap().focus.unwrap();
             for _ in 0..3 {
                 assert_eq!(Session::select_link(&mut links, path)?, None);
                 assert!(previous.upgrade().is_none());
@@ -1077,6 +1558,44 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn focused_mouse_requests_keep_their_source_in_a_keyboard_session() -> Result<()> {
+        use crate::{
+            catalog::sensitivity::Trigger, catalog::units::Unit, model::DOCK, pairing::Inventory,
+        };
+        let mut s = simulated_link("example")?;
+        s.pid = 0x203;
+        let mut keys = Profiles::default();
+        keys.entries.get_mut(&keys.selected).unwrap()[0]
+            .insert("KEY_A".into(), assigned(ActionKind::Disabled, 0));
+        let mut board = Config::linked(&PRODUCTS[&s.pid], &keys, &[], Sources::default())?;
+        board.bind_input(s.pid, Unit::new(s.pid, b"board", 1), None)?;
+        let mouse = 0xa8;
+        let mut config = numbered_plate_for(mouse, 33)?;
+        config.live_dpi = Some((mouse, [1600; 2]));
+        s.config = board.with_mouse(config)?;
+        s.active = Some((
+            Target {
+                app: "example".into(),
+                window: 1,
+            },
+            None,
+        ));
+        assert!(s.local_buttons().is_none() && s.local_sensitivity(None).is_none());
+        let mut receiver = crate::simulation::dock([2, 1, 2, 0x5c, 1, 0, 0xa8]);
+        let slots = Inventory::read(&mut receiver)?;
+        let arrival = Unit::new(DOCK, b"receiver", 2);
+        s.config.bind_input(mouse, arrival, Some((mouse, &slots)))?;
+        let (_, _, buttons) = s.local_buttons().unwrap().focus.unwrap();
+        let Trigger::Focus(_, _, dpi) = s.local_sensitivity(None).unwrap().trigger else {
+            panic!()
+        };
+        assert_eq!(buttons, dpi);
+        assert_eq!(dpi.arrival, arrival);
+        assert_eq!(dpi.child, Some((mouse, 1, 2)));
+        Ok(())
+    }
+
+    #[test]
     fn focus_grants_one_button_and_dpi_lease_until_release() -> Result<()> {
         let mut s = simulated_link("example")?;
         let target = Target {
@@ -1085,9 +1604,9 @@ mod tests {
         };
         assert!(s.local_buttons().is_none());
         s.active = Some((target.clone(), None));
-        let (owner, buttons) = s.local_buttons().unwrap().focus.unwrap();
+        let (owner, buttons, _) = s.local_buttons().unwrap().focus.unwrap();
         assert_eq!(owner, target);
-        let crate::catalog::sensitivity::Trigger::Focus(_, dpi) =
+        let crate::catalog::sensitivity::Trigger::Focus(_, dpi, _) =
             s.local_sensitivity(None).unwrap().trigger
         else {
             panic!()
@@ -1098,12 +1617,12 @@ mod tests {
             .upgrade()
             .unwrap()
             .store(false, std::sync::atomic::Ordering::Release);
-        let (_, refocused) = s.local_buttons().unwrap().focus.unwrap();
+        let (_, refocused, _) = s.local_buttons().unwrap().focus.unwrap();
         assert!(refocused.upgrade().is_some() && buttons.upgrade().is_none());
         s.release_focus()?;
         assert!(refocused.upgrade().is_none() && dpi.upgrade().is_none());
         s.active = Some((target, None));
-        let (_, next) = s.local_buttons().unwrap().focus.unwrap();
+        let (_, next, _) = s.local_buttons().unwrap().focus.unwrap();
         assert!(next.upgrade().is_some() && buttons.upgrade().is_none());
         s.stop()?;
         assert!(next.upgrade().is_none());
@@ -1163,6 +1682,52 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn a_hardware_fn_switch_dispatches_only_the_selected_f_key_bank() -> Result<()> {
+        for pid in [0x02c2, 0x02c4] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let name = set.selected.clone();
+            let keys = set.entries.get_mut(&name).unwrap();
+            for n in 1..=12 {
+                let id = format!("KEY_F{n}");
+                keys[0].insert(id.clone(), assigned(ActionKind::Shortcut, 5));
+                keys[1].insert(id, assigned(ActionKind::Shortcut, 6));
+            }
+            for function in [false, true] {
+                if function {
+                    set.settings
+                        .entry(name.clone())
+                        .or_default()
+                        .entry(pid)
+                        .or_default()
+                        .insert(
+                            "Function Key Primary".into(),
+                            crate::catalog::Value::Toggle(true),
+                        );
+                }
+                let config = Config::linked(p, &set, &[], Sources::default())?;
+                assert_eq!(config.assigned().len(), 12);
+                assert!(config.skipped().is_empty());
+                assert_eq!(config.presses(5), function);
+                assert_eq!(config.presses(6), !function);
+                for key in 58..=69 {
+                    assert!(matches!(
+                        config.assignments.routing[&key],
+                        [Some(Output::Program(_)), None]
+                    ));
+                }
+            }
+            set.settings.clear();
+            set.entries.get_mut(&name).unwrap()[1]
+                .insert("KEY_F1".into(), assigned(ActionKind::HyperShift, 0));
+            let config = Config::linked(p, &set, &[], Sources::default())?;
+            assert!(!config.uses(58));
+            assert_eq!(config.skipped().len(), 1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn legacy_function_row_keeps_native_and_custom_banks_separate() -> Result<()> {
         let p = &PRODUCTS[&0x233];
@@ -1236,16 +1801,17 @@ mod wheels {
             ("RepeatScrollRight", false),
         ] {
             let b = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
-            assert_eq!(validate(p, b, &a, &[]).is_ok(), valid);
+            assert_eq!(validate(p, b, false, &a, &[]).is_ok(), valid);
+            assert!(validate(p, b, true, &a, &[]).is_err());
             assert_eq!(
-                validate(p, b, &macro_action, std::slice::from_ref(&held)).is_ok(),
+                validate(p, b, false, &macro_action, std::slice::from_ref(&held)).is_ok(),
                 valid
             );
         }
         let mut table = Table::default();
         assert!(
             table
-                .add(Button::Up as u8, false, "Up", &macro_action, &[held], false)
+                .add(Button::Up as u8, false, "Up", &macro_action, &[held], None)
                 .is_err()
         );
         assert!(table.is_empty() && table.actions.is_empty());
@@ -1282,6 +1848,208 @@ mod linked_inputs {
         );
         set
     }
+    #[test]
+    fn keyboard_keypad_and_mouse_share_a_player_only_with_unique_sources() -> Result<()> {
+        let board =
+            |pid, key| Config::linked(&PRODUCTS[&pid], &using(key), &[], Sources::default());
+        let keyboard = board(0x203, "KEY_A")?;
+        let keypad = board(0x22b, "KEY_2")?;
+        let mouse = board(0x53, "KEY_1")?;
+        let combined = keyboard
+            .clone()
+            .with_keyboard(keypad.clone())?
+            .with_mouse(mouse.clone())?;
+        for (index, (usage, pid)) in [(4, 0x203), (31, 0x22b), (30, 0x53)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(combined.includes(pid));
+            assert_eq!(combined.owners.get(&usage), Some(&pid));
+            assert_eq!(
+                combined.assignments.routing[&usage][0],
+                Some(Output::Program(index))
+            );
+        }
+        assert_eq!(combined.assigned().len(), 3);
+        assert_eq!(
+            combined
+                .assigned_by_device()
+                .map(|(model, _)| model)
+                .collect::<Vec<_>>(),
+            [0x203, 0x22b, 0x53].map(|pid| PRODUCTS[&pid].model),
+        );
+        assert!(combined.travel.is_none() && combined.live_dpi.is_none());
+        assert!(
+            keyboard
+                .clone()
+                .with_keyboard(board(0x203, "KEY_B")?)
+                .is_err()
+        );
+        assert!(
+            keyboard
+                .clone()
+                .with_keyboard(board(0x22b, "KEY_1")?)?
+                .with_mouse(mouse)
+                .is_err()
+        );
+        assert!(board(0x203, "KEY_2")?.with_keyboard(keypad).is_err());
+        let empty = Config::linked(
+            &PRODUCTS[&0x22b],
+            &Profiles::default(),
+            &[],
+            Sources::default(),
+        )?;
+        let only = keyboard.with_keyboard(empty)?;
+        assert!(!only.includes(0x22b));
+        Ok(())
+    }
+
+    #[test]
+    fn input_approval_tracks_ports_and_slots_and_running_plan_tracks_replugs() -> Result<()> {
+        use crate::{
+            catalog::units::Unit,
+            games::{Game, LocalKeys},
+            model::DOCK,
+            pairing::Inventory,
+        };
+        let pid = 0xe8;
+        let game = Game {
+            mouse: Some(LocalKeys {
+                model: PRODUCTS[&pid].model,
+                profile: "Default".into(),
+            }),
+            local_dpi: true,
+            program: Some(std::env::temp_dir().join("app.exe")),
+            ..Game::new_link()
+        };
+        let mut plan = Config {
+            live_dpi: Some((pid, [1600; 2])),
+            ..Default::default()
+        };
+        plan.assignments.profiles.push((pid, "Default".into()));
+        let via = |location: &[u8], arrival, slots| -> Result<Config> {
+            let mut config = plan.clone();
+            let mut radio = crate::simulation::dock(slots);
+            let inventory = Inventory::read(&mut radio)?;
+            config.bind_input(
+                pid,
+                Unit::new(DOCK, location, arrival),
+                Some((pid, &inventory)),
+            )?;
+            Ok(config)
+        };
+        let awake = [2, 1, 0, 0xe8, 0, 255, 255];
+        let first = via(b"left", 1, awake)?;
+        let replugged = via(b"left", 2, awake)?;
+        let approval = first.approval(&game)?;
+        let mut packaged = game.clone();
+        let full_name = "Fixture.Collection_1.2.3.4_x64__8abcdefgh1234";
+        packaged.program = Some(std::env::temp_dir().join(full_name).join("app.exe"));
+        let plain = first.approval(&packaged)?;
+        packaged.package = Some(crate::games::installed::PackageApp {
+            aumid: "Fixture.Collection_8abcdefgh1234!Game".into(),
+            full_name: full_name.into(),
+        });
+        let reviewed = first.approval(&packaged)?;
+        assert_ne!(plain, reviewed);
+        packaged.package.as_mut().unwrap().aumid.push('B');
+        assert_ne!(reviewed, first.approval(&packaged)?);
+        assert_ne!(first, replugged);
+        assert_eq!(approval, replugged.approval(&game)?);
+        assert_ne!(approval, plan.approval(&game)?);
+        assert_ne!(approval, via(b"right", 1, awake)?.approval(&game)?);
+        assert_ne!(
+            approval,
+            via(b"left", 1, [2, 0, 255, 255, 1, 0, 0xe8])?.approval(&game)?
+        );
+        assert!(via(b"left", 1, [2, 0, 0, 0xe8, 0, 255, 255]).is_err());
+        assert!(
+            plan.bind_input(pid, Unit::new(0x203, b"board", 1), None)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_keypads_change_layers_and_release_held_actions_independently() -> Result<()> {
+        let keypad = |pid: u16, modifier: &str, target: &str| {
+            let mut set = using(target);
+            let rows = set.entries.get_mut("Default").unwrap();
+            rows[0].insert(
+                modifier.to_owned(),
+                Assignment {
+                    binding: Binding::new(ActionKind::HyperShift),
+                    name: None,
+                },
+            );
+            let mut binding = Binding::new(ActionKind::Shortcut);
+            binding.value = 9;
+            rows[1].insert(
+                target.to_owned(),
+                Assignment {
+                    binding,
+                    name: None,
+                },
+            );
+            Config::linked(&PRODUCTS[&pid], &set, &[], Sources::default())
+        };
+        let config =
+            keypad(0x22b, "KEY_1", "KEY_2")?.with_keyboard(keypad(0x244, "KEY_3", "KEY_4")?)?;
+        let layered = config.layered_sources();
+        let mut r = Routing {
+            outputs: config.assignments.routing,
+            owners: config.owners,
+            ..Default::default()
+        };
+        let command = |u, i| {
+            let Some(Output::Program(id)) = r.outputs[&u][i] else {
+                panic!("Expected action")
+            };
+            id
+        };
+        let (a, b, c, d) = (
+            command(31, 0),
+            command(31, 1),
+            command(33, 0),
+            command(33, 1),
+        );
+        assert_eq!(
+            layered,
+            BTreeMap::from([(a, 0x22b), (b, 0x22b), (c, 0x244), (d, 0x244)])
+        );
+        let press = |index| Some((Change::Consume, Some(index)));
+        let held = Some((Change::Consume, None));
+        assert_eq!(r.route(30, true), held);
+        assert_eq!(r.route(31, true), press(b));
+        assert_eq!(r.route(33, true), press(c));
+        assert_eq!(r.route(32, true), held);
+        assert_eq!(r.route(30, false), held);
+        assert_eq!(r.route(31, false), press(b));
+        assert_eq!(r.route(33, false), press(c));
+        assert_eq!(r.route(31, true), press(a));
+        assert_eq!(r.route(33, true), press(d));
+        assert_eq!(r.route(32, false), held);
+        assert_eq!(r.route(31, false), press(a));
+        assert_eq!(r.route(33, false), press(d));
+        assert!(r.held.is_empty() && r.shifts.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_snap_tap_rules_cannot_change_their_activation_conditions() -> Result<()> {
+        let pair = |pair, gaming_only| Config {
+            pairs: vec![pair],
+            gaming_only,
+            ..Default::default()
+        };
+        let a = pair([4, 7], None);
+        let b = pair([20, 8], None);
+        assert_eq!(a.clone().with_keyboard(b)?.pairs, [[4, 7], [20, 8]]);
+        assert!(a.clone().with_keyboard(pair([4, 8], None)).is_err());
+        assert!(a.with_keyboard(pair([20, 8], Some(0x203))).is_err());
+        Ok(())
+    }
+
     #[test]
     fn mixed_review_separates_input_paths_and_rejects_shared_keys() -> Result<()> {
         let board = |key| Config::reviewed(&PRODUCTS[&0x203], Some(&using(key)), &[]);

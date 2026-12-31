@@ -319,6 +319,132 @@ mod tests {
     }
 
     #[test]
+    fn native_close_without_a_tray_stops_mic_even_when_a_release_blocks_exit() {
+        use crate::catalog::levels::{Flow::Capture, surround::Session};
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        window
+            .main
+            .app_audio
+            .insert(Capture, Session::simulated_app_mic(0x555).into());
+        window.main.app_audio.get_mut(&Capture).unwrap().keep_mic = true;
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+        let (_ack, ticket) = std::sync::mpsc::channel();
+        window.lighting_transition = Some(LightingTransition {
+            action: LightingRelease::All,
+            tickets: vec![ticket],
+            deadline: Instant::now() + exit::RECOVERY_LIMIT,
+            errors: Vec::new(),
+        });
+        let output = ctx.run_logic(&input, |ctx| assert!(!window.tick(ctx)));
+        assert!(window.lighting_transition.is_some());
+        assert!(
+            output.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::CancelClose)
+        );
+        assert!(!window.main.app_audio[&Capture].opened());
+    }
+
+    #[test]
+    fn a_stale_stop_app_mic_spares_a_new_mixer_but_queued_quit_stops_it_immediately() {
+        use crate::catalog::levels::{
+            Flow::Capture,
+            surround::{Session, broadcast},
+        };
+        use crate::tray::Tray;
+        for quit in [false, true] {
+            let ctx = Context::default();
+            let mut window = Window::create(|| App::workspace(&ctx));
+            let app = &mut window.main;
+            app.app_audio
+                .insert(Capture, Session::simulated_app_mic(0x555).into());
+            let stale = app.tray_items().remove(0);
+            app.app_audio.clear();
+            app.mixer.session = Some(broadcast::Session::simulated_stream_mic());
+            let tray = Tray::mock(&ctx, true, quit);
+            tray.mock_choose(stale);
+            app.tray = Some(tray);
+            let (_ack, ticket) = std::sync::mpsc::channel();
+            window.lighting_transition = Some(LightingTransition {
+                action: LightingRelease::All,
+                tickets: vec![ticket],
+                deadline: Instant::now() + exit::RECOVERY_LIMIT,
+                errors: Vec::new(),
+            });
+            let _ = ctx.run_logic(&RawInput::default(), |ctx| assert!(!window.tick(ctx)));
+            assert!(window.lighting_transition.is_some());
+            assert_eq!(window.main.mixer.session.as_ref().unwrap().started(), !quit);
+            let tray = window.main.tray.as_ref().unwrap();
+            assert_eq!(tray.take_exit(), quit);
+            assert!(tray.capture_request().is_none());
+        }
+    }
+
+    #[test]
+    fn stop_mic_survives_newer_navigation_and_quit_survives_a_release_barrier() {
+        use crate::catalog::levels::{Flow::Capture, surround::Session};
+        use crate::tray::{Action, Tray};
+        for quit in [false, true] {
+            let ctx = Context::default();
+            let mut window = Window::create(|| App::workspace(&ctx));
+            let peer = Unit::new(0x555, b"audio", 1);
+            window.peers.insert(peer, Box::new(App::workspace(&ctx)));
+            for app in [&mut window.main, window.peers.get_mut(&peer).unwrap()] {
+                app.app_audio
+                    .insert(Capture, Session::simulated_app_mic(0x555).into());
+                app.app_audio.get_mut(&Capture).unwrap().keep_mic = true;
+                assert!(app.app_audio[&Capture].opened());
+            }
+            let tray = Tray::mock(&ctx, true, quit);
+            let mut input = RawInput::default();
+            if quit {
+                #[cfg(windows)]
+                tray.mock_posted_exit();
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(ViewportEvent::Close);
+            } else {
+                let mut item = window.main.tray_items().remove(0);
+                assert_eq!(item.action, Action::StopAppMic);
+                tray.mock_choose(item.clone());
+                item.action = Action::Open;
+                tray.mock_choose(item);
+            }
+            window.main.tray = Some(tray);
+            let (_ack, ticket) = std::sync::mpsc::channel();
+            window.lighting_transition = Some(LightingTransition {
+                action: LightingRelease::All,
+                tickets: vec![ticket],
+                deadline: Instant::now() + exit::RECOVERY_LIMIT,
+                errors: Vec::new(),
+            });
+            let output = ctx.run_logic(&input, |ctx| assert!(!window.tick(ctx)));
+            assert!(window.lighting_transition.is_some());
+            assert!(!window.main.app_audio[&Capture].opened());
+            assert!(!window.peers[&peer].app_audio[&Capture].opened());
+            let tray = window.main.tray.as_ref().unwrap();
+            if quit {
+                assert!(
+                    output.viewport_commands[&ViewportId::ROOT]
+                        .contains(&ViewportCommand::CancelClose)
+                );
+                let _ = ctx.run_logic(&RawInput::default(), |_| assert!(tray.take_exit()));
+            } else {
+                assert_eq!(tray.take_item().unwrap().action, Action::Open);
+            }
+            assert!(tray.capture_request().is_none());
+        }
+    }
+
+    #[test]
     fn release_timeout_unfreezes_the_editor_and_ignores_a_late_confirmation() {
         let ctx = Context::default();
         let mut window = Window::create(|| App::workspace(&ctx));

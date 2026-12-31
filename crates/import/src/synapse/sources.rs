@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) use installed::{app_cache, app_engine};
 pub use installed::{installed, installed_with_warnings};
 
 pub const EXTENSIONS: &[&str] = &[
@@ -52,6 +53,12 @@ fn extension(file: &Path, kinds: &[&str]) -> bool {
 pub(super) fn directory(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|info| info.is_dir() && !vendors::link(&info))
+}
+
+/// Discovery checks names and file types only. The snapshot reader checks
+/// the manifest, logs, linked blobs and requested stores during preview.
+pub fn database_folder(path: &Path) -> bool {
+    directory(path) && vendors::regular(&path.join("CURRENT"))
 }
 
 // Read at most one directory level. Do not walk installation trees or try

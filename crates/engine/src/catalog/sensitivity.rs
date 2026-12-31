@@ -359,6 +359,31 @@ pub struct LiveDpi {
     applied: [u16; 2],
 }
 impl LiveDpi {
+    pub(super) fn unchanged_baseline(self, link: &mut Link) -> Result<bool> {
+        Ok(self.sensor.pid == link.pid
+            && self.sensor.slot(link)? == self.slot
+            && self.sensor.read(link)? == self.before)
+    }
+    pub(super) fn still_applied(self, link: &mut Link, expected: Option<[u16; 2]>) -> Result<bool> {
+        Ok(expected == Some(self.applied)
+            && self.sensor.pid == link.pid
+            && self.sensor.slot(link)? == self.slot
+            && self.sensor.read(link)? == self.applied)
+    }
+    /// A game can release the live value without switching slots. Only
+    /// reapply the earlier selection over its exact original sensitivity.
+    pub(super) fn reapply(
+        self,
+        link: &mut Link,
+        key: Option<&crate::model::Slot>,
+        approved: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.sensor
+            .set_if(link, self.slot, self.before, self.applied, key, || {
+                approved()?;
+                Ok(true)
+            })
+    }
     pub fn apply(link: &mut Link, slot: u8, applied: [u16; 2]) -> Result<Self> {
         let sensor = Sensor::new(link.pid).context("No live sensitivity control")?;
         ensure!(
@@ -422,7 +447,11 @@ pub enum Trigger {
         i32,
         i32,
     ),
-    Focus(crate::foreground::Target, std::sync::Weak<()>),
+    Focus(
+        crate::foreground::Target,
+        std::sync::Weak<()>,
+        radio::InputSource,
+    ),
 }
 impl Trigger {
     fn registered(&self) -> bool {
@@ -449,7 +478,7 @@ impl Trigger {
                 // A cancelled hold must not pass a delayed OS key query.
                 Ok(alive.load(Acquire) && key.pressed()? && alive.load(Acquire))
             }
-            Self::Focus(target, lease) => Ok(lease.upgrade().is_some() && target.focused()),
+            Self::Focus(target, lease, _) => Ok(lease.upgrade().is_some() && target.focused()),
         }
     }
 }
@@ -510,6 +539,9 @@ pub struct Clutch {
     start: Instant,
 }
 impl Clutch {
+    pub fn model(&self) -> u16 {
+        self.sensor.model
+    }
     pub fn pressed(&self) -> bool {
         (matches!(self.trigger, Trigger::Focus(..))
             || self.start.elapsed() < Duration::from_secs(120))
@@ -577,7 +609,9 @@ impl Request {
                 "The sensitivity gesture ended."
             );
         }
-        let link = if self.sensor.dedicated {
+        let link = if let Trigger::Focus(_, _, source) = &self.trigger {
+            source.open(self.sensor.pid, routes)?
+        } else if self.sensor.dedicated {
             radio::dedicated(self.sensor.pid, routes)?
         } else {
             radio::controls(self.sensor.pid, routes)?
@@ -835,6 +869,10 @@ mod tests {
                 window: 0,
             },
             std::sync::Arc::downgrade(&owner),
+            radio::InputSource {
+                arrival: crate::catalog::units::Unit::new(0xa8, b"mouse", 1),
+                child: None,
+            },
         );
         drop(owner);
         assert!(!trigger.pressed()?);
@@ -1215,6 +1253,10 @@ mod tests {
                     window: 0,
                 },
                 Default::default(),
+                radio::InputSource {
+                    arrival: crate::catalog::units::Unit::new(pid, b"mouse", 1),
+                    child: None,
+                },
             ),
             expected: Some(1),
             expected_key: Some(crate::model::Slot::named(1, "Default")),
@@ -1264,12 +1306,22 @@ mod tests {
         assert_eq!(m.borrow().value, [1200; 2]);
         m.borrow_mut().value = [800; 2];
         let (_, lease) = request().apply_on(link(), |_| Ok(true))?;
-        let released = lease.unwrap().release()?;
+        let lease = lease.unwrap();
+        assert_eq!(lease.model(), crate::model::NAGA_V2);
+        let released = lease.release()?;
         assert_eq!(released.dpi, [800; 2]);
         assert_eq!(
             m.borrow().writes,
             [[0, 4, 176, 4, 176, 0, 0], [0, 3, 32, 3, 32, 0, 0]]
         );
+
+        // A hardware switch can also happen outside the worker. Even a
+        // coincidentally identical live DPI must not authorize a restore.
+        let (_, lease) = request().apply_on(link(), |_| Ok(true))?;
+        m.borrow_mut().slot = 2;
+        assert!(lease.unwrap().release().is_err());
+        assert_eq!(m.borrow().writes.len(), 3);
+        assert_eq!(m.borrow().value, [1200; 2]);
         Ok(())
     }
 

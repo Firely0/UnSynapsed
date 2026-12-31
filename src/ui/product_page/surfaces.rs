@@ -1,4 +1,5 @@
 use super::{App, Job, PRODUCTS, Product, Screen, hardware, photos};
+use crate::catalog::calibration::Distances;
 use crate::catalog::calibration::surfaces::{self, Bank, Mat, Spec};
 use crate::i18n::{tr, trf};
 use crate::ui::style::*;
@@ -11,7 +12,10 @@ const INITIAL_LEVEL: u8 = 3;
 pub(super) struct Editor {
     photos: Option<photos::Photos>,
     picker: Option<Picker>,
-    drag: Option<(u64, Option<usize>, u8)>,
+    owner: Option<Id>,
+    drag: Option<(u64, Option<usize>, Level)>,
+    view: Option<bool>,
+    smart_drag: Option<(u64, Distances)>,
     remove: Option<usize>,
     closed: bool,
     calibrating: Option<Calibration>,
@@ -25,7 +29,13 @@ enum Decision {
     Select(Option<usize>),
     Remove(usize),
     Add(String, u8),
-    Lift(u8),
+    Lift(Level),
+    Smart(Distances, bool),
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Level {
+    lift: u8,
+    landing: Option<u8>,
 }
 
 enum Tile<'a> {
@@ -170,6 +180,7 @@ fn banner(ui: &mut Ui, direct: bool) -> bool {
     );
     hint.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 0.;
+        ui.add_space(5.);
         ui.label(if direct {
             tr("Adjust lift-off range (LOD) directly or save a level for each mat.")
         } else {
@@ -194,7 +205,7 @@ fn banner(ui: &mut Ui, direct: bool) -> bool {
     );
     close.clicked()
 }
-fn lift(ui: &mut Ui, r: Rect, level: &mut u8, direct: bool) -> bool {
+fn lift(ui: &mut Ui, r: Rect, level: &mut Level, direct: bool, separate: bool) -> bool {
     let mut details = child(ui, r.shrink(20.), "surface-lift");
     overline(&mut details, tr("LIFT-OFF RANGE (LOD)"));
     details.add_space(10.);
@@ -202,7 +213,36 @@ fn lift(ui: &mut Ui, r: Rect, level: &mut u8, direct: bool) -> bool {
         "Lower the level to stop tracking sooner as you lift the mouse.",
     ));
     details.add_space(7.);
-    amount(&mut details, "mat-level", level, 1..=10, 1, "", true);
+    if separate {
+        let mut asymmetric = level.landing.is_some();
+        if check_option(
+            &mut details,
+            &mut asymmetric,
+            tr("Enable Asymmetric Cut-off"),
+        )
+        .changed()
+        {
+            level.landing = if asymmetric {
+                level.lift = level.lift.max(2);
+                Some(level.lift - 1)
+            } else {
+                None
+            };
+        }
+    }
+    if let Some(land) = level.landing.as_mut() {
+        hardware::asymmetric_fields(&mut details, &mut level.lift, land, 10);
+    } else {
+        amount(
+            &mut details,
+            "mat-level",
+            &mut level.lift,
+            1..=10,
+            1,
+            "",
+            true,
+        );
+    }
     details.add_space(6.);
     let apply = direct && command(&mut details, tr("Use this level")).clicked();
     details.label(tr(
@@ -220,6 +260,7 @@ impl Editor {
         bank: &Bank,
         detected: bool,
         direct_level: Option<u8>,
+        separate: bool,
     ) -> Option<Decision> {
         let photos = self.photos.get_or_insert_with(photos::Photos::surfaces);
         let mut action = None;
@@ -245,12 +286,13 @@ impl Editor {
         let w = ((ui.available_width() - 20. * (cols as f32 - 1.)) / cols as f32).min(306.);
         let rows = (bank.mats.len() + 2).div_ceil(grid);
         let h = rows as f32 * 220. - 20.;
+        let panel_h = if separate { 460. } else { 332. };
         let size = vec2(
             ui.available_width(),
             if side {
-                h.max(332.)
+                h.max(panel_h)
             } else if show_lift {
-                h + 352.
+                h + 20. + panel_h
             } else {
                 h
             },
@@ -338,12 +380,16 @@ impl Editor {
             })
         }
         if let Some(level) = level {
+            let level = Level {
+                lift: level,
+                landing: bank.current().and_then(|m| m.landing),
+            };
             let i = bank.selected;
             let frame = ui.ctx().cumulative_frame_nr();
             let r = if side {
-                rect(start, grid as f32 * (w + 20.), 0., w, 332.)
+                rect(start, grid as f32 * (w + 20.), 0., w, panel_h)
             } else {
-                rect(start, 0., h + 20., w, 332.)
+                rect(start, 0., h + 20., w, panel_h)
             };
             ui.painter().rect_filled(r, 5., PANEL);
             let mut v = self
@@ -352,7 +398,7 @@ impl Editor {
                 .filter(|&(n, j, _)| n + 1 >= frame && i == j)
                 .map_or(level, |d| d.2);
             let before = v;
-            let apply = lift(ui, r, &mut v, i.is_none());
+            let apply = lift(ui, r, &mut v, i.is_none(), separate);
             if hardware::completed_edit(ui, ui.id().with(("mat-lift", i)), before, v).is_some()
                 || apply
             {
@@ -501,28 +547,83 @@ use crate::{
     catalog::{Change, Control, Value, calibration::surfaces::Setting},
     product::Preference,
 };
+impl Editor {
+    fn smart(
+        &mut self,
+        ui: &mut Ui,
+        pid: u16,
+        saved: Distances,
+        modes: [Option<Distances>; 2],
+        live: Option<Value>,
+        has_mat: bool,
+    ) -> Option<Decision> {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let mut distance = self
+            .smart_drag
+            .take()
+            .filter(|(f, _)| *f + 1 >= frame)
+            .map_or(saved, |(_, v)| v);
+        let before = distance;
+        Frame::new()
+            .inner_margin(20.)
+            .fill(PANEL)
+            .corner_radius(5.)
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width().min(640.));
+                overline(ui, tr("Smart Tracking"));
+                hardware::tracking_editor(ui, pid, &mut distance, modes, None);
+                if hardware::completed_edit(
+                    ui,
+                    ui.id().with(("smart-distance", pid)),
+                    Some(before),
+                    Some(distance),
+                )
+                .is_some()
+                {
+                    return Some(Decision::Smart(distance, false));
+                }
+                if ui.input(|i| i.pointer.primary_down() && i.focused) && distance != saved {
+                    self.smart_drag = Some((frame, distance));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if has_mat && command(ui, tr("Save locally")).clicked() {
+                        return Some(Decision::Smart(distance, false));
+                    }
+                    if live.is_some_and(|v| v != Value::Tracking(distance))
+                        && command(ui, tr("Write preview to device")).clicked()
+                    {
+                        return Some(Decision::Smart(distance, true));
+                    }
+                    if let Some(Value::Tracking(d)) = live
+                        && !matches!(d, Distances::Surface(_))
+                        && d != distance
+                        && small(ui, tr("Revert")).clicked()
+                    {
+                        return Some(Decision::Smart(d, false));
+                    }
+                    None
+                })
+                .inner
+            })
+            .inner
+    }
+}
 
 impl App {
     pub(super) fn surface_page(&mut self, ui: &mut Ui, p: &Product, spec: &Spec) {
         let pid = p.pid;
+        let control = surfaces::control(p.model);
         let offline = self.product.preview
             || self.catalog_preview(pid)
             || self.hardware.selected != Some(pid)
-            || !p.controls.contains(&Control::Surface)
+            || !p.controls.contains(&control)
             || !self.hardware.connected.contains(&pid);
         let live = (!offline)
-            .then(|| {
-                self.hardware
-                    .readings
-                    .iter()
-                    .find(|(c, ..)| *c == Control::Surface)
-            })
+            .then(|| self.hardware.readings.iter().find(|(c, ..)| *c == control))
             .flatten()
             .map(|(_, r, _)| r.clone());
-        let previous = match &live {
-            Some(Ok(Value::Mat(v))) => Some(*v),
-            _ => None,
-        };
+        let actual = live.as_ref().and_then(|r| r.as_ref().ok()).copied();
+        let previous = actual.and_then(Setting::from_value);
         let (mut bank, stored) = self
             .library
             .products
@@ -533,7 +634,42 @@ impl App {
                 Preference::Surfaces(b) => Some(((**b).clone(), b.validate(p.model).ok()?)),
                 _ => None,
             })
-            .unwrap_or_else(|| (Bank::default(), Setting::Automatic));
+            .unwrap_or_else(|| {
+                let mut bank = Bank::default();
+                if control == Control::SurfaceTracking
+                    && let Some(ps) = self.library.products.get(&p.model)
+                    && let Some(Value::SurfaceTracking(level)) = ps
+                        .settings
+                        .get(&ps.selected)
+                        .and_then(|v| v.get(&p.model))
+                        .and_then(|v| v.get(&crate::catalog::saved::setting_key(control)))
+                {
+                    bank.manual = *level;
+                }
+                let setting = bank.validate(p.model).unwrap_or(Setting::Automatic);
+                (bank, setting)
+            });
+        let profile = self.library.products.get(&p.model);
+        let defaults = if spec.focus() {
+            hardware::tracking_defaults(p, profile, actual)
+        } else {
+            None
+        };
+        if let Some((d, _)) = defaults {
+            bank.tracking.get_or_insert(d);
+        }
+        let profile_name = profile.map_or("Default", |ps| ps.selected.as_str());
+        // A hotplug or profile change invalidates an unfinished gesture and
+        // any pending capture. Dropping the old handle requests cancellation.
+        let owner = Id::new((pid, &profile_name, self.hardware.arrival(pid), offline));
+        let editor = &mut self.product.surfaces;
+        if editor.owner != Some(owner) {
+            *editor = Editor {
+                owner: Some(owner),
+                photos: editor.photos.take(),
+                ..Editor::default()
+            };
+        }
         let live_level = previous.and_then(|value| spec.lift_level(value));
         let direct_level = spec
             .direct_lift()
@@ -560,7 +696,7 @@ impl App {
             Some(Step::Accept(mat)) => {
                 bank.select(Some(bank.mats.len()));
                 bank.mats.push(mat);
-                self.save_surface(p, bank, true, previous);
+                self.save_surface(p, bank, true, actual);
                 return;
             }
             None => {}
@@ -571,9 +707,9 @@ impl App {
             || self.product.surfaces.calibrating.is_some()
             || self.pending.is_some()
             || self.confirmation.is_some();
-        scroll_page(ui, (pid, "mat-calibration"), |ui| {
+        scroll_page(ui, (owner, "mat-calibration"), |ui| {
             Frame::new()
-                .inner_margin(Margin::symmetric(20, 0))
+                .inner_margin(Margin::symmetric(20, 5))
                 .show(ui, |ui| {
                     // This dedicated panel bypasses the generic settings footer,
                     // including its read and retry controls.
@@ -607,6 +743,20 @@ impl App {
                             ui,
                             tr("Changes stay in this profile until you read the mouse controls."),
                         )
+                    } else if spec.focus() {
+                        if let Some(v) = actual {
+                            let live = hardware::reading(pid, control, v);
+                            caption(ui, trf!("On device · {0}", live));
+                        }
+                        let saved = stored.profile_value(p.model)
+                            .or_else(|| bank.tracking.map(Value::Tracking));
+                        if let Some(v) = saved {
+                            let saved = hardware::reading(pid, control, v);
+                            caption(ui, trf!("Saved · {0}", saved));
+                        }
+                        if previous.is_some_and(|v| v != stored) && !detected {
+                            caption(ui, tr("The saved surface differs from the mouse. Select a card to apply it."));
+                        }
                     } else if spec.direct_lift()
                         || (previous == Some(Setting::Automatic) && stored == Setting::Automatic)
                     {
@@ -624,7 +774,24 @@ impl App {
                         );
                     }
                     ui.add_enabled_ui(!busy, |ui| {
-                        action = self.product.surfaces.page(ui, &bank, detected, direct_level)
+                        let panel = &mut self.product.surfaces;
+                        if let Some((fallback, modes)) = defaults {
+                            let has_mat = bank.current().is_some();
+                            let mats = panel.view.get_or_insert(detected || has_mat);
+                            let choices = [tr("Smart Tracking"), tr("Manual Calibration")];
+                            if let Some(i) = option_strip(ui, &choices, usize::from(*mats)) {
+                                *mats = i == 1;
+                            }
+                            ui.add_space(8.);
+                            if !*mats {
+                                let saved = bank.tracking.unwrap_or(fallback);
+                                action = panel.smart(ui, pid, saved, modes, actual, has_mat);
+                                return;
+                            }
+                        }
+                        action = panel.page(
+                            ui, &bank, detected, direct_level, spec.separate_landing(),
+                        );
                     });
                 });
         });
@@ -635,7 +802,13 @@ impl App {
             return;
         };
         let mut apply = true;
+        let mut write = true;
         match action {
+            Decision::Smart(distance, to_device) => {
+                bank.select(None);
+                bank.tracking = Some(distance);
+                write = to_device;
+            }
             Decision::Select(i) => bank.select(i),
             Decision::Remove(i) => {
                 apply = bank.selected == Some(i);
@@ -643,9 +816,10 @@ impl App {
             }
             Decision::Lift(level) => {
                 if let Some(i) = bank.selected {
-                    bank.mats[i].level = level
+                    bank.mats[i].level = level.lift;
+                    bank.mats[i].landing = level.landing;
                 } else if spec.direct_lift() {
-                    bank.manual = Some(level);
+                    bank.manual = Some(level.lift);
                 }
             }
             Decision::Add(key, level) => {
@@ -657,7 +831,12 @@ impl App {
                 } else {
                     None
                 };
-                let mat = Mat { key, level, sample };
+                let mat = Mat {
+                    landing: None,
+                    key,
+                    level,
+                    sample,
+                };
                 if surfaces::art(&mat.key).is_none() || spec.laser() && mat.sample.is_none() {
                     if offline || previous.is_none() {
                         self.info(
@@ -665,16 +844,16 @@ impl App {
                         );
                         return;
                     }
-                    self.request_sample(mat, previous.unwrap());
+                    self.request_sample(pid, mat, previous.unwrap());
                     return;
                 }
                 bank.select(Some(bank.mats.len()));
                 bank.mats.push(mat);
             }
         }
-        self.save_surface(p, bank, apply, previous);
+        self.save_surface(p, bank, apply, actual.filter(|_| write));
     }
-    fn save_surface(&mut self, p: &Product, bank: Bank, apply: bool, previous: Option<Setting>) {
+    fn save_surface(&mut self, p: &Product, bank: Bank, apply: bool, previous: Option<Value>) {
         let next = match bank.validate(p.model) {
             Ok(setting) => setting,
             Err(e) => {
@@ -682,19 +861,30 @@ impl App {
                 return;
             }
         };
+        let control = surfaces::control(p.model);
+        let Some(value) = next
+            .profile_value(p.model)
+            .or_else(|| bank.tracking.map(Value::Tracking))
+        else {
+            self.info("Choose a compatible surface");
+            return;
+        };
         let mut lib = self.library.clone();
         let ps = lib.products.entry(p.model).or_default();
-        ps.preferences
-            .entry(ps.selected.clone())
-            .or_default()
-            .insert(surfaces::KEY.into(), Preference::Surfaces(Box::new(bank)));
-        let value = Value::Mat(next);
-        let key = crate::catalog::saved::setting_key(Control::Surface);
+        let prefs = ps.preferences.entry(ps.selected.clone()).or_default();
+        if apply
+            && p.model != 0x83
+            && let Some(d) = bank.tracking
+        {
+            hardware::save_tracking(prefs, d);
+        }
+        prefs.insert(surfaces::KEY.into(), Preference::Surfaces(Box::new(bank)));
+        let key = crate::catalog::saved::setting_key(control);
         if apply {
             let entries = ps.settings.entry(ps.selected.clone()).or_default();
             for route in PRODUCTS
                 .values()
-                .filter(|v| v.model == p.model && v.controls.contains(&Control::Surface))
+                .filter(|v| v.model == p.model && v.controls.contains(&control))
             {
                 entries
                     .entry(route.pid)
@@ -712,19 +902,24 @@ impl App {
             .hardware
             .readings
             .iter_mut()
-            .find(|(c, ..)| *c == Control::Surface)
+            .find(|(c, ..)| *c == control)
         {
             *draft = Some(value)
         }
-        if let Some(was) = previous
-            && was != next
+        if let Some(previous) = previous
+            && previous != value
         {
-            self.send(Job::Change(Change {
+            let job = Job::Change(Change {
                 pid: p.pid,
-                control: Control::Surface,
-                previous: Value::Mat(was),
+                control,
+                previous,
                 next: value,
-            }));
+            });
+            if matches!(control, Control::Tracking | Control::SurfaceTracking) {
+                self.confirmation = Some(job);
+            } else {
+                self.send(job);
+            }
         }
     }
 }
@@ -799,7 +994,13 @@ impl Editor {
     }
 }
 impl App {
-    fn request_sample(&mut self, mat: Mat, previous: Setting) {
+    fn request_sample(&mut self, pid: u16, mat: Mat, previous: Setting) {
+        // Stored samples and presets only need the control channel. Live
+        // measurement also needs the mouse's own notification collection.
+        if self.hardware.radios.contains_key(&pid) {
+            self.info("To measure this surface, connect the mouse by USB or use its own receiver.");
+            return;
+        }
         if previous != Setting::Automatic {
             self.info("Select Default first. Your current surface will stay in the profile.");
             return;
@@ -852,13 +1053,72 @@ mod tests {
     }
 
     #[test]
+    fn thai_accents_clear_the_top_of_the_page_and_mat_banner() {
+        use crate::i18n::Language;
+        let old = Language::current();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        Language::Thai.activate();
+        crate::ui::style::configure(&ctx);
+        let mouse = &PRODUCTS[&0x46];
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                ..Default::default()
+            },
+            |ui| {
+                app.surface_page(ui, mouse, surfaces::spec(mouse.model).unwrap());
+            },
+        );
+        for key in [
+            "Editing this profile locally.",
+            "Choose Add a Surface or select a saved mat to adjust lift-off range (LOD).",
+        ] {
+            assert!(
+                frame.shapes.iter().any(|s| {
+                    matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text() == tr(key)
+                        && t.visual_bounding_rect().top() >= s.clip_rect.top() - 1.)
+                }),
+                "{key}"
+            );
+        }
+        old.activate();
+    }
+
+    #[test]
+    fn guest_mouse_measurement_requires_its_own_notification_route() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let mat = Mat {
+            key: "Desk".into(),
+            level: 5,
+            landing: None,
+            sample: None,
+        };
+        let pid = 0x7d;
+        assert!(surfaces::spec(PRODUCTS[&pid].model).unwrap().custom);
+        app.hardware.radios.insert(pid, 0x271);
+        app.request_sample(pid, mat.clone(), Setting::Automatic);
+        assert!(app.product.surfaces.calibrating.is_none());
+        assert!(app.desk.message.take().unwrap().contains("own receiver"));
+        app.hardware.radios.clear();
+        app.request_sample(pid, mat, Setting::Automatic);
+        assert!(matches!(
+            app.product.surfaces.calibrating,
+            Some(Calibration::Prepare(_))
+        ));
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
     fn surface_cards_can_retry_one_read_without_starting_calibration() {
         use crate::catalog::units::Unit;
         use crate::ui::reconnect::workflows::editor;
         use crate::worker::Reply;
 
         let ctx = Context::default();
-        let dir = tempfile::tempdir().unwrap();
         let draw = |app: &mut App, p: &Product, events| {
             crate::ui::offscreen_frame(
                 &ctx,
@@ -870,12 +1130,13 @@ mod tests {
                 |ui| app.surface_page(ui, p, surfaces::spec(p.model).unwrap()),
             )
         };
-        for p in PRODUCTS
-            .values()
-            .filter(|p| p.controls.contains(&Control::Surface))
-        {
+        for p in PRODUCTS.values().filter(|p| {
+            surfaces::spec(p.model).is_some() && p.controls.contains(&surfaces::control(p.model))
+        }) {
             let pid = p.pid;
+            let control = surfaces::control(p.model);
             let unit = Unit::new(pid, b"mat test", 1);
+            let dir = tempfile::tempdir().unwrap();
             let (mut app, script) = editor(&ctx, &dir, unit);
             app.open_product(pid);
             app.poll_controls(&ctx);
@@ -885,7 +1146,7 @@ mod tests {
             assert_eq!((first, arrival), (pid, unit));
             script.deliver(
                 Some(id),
-                Reply::Controls(pid, Ok(vec![(Control::Surface, Err("timeout".into()))])),
+                Reply::Controls(pid, Ok(vec![(control, Err("timeout".into()))])),
             );
             app.replies();
             let frame = draw(&mut app, p, vec![]);
@@ -908,12 +1169,77 @@ mod tests {
                 Some(id),
                 Reply::Controls(
                     pid,
-                    Ok(vec![(Control::Surface, Ok(Value::Mat(Setting::Automatic)))]),
+                    Ok(vec![(
+                        control,
+                        Ok(match control {
+                            Control::Tracking => Value::Tracking(Distances::Standard(2)),
+                            Control::SurfaceTracking => Value::SurfaceTracking(None),
+                            _ => Value::Mat(Setting::Automatic),
+                        }),
+                    )]),
                 ),
             );
             app.replies();
             let ready = draw(&mut app, p, vec![]);
-            assert!(label(&ready, "The mouse is using automatic tracking.").is_some());
+            if control == Control::Tracking {
+                assert!(label(&ready, "TRACKING DISTANCE").is_some(), "{pid:04X}");
+                assert!(label(&ready, "ADD A SURFACE").is_none());
+                let pos = label(&ready, "Manual Calibration").unwrap();
+                let toggle = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                draw(&mut app, p, vec![Event::PointerMoved(pos), toggle(true)]);
+                draw(&mut app, p, vec![toggle(false)]);
+                let mats = draw(&mut app, p, vec![]);
+                assert!(label(&mats, "ADD A SURFACE").is_some(), "{pid:04X}");
+                assert!(app.confirmation.is_none());
+                let spec = surfaces::spec(p.model).unwrap();
+                let mut bank = Bank {
+                    mats: vec![Mat {
+                        key: spec.mats[0].clone(),
+                        level: 4,
+                        landing: spec.separate_landing().then_some(2),
+                        sample: None,
+                    }],
+                    selected: Some(0),
+                    tracking: Some(Distances::Standard(2)),
+                    ..Default::default()
+                };
+                let old = Value::Tracking(Distances::Standard(2));
+                unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+                    app.save_surface(p, bank.clone(), true, Some(old));
+                });
+                let Some(Job::Change(change)) = app.confirmation.take() else {
+                    panic!("Missing review for {pid:04X}: {}", app.msg);
+                };
+                assert_eq!(change.previous, old);
+                assert!(matches!(
+                    change.next,
+                    Value::Tracking(Distances::Surface(_))
+                ));
+                let key = crate::catalog::saved::setting_key(control);
+                let ps = &app.library.products[&p.model];
+                for route in PRODUCTS
+                    .values()
+                    .filter(|peer| peer.model == p.model && peer.controls.contains(&control))
+                {
+                    assert_eq!(ps.settings[&ps.selected][&route.pid][&key], change.next);
+                }
+                bank.select(None);
+                unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+                    app.save_surface(p, bank, true, Some(change.next));
+                });
+                assert!(matches!(app.confirmation.take(), Some(Job::Change(c)) if c.next == old));
+                let ps = &app.library.products[&p.model];
+                assert_eq!(ps.settings[&ps.selected][&pid][&key], old);
+                assert!(matches!(&ps.preferences[&ps.selected][surfaces::KEY],
+                    Preference::Surfaces(saved) if saved.selected.is_none() && saved.mats.len() == 1));
+            } else {
+                assert!(label(&ready, "The mouse is using automatic tracking.").is_some());
+            }
             app.product.preview = true;
             assert!(label(&draw(&mut app, p, vec![]), "Read controls").is_none());
             assert!(script.next_request().is_none());
@@ -922,7 +1248,7 @@ mod tests {
 
     #[test]
     fn lift_off_is_direct_on_cobra_and_staged_in_the_viper_mini_picker() {
-        for model in [0xa3, 0x8a] {
+        for model in [0xa3, 0xb9, 0x8a] {
             let ctx = Context::default();
             let spec = surfaces::spec(model).unwrap();
             let bank = Bank::default();
@@ -938,7 +1264,7 @@ mod tests {
                     },
                     |ui| {
                         let level = spec.direct_lift().then_some(INITIAL_LEVEL);
-                        action = editor.page(ui, &bank, false, level);
+                        action = editor.page(ui, &bank, false, level, false);
                         if let Some(a) = editor.pick(ui.ctx(), spec, &bank) {
                             action = Some(a);
                         }
@@ -948,7 +1274,10 @@ mod tests {
             };
             let (initial, opening) = draw(vec![]);
             assert!(opening.is_none());
-            assert_eq!(label(&initial, "Use this level").is_some(), model == 0xa3);
+            assert_eq!(
+                label(&initial, "Use this level").is_some(),
+                spec.direct_lift()
+            );
             let mut click = |pos| {
                 let button = |pressed| Event::PointerButton {
                     pos,
@@ -975,8 +1304,14 @@ mod tests {
             };
             // Compact numeric fields place endpoint labels above the rail.
             let (edited, change) = click(label(&frame, "10").unwrap() + vec2(0., 25.));
-            if model == 0xa3 {
-                assert!(matches!(change, Some(Decision::Lift(10))));
+            if spec.direct_lift() {
+                assert!(matches!(
+                    change,
+                    Some(Decision::Lift(Level {
+                        lift: 10,
+                        landing: None
+                    }))
+                ));
             } else {
                 assert!(change.is_none());
                 let (_, added) = click(label(&edited, "ADD").unwrap());

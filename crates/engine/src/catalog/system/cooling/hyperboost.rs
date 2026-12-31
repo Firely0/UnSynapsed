@@ -33,7 +33,106 @@ pub fn host_supported(pid: u16) -> bool {
     cfg!(any(windows, target_os = "linux")) && supported(pid)
 }
 
-pub(super) fn check_host_model(pid: u16) -> Result<()> {
+/// An ordinary pad shortcut must not take a pad from an active or
+/// partially stopped session. Observe all fan selectors and the accessory
+/// list. No performance change, registration, GPU probe or power override.
+pub(in crate::catalog) fn shortcut_owner(blade: &mut Link, pad: &mut Link, tx: u8) -> Result<u8> {
+    ensure!(
+        supported(blade.pid) && pad.pid == PAD,
+        "Unsupported cooling controller"
+    );
+    let ids = read_ids(blade)?;
+    let first = read_mode(blade, ids[0])?;
+    ensure!(
+        first.0 != MODE
+            && [false, true]
+                .into_iter()
+                .any(|battery| { mode(blade.pid, first.0, battery).is_ok_and(|m| !m.pad) }),
+        "Stop HyperBoost before changing cooling pad settings."
+    );
+    for id in ids.into_iter().skip(1).filter(|id| *id != 0) {
+        ensure!(
+            read_mode(blade, id)? == first,
+            "Fan modes differ. Refresh once power settles."
+        );
+    }
+    let edition = Pad::edition(pad, tx)?;
+    ensure!(
+        !Pad::listed(blade, edition)?,
+        "The cooling pad is already managed by another controller."
+    );
+    Ok(edition)
+}
+
+pub(super) fn due(elapsed: std::time::Duration) -> Result<bool> {
+    ensure!(
+        elapsed.as_secs() < 5,
+        "Temperature sampling was interrupted"
+    );
+    Ok(elapsed.as_secs() >= 1)
+}
+
+const USB: &str = "Cooling pad USB connection";
+const FIRMWARE: &str = "Firmware and laptop GPU";
+const POWER: &str = "Cooling pad power and speed";
+const LIST: &str = "Accessory list";
+const TARGET: &str = "HyperBoost cooling target";
+const REGISTER: &str = "Cooling pad registration";
+
+/// Opening this list cannot claim a device. Checks run only by the
+/// worker stay unverified until the session has actually started.
+pub fn checks(
+    pid: u16,
+    live: Option<Setting>,
+    controller: bool,
+    pad: bool,
+    running: bool,
+) -> [(&'static str, Option<bool>); 10] {
+    let verified = running.then_some(true);
+    [
+        (
+            "Controller",
+            if controller {
+                live.map(|v| v.pid == pid && !v.hyperboost_mismatch)
+            } else {
+                Some(false)
+            },
+        ),
+        (
+            "Power",
+            live.map(|v| !v.battery && v.adapter.is_some_and(enough_power)),
+        ),
+        (
+            "Fan Control",
+            live.map(|v| !v.fixed() && v.fan_warning().is_none()),
+        ),
+        (USB, Some(pad)),
+        (FIRMWARE, verified),
+        (POWER, verified),
+        (LIST, verified),
+        (TARGET, verified),
+        (REGISTER, verified),
+        (
+            "Performance Mode",
+            live.filter(|v| running || v.code == MODE)
+                .map(|v| running && v.code == MODE),
+        ),
+    ]
+}
+
+fn after<T>(stage: &str, result: Result<T>) -> Result<T> {
+    result.with_context(|| format!("Last verified HyperBoost step · {stage}"))
+}
+
+fn unchanged(blade: &mut Link, power: Power, previous: Setting) -> Result<()> {
+    ensure!(
+        previous == read_with(blade, power)?,
+        "Cooling settings changed. Refresh the system."
+    );
+    Ok(())
+}
+
+pub(in crate::catalog) fn check_host_model(pid: u16) -> Result<()> {
     use super::super::panel;
     for label in panel::model_labels().chain(panel::system_sku()) {
         policy::check_model(pid, &label)?;
@@ -101,9 +200,12 @@ impl Boost {
             "HyperBoost is unavailable for this Blade."
         );
         check_host_model(blade.pid)?;
-        let device = Self::open_pad(blade.pid, computer, pad, units::attached_pair, || {
-            PRODUCTS[&PAD].open_controls()
-        })?;
+        let device = after(
+            "Controller",
+            Self::open_pad(blade.pid, computer, pad, units::attached_pair, || {
+                PRODUCTS[&PAD].open_controls()
+            }),
+        )?;
         let mut boost = Self::prepare(
             blade,
             previous,
@@ -131,17 +233,11 @@ impl Boost {
         if let Some(reason) = blocker(blade.pid, previous) {
             bail!("{reason}");
         }
-        let version = blade.request(TX, 0, 0x87, 4, &[])?;
-        let policy = Policy::new(blade.pid, &version, gpu, sku)?;
-        let pad = Pad::inspect(pad)?;
-        ensure!(
-            !pad.connected(blade)?,
-            "The cooling pad is already managed by another controller."
-        );
-        ensure!(
-            previous == read_with(blade, power)?,
-            "Cooling settings changed. Refresh the system."
-        );
+        let version = after(USB, blade.request(TX, 0, 0x87, 4, &[]))?;
+        let policy = after(USB, Policy::new(blade.pid, &version, gpu, sku))?;
+        let pad = after(FIRMWARE, Pad::inspect(pad))?;
+        after(POWER, pad.available(blade))?;
+        after(LIST, unchanged(blade, power, previous))?;
         Ok(Self {
             pad,
             policy,
@@ -163,13 +259,14 @@ impl Boost {
     pub(super) fn begin(&mut self, blade: &mut Link, power: Power) -> Result<Setting> {
         let mut target = self.previous;
         target.select(MODE);
-        ensure_power(blade, power, target)?;
-        self.follow(Temperatures::default())?;
-        ensure!(
-            self.previous == read_with(blade, power)?,
-            "Cooling settings changed. Refresh the system."
-        );
-        self.pad.attach(blade)?;
+        after(LIST, ensure_power(blade, power, target))?;
+        after(LIST, self.follow(Temperatures::default()))?;
+        after(TARGET, unchanged(blade, power, self.previous))?;
+        after(TARGET, self.pad.attach(blade))?;
+        after(REGISTER, self.activate(blade, power, target))
+    }
+
+    fn activate(&mut self, blade: &mut Link, power: Power, target: Setting) -> Result<Setting> {
         let pad = &mut self.pad;
         apply_modes_checked(
             blade,
@@ -200,7 +297,7 @@ impl Boost {
     }
 
     fn follow(&mut self, temps: Temperatures) -> Result<()> {
-        // Missing or hot sensors select the highest documented step. Do
+        // Missing or hot sensors select the highest app policy step. Do
         // not lower a pad already above it until both sensors cool down.
         let mut rpm = self.policy.rpm(temps);
         if rpm == policy::MAX_RPM {

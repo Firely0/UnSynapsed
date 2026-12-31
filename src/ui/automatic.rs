@@ -352,6 +352,21 @@ impl Edit {
 }
 
 impl ProfileEdits {
+    /// Show only the fields that the queued save would merge. The editor
+    /// may display other device values over an older named profile.
+    pub(super) fn pending_copy(&self, saved: &Profile) -> Option<Profile> {
+        let mut preview = None;
+        for edit in self
+            .0
+            .iter()
+            .filter(|e| e.after.target == saved.target && e.after.name == saved.name)
+        {
+            edit.merge(preview.get_or_insert_with(|| saved.clone()), None)
+                .ok()?;
+        }
+        preview
+    }
+
     fn stage(&mut self, edit: &Edit, name: &str) {
         let (a, b) = (&edit.before, &edit.after);
         let local_dpi = edit.area == Section::Sensor
@@ -451,7 +466,7 @@ impl App {
             return;
         };
         let hz = self.p.rates(self.pid)[0];
-        if !self.hardware.mouse_rates(self.pid).contains(&hz)
+        if !self.mouse_rates().contains(&hz)
             || self.snap.stored_hz.is_none()
             || (self.snap.hz == Some(hz)
                 && self.snap.stored_hz == Some(hz)

@@ -1,7 +1,11 @@
 //! Read the discrete adapter through Windows. On an optional CPU curve,
 //! use the package sensor from an already running local LibreHardwareMonitor.
 //! No drivers, processes, remote WMI namespaces or polling services are installed.
-use super::{Sensor, Temperatures, deci};
+use super::{Figures, Probe, Provider, Sample, Sensor, Temperatures, deci};
+mod dashboard;
+pub(super) fn display() -> Sample {
+    dashboard::read()
+}
 use windows::{
     Win32::System::{Com::*, Variant::VARIANT, Wmi::*},
     core::{BSTR, w},
@@ -15,23 +19,26 @@ pub(super) fn sample(s: Sensor) -> Temperatures {
     }
 }
 fn package() -> Option<u16> {
+    wmi(read_package)
+}
+fn wmi<T>(read: impl FnOnce(&IWbemServices) -> Option<T>) -> Option<T> {
     // SAFETY: This dedicated thread owns the COM apartment. All WMI
     // interfaces and VARIANTs are dropped before releasing that apartment.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let v = read_package();
+        let v = service().and_then(|service| read(&service));
         CoUninitialize();
         v
     }
 }
-fn read_package() -> Option<u16> {
+fn service() -> Option<IWbemServices> {
     // SAFETY: only the local provider is queried. Return pointers refer to
     // initialized owned objects and a one-element result buffer per call.
     unsafe {
         let locator: IWbemLocator =
             CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
         let empty = BSTR::new();
-        let service = locator
+        locator
             .ConnectServer(
                 &BSTR::from(r"ROOT\LibreHardwareMonitor"),
                 &empty,
@@ -41,7 +48,14 @@ fn read_package() -> Option<u16> {
                 &empty,
                 None,
             )
-            .ok()?;
+            .ok()
+    }
+}
+
+fn read_package(service: &IWbemServices) -> Option<u16> {
+    // SAFETY: The service and request strings are owned for the full query.
+    // Each Next call gets one output slot, released before the next call.
+    unsafe {
         let query = BSTR::from(
             "SELECT Value FROM Sensor WHERE SensorType='Temperature' AND (Name='CPU Package' OR Name='Core (Tdie)' OR Name='Core (Tctl/Tdie)')",
         );
@@ -77,6 +91,33 @@ fn discrete() -> Option<u16> {
     adapter(true)?.1
 }
 pub(super) fn adapter(temperature: bool) -> Option<(u32, Option<u16>)> {
+    single_nvidia(|handle, id, _| {
+        let value = if temperature {
+            query::<D3DKMT_ADAPTER_PERFDATA>(handle, KMTQAITYPE_ADAPTERPERFDATA)
+                .and_then(|p| deci(f64::from(p.Temperature) / 10.))
+        } else {
+            None
+        };
+        (id, value)
+    })
+}
+
+pub(super) fn video_bios() -> Option<(u32, String)> {
+    single_nvidia(|handle, id, _| {
+        // Device IDs and BIOS must refer to the same physical GPU. Do
+        // not pick adapter zero in a linked set or use the driver version.
+        let count =
+            query::<D3DKMT_PHYSICAL_ADAPTER_COUNT>(handle, KMTQAITYPE_PHYSICALADAPTERCOUNT)?;
+        if count.Count != 1 {
+            return None;
+        }
+        let gpu = query::<D3DKMT_GPUVERSION>(handle, KMTQUITYPE_GPUVERSION)?;
+        let n = gpu.BiosVersion.iter().position(|c| *c == 0)?;
+        Some((id, String::from_utf16(&gpu.BiosVersion[..n]).ok()?))
+    })?
+}
+
+fn single_nvidia<T>(mut sample: impl FnMut(u32, u32, u64) -> T) -> Option<T> {
     let mut adapters = D3DKMT_ENUMADAPTERS::default();
     // SAFETY: enumeration uses the SDK's fixed-size structure. All returned
     // handles are closed exactly once, including unselected adapters.
@@ -92,13 +133,9 @@ pub(super) fn adapter(temperature: bool) -> Option<(u32, Option<u16>)> {
             query::<D3DKMT_QUERY_DEVICE_IDS>(info.hAdapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS)
             && ids.DeviceIds.VendorID == 0x10de
         {
-            let value = if temperature {
-                query::<D3DKMT_ADAPTER_PERFDATA>(info.hAdapter, KMTQAITYPE_ADAPTERPERFDATA)
-                    .and_then(|p| deci(f64::from(p.Temperature) / 10.))
-            } else {
-                None
-            };
-            readings.push((ids.DeviceIds.DeviceID, value));
+            let key =
+                (info.AdapterLuid.HighPart as u64) << 32 | u64::from(info.AdapterLuid.LowPart);
+            readings.push(sample(info.hAdapter, ids.DeviceIds.DeviceID, key));
         }
         // SAFETY: each adapter is an open enumeration handle.
         unsafe {
@@ -107,10 +144,7 @@ pub(super) fn adapter(temperature: bool) -> Option<(u32, Option<u16>)> {
             });
         }
     }
-    match readings.as_slice() {
-        [one] => Some(*one),
-        _ => None,
-    }
+    (readings.len() == 1).then(|| readings.pop()).flatten()
 }
 fn query<T: Default>(adapter: u32, kind: KMTQUERYADAPTERINFOTYPE) -> Option<T> {
     let mut value = T::default();

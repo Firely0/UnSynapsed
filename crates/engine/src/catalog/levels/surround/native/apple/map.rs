@@ -10,7 +10,7 @@ use audio::{
     kAudioChannelLabel_RightSurround as RS, kAudioChannelLabel_RightSurroundDirect as SR,
 };
 
-type Slots = [Option<usize>; 8];
+type Slots = [Option<usize>; 12];
 
 pub(super) struct Preferences {
     pub(super) layout: Vec<u32>,
@@ -71,7 +71,7 @@ impl Map {
         let manual = Self {
             stride: 16,
             width: 8,
-            slots: std::array::from_fn(Some),
+            slots: std::array::from_fn(|i| (i < 8).then_some(i)),
             manual_order: true,
             factory_loopback: false,
         };
@@ -108,14 +108,18 @@ impl Map {
             .all(|(i, row)| row == [L + i as u32, 0, 0, 0, 0])
         {
             return Some(Self {
-                slots: [L, R, C, LFE, LS, RS, SL, SR].map(|label| Some((label - L) as usize)),
+                slots: std::array::from_fn(|i| {
+                    [L, R, C, LFE, LS, RS, SL, SR]
+                        .get(i)
+                        .map(|&label| (label - L) as usize)
+                }),
                 manual_order: false,
                 factory_loopback: true,
                 ..manual
             });
         }
-        let mut labels = [0; 8];
-        let mut offsets = [0; 8];
+        let mut labels = [0; 12];
+        let mut offsets = [0; 12];
         let mut n = 0;
         for (index, item) in rest.chunks_exact(5).enumerate() {
             let label = item[0];
@@ -143,12 +147,16 @@ impl Map {
         let named = positions(&labels[..n])?;
         Some(Self {
             slots: named.map(|slot| slot.map(|i| offsets[i])),
+            width: if n == 12 { 12 } else { 8 },
             manual_order: false,
             ..manual
         })
     }
 
-    pub(super) fn lanes(&self) -> [u8; 8] {
+    pub(super) fn present(&self) -> [bool; 12] {
+        std::array::from_fn(|i| i < self.width && self.slots[i].is_some())
+    }
+    pub(super) fn lanes(&self) -> [u8; 12] {
         self.slots
             .map(|slot| slot.map_or(0, |offset| (offset + 1) as u8))
     }
@@ -164,11 +172,14 @@ impl Map {
     // None indicates a device-wide layout spanning more than one stream.
     // Some(&[]) indicates one stream without a preferred layout.
     pub(super) fn playback(n: u16, layout: Option<&[u32]>, purpose: Purpose) -> Option<Self> {
-        if !(2..=8).contains(&n) {
+        if !matches!(n, 2..=8 | 12) || (n == 12 && purpose == Purpose::Legacy) {
             return None;
         }
         let stride = usize::from(n);
         let known = layout.and_then(|words| assignments(stride, words));
+        if n == 12 && known.is_none() {
+            return None;
+        }
         let (width, slots) =
             if purpose == Purpose::Legacy || (purpose == Purpose::Headphones && known.is_none()) {
                 // Existing spectrum, broadcast and speaker pairs can still
@@ -188,7 +199,7 @@ impl Map {
                 };
                 (width, slots)
             } else {
-                (if n == 2 { 2 } else { 8 }, known?)
+                (if matches!(n, 2 | 12) { stride } else { 8 }, known?)
             };
         Some(Self {
             stride,
@@ -206,6 +217,14 @@ impl Map {
     #[cfg(test)]
     pub(super) fn example(n: u16) -> Self {
         use audio::*;
+        if n == 12 {
+            return Self::playback(
+                n,
+                Some(&[kAudioChannelLayoutTag_Atmos_7_1_4, 0, 0]),
+                Purpose::Player,
+            )
+            .unwrap();
+        }
         let tag = [
             kAudioChannelLayoutTag_Stereo,
             kAudioChannelLayoutTag_DVD_4,
@@ -220,7 +239,7 @@ impl Map {
 }
 
 fn stereo() -> Slots {
-    [Some(0), Some(1), None, None, None, None, None, None]
+    std::array::from_fn(|i| (i < 2).then_some(i))
 }
 
 fn assignments(n: usize, layout: &[u32]) -> Option<Slots> {
@@ -230,7 +249,7 @@ fn assignments(n: usize, layout: &[u32]) -> Option<Slots> {
     let &[tag, bitmap, count, ref rest @ ..] = layout else {
         return None;
     };
-    let mut labels = [0; 8];
+    let mut labels = [0; 12];
     if tag == audio::kAudioChannelLayoutTag_UseChannelDescriptions {
         if bitmap != 0 || count as usize != n || rest.len() != 5 * n {
             return None;
@@ -246,14 +265,20 @@ fn assignments(n: usize, layout: &[u32]) -> Option<Slots> {
         }
         if tag == audio::kAudioChannelLayoutTag_UseChannelBitmap {
             // Bit positions 0..5, 9 and 10 correspond to labels 1..6,
-            // 10 and 11, in ascending stream order. Exclude heights,
-            // center surround, front-wide and reserved positions.
-            if bitmap & !0x63f != 0 || bitmap.count_ones() as usize != n {
+            // 10 and 11, in ascending stream order. For 7.1.4 accept
+            // only the top-front and one complete top-back/rear pair.
+            if (bitmap & !0x63f != 0 && !matches!(bitmap, 0x2d63f | 0x0500_563f))
+                || bitmap.count_ones() as usize != n
+            {
                 return None;
             }
             let mut bits = bitmap;
             for label in &mut labels[..n] {
-                *label = bits.trailing_zeros() + 1;
+                *label = match bits.trailing_zeros() {
+                    24 => audio::kAudioChannelLabel_LeftTopRear,
+                    26 => audio::kAudioChannelLabel_RightTopRear,
+                    bit => bit + 1,
+                };
                 bits &= bits - 1;
             }
         } else {
@@ -324,7 +349,25 @@ fn positions(labels: &[u32]) -> Option<Slots> {
     }
     let [bl, br] = back.unwrap_or_default();
     let [sl, sr] = side.unwrap_or_default();
-    let slots = [l, r, find(C), find(LFE), bl, br, sl, sr];
+    let mut slots = [None; 12];
+    slots[..8].copy_from_slice(&[l, r, find(C), find(LFE), bl, br, sl, sr]);
+    if labels.len() == 12 {
+        slots[8..10].copy_from_slice(&pair(
+            audio::kAudioChannelLabel_LeftTopFront,
+            audio::kAudioChannelLabel_RightTopFront,
+        )?);
+        let top_back = pair(
+            audio::kAudioChannelLabel_LeftTopRear,
+            audio::kAudioChannelLabel_RightTopRear,
+        )
+        .or_else(|| {
+            pair(
+                audio::kAudioChannelLabel_TopBackLeft,
+                audio::kAudioChannelLabel_TopBackRight,
+            )
+        })?;
+        slots[10..].copy_from_slice(&top_back);
+    }
     // Each supported label belongs to exactly one slot. Any duplicate,
     // unpaired, unknown or unrepresentable position leaves an input over.
     (slots.iter().flatten().count() == labels.len()).then_some(slots)
@@ -334,6 +377,35 @@ fn positions(labels: &[u32]) -> Option<Slots> {
 // such as AudioUnit_5_1, ITU_3_2_1, Logic_5_1_A and MPEG_5_1_A share an ID.
 fn named(tag: u32) -> Option<&'static [u32]> {
     Some(match tag {
+        // PCM speaker tags only. These describe an already decoded bus.
+        audio::kAudioChannelLayoutTag_Atmos_7_1_4 => &[
+            L,
+            R,
+            C,
+            LFE,
+            LS,
+            RS,
+            BL,
+            BR,
+            audio::kAudioChannelLabel_LeftTopFront,
+            audio::kAudioChannelLabel_RightTopFront,
+            audio::kAudioChannelLabel_LeftTopRear,
+            audio::kAudioChannelLabel_RightTopRear,
+        ],
+        audio::kAudioChannelLayoutTag_Logic_Atmos_7_1_4_B => &[
+            L,
+            R,
+            BL,
+            BR,
+            LS,
+            RS,
+            C,
+            LFE,
+            audio::kAudioChannelLabel_LeftTopFront,
+            audio::kAudioChannelLabel_RightTopFront,
+            audio::kAudioChannelLabel_LeftTopRear,
+            audio::kAudioChannelLabel_RightTopRear,
+        ],
         audio::kAudioChannelLayoutTag_Stereo
         | audio::kAudioChannelLayoutTag_StereoHeadphones
         | audio::kAudioChannelLayoutTag_Binaural

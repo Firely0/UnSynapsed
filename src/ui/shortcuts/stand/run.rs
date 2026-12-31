@@ -1,19 +1,14 @@
 //! Resolve the current profile, library and foreground at dispatch time.
 use super::*;
-use crate::studio::{Kind as Effect, Layer, Output, Program, Timeline};
+use crate::studio::{Layer, Output, Program, Timeline};
 use anyhow::{Context as _, Result, ensure};
 
-fn quick(l: Light) -> Program {
-    if l.effect <= 3 && !l.random {
-        return Program::Preset(l);
-    }
-    let kind = match l.effect {
-        2 | 6 => Effect::Breathing,
-        4 => Effect::Wave,
-        8 => Effect::Fire,
-        11 => Effect::Starlight,
-        10 => Effect::Audio,
-        _ => Effect::Static,
+fn quick(l: Light) -> Result<Program> {
+    let effect = config::Quick::for_light(l)
+        .filter(|q| q.available())
+        .context("Review changed or unavailable actions.")?;
+    let Some(kind) = effect.layer.filter(|_| l.effect != 2 || l.random) else {
+        return Ok(Program::Preset(l));
     };
     let length = match l.speed {
         1 => 6000,
@@ -23,11 +18,8 @@ fn quick(l: Light) -> Program {
     let mut layer = Layer::new(kind, length);
     layer.reverse = l.reverse;
     layer.angle = 90;
-    if l.effect == 11 {
+    if matches!(l.effect, 6 | 9 | 11) {
         layer.stops = [(0, l.rgb), (500, l.alt), (1000, l.rgb)].into();
-    }
-    if l.effect == 6 {
-        layer.stops = [(0, l.rgb), (500, l.alt), (1000, l.rgb)].into()
     }
     if l.effect == 2 {
         layer.stops = [(0, l.rgb), (1000, l.rgb)].into();
@@ -38,19 +30,20 @@ fn quick(l: Light) -> Program {
             screen: None,
         });
     }
-    Program::Layers(Timeline {
+    let t = Timeline {
         level: l.brightness(),
         length,
         layers: vec![layer],
-        positions: Default::default(),
-        extents: Default::default(),
-        ambient: None,
-    })
+        ..Default::default()
+    };
+    t.validate()?;
+    Ok(Program::Layers(t))
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum EventInput {
     Pause,
+    Local,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Macro([u8; 32]),
     Text,
@@ -69,7 +62,7 @@ impl App {
         }
         Ok(playback::Target::Window(window.clone()))
     }
-    pub(super) fn stand_shortcut(&self, key: Chord, id: &str) -> Option<&Destination> {
+    pub(super) fn stand_link(&self, key: Chord, id: &str) -> Option<&Link> {
         let link = self
             .global_links()
             .iter()
@@ -77,7 +70,10 @@ impl App {
         (eligible(&link.action)
             && hash(link).as_deref() == Some(id)
             && self.available_chords().contains(&key))
-        .then_some(&link.action)
+        .then_some(link)
+    }
+    pub(super) fn stand_shortcut(&self, key: Chord, id: &str) -> Option<&Destination> {
+        self.stand_link(key, id).map(|link| &link.action)
     }
     pub(super) fn stand_game(&self, id: &str, p: &Launch) -> Option<&crate::games::Game> {
         let Launch::Program { file, .. } = p else {
@@ -86,17 +82,13 @@ impl App {
         let g = self.game_links().get(id)?;
         (!g.removed && crate::programs::same_path(file, g.program.as_deref()?)).then_some(g)
     }
-    fn stand_macro(
-        &mut self,
-        time: Instant,
-        window: &Window,
-        source: Option<(&str, [u8; 32])>,
-    ) -> Result<()> {
+    fn stand_macro(&mut self, time: Instant, window: &Window, origin: Origin) -> Result<()> {
         ensure!(window.focused(), "The active window changed.");
         ensure!(
             self.shortcuts.playing.is_none(),
             "Another macro is already playing."
         );
+        let source = origin.sequence()?;
         let target = self.stand_input(
             window,
             time,
@@ -135,11 +127,12 @@ impl App {
             &self.wake,
         )?);
         self.shortcuts.devices =
-            source.map_or_else(Default::default, |(n, _)| self.macro_devices(n));
+            source.map_or_else(Default::default, |(n, _)| self.macro_devices(n, time));
+        self.shortcuts.stand.playback = Some(origin);
         Ok(())
     }
     fn launch_from_stand(&mut self, ctx: &Context, time: Instant, target: Launch) -> Result<()> {
-        let source = self.shortcuts.stand.launch_approval();
+        let source = self.shortcuts.stand.approval();
         self.shortcuts
             .launching
             .start(ctx, time, target, Some(source))
@@ -176,23 +169,29 @@ impl App {
                     target.matches_program(game),
                     "The linked game is not in front. Pause skipped."
                 );
-                self.stand_macro(t.time, target, None)?;
+                self.stand_macro(t.time, target, self.stand_origin(t.event, &t.action)?)?;
             }
-            Action::Macro(name, revision) => {
-                self.stand_macro(t.time, window()?, Some((&name, revision)))?
+            Action::Macro(..) => {
+                self.stand_macro(t.time, window()?, self.stand_origin(t.event, &t.action)?)?
             }
-            Action::Shortcut(chord, id) => {
+            Action::Shortcut(chord, ref id) => {
                 let d = self
-                    .stand_shortcut(chord, &id)
+                    .stand_shortcut(chord, id)
                     .cloned()
                     .context("The shortcut changed. Select it again.")?;
                 match d {
                     Destination::Launch(target) => self.launch_from_stand(ctx, t.time, target)?,
                     Destination::Macro {
-                        name,
-                        revision,
                         method: Playback::Once,
-                    } => self.stand_macro(t.time, window()?, Some((&name, revision)))?,
+                        ..
+                    } => {
+                        self.stand_macro(t.time, window()?, self.stand_origin(t.event, &t.action)?)?
+                    }
+                    Destination::Local(local) => {
+                        let target = self.stand_input(window()?, t.time, EventInput::Local)?;
+                        let source = Initiator::Stand(self.stand_origin(t.event, &t.action)?);
+                        self.run_local_shortcut(*local, source, t.time, Some(&target))?;
+                    }
                     other => {
                         let target =
                             if matches!(other, Destination::Macro { .. } | Destination::Text(_)) {
@@ -214,10 +213,12 @@ impl App {
                 }
             }
             Action::Quick { light, sync } => {
-                let p = quick(light);
+                let p = quick(light)?;
                 let stand = Output::model(PID);
                 ensure!(
-                    self.scene_ready() && self.scene_supported(&p, stand),
+                    self.scene_ready()
+                        && self.can_play_target(stand)
+                        && self.scene_supported(&p, stand),
                     "Read the stand lighting zones before playing this effect."
                 );
                 let mut targets = BTreeMap::from([(stand, p.clone())]);
@@ -235,6 +236,7 @@ impl App {
                 let output = Output::model(PID);
                 ensure!(
                     self.scene_ready()
+                        && self.can_play_target(output)
                         && self
                             .room_scenes()
                             .get(&name)
@@ -250,13 +252,48 @@ impl App {
 #[cfg(test)]
 #[test]
 fn stand_effects_have_playable_parameters() {
-    for effect in [0, 1, 2, 3, 4, 6, 8, 10, 11] {
+    for effect in config::Quick::choices().map(|q| q.id).chain([0, 9]) {
         let p = quick(Light {
             effect,
             ..Default::default()
-        });
+        })
+        .unwrap();
         if let Program::Layers(t) = p {
             t.validate().unwrap()
         }
+    }
+    for effect in [5, 7, 12, 255] {
+        assert!(
+            quick(Light {
+                effect,
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stand_starlight_plays_the_selected_palette_speed_and_level() {
+    for (speed, ms) in [(1, 6000), (2, 4000), (3, 2000)] {
+        let light = Light {
+            effect: 11,
+            level: 68,
+            speed,
+            ..Default::default()
+        };
+        let Program::Layers(t) = quick(light).unwrap() else {
+            panic!("expected local playback")
+        };
+        assert_eq!((t.length, t.level), (ms, 68));
+        assert_eq!(t.layers[0].kind, crate::studio::Kind::Starlight);
+        assert_eq!(t.layers[0].gradient(0), light.rgb);
+        assert_eq!(t.layers[0].gradient(500), light.alt);
+        assert!(
+            (0..ms)
+                .step_by(30)
+                .any(|at| t.sample(at, 1, 0, None, 0.).unwrap() != [0; 3])
+        );
     }
 }

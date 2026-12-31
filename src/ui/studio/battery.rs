@@ -104,7 +104,7 @@ impl App {
         });
     }
 
-    pub(super) fn battery_due(&self, pid: u16) -> Option<(Unit, String)> {
+    pub(in crate::ui) fn approved_dock_battery(&self, pid: u16) -> Option<(Unit, &str)> {
         if !dock::supported(pid) {
             return None;
         }
@@ -112,12 +112,9 @@ impl App {
         if unit.pid != pid
             || self.devices.reset_lighting.contains(&(pid, unit))
             || self.load_error.is_some()
-            || self.import_modal()
-            || self.edits_pending()
             || !self.hardware.allows_lighting(pid)
             || self.catalog_preview(pid)
             || self.game_owns_profile(pid)
-            || self.playing_on(Output::Product(pid))
             || !self.hardware.dock_battery_available(pid)
             || !self
                 .saved_settings(unit)
@@ -125,7 +122,14 @@ impl App {
         {
             return None;
         }
-        let name = self.battery_profile(unit)?;
+        Some((unit, self.battery_profile(unit)?))
+    }
+
+    pub(super) fn battery_due(&self, pid: u16) -> Option<(Unit, String)> {
+        let (unit, name) = self.approved_dock_battery(pid)?;
+        if self.import_modal() || self.edits_pending() || self.playing_on(Output::Product(pid)) {
+            return None;
+        }
         if self
             .studio
             .battery
@@ -170,7 +174,8 @@ mod tests {
             scan.radios.insert(0xab, dock.pid);
             0xab
         };
-        scan.battery.insert(mouse, (72, false));
+        scan.battery
+            .insert(mouse, (72, crate::catalog::Charge::Known(false)));
         scan
     }
     fn selected(dock: Unit, dir: &tempfile::TempDir) -> App {
@@ -184,6 +189,23 @@ mod tests {
         );
         app.hardware.refresh(Ok(scan(dock)), false);
         app
+    }
+    #[test]
+    fn chroma_mouse_battery_age_follows_the_current_inventory_only() {
+        let mut app = App::workspace(&Context::default());
+        let dock = Unit::new(CHROMA, b"dock", 0);
+        app.hardware.refresh(Ok(scan(dock)), true);
+        assert!(app.hardware.battery_age(0x7b).is_some());
+        assert!(app.hardware.dock_battery_available(CHROMA));
+        let mut lost = scan(dock);
+        lost.battery.clear();
+        app.hardware.refresh(Ok(lost), false);
+        assert!(app.hardware.battery_age(0x7b).is_none());
+        assert!(!app.hardware.dock_battery_available(CHROMA));
+        app.hardware.refresh(Ok(scan(dock)), false);
+        app.hardware.refresh(Err("gone".into()), false);
+        assert!(app.hardware.battery_age(0x7b).is_none());
+        assert!(!app.hardware.dock_battery_available(CHROMA));
     }
     #[test]
     fn dock_battery_after_restart_requires_a_successful_start_on_this_port_and_profile() {

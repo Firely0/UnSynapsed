@@ -10,6 +10,10 @@ pub fn setting_key(c: Control) -> String {
         Control::GameMode { .. } => "Gaming mode".into(),
         Control::Zone { zone, .. } => format!("zone-{zone}"),
         Control::Effect { zone, .. } => format!("effect-{zone}"),
+        Control::BluetoothEffect { zone, .. } => format!("ble-effect-{zone}"),
+        Control::BluetoothStages { .. } => "ble-stages".into(),
+        Control::BluetoothMouseSleep => "ble-sleep".into(),
+        Control::BluetoothThreshold => "ble-threshold".into(),
         _ => c.label().into(),
     }
 }
@@ -91,12 +95,12 @@ pub fn starting_value(pid: u16, c: Control) -> Option<Value> {
         Control::Brightness { .. } | Control::BladeBrightness => Value::Brightness(128),
         Control::Timer(super::timers::Field::GlobalDim, _) => return None,
         Control::Timer(which, _) => which.base(),
-        Control::Sleep(_) => Value::Sleep(300),
+        Control::Sleep(_) | Control::BluetoothMouseSleep => Value::Sleep(300),
         Control::SilenceTimeout => Value::Sleep(match pid {
             0x565 | 0x56e => 0,
             _ => power::silence_presets(pid).unwrap_or(&super::HEADSET_TIMEOUTS)[0],
         }),
-        Control::Threshold(_) => Value::Threshold(13),
+        Control::Threshold(_) | Control::BluetoothThreshold => Value::Threshold(13),
         Control::DischargeCurve => Value::Chemistry(super::power::Chemistry::Alkaline),
         Control::FluxIndicator(22 | 23) => Value::Toggle(true),
         Control::FluxColor => Value::Effect(1, [0, 255, 0]),
@@ -109,7 +113,7 @@ pub fn starting_value(pid: u16, c: Control) -> Option<Value> {
             Value::Tracking(super::calibration::Family::for_pid(pid)?.fallback(false))
         }
         Control::SwitchOptimization => Value::SwitchOptimization(false),
-        Control::ReceiverLeds => Value::ReceiverLeds([1, 2, 3]),
+        Control::ReceiverLeds => Value::ReceiverLeds([2, 1, 3]),
         Control::Kraken { rgb: true } => Value::Effect(0, [0; 3]),
         _ => return None,
     })
@@ -147,11 +151,14 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
         }
         (v, _, Control::Listening(s)) => s.supported(pid) && s.base().is_some() && s.accepts(v),
         (v, _, Control::Sound(super::sound::Setting::SideLevel)) => {
-            if super::nxp::known(pid) {
-                matches!(v, Value::MonitorLevel(0..=4))
+            let max = if super::nxp::known(pid) {
+                4
+            } else if super::sidetone::krystal(pid) {
+                100
             } else {
-                matches!(v, Value::MonitorLevel(0..=15))
-            }
+                super::sidetone::avnera_steps(pid).unwrap_or(15)
+            };
+            matches!(v, Value::MonitorLevel(n) if n <= max)
         }
         (v, _, Control::Prompt(s)) => s.accepts(v),
         (v, Value::Oled(key, _), Control::Oled(s)) => key == s && s.accepts(pid, v),
@@ -186,9 +193,7 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
         (v, _, Control::SurfaceTracking) => {
             matches!(v, Value::SurfaceTracking(None | Some(1..=10))) && pid == 0xb9
         }
-        (Value::Tracking(v), Value::Tracking(_), Control::Tracking) => {
-            super::calibration::Family::for_pid(pid).is_some_and(|family| family.supports(v))
-        }
+        (Value::Tracking(v), Value::Tracking(_), Control::Tracking) => v.accepts(pid),
         (Value::LimitedBrightness(n), Value::LimitedBrightness(_), _) => n <= 153,
         (Value::PowerMinutes(n), Value::PowerMinutes(_), _) => {
             matches!(n, 0 | 5 | 15 | 30 | 45 | 60)
@@ -230,12 +235,16 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
             crate::catalog::gamepad::TIMEOUTS.contains(&seconds)
         }
         (v, _, Control::Timer(which, _)) => !c.live_only() && which.accepts(v),
-        (Value::Sleep(seconds), Value::Sleep(_), Control::Sleep(_)) => {
-            power::valid_timeout(pid, seconds)
-        }
-        (Value::Threshold(level), Value::Threshold(_), Control::Threshold(_)) => {
-            power::writable_threshold(pid, level)
-        }
+        (
+            Value::Sleep(seconds),
+            Value::Sleep(_),
+            Control::Sleep(_) | Control::BluetoothMouseSleep,
+        ) => power::valid_timeout(pid, seconds),
+        (
+            Value::Threshold(level),
+            Value::Threshold(_),
+            Control::Threshold(_) | Control::BluetoothThreshold,
+        ) => power::writable_threshold(pid, level),
         (
             Value::Stages { count, active, dpi },
             Value::Stages { count: n, .. },
@@ -255,6 +264,10 @@ pub fn compatible(pid: u16, saved: Value, base: Value, c: Control) -> bool {
         }
         (v, Value::Effect(..) | Value::Preset(_), Control::Effect { mask, .. }) => {
             !c.live_only_for(pid) && super::presets::supported_on(pid, mask, v, Some(base))
+        }
+        (v, Value::Effect(..) | Value::Preset(_), Control::BluetoothEffect { mask, .. }) => {
+            super::ble::lighting::supports(pid, mask, v)
+                && super::PRODUCTS[&pid].diagnostic_label(c).is_some()
         }
         (Value::UsbMode(_), _, _) => false,
         (Value::Socd(mode), Value::Socd(_), Control::Gamepad(_)) => {
@@ -367,7 +380,9 @@ pub fn accepts(pid: u16, key: &str, saved: Value) -> bool {
                 }
                 Control::Sound(Audio::Cosplay) => Value::Effect(3, [0; 3]),
                 Control::Sound(Audio::Light) | Control::Zone { .. } => Value::Brightness(0),
-                Control::Sound(Audio::Power | Audio::Sidetone | Audio::DoNotDisturb)
+                Control::Sound(
+                    Audio::Power | Audio::Sidetone | Audio::DoNotDisturb | Audio::Mute(_),
+                )
                 | Control::MicMute
                 | Control::MicrophoneMute => Value::Toggle(false),
                 Control::Sound(Audio::SideLevel) => Value::MonitorLevel(0),
@@ -380,7 +395,9 @@ pub fn accepts(pid: u16, key: &str, saved: Value) -> bool {
                 Control::Sound(_) => Value::Monitor(0),
                 Control::Camera(_) => saved,
                 Control::MicrophoneVolume => Value::MicrophoneVolume(0),
-                Control::Effect { .. } => Value::Effect(0, [0; 3]),
+                Control::Effect { .. } | Control::BluetoothEffect { .. } => {
+                    Value::Effect(0, [0; 3])
+                }
                 Control::StreamBrightness => Value::StreamLevel(None),
                 #[cfg(not(target_os = "macos"))]
                 Control::BoardColor(_) => Value::BoardColor([0; 3]),

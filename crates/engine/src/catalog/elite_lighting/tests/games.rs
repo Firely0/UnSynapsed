@@ -19,16 +19,84 @@ fn unit() -> Unit {
 }
 
 #[test]
+fn sdk_button_light_needs_an_authorized_worker_and_fresh_focus_through_the_transfer() {
+    use crate::{
+        chroma::{
+            reactive::{Player, Route},
+            testing::{send, with_reactive_client},
+        },
+        studio::{
+            layout::Selection,
+            trigger::{Keys, keyboard_keys},
+        },
+    };
+    with_reactive_client(PID, |feed, port, session| {
+        let source = Unit::new(0x026c, b"keyboard", 8);
+        let selected = Route {
+            session,
+            source,
+            output: unit(),
+            layout: 1,
+            keys: Keys::Linked {
+                model: source.pid,
+                selection: Selection {
+                    layout: 1,
+                    cells: keyboard_keys(source.pid, 1).unwrap()[&4].clone(),
+                },
+            },
+        };
+        Scope::Device(unit()).run(|| {
+            for cancel in [true, false] {
+                let (focus, ticket) = feed.allow_reactive(&selected, true).unwrap();
+                let request =
+                    json!({"effect":"CHROMA_REACTIVE","param":{"duration":2,"color":0x332211}});
+                assert_eq!(send(port, "PUT", "/chromasdk/mouse", &request)["result"], 0);
+                let mut paint = feed.snapshot().product(&PRODUCTS[&PID]).unwrap().clone();
+                let m = mouse();
+                let before = m.borrow().effects.clone();
+                let mut bank = scenes::Bank::default();
+                assert!(bank.begin_discrete(PID, link(&m), &paint).is_err());
+                assert_eq!(m.borrow().reports, 0);
+                let mut player = Player::new(ticket);
+                player.simulate(|| Ok(true));
+                player
+                    .render(PID, &mut paint, |u| u == source || u == unit())
+                    .unwrap();
+                bank.begin_discrete(PID, link(&m), &paint).unwrap();
+                if cancel {
+                    assert!(!focus.update(false));
+                }
+                bank.tick().unwrap();
+                if cancel {
+                    assert!(m.borrow().writes.is_empty());
+                } else {
+                    assert_eq!(
+                        m.borrow().writes,
+                        [
+                            vec![0, 1, 1, 0, 0, 1, 17, 34, 51],
+                            vec![0, 4, 1, 0, 0, 1, 17, 34, 51],
+                        ]
+                    );
+                }
+                bank.end_games(&Default::default()).unwrap();
+                assert_eq!(m.borrow().effects, before);
+                assert_eq!(m.borrow().writes.len(), if cancel { 0 } else { 4 });
+            }
+        })
+    })
+}
+
+#[test]
 fn the_two_cells_keep_the_original_effects_through_game_handoff() -> Result<()> {
     assert!(scenes::game_candidate(PID));
-    assert!(!scenes::candidate(PID));
+    assert!(scenes::candidate(PID));
     Scope::Device(unit()).run(|| {
         let m = mouse();
         let before = m.borrow().effects.clone();
         let mut bank = scenes::Bank::default();
         let out = Output::Product(PID);
         let mut colors = paint(0x332211, 0x665544);
-        bank.begin_elite(link(&m), &colors)?;
+        bank.begin_discrete(PID, link(&m), &colors)?;
         assert_eq!(bank.game_owner(out), Some(1));
         assert!(bank.tokens().next().is_none());
         assert!(bank.animated());
@@ -67,7 +135,7 @@ fn changed_colors_are_throttled_per_completed_update_and_skip_unchanged_zones() 
         m.borrow_mut().lost_ack = true;
         let before = m.borrow().effects.clone();
         let mut l = link(&m);
-        let mut game = Game::open(&mut l)?;
+        let mut game = Playback::open(&mut l)?;
         let start = Instant::now();
         game.show(&mut l, &paint(0x332211, 0x665544).frame, start)?;
         let reports = m.borrow().reports;
@@ -93,6 +161,8 @@ fn both_lit_static_capable_zones_and_one_selected_direct_mouse_are_required() {
         |m| m.regions.truncate(5),
         |m| m.levels[0] = 0,
         |m| m.levels[1] = 0,
+        |m| m.live[0] = 0,
+        |m| m.live[1] = 0,
         |m| m.masks[0] = vec![1, 2, 3],
         |m| m.effects[0] = vec![0, 1, 1, 0, 0, 1, 0, 0, 0],
         |m| m.effects[1] = vec![0, 4, 2, 1, 0, 1, 0, 0, 0],
@@ -101,7 +171,7 @@ fn both_lit_static_capable_zones_and_one_selected_direct_mouse_are_required() {
     for setup in invalid {
         let m = mouse();
         setup(&mut m.borrow_mut());
-        Scope::Device(unit()).run(|| assert!(Game::open(&mut link(&m)).is_err()));
+        Scope::Device(unit()).run(|| assert!(Playback::open(&mut link(&m)).is_err()));
         assert!(m.borrow().writes.is_empty());
     }
     let m = mouse();
@@ -110,18 +180,18 @@ fn both_lit_static_capable_zones_and_one_selected_direct_mouse_are_required() {
         Scope::Device(Unit::paired(PID, b"elite")),
         Scope::Device(Unit::new(0x0046, b"elite", 1)),
     ] {
-        scope.run(|| assert!(Game::open(&mut link(&m)).is_err()));
+        scope.run(|| assert!(Playback::open(&mut link(&m)).is_err()));
     }
     Scope::Device(unit()).run(|| {
         let mut bank = scenes::Bank::default();
         let keyboard = fixture(Kind::Keyboard, json!({"effect":"CHROMA_NONE"}));
-        assert!(bank.begin_elite(link(&m), &keyboard).is_err());
+        assert!(bank.begin_discrete(PID, link(&m), &keyboard).is_err());
         let mut wrong = link(&m);
         wrong.pid = 0x0046;
         let mut colors = paint(1, 2);
-        assert!(bank.begin_elite(wrong, &colors).is_err());
+        assert!(bank.begin_discrete(PID, wrong, &colors).is_err());
         colors.owner = 0;
-        assert!(bank.begin_elite(link(&m), &colors).is_err());
+        assert!(bank.begin_discrete(PID, link(&m), &colors).is_err());
     });
     assert_eq!(m.borrow().reports, 0);
 }
@@ -132,6 +202,8 @@ fn between_zone_edits_a_level_peer_or_permission_change_prevents_all_further_wri
     let interventions: &[fn(&mut Mouse)] = &[
         |m| m.levels[0] = 0,
         |m| m.levels[1] += 1,
+        |m| m.live[0] = 0,
+        |m| m.live[1] += 1,
         |m| m.effects[0][7] = 99,
         |m| m.effects[1][8] = 99,
         |m| m.masks[1] = vec![4, 1, 2, 3],
@@ -144,7 +216,7 @@ fn between_zone_edits_a_level_peer_or_permission_change_prevents_all_further_wri
             scenes::with_device_lighting(Default::default(), || -> Result<()> {
                 scenes::device_lighting_routes([(PID, unit())].into());
                 let mut bank = scenes::Bank::default();
-                bank.begin_elite(link(&m), &paint(1, 2))?;
+                bank.begin_discrete(PID, link(&m), &paint(1, 2))?;
                 assert!(bank.tick().is_err());
                 assert!(bank.game_owner(Output::Product(PID)).is_none());
                 bank.end_games(&Default::default())
@@ -161,7 +233,7 @@ fn static_rechecks_and_stop_do_not_hide_or_reverse_external_edits() -> Result<()
         for recheck in [false, true] {
             let m = mouse();
             let mut l = link(&m);
-            let mut game = Game::open(&mut l)?;
+            let mut game = Playback::open(&mut l)?;
             let colors = paint(1, 2);
             let start = Instant::now();
             game.show(&mut l, &colors.frame, start)?;
@@ -194,7 +266,7 @@ fn neither_a_missing_reply_nor_a_peer_mutation_allows_an_unverified_retry() -> R
             m.borrow_mut().lost_ack = true;
             m.borrow_mut().change_other = !ignored;
             let mut bank = scenes::Bank::default();
-            bank.begin_elite(link(&m), &paint(1, 2))?;
+            bank.begin_discrete(PID, link(&m), &paint(1, 2))?;
             assert!(bank.tick().is_err());
             bank.end_games(&Default::default())?;
             assert_eq!(m.borrow().writes.len(), 1);
@@ -218,7 +290,7 @@ fn revoked_permission_or_a_new_arrival_also_blocks_cleanup() -> Result<()> {
                 scenes::with_device_lighting(policy.clone(), || -> Result<()> {
                     scenes::device_lighting_routes([(PID, unit())].into());
                     let mut bank = scenes::Bank::default();
-                    bank.begin_elite(link(&m), &paint(1, 2))?;
+                    bank.begin_discrete(PID, link(&m), &paint(1, 2))?;
                     bank.tick()?;
                     let reports = m.borrow().reports;
                     match action {

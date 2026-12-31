@@ -102,6 +102,9 @@ impl Change {
     }
 
     pub fn readback(self, rows: &Readings) -> Readback {
+        if matches!(self.control, Control::BluetoothEq(_)) {
+            return super::ble::equalizer::readback(self, rows);
+        }
         let Some((fresh, actual)) = self.refreshed(rows) else {
             return Readback::Unavailable;
         };

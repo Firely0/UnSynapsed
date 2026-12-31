@@ -131,7 +131,7 @@ fn mode(t: &IMFMediaType) -> Option<Mode> {
         format,
     )
 }
-pub(super) fn run(device: String, output: &mut Producer) -> Result<()> {
+pub(super) fn run(device: String, selection: &Selection<'_>, output: &mut Producer) -> Result<()> {
     // SAFETY: create and drop all COM objects in a fresh MTA on this thread.
     // Use the exact symbolic link from KSCATEGORY_VIDEO_CAMERA. There is no
     // default camera, file source, URL or microphone fallback.
@@ -149,10 +149,11 @@ pub(super) fn run(device: String, output: &mut Producer) -> Result<()> {
             &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
             &HSTRING::from(device),
         )?;
-        let source = Source(
+        let source = selection.pinned(|| {
             MFCreateDeviceSource(&props)
-                .context("Cannot open video. Check camera permissions and other applications.")?,
-        );
+                .map(Source)
+                .context("Cannot open video. Check camera permissions and other applications.")
+        })?;
         props = attributes(1)?;
         let (tx, rx) = mpsc::sync_channel(1);
         let callback: IMFSourceReaderCallback = Callback(tx).into();
@@ -171,6 +172,7 @@ pub(super) fn run(device: String, output: &mut Producer) -> Result<()> {
         }
         output.offer(types.iter().map(|v| v.0).collect())?;
         while let Some(selected) = output.desired() {
+            selection.check()?;
             let (_, video) = types
                 .iter()
                 .find(|v| v.0 == selected)

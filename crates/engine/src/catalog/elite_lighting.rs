@@ -1,12 +1,12 @@
 //! DeathAdder Elite (005C) logo and wheel on the direct USB connection.
 //! The two fixed 0F/84 brightness selectors already in the catalog remain
 //! independent. Only accept live (slot zero) effects that round-trip on both
-//! LEDs. The temporary game player reuses this same checked one-zone
-//! edit. There is no matrix, Studio endpoint or saved-profile effect.
+//! LEDs. Studio and games share the same checked one-zone edits. There
+//! is no matrix command or saved-profile effect.
 use super::{Change, Control, Link, Readings, Value, effect_control, presets, region_records};
 use anyhow::{Context, Result, ensure};
 mod game;
-pub(super) use game::Game;
+pub(super) use game::Playback;
 
 pub(super) const PID: u16 = 0x005c;
 const TX: u8 = 0x3f;
@@ -83,7 +83,7 @@ pub(super) fn apply(l: &mut Link, allowed: &[(Control, Value)], change: Change) 
     apply_checked(l, allowed, change, |_| Ok(()))
 }
 
-// Keep the dedicated game's two-effect and two-level receipt separate
+// Keep the player's two-effect and two-level receipt separate
 // from the rest of the mouse editor. Never infer an effect from a level.
 fn snapshot(l: &mut Link) -> Result<[(Control, Value); 4]> {
     let [wheel, logo] = effects(l)?;
@@ -139,6 +139,7 @@ mod tests {
     use crate::link::Transport;
     use std::{cell::RefCell, rc::Rc};
     mod games;
+    mod studio;
 
     type Handoff = Box<dyn FnOnce(&mut Mouse)>;
 
@@ -151,6 +152,8 @@ mod tests {
         masks: [Vec<u8>; 2],
         effects: [Vec<u8>; 2],
         levels: [u8; 2],
+        live: [u8; 2],
+        level_writes: Vec<(u8, u8)>,
         writes: Vec<Vec<u8>>,
         ignore: bool,
         lost_ack: bool,
@@ -163,6 +166,7 @@ mod tests {
             masks: [vec![1, 1, 2, 3, 5, 8, 0], vec![4, 1, 2, 3, 4, 5, 8]],
             effects: [vec![0, 1, 3, 0, 0, 0], vec![0, 4, 1, 0, 0, 1, 1, 2, 3]],
             levels: [85, 73],
+            live: [192, 128],
             ..Default::default()
         }))
     }
@@ -182,6 +186,12 @@ mod tests {
             };
             let result = match &packet[5..] {
                 [3, 15, 0x84, 1, z, ..] => vec![1, *z, m.levels[index(*z)]],
+                [3, 15, 0x84, 0, z, ..] => vec![0, *z, m.live[index(*z)]],
+                [3, 15, 4, 0, z, n, ..] => {
+                    m.live[index(*z)] = *n;
+                    m.level_writes.push((*z, *n));
+                    vec![0, *z, *n]
+                }
                 [80, 15, 0x80, ..] if !m.paired => m.regions.clone(),
                 [80, 15, 0x81, z, ..] if !m.paired => m.masks[index(*z)].clone(),
                 [80, 15, 0x82, 0, z, ..] if !m.paired => m.effects[index(*z)].clone(),
@@ -266,7 +276,7 @@ mod tests {
 
     #[test]
     fn verified_effects_change_only_one_zone_and_can_be_restored() {
-        assert!(!scenes::candidate(PID));
+        assert!(scenes::candidate(PID));
         let m = mouse();
         let before = m.borrow().effects.clone();
         for idx in 0..2 {

@@ -1,7 +1,7 @@
 //! Layla command mode, on the same authenticated product route as the battery.
 //! The device worker owns the original handle until Stop, including after
 //! a radio failure. Never send a restore to a newly discovered pod.
-use super::Connection;
+use super::Shared;
 use super::{
     Channel,
     accessory::{response, transaction},
@@ -49,23 +49,10 @@ impl InputId {
     }
     #[cfg(any(target_os = "linux", test))]
     pub fn address(id: &str) -> Result<Self> {
-        let mut parts = id.split(':');
-        let mut bytes = [0u8; 6];
-        for byte in &mut bytes {
-            let Some(p) = parts
-                .next()
-                .filter(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
-            else {
-                bail!("Missing the Pod’s Bluetooth address")
-            };
-            *byte = u8::from_str_radix(p, 16)?;
-        }
-        let v = Self::Address(bytes);
-        ensure!(
-            parts.next().is_none() && v.valid(),
-            "Invalid Bluetooth address"
-        );
-        Ok(v)
+        let Some(bytes) = super::address_bytes(id) else {
+            bail!("Missing the Pod’s Bluetooth address")
+        };
+        Ok(Self::Address(bytes))
     }
     #[cfg(any(target_os = "macos", test))]
     pub fn serial(text: &str) -> Result<Self> {
@@ -152,27 +139,27 @@ fn enter(io: &dyn Channel, input: InputId, service: InputId, deadline: Instant) 
     Ok(())
 }
 
-pub struct Playback(Option<Rc<Connection>>);
+pub struct Playback(Option<Shared>);
 impl Playback {
     pub fn start(input: InputId, deadline: Instant) -> Result<Self> {
-        let io = shared(PID)?;
+        let (io, access) = shared(PID)?;
         ensure!(
             io.product(super::Family::Pod)? == PID,
             "Unexpected Control Pod identity"
         );
         let service = io.pod_identity(input)?;
         enter(io.as_ref(), input, service, deadline)?;
-        Ok(Self(Some(io)))
+        Ok(Self(Some((io, access))))
     }
     pub fn verify(&self) -> Result<()> {
-        let Some(io) = &self.0 else {
+        let Some((io, _)) = &self.0 else {
             bail!("Control Pod session ended")
         };
         ensure!(read(io.as_ref())? == PLAYBACK, "Control Pod mode changed.");
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
-        if let Some(io) = self.0.take() {
+        if let Some((io, _access)) = self.0.take() {
             restore(io.as_ref())?;
         }
         Ok(())
@@ -233,7 +220,7 @@ impl Destination {
             pod.pid == PID && pod.initial.iter().any(|(c, _)| *c == Control::PodBattery),
             "Read the paired Control Pod first."
         );
-        let io = shared(PID)?;
+        let (io, _access) = shared(PID)?;
         ensure!(
             Rc::ptr_eq(&io, &pod.connection),
             "The Bluetooth connection changed. Scan again."
@@ -266,10 +253,12 @@ impl Destination {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Stream;
     use super::*;
     use std::{cell::Cell, time::Duration};
     #[derive(Default)]
     struct Radio {
+        stream: Stream,
         state: Cell<[u8; 2]>,
         reply: Cell<Option<Vec<u8>>>,
         writes: Cell<usize>,
@@ -277,7 +266,11 @@ mod tests {
         wrong_tx: Cell<bool>,
     }
     impl Channel for Radio {
-        fn send(&self, data: &[u8]) -> Result<()> {
+        fn stream(&self) -> &Stream {
+            &self.stream
+        }
+
+        fn transmit(&self, data: &[u8]) -> Result<()> {
             let mut reply = vec![data[0], 0, 0, 0, 0, 0, 0, 2];
             match data {
                 [_, 0, 0, 0, 1, 0x82, 0, 0] => {
@@ -299,7 +292,7 @@ mod tests {
             self.reply.set(Some(reply));
             Ok(())
         }
-        fn receive(&self) -> Result<Vec<u8>> {
+        fn next_packet(&self) -> Result<Vec<u8>> {
             self.reply.take().ok_or_else(|| anyhow::anyhow!("No reply"))
         }
     }

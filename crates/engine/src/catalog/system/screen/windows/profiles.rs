@@ -29,9 +29,13 @@ impl Drop for Allocation {
 
 // WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, CPT_ICC,
 // CPST_STANDARD_DISPLAY_COLOR_MODE from icm.h.
+const SYSTEM: i32 = 0;
 const USER: i32 = 1;
 const ICC: i32 = 0;
 const SDR: i32 = 7;
+const HDR: i32 = 8;
+const STANDARD_ONLY: &str = "Use standard color mode for ICC profile switching.";
+const USER_ONLY: &str = "Enable per-user display profiles in Windows Color Management first.";
 type Scope = unsafe extern "system" fn(LUID, u32, *mut i32) -> i32;
 type List = unsafe extern "system" fn(i32, LUID, u32, *mut *mut *mut u16, *mut u32) -> i32;
 type Get = unsafe extern "system" fn(i32, LUID, u32, i32, i32, *mut *mut u16) -> i32;
@@ -81,22 +85,28 @@ unsafe fn name(ptr: *const u16) -> Result<String> {
     }
     bail!("Invalid color profile name")
 }
-pub(super) fn read(out: &Output) -> Result<Profiles> {
-    let api = open()?;
-    let (a, id) = (out.luid, out.source);
-    let mut scope = -1;
-    let mut names = Vec::new();
-    // SAFETY: output pointers are writable and the profile names are copied
-    // before each Windows buffer is released. Never change global associations.
+// WCS subtypes describe associations, not the display's vendor preset.
+// HDR uses EXTENDED. Wide-color SDR still uses STANDARD.
+// https://learn.microsoft.com/en-us/windows/win32/wcs/advanced-color-icc-profiles
+fn association(signal: Option<Signal>, scope: i32) -> Result<(i32, Option<&'static str>)> {
+    ensure!(matches!(scope, SYSTEM | USER), USER_ONLY);
+    let (kind, locked) = match signal {
+        Some(Signal::Standard) => (SDR, (scope == SYSTEM).then_some(USER_ONLY)),
+        Some(Signal::Wide) => (SDR, Some(STANDARD_ONLY)),
+        Some(Signal::Hdr) => (HDR, Some(STANDARD_ONLY)),
+        Some(Signal::Advanced) | None => bail!(STANDARD_ONLY),
+    };
+    Ok((kind, locked))
+}
+
+fn names(api: &Api, out: &Output) -> Result<Vec<String>> {
+    let mut count = 0;
+    let mut data = null_mut();
+    // SAFETY: list and count are writable. The returned pointer table
+    // and strings remain allocated until each name has been copied.
     unsafe {
         ensure!(
-            (api.scope)(a, id, &mut scope) >= 0 && scope == USER,
-            "Enable per-user display profiles in Windows Color Management first."
-        );
-        let mut count = 0u32;
-        let mut data = null_mut();
-        ensure!(
-            (api.list)(USER, a, id, &mut data, &mut count) >= 0 && !data.is_null(),
+            (api.list)(USER, out.luid, out.source, &mut data, &mut count) >= 0 && !data.is_null(),
             "No profiles associated with this display"
         );
         let _list = Allocation(data.cast());
@@ -104,28 +114,80 @@ pub(super) fn read(out: &Output) -> Result<Profiles> {
             (1..=1024).contains(&count),
             "No selectable display profiles"
         );
-        for &ptr in std::slice::from_raw_parts(data, count as usize) {
-            names.push(name(ptr)?);
-        }
+        std::slice::from_raw_parts(data, count as usize)
+            .iter()
+            .map(|&ptr| name(ptr))
+            .collect()
+    }
+}
+pub(super) fn read(out: &Output) -> Result<Profiles> {
+    let api = open()?;
+    let (a, id) = (out.luid, out.source);
+    let mut scope = -1;
+    // SAFETY: output pointers are writable. Read the default on its
+    // actual scope even if editing is unavailable or listing fails.
+    unsafe {
+        ensure!((api.scope)(a, id, &mut scope) >= 0, USER_ONLY);
+        let (kind, mut read_only) = association(out.signal, scope)?;
         let mut ptr = null_mut();
         ensure!(
-            (api.get)(USER, a, id, ICC, SDR, &mut ptr) >= 0 && !ptr.is_null(),
-            "No standard display profile selected"
+            (api.get)(scope, a, id, ICC, kind, &mut ptr) >= 0 && !ptr.is_null(),
+            "No active ICC profile was reported for this display."
         );
         let _default = Allocation(ptr.cast());
         let current = name(ptr)?;
-        Ok(Profiles { names, current })
+        let names = if read_only.is_none() {
+            names(&api, out).unwrap_or_else(|_| {
+                read_only = Some("No selectable color profiles are associated with this panel.");
+                vec![current.clone()]
+            })
+        } else {
+            vec![current.clone()]
+        };
+        Profiles {
+            names,
+            current,
+            read_only,
+        }
+        .normalize()
+        .map_err(anyhow::Error::msg)
     }
 }
-pub(super) fn apply(out: &Output, profile: &str) -> Result<()> {
+pub(super) fn apply(out: &Output, panel: &Panel, profile: &str) -> Result<()> {
     let api = open()?;
+    let actual = read(out)?;
     ensure!(
-        read(out)?.names.iter().any(|s| s == profile),
+        actual.read_only.is_none()
+            && panel.colors.as_ref().ok() == Some(&actual)
+            && actual.names.iter().any(|s| s == profile),
         "Profile is no longer associated with this display"
     );
     let wide = profile.encode_utf16().chain([0]).collect::<Vec<_>>();
     // SAFETY: a terminated string reported by this exact display and account.
     let hr = unsafe { (api.set)(USER, wide.as_ptr(), ICC, SDR, out.luid, out.source) };
     ensure!(hr >= 0, "Windows rejected the color profile ({hr:#x})");
+    Ok(())
+}
+
+#[test]
+fn only_standard_per_user_profiles_are_writable() -> Result<()> {
+    assert_eq!(association(Some(Signal::Standard), USER)?, (SDR, None));
+    assert_eq!(
+        association(Some(Signal::Standard), SYSTEM)?,
+        (SDR, Some(USER_ONLY))
+    );
+    for scope in [SYSTEM, USER] {
+        assert_eq!(
+            association(Some(Signal::Wide), scope)?,
+            (SDR, Some(STANDARD_ONLY))
+        );
+        assert_eq!(
+            association(Some(Signal::Hdr), scope)?,
+            (HDR, Some(STANDARD_ONLY))
+        );
+        assert!(association(Some(Signal::Advanced), scope).is_err());
+        assert!(association(None, scope).is_err());
+    }
+    assert!(association(Some(Signal::Standard), -1).is_err());
     Ok(())
 }

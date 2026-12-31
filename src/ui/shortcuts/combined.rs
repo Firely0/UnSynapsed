@@ -116,6 +116,7 @@ impl App {
         mut draft: Assignment,
         old: Option<Combined>,
         original: Assignment,
+        holdable: bool,
     ) -> Assignment {
         if draft.binding.kind != ActionKind::Shortcut {
             if old.is_some() {
@@ -168,7 +169,10 @@ impl App {
                         mouse = Binding::new(ActionKind::DoubleClick);
                     }
                 });
-            if matches!(mouse.value, 9 | 10 | 104 | 105) && mouse.kind != ActionKind::DoubleClick {
+            if (holdable || mouse.kind == ActionKind::TurboMouse)
+                && matches!(mouse.value, 9 | 10 | 104 | 105)
+                && mouse.kind != ActionKind::DoubleClick
+            {
                 let mut repeat = mouse.kind == ActionKind::TurboMouse;
                 if ui.checkbox(&mut repeat, tr("Repeat while held")).changed() {
                     mouse.kind = if repeat {
@@ -176,7 +180,7 @@ impl App {
                     } else {
                         ActionKind::Mouse
                     };
-                    mouse.count = if repeat { 7 } else { 1 };
+                    mouse.count = if repeat { Binding::REPEAT_RATE } else { 1 };
                 }
             }
         });
@@ -186,9 +190,15 @@ impl App {
         };
         caption(
             ui,
-            tr(
-                "UnSynapsed must be running. The keyboard command starts 30 ms before the mouse action.",
-            ),
+            if c.mouse.kind == ActionKind::TurboMouse {
+                tr(
+                    "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.",
+                )
+            } else {
+                tr(
+                    "UnSynapsed must be running. The keyboard command starts 30 ms before the mouse action.",
+                )
+            },
         );
         if old.as_ref() == Some(&c) {
             return original;

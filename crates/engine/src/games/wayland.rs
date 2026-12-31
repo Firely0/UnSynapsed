@@ -103,15 +103,17 @@ pub fn available() -> bool {
     !crate::foreground::LINUX_SESSION.inherited_socket && Backend::detect(false).is_some()
 }
 
-/// One read of the regular output-only observer. Never request a window
-/// token, pointer sample or a login permission to run a settings check.
-pub(crate) fn sees_application() -> bool {
-    available()
-        && DESKTOP
-            .lock()
-            .ok()
-            .and_then(|mut s| s.sample(false, None))
-            .is_some_and(|w| w.program.is_some())
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusInfo {
+    pub program: bool,
+    pub window: bool,
+    pub fullscreen: bool,
+}
+
+/// Output-only metadata. A compositor window ID can be available even
+/// though no application has requested or been granted an input token.
+pub(crate) fn focus_info() -> Option<FocusInfo> {
+    DESKTOP.lock().ok()?.info()
 }
 
 /// A different program and a compositor between two windows both end
@@ -160,7 +162,23 @@ fn effective(
 }
 
 impl Focus {
+    fn info(&mut self) -> Option<FocusInfo> {
+        let sample = self.observation(false, None)?;
+        Some(FocusInfo {
+            program: sample.window.program.is_some(),
+            window: sample.view.is_some_and(|v| v.id.is_some()),
+            fullscreen: sample.window.fullscreen.is_some(),
+        })
+    }
     fn sample(&mut self, input: bool, wake: Option<&Wake>) -> Option<Window> {
+        let sample = self.observation(input, wake)?;
+        let mut window = sample.window.clone();
+        if !input || sample.at?.elapsed() >= INPUT_REFRESH * 2 {
+            window.id = None;
+        }
+        Some(window)
+    }
+    fn observation(&mut self, input: bool, wake: Option<&Wake>) -> Option<watch::Ref<'_, Sample>> {
         let now = Instant::now();
         {
             let mut demand = self.demand.lock().ok()?;
@@ -194,11 +212,7 @@ impl Focus {
         if elapsed >= REFRESH + REQUEST_TIMEOUT * 2 || rx.has_changed().is_err() {
             return None;
         }
-        let mut window = sample.window.clone();
-        if !input || elapsed >= INPUT_REFRESH * 2 {
-            window.id = None;
-        }
-        Some(window)
+        Some(sample)
     }
 }
 

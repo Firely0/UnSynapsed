@@ -160,7 +160,24 @@ fn move_uses_the_connected_edition_and_keeps_offline_defaults_offline() {
 #[test]
 fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
     let ctx = Context::default();
-    for (model, id) in [(0x0221, 1), (0x005c, 0), (0x0c00, 0)] {
+    for (model, id) in [
+        (0x0221, 1),
+        (0x0046, 0),
+        (0x0c00, 0),
+        (0x0203, 12),
+        (0x0209, 16),
+        (0x0211, 3),
+        (0x0216, 1),
+        (0x0239, 1),
+        (0x02e0, 1),
+        (0x02e1, 12),
+        (0x051c, 0),
+        (0x056b, 0),
+        (0x0554, 0),
+        (0x0574, 0),
+        (0x05ab, 0),
+        (0x0f36, 0),
+    ] {
         let target = Output::Product(model);
         let map = layout::design::find(model, id).unwrap();
         let mut editor = Editor::default();
@@ -201,6 +218,359 @@ fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
         assert!(editor.canvas.retry_lighting.is_none());
         assert_eq!(before, editor.draft);
     }
+}
+
+#[test]
+fn wrist_rest_selectors_reach_only_the_assigned_light_after_a_rotation() {
+    for (id, map) in layout::variants(0x028d) {
+        let art = art::for_layout(map);
+        for turn in crate::studio::Orientation::ALL {
+            for scale in [0.08, 0.36] {
+                let view =
+                    art::View::centered(pos2(220., 180.), art.bounds().unwrap(), scale, turn);
+                let rects: Vec<_> = map.visible().map(|c| (c, chip(c, view))).collect();
+                let mut reached = BTreeSet::new();
+                for (cell, rect) in &rects {
+                    if cell.id < 0x900 {
+                        continue;
+                    }
+                    // Rounded corners have their own curved hit area.
+                    let hit = [0.5, 0.25, 0.75, 0.1, 0.9].into_iter().any(|x| {
+                        [0.5, 0.25, 0.75, 0.1, 0.9].into_iter().any(|y| {
+                            let p = rect.min + rect.size() * vec2(x, y);
+                            let probe = Rect::from_center_size(p, Vec2::splat(0.5));
+                            hit_cell(&rects, &art, p, view) == Some(*cell)
+                                && art.intersects(cell.id, *rect, probe, view)
+                                && !rects.iter().any(|(other, r)| {
+                                    other.id != cell.id && art.intersects(other.id, *r, probe, view)
+                                })
+                        })
+                    });
+                    assert!(hit, "028D.{id} {:X} {turn:?}", cell.id);
+                    reached.insert(cell.leds[0]);
+                }
+                assert_eq!(reached, (0xe0..=0xf3).collect());
+            }
+        }
+    }
+}
+
+#[test]
+fn clicks_and_small_drags_agree_on_the_painted_light_or_its_external_handle() {
+    let mut points = vec![
+        // Painted mouse strips. The corresponding handles are outside.
+        (0x0059, 0, 34., 577., Some(0x100)),
+        (0x0060, 0, 34., 577., Some(0x100)),
+        (0x006c, 0, 103., 1007., Some(0x100)),
+        (0x0070, 0, 34., 577., Some(0x100)),
+        (0x0086, 0, 72., 810., Some(0x100)),
+        (0x0059, 0, -175., 577., Some(0x100)),
+        (0x0287, 1, 4079., 219., Some(0x119)),
+        (0x02b3, 1, 25., 532., Some(0x200)),
+        (0x0f08, 0, 34., 330., Some(0)),
+        (0x0f08, 0, -177., 330., Some(0)),
+        (0x0f08, 0, 4062., 330., Some(6)),
+        (0x0f08, 0, 4250., 330., Some(6)),
+        (0x0f13, 0, 1087., 3122., Some(1)),
+        (0x0f13, 0, 2080., 3122., Some(1)),
+        (0x0c06, 0, 5., 942., Some(0)),
+        (0x0c06, 0, 2048., 942., None),
+        // Grouped media lights, volume and microphone controls.
+        (0x0266, 12, 3408., 198., Some(0x14)),
+        (0x0266, 12, 3582., 198., Some(0x14)),
+        (0x0266, 12, 3755., 198., Some(0x14)),
+        (0x0266, 12, 3985., 198., Some(0x16)),
+        (0x056f, 0, 1069., 1024., Some(3)),
+        (0x056f, 0, 1782., 1024., Some(6)),
+        (0x056f, 0, 2494., 1024., Some(9)),
+        // These smaller keyboard zones overlap the bounds of a larger zone.
+        (0x028f, 1, 909., 473., Some(2)),
+        (0x028f, 1, 320., 565., Some(0)),
+        (0x02a1, 2, 903., 467., Some(1)),
+        (0x02a3, 1, 1148., 582., Some(2)),
+        (0x02c4, 1, 2669., 624., Some(11)),
+    ];
+    for (edition, _) in layout::design::variants(0x028d) {
+        for (x, id) in [
+            (3416., 0x115),
+            (3584., 0x116),
+            (3743., 0x117),
+            (3907., 0x118),
+        ] {
+            points.push((0x028d, edition, x, 217., Some(id)));
+        }
+    }
+    for (model, edition, x, y, id) in points {
+        let map = layout::design::find(model, edition).unwrap();
+        let art = art::for_layout(map);
+        for turn in crate::studio::Orientation::ALL {
+            for scale in [0.08, 0.36] {
+                let view = art::View::centered(pos2(200., 180.), Rect::ZERO, scale, turn);
+                let rects = display_cells(map, view);
+                let point = view.point(pos2(x, y));
+                let desc = format!("{model:04X}.{edition} {point:?} {turn:?}");
+                assert_eq!(
+                    hit_cell(&rects, &art, point, view).map(|c| c.id),
+                    id,
+                    "{desc}"
+                );
+                let marquee = Rect::from_center_size(point, Vec2::splat(2.25));
+                assert_eq!(
+                    marquee_hits(&rects, &art, marquee, view),
+                    id.into_iter().collect(),
+                    "{desc}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn marquee_keeps_crossed_lights_and_full_zone_selections() {
+    for (model, edition, from, to, expected) in [
+        (0x028f, 1, [909., 473.], [1740., 473.], vec![2, 3, 4]),
+        (
+            0x0266,
+            12,
+            [3408., 198.],
+            [4067., 22.],
+            vec![0x14, 0x16, 0x17],
+        ),
+        (0x0f08, 0, [-100., 330.], [4250., 330.], vec![0, 6]),
+    ] {
+        let map = layout::design::find(model, edition).unwrap();
+        let art = art::for_layout(map);
+        let expected: Set = expected.into_iter().collect();
+        for turn in crate::studio::Orientation::ALL {
+            let view = art::View::centered(pos2(200., 180.), Rect::ZERO, 0.08, turn);
+            let cells = display_cells(map, view);
+            let marquee = Rect::from_two_pos(view.point(from.into()), view.point(to.into()));
+            assert_eq!(
+                marquee_hits(&cells, &art, marquee, view),
+                expected,
+                "{model:04X}.{edition} {turn:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_distinct_map_has_individually_reachable_canvas_targets() {
+    let mut seen = BTreeSet::new();
+    for model in layout::design::models() {
+        for (id, map) in layout::design::variants(model) {
+            if !seen.insert(std::ptr::from_ref(map)) {
+                continue;
+            }
+            let art = art::for_layout(map);
+            let bounds =
+                Rect::from_min_size(Pos2::ZERO, vec2(map.size[0] as f32, map.size[1] as f32));
+            for turn in crate::studio::Orientation::ALL {
+                for scale in [0.08, 0.36] {
+                    let view = art::View::centered(pos2(220., 180.), bounds, scale, turn);
+                    let rects = display_cells(map, view);
+                    for (cell, rect) in &rects {
+                        let selected = |x, y| {
+                            let pt = rect.min + rect.size() * vec2(x, y);
+                            if !art.hit(cell.id, *rect, pt, view)
+                                || hit_cell(&rects, &art, pt, view) != Some(*cell)
+                            {
+                                return false;
+                            }
+                            // All drags pass the canvas threshold of three points.
+                            [Vec2::splat(2.25), vec2(0.4, 3.2), vec2(3.2, 0.4)]
+                                .into_iter()
+                                .any(|size| {
+                                    marquee_hits(
+                                        &rects,
+                                        &art,
+                                        Rect::from_center_size(pt, size),
+                                        view,
+                                    ) == Set::from([cell.id])
+                                })
+                        };
+                        // Include the far edges for hollow and slanted targets.
+                        let samples = [
+                            0.5, 0.25, 0.75, 0.1, 0.9, 0.05, 0.95, 0.025, 0.975, 0.01, 0.99,
+                        ];
+                        let reached = samples
+                            .into_iter()
+                            .any(|x| samples.into_iter().any(|y| selected(x, y)))
+                            || (0..49).any(|i| {
+                                (0..49).any(|j| {
+                                    selected((i as f32 + 0.5) / 49., (j as f32 + 0.5) / 49.)
+                                })
+                            });
+                        assert!(
+                            reached,
+                            "{model:04X}.{id} selector {:X} {turn:?} {scale}",
+                            cell.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen.len() >= 400);
+}
+
+#[test]
+fn regional_grids_keep_every_light_reachable_at_four_rotations() {
+    for (model, id) in [
+        (0x028f, 13),
+        (0x02a1, 14),
+        (0x02a3, 20),
+        (0x02a6, 2),
+        (0x02cf, 2),
+        (0x02cf, 7),
+        (0x02d0, 8),
+        (0x02d8, 8),
+        (0x02d4, 2),
+        (0x02d4, 10),
+        (0x02c4, 13),
+        (0x02c4, 14),
+    ] {
+        let map = layout::find(model, id).unwrap();
+        let art = art::for_layout(map);
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(map.size[0] as f32, map.size[1] as f32));
+        for turn in crate::studio::Orientation::ALL {
+            for scale in [0.08, 0.36] {
+                let view = art::View::centered(pos2(220., 180.), bounds, scale, turn);
+                let rects: Vec<_> = map.visible().map(|c| (c, chip(c, view))).collect();
+                for (cell, rect) in &rects {
+                    let reached = [0.5, 0.25, 0.75].into_iter().any(|x| {
+                        [0.5, 0.25, 0.75].into_iter().any(|y| {
+                            let pt = rect.min + rect.size() * vec2(x, y);
+                            hit_cell(&rects, &art, pt, view) == Some(*cell)
+                        })
+                    });
+                    assert!(reached, "{model:04X}.{id} cell {:X} {turn:?}", cell.id);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_keyboard_positions_are_labeled_in_every_language_without_changing_the_selection() {
+    use crate::i18n::Language;
+    let old = Language::current();
+    let ctx = Context::default();
+    for &language in Language::ALL {
+        language.activate();
+        crate::ui::configure_fonts(&ctx);
+        let note = tr("Light positions on this grid are approximate.");
+        if language.code() == "de" {
+            assert_eq!(
+                note,
+                "Die Lichtpositionen in diesem Raster sind ungefähre Angaben."
+            );
+        }
+        for (model, id, live, generic) in [
+            (0x02c4, 13, true, true),
+            (0x02c4, 14, false, true),
+            (0x02d4, 13, true, false),
+            (0x02a6, 2, false, false),
+        ] {
+            let target = Output::Product(model);
+            let cell = layout::find(model, id).unwrap().visible().next().unwrap();
+            let mut editor = Editor::default();
+            let layer = &mut editor.draft.layers[0];
+            layer.target = Some(target);
+            layer.pixels = Some(Selection {
+                layout: id,
+                cells: [cell.id].into(),
+            });
+            let before = editor.draft.clone();
+            let mut maps = Maps::new();
+            let mut zones = Zones::new();
+            if live {
+                zones.insert(target, vec![(5, "Backlight")]);
+                maps.insert(
+                    target,
+                    StudioMap {
+                        id: Some(id),
+                        frames: Ok(()),
+                        ports: None,
+                    },
+                );
+            }
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390., 920.))),
+                    ..Default::default()
+                },
+                |ui| editor.canvas(ui, &zones, &maps, None),
+            );
+            let shown = frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, Shape::Text(t)
+                if t.galley.text() == note && t.visual_bounding_rect().right() <= 391.)
+            });
+            assert_eq!(shown, generic, "{} {model:04X}.{id}", language.code());
+            assert_eq!(editor.draft, before);
+            assert_eq!(editor.canvas.retry_lighting, None);
+            assert_eq!(editor.quick_board(&zones, &maps).unwrap().id, id);
+        }
+    }
+    old.activate();
+}
+
+#[test]
+fn regional_previews_stay_local_on_a_connected_backlight() {
+    use crate::i18n::Language;
+    let ctx = Context::default();
+    let old = Language::current();
+    for &language in Language::ALL {
+        language.activate();
+        crate::ui::configure_fonts(&ctx);
+        for (model, layout, cell, id) in [
+            (0x025d, 12, 0x10e, None),
+            (0x025d, 12, 0x10e, Some(1)),
+            (0x02e3, 1, 0x40f, None),
+        ] {
+            let target = Output::Product(model);
+            let zones = [(target, vec![(5, "Backlight")])].into();
+            let mut editor = Editor::default();
+            let layer = &mut editor.draft.layers[0];
+            layer.target = Some(target);
+            layer.pixels = Some(Selection {
+                layout,
+                cells: [cell].into(),
+            });
+            let before = editor.draft.clone();
+            let maps = [(
+                target,
+                StudioMap {
+                    id,
+                    frames: id.map(|_| ()).ok_or(FrameIssue::UnknownLayout),
+                    ports: None,
+                },
+            )]
+            .into();
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980., 1280.))),
+                    ..Default::default()
+                },
+                |ui| editor.draw(ui, &zones, &maps, None),
+            );
+            let expected = trf!(
+                "{0} supports offline preview only in Studio.",
+                format!("{} · {}", output_name(target), layout_name(layout))
+            );
+            label(&frame, &expected);
+            assert!(!frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == tr("All zones") || t.galley.text() == tr("Check lighting again"))));
+            assert_eq!(editor.draft, before);
+            assert_eq!(editor.canvas.retry_lighting, None);
+            let board = editor.quick_board(&zones, &maps).unwrap();
+            assert!(board.pixels && board.layout.preview_only());
+            assert_eq!(board.id, layout);
+        }
+    }
+    old.activate();
 }
 
 #[test]
@@ -274,6 +644,84 @@ fn disconnected_zone_previews_keep_the_two_speaker_rings_and_the_dock_separate()
     for id in [0x0221, 0x0257, 0xffff] {
         assert!(offline_zones(Output::Product(id)).is_none());
     }
+}
+
+#[test]
+fn studio_preview_random_phase_lasts_until_rewind_and_stays_out_of_the_draft() {
+    let ctx = Context::default();
+    crate::ui::configure_fonts(&ctx);
+    let mut editor = keyboard();
+    editor.draft.layers[0].change(Kind::Breathing);
+    editor.draft.layers[0].motion.trigger = Some(crate::studio::Trigger::Random);
+    let draft = editor.draft.clone();
+    let preview = |e: &Editor| {
+        let mut scene = None;
+        let _ = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            scene = Some(e.canvas.preview(ui, Cow::Borrowed(&e.draft)).into_owned());
+        });
+        scene.unwrap()
+    };
+    let press = |e: &mut Editor, command| {
+        let frame = run(&ctx, e, vec![], Modifiers::NONE);
+        click(&ctx, e, label(&frame, command), Modifiers::NONE);
+    };
+    assert_eq!(preview(&editor), draft);
+    press(&mut editor, "Play preview");
+    assert!(editor.animation.is_some());
+    let playing = preview(&editor);
+    assert_ne!(playing, draft);
+    assert_eq!(
+        serde_json::to_value(&playing).unwrap(),
+        serde_json::to_value(&draft).unwrap()
+    );
+    assert_eq!(preview(&editor), playing);
+    press(&mut editor, "Pause preview");
+    assert!(editor.animation.is_none());
+    assert_eq!(preview(&editor), playing);
+    editor.position = 1711;
+    press(&mut editor, "Play preview");
+    assert_eq!(preview(&editor), playing);
+    press(&mut editor, "Rewind");
+    assert_eq!(editor.position, 0);
+    assert_eq!(preview(&editor), draft);
+    assert_eq!(editor.draft, draft);
+    assert!(editor.history.is_empty());
+}
+
+#[test]
+fn studio_preview_global_swatch_follows_offline_press_and_release() {
+    use crate::studio::trigger::{Edge, Keys, Stop, Trigger};
+    let mut editor = Editor::default();
+    let rgb = [125, 66, 23];
+    let mut layer = Layer::new(Kind::Static, editor.draft.length);
+    layer.motion.trigger = Some(Trigger::Input {
+        keys: Keys::Selected,
+        edge: Edge::Press,
+        stop: Stop::Release,
+    });
+    layer.stops = [(0, rgb), (1000, rgb)].into();
+    editor.draft.layers = vec![layer];
+    editor.draft.level = 100;
+    let draft = editor.draft.clone();
+    let lit = |e: &mut Editor| {
+        let frame = disconnected_frame(e);
+        label(&frame, "Preview");
+        frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect.size() == vec2(24., 20.) && r.fill == swatch(rgb)))
+    };
+    assert!(!lit(&mut editor));
+    editor
+        .canvas
+        .simulated_buttons
+        .get_or_insert_default()
+        .update(true, false, true, Instant::now());
+    assert!(lit(&mut editor));
+    editor
+        .canvas
+        .simulated_buttons
+        .get_or_insert_default()
+        .update(false, true, false, Instant::now());
+    assert!(!lit(&mut editor));
+    assert_eq!(editor.draft, draft);
 }
 
 #[test]
@@ -458,6 +906,71 @@ fn a_new_scene_explains_a_zone_only_connection_and_can_preview_individual_keys()
         .find(|c| c.key == Some(26))
         .unwrap();
     assert_eq!(selection.cells, [key.id].into());
+}
+
+#[test]
+fn rotating_a_board_moves_real_contours_and_the_center_picker_together() {
+    use crate::studio::Orientation;
+    let target = Output::Product(619);
+    let map = layout::find(619, 1).unwrap();
+    let w = map.visible().find(|c| c.key == Some(26)).unwrap();
+    let [x, y, _, _] = w.bounds;
+    let expected = [x, y].map(f32::from);
+    for turn in Orientation::ALL {
+        let ctx = Context::default();
+        let mut e = keyboard();
+        let m = Modifiers::NONE;
+        e.draft.rotate(target, turn);
+        run(&ctx, &mut e, vec![], m);
+        let painted = run(&ctx, &mut e, vec![], m);
+        let point = label(&painted, "W");
+        click(&ctx, &mut e, point, m);
+        assert_eq!(selected(&e), [26], "{turn:?}");
+        let layer = &mut e.draft.layers[0];
+        layer.change(Kind::Wheel);
+        assert_eq!(layer.pixels.as_ref().unwrap().cells, Set::from([w.id]));
+        for room in [false, true] {
+            e.draft.layers[0].motion.canvas_center = room.then_some([0, 0]);
+            e.canvas.center = true;
+            let painted = run(&ctx, &mut e, vec![], m);
+            let point = label(&painted, "W");
+            click(&ctx, &mut e, point, m);
+            let picked = e.draft.local_center(&e.draft.layers[0], map);
+            for i in 0..2 {
+                assert!(
+                    (picked[i] - expected[i]).abs() < 40.,
+                    "{turn:?} {room} {picked:?} {expected:?}"
+                );
+            }
+            assert_eq!(e.draft.layers[0].motion.canvas_center.is_some(), room);
+            assert_eq!(selected(&e), [26]);
+        }
+    }
+}
+
+#[test]
+fn move_rotates_only_the_selected_device_and_undo_restores_its_dimensions() {
+    use crate::studio::Orientation;
+    let target = Output::Product(619);
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let m = Modifiers::NONE;
+    e.draft.positions.insert(target, [0, 0]);
+    e.draft.extents.insert(target, [530, 180]);
+    e.canvas.tool = Tool::Move;
+    run(&ctx, &mut e, vec![], m);
+    let painted = run(&ctx, &mut e, vec![], m);
+    click(&ctx, &mut e, label(&painted, tr("Clockwise")), m);
+    assert_eq!(e.draft.orientation(target), Orientation::Right);
+    assert_eq!(e.draft.extents[&target], [180, 530]);
+    run(
+        &ctx,
+        &mut e,
+        vec![key(Key::Z, Modifiers::COMMAND)],
+        Modifiers::COMMAND,
+    );
+    assert_eq!(e.draft.orientation(target), Orientation::Upright);
+    assert_eq!(e.draft.extents[&target], [530, 180]);
 }
 
 #[test]

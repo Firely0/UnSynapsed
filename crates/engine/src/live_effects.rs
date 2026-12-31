@@ -4,8 +4,16 @@ use crate::catalog::scenes::{AmbientBatch, Bank, ambient};
 use crate::link::commands as cmd;
 use crate::studio::{Program, Request};
 mod game;
+pub use game::GameSource;
 mod playback;
-use crate::{device::effect_data, link::Link, meter, model::*};
+use crate::{
+    device::effect_data,
+    lighting::Owner,
+    link::Link,
+    meter,
+    model::*,
+    pairing::{Inventory, Status},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -118,6 +126,9 @@ struct Zone {
     last_raw: u8,
 }
 struct Scene {
+    // Studio and local effects share the dedicated link across calls.
+    // Games carry their own claim, including a possibly sleeping child.
+    owner: Option<Owner>,
     program: Option<Program>,
     // Only an explicit Studio preview can own a screen subscription.
     screen: Option<(u64, ambient::Ambient)>,
@@ -132,6 +143,17 @@ struct Scene {
 
 impl Zone {
     fn put(&mut self, l: &mut Link, id: u8, next: Light, raw: u8) -> Result<bool> {
+        self.put_checked(l, id, next, raw, |_| Ok(()))
+    }
+
+    fn put_checked(
+        &mut self,
+        l: &mut Link,
+        id: u8,
+        next: Light,
+        raw: u8,
+        verify: impl Fn(&mut Link) -> Result<()>,
+    ) -> Result<bool> {
         let change_color = !next.matches_effect(&self.last);
         let change_level = raw != self.last_raw;
         if !change_color && !change_level {
@@ -149,6 +171,7 @@ impl Zone {
                 disabled: old.disabled,
                 ..next
             };
+            verify(l)?;
             if let Err(e) = cmd::EFFECT.write_on(l, tx(id), data.len() as u8, &data) {
                 // The controller may have applied the request before losing
                 // the reply. Only adopt it if both live registers agree.
@@ -162,6 +185,16 @@ impl Zone {
             self.last = expected;
         }
         if change_level {
+            // An acknowledged color alone does not authorize raising or
+            // lowering a level another controller has taken over since.
+            if change_color {
+                let (current, level) = l.read_light_raw(id, 0)?;
+                ensure!(
+                    level == self.last_raw && current.matches_effect(&next),
+                    "Zone {id} changed in another controller"
+                );
+            }
+            verify(l)?;
             if let Err(e) = cmd::BRIGHTNESS.write_on(l, tx(id), 3, &[0, id, raw]) {
                 if l.read_light_raw(id, 0)
                     .is_ok_and(|(v, level)| next.matches_device(&v) && level == raw)
@@ -180,6 +213,7 @@ impl Zone {
                 level == raw && next.matches_device(&actual),
                 "Zone {id} did not confirm live brightness"
             );
+            verify(l)?;
         } else {
             // Only the effect register changed. The next write still checks
             // both registers for an intervening controller, including on exit.
@@ -190,9 +224,49 @@ impl Zone {
 }
 
 impl Scene {
+    fn player(l: &mut Link, target: Target) -> Result<Owner> {
+        let owner = Owner::capture(l, target)?;
+        ensure!(
+            owner.dock.is_none_or(|d| d.status(DONGLE) == Status::Awake),
+            "Dock has no matching awake mouse. Check pairing and wake the mouse"
+        );
+        Ok(owner)
+    }
+
+    fn check_connection(&self, link: &Link) -> Result<()> {
+        if let Some(owner) = &self.owner {
+            owner.connection(link)?;
+            crate::catalog::scenes::require_device_management(route(link.pid).pid)?;
+        }
+        Ok(())
+    }
+    fn key(&self) -> Option<&Slot> {
+        self.slot_key
+            .as_ref()
+            .or_else(|| self.owner.as_ref()?.bank.as_ref())
+    }
+    fn dock(&self) -> Option<Inventory> {
+        self.owner.as_ref()?.dock
+    }
+    fn dial(&mut self, l: &mut Link, scope: &mut crate::brightness::Scope<'_>) -> Result<()> {
+        ensure!(scope.slot == Some(self.slot), "Live effect profile changed");
+        if let Some(key) = self.key() {
+            return scope.observe(Some(key), self.dock());
+        }
+        // Local dock scenes can start without a mouse bank. Once a dial
+        // adjusts the player, its level belongs to that gesture's profile.
+        // Carry this check through rollback and subsequent frames as well.
+        let key = l.mouse_key(self.slot)?;
+        scope.observe(Some(&key), self.dock())?;
+        if key.stable_identity().is_some() {
+            self.slot_key = Some(key);
+        }
+        Ok(())
+    }
     fn check_slot(&self, l: &mut Link, slot: u8, full: bool) -> Result<()> {
+        self.check_connection(l)?;
         ensure!(slot == self.slot, "Lighting slot changed");
-        if full && let Some(key) = &self.slot_key {
+        if full && let Some(key) = self.key() {
             // A named slot can be reused without changing the active number.
             // Slot 1 is the factory default and needs no header transfer.
             ensure!(
@@ -233,14 +307,16 @@ impl Scene {
         let peak = self
             .meter
             .as_mut()
-            .map(meter::Meter::peak)
+            .map(meter::Meter::frame)
             .transpose()?
-            .unwrap_or(0.);
+            .unwrap_or_default();
         let mut changed = 0;
-        for (&id, z) in &mut self.zones {
+        let count = self.zones.len();
+        for (index, (&id, z)) in self.zones.iter_mut().enumerate() {
+            let peak = peak.zone(index, count);
             let frame = match &self.program {
                 Some(Program::Preset(light)) if !light.live() => *light,
-                Some(Program::Layers(t)) if t.reactive() => t
+                Some(Program::Layers(t)) if t.local_reactive() => t
                     .native_reactive()
                     .context("Choose a single whole-zone Reactive effect for this mouse.")?,
                 Some(Program::Layers(t)) => {
@@ -275,7 +351,13 @@ impl Scene {
                 _ => Light {
                     effect: 1,
                     random: false,
-                    rgb: color(z.effect, time, battery, peak)?,
+                    rgb: if z.effect.effect == 10
+                        && let Some(energy) = peak.energy()
+                    {
+                        energy.color(peak.level())
+                    } else {
+                        color(z.effect, time, battery, peak.level())?
+                    },
                     ..z.effect
                 },
             };
@@ -285,18 +367,64 @@ impl Scene {
             } else {
                 ((u16::from(frame.brightness()) * 255 + 50) / 100) as u8
             };
-            changed += usize::from(z.put(l, id, frame, raw)?);
+            // In particular a dial can run before the first wake frame.
+            // Renew the full receipt after the zone GETs on every level
+            // transition. Color-only animation keeps its normal cadence.
+            let updated = if raw != z.last_raw
+                && let Some(owner) = &self.owner
+            {
+                z.put_checked(l, id, frame, raw, |link| {
+                    owner.connection(link)?;
+                    if owner.dock.is_some() {
+                        ensure!(
+                            owner.dock_status(link)? == Status::Awake,
+                            "Receiver pairings changed. Check the receiver again."
+                        );
+                    }
+                    if let Some(key) = self.slot_key.as_ref().or(owner.bank.as_ref()) {
+                        ensure!(
+                            key.id == slot && link.mouse_key(slot)? == *key,
+                            "The profile changed. Choose the scene again."
+                        );
+                    }
+                    ensure!(link.slot()? == slot, "Lighting slot changed");
+                    Ok(())
+                })?
+            } else {
+                z.put(l, id, frame, raw)?
+            };
+            changed += usize::from(updated);
         }
         Ok(changed)
     }
-    fn restore(mut self, l: &mut Link) -> Result<()> {
+    fn restore(self, l: &mut Link) -> Result<()> {
+        self.restore_checked(l, None)
+    }
+
+    fn restore_checked(mut self, l: &mut Link, game_dock: Option<Inventory>) -> Result<()> {
         self.interrupt_ambient();
+        self.check_connection(l)?;
         l.verify()?;
         let slot = l.slot()?;
         self.check_slot(l, slot, true)?;
+        // On wake or exit a matching color and level alone do not identify
+        // the occupant. Check the backup's scope after reading each zone
+        // and again between an effect SET and a brightness SET.
+        let zones = std::mem::take(&mut self.zones);
+        let verify_source = |link: &mut Link| {
+            if let Some(prior) = game_dock.or_else(|| self.dock()) {
+                let current = Inventory::read_for_scan(link)?;
+                ensure!(
+                    current.status(DONGLE) == Status::Awake && prior.same_pairing(&current),
+                    "Receiver pairings changed. Check the receiver again."
+                );
+            }
+            let active = link.slot()?;
+            self.check_slot(link, active, true)
+        };
         let mut result = Ok(());
-        for (id, z) in &mut self.zones {
-            if let Err(e) = z.put(l, *id, z.original, z.raw_level) {
+        for (id, mut z) in zones {
+            if let Err(e) = z.put_checked(l, id, z.original, z.raw_level, verify_source) {
                 result = Err(e)
             }
         }
@@ -334,17 +462,32 @@ impl LiveEffects {
 
     /// Check the actual link before a dial gesture. Both outputs share its
     /// slot. A stale queued gesture cannot interrupt a newer valid preview.
-    pub fn brightness_slot(&mut self, l: &mut Link, expected: u8) -> Result<u8> {
-        let slot = l.verify().and_then(|()| l.slot()).inspect_err(|_| {
-            self.invalidate();
-            self.interrupt_ambient(None, None);
-        })?;
+    pub fn brightness_slot(
+        &mut self,
+        l: &mut Link,
+        scope: &mut crate::brightness::Scope<'_>,
+    ) -> Result<u8> {
+        // A late change can reject the gesture after its final readback.
+        // Renew all player checks before displaying another frame.
+        self.invalidate();
+        let (slot, dock) = self
+            .verify_live(l)
+            .and_then(|dock| Ok((l.slot()?, dock)))
+            .inspect_err(|_| {
+                self.interrupt_ambient(None, None);
+            })?;
         for (_, scene) in self.previews.values_mut() {
             if scene.slot != slot {
                 scene.interrupt_ambient();
             }
         }
-        ensure!(slot == expected, "Active mouse profile changed");
+        ensure!(Some(slot) == scope.slot, "Active mouse profile changed");
+        let key = l.mouse_key(slot)?;
+        ensure!(
+            key.identifies_bank() && l.slot()? == slot,
+            "Active mouse profile changed"
+        );
+        scope.observe(Some(&key), dock)?;
         Ok(slot)
     }
 
@@ -353,13 +496,13 @@ impl LiveEffects {
         l: &mut Link,
         target: Target,
         battery: Option<u8>,
-        scope: crate::brightness::Scope<'_>,
+        mut scope: crate::brightness::Scope<'_>,
         memory: &mut crate::brightness::Memory,
     ) -> Result<Option<u8>> {
         use crate::brightness::{level, percent};
         let active = scope.slot.context("Check the lighting profile")?;
         let (token, s) = if let Some((token, s)) = self.previews.get_mut(&target) {
-            ensure!(s.slot == active, "Scene profile changed");
+            s.dial(l, &mut scope)?;
             let program = s.program.as_ref().context("No playing scene")?;
             if !matches!(program, Program::Zones(_)) {
                 let channel = if target == Target::Dock { 254 } else { 255 };
@@ -389,11 +532,11 @@ impl LiveEffects {
             }
             (*token, s)
         } else if let Some(s) = self.scenes.get_mut(&target) {
+            s.dial(l, &mut scope)?;
             (0, s)
         } else {
             return Ok(None);
         };
-        ensure!(s.slot == active, "Live effect profile changed");
         let levels = s
             .zones
             .iter()
@@ -431,12 +574,39 @@ impl LiveEffects {
         let verify = !self.verified(l.pid, now);
         if verify {
             self.invalidate();
-            l.verify()?;
+            self.verify_live(l)?;
             self.checked = Some((l.pid, now));
         }
         // A physical profile switch need not generate a host event. Keep this
         // inexpensive check every frame, once across both lighting targets.
         Ok((l.slot()?, verify))
+    }
+
+    fn verify_live(&self, l: &mut Link) -> Result<Option<Inventory>> {
+        if l.pid != DOCK {
+            l.verify()?;
+            return Ok(None);
+        }
+        let current = Inventory::read_for_scan(l)?;
+        self.check_dock(&current)?;
+        ensure!(
+            current.status(DONGLE) == Status::Awake,
+            "Dock has no matching awake mouse. Check pairing and wake the mouse"
+        );
+        l.verify_sensor()?;
+        Ok(Some(current))
+    }
+
+    fn check_dock(&self, current: &Inventory) -> Result<()> {
+        ensure!(
+            self.scenes
+                .values()
+                .chain(self.previews.values().map(|(_, s)| s))
+                .filter_map(Scene::dock)
+                .all(|prior| prior.same_pairing(current)),
+            "Receiver pairings changed. Check the receiver again."
+        );
+        Ok(())
     }
     /// Shortest interval any active live program needs between frames.
     /// Ambient asks for its selected rate. A game overlay or a profile program
@@ -486,7 +656,7 @@ impl LiveEffects {
             || self.previews.values().any(|(_, s)| match &s.program {
                 Some(Program::Preset(l)) => l.live() && l.effect != 7,
                 Some(Program::Zones(zones)) => zones.values().any(|l| l.live() && l.effect != 7),
-                Some(Program::Layers(t)) => !t.reactive(),
+                Some(Program::Layers(t)) => !t.local_reactive(),
                 _ => true,
             })
             || self.scenes.iter().any(|(target, s)| {
@@ -507,9 +677,8 @@ impl LiveEffects {
         self.interrupt_ambient(None, Some(target));
         self.invalidate();
         self.stop_game(l, target)?;
-        if let Some((_, scene)) = self.previews.remove(&target) {
-            scene.restore(l)?;
-        }
+        // A failed preview restore also retires the paused player below it.
+        self.stop_targets(l, None, Some(target))?;
         if let Some(scene) = self.scenes.remove(&target) {
             scene.restore(l)?;
         }
@@ -533,6 +702,7 @@ impl LiveEffects {
             return Ok(());
         }
         let slot = self.handoff_slot(l)?;
+        let owner = Scene::player(l, p.target)?;
         let mut zones = BTreeMap::new();
         for (&id, &effect) in &p.lights {
             if !include(id, &effect) {
@@ -563,6 +733,7 @@ impl LiveEffects {
             .then(meter::open)
             .transpose()?;
         let mut s = Scene {
+            owner: Some(owner),
             program: None,
             screen: None,
             slot,
@@ -610,8 +781,15 @@ impl LiveEffects {
         {
             return Ok(quiet_after_frame(0, false));
         }
-        let (slot, verified_now) = match self.live_slot(l) {
-            Ok(slot) => slot,
+        let (slot, verified_now) = match self.game_slot(l) {
+            Ok(Some(slot)) => slot,
+            Ok(None) => {
+                // A recognized sleeping child keeps its claim, without
+                // probing its sensor or touching the live registers.
+                self.invalidate();
+                self.interrupt_ambient(None, None);
+                return Ok(quiet_after_frame(0, false));
+            }
             Err(e) => {
                 self.invalidate();
                 // A disconnected transport may now point to a different device.

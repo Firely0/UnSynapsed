@@ -11,7 +11,7 @@ mod render;
 mod tests;
 
 const MISMATCH: &str = "Choose a matching device layout for this animation.";
-const COMPLEX: &str = "This animation exceeds 32 Studio layers or 300 seconds. Use the game lighting library to play it.";
+const COMPLEX: &str = "This animation exceeds 32 Studio layers or 3600 seconds. Use the game lighting library to play it.";
 const EMPTY: &str = "This animation has no visible colors on the selected layout.";
 
 #[derive(Clone, Copy)]

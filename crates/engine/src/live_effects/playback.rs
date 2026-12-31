@@ -94,6 +94,12 @@ impl LiveEffects {
             .find(|r| r.id == l.pid)
             .context("Unknown lighting connection")?;
         for (&target, program) in &request.targets {
+            program.require_live_buttons()?;
+            if matches!(program, Program::Layers(t) if t.button_triggered()) {
+                let arrival = crate::catalog::scenes::lighting_arrival(connection.pid)
+                    .context("Lighting connection changed")?;
+                game::check(l, l.pid, Some(arrival))?;
+            }
             let previous = self.previews.get(&target);
             ensure!(
                 previous.map(|r| &r.0) == request.replacing.get(&target)
@@ -148,10 +154,14 @@ impl LiveEffects {
                 }
                 other => other,
             };
+            let owner = Scene::player(l, target)?;
+            if let Some(current) = owner.dock {
+                self.check_dock(&current)?;
+            }
             let previous = self.previews.get(&target);
             let slot_key = if let Some((_, prior)) = previous {
                 prior.check_slot(l, slot, true)?;
-                prior.slot_key.clone().or_else(|| startup.clone())
+                prior.key().cloned().or_else(|| startup.clone())
             } else {
                 startup.clone()
             };
@@ -237,6 +247,7 @@ impl LiveEffects {
             prepared.insert(
                 target,
                 Scene {
+                    owner: Some(owner),
                     slot,
                     slot_key,
                     start: request.start,
@@ -388,6 +399,7 @@ mod tests {
             pid: l.pid,
             slot: Some(slot),
             turns: &turns,
+            origin: Default::default(),
         };
         live.brightness(&mut l, Target::Mouse, None, scope, &mut memory)?;
         assert_eq!(l.read_light_raw(first, 0)?.1, 0);
@@ -466,6 +478,7 @@ mod tests {
             pid: l.pid,
             slot: Some(l.slot().unwrap()),
             turns: &turns,
+            origin: Default::default(),
         };
         let on = l.read_light_raw(DOCK_ZONE, 0).unwrap();
         assert_eq!(

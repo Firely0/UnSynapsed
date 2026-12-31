@@ -1,11 +1,12 @@
 //! Recheck the selected endpoint IDs immediately before opening them.
-//! Live edits change only gain and mute states. To change sources, stop
-//! the session and explicitly start it again.
+//! Ordinary live edits only affect mix levels and effects. A reviewed
+//! endpoint change must release the old streams before reopening any.
 use super::super::{
     Mix, Render, Shared, Source,
     dsp::{self, Frame, Input, Tap},
 };
 use super::*;
+mod rebind;
 use anyhow::Context;
 use std::sync::atomic::AtomicBool;
 use std::{
@@ -107,13 +108,7 @@ impl Wiring {
             outputs::Endpoints::default()
         };
         let render = backend::endpoints(Flow::Playback)?;
-        preset.verify(
-            pid,
-            &Devices {
-                inputs: capture_list(&capture)?,
-                outputs: outputs::describe(&render)?,
-            },
-        )?;
+        preset.verify(pid, &Devices::from_raw(&capture, &render)?)?;
         let find = |raw: &outputs::Endpoints, k: Key| {
             raw.1
                 .iter()
@@ -178,6 +173,21 @@ pub struct Session {
     handle: Option<JoinHandle<Result<()>>>,
 }
 impl Session {
+    #[cfg(feature = "test-support")]
+    pub fn simulated_stream_mic() -> Self {
+        let mut preset = Preset::default();
+        preset.channels[MIC].source = Some(Feed::Input([1; 32]));
+        preset.outputs[0] = Some([2; 32]);
+        let live = Live::new(&preset);
+        live.bus.opened.store(true, Ordering::Release);
+        Self {
+            pid: 0x0d06,
+            routes: preset.patch(),
+            live,
+            handle: None,
+        }
+    }
+
     pub fn start(pid: u16, p: &Preset) -> Result<Self> {
         p.validate_routes()?;
         ensure!(supported(pid), "Select a device with Stream Mixer.");
@@ -192,16 +202,7 @@ impl Session {
         let live = Live::new(&routes);
         let shared = live.clone();
         let handle = thread::Builder::new().name("stream-mixer".into()).spawn(
-            crate::catalog::units::scoped(move || {
-                let devices = Wiring::open(pid, &routes)?;
-                if shared.bus.stopped() {
-                    return Ok(());
-                }
-                #[cfg(target_os = "linux")]
-                return super::super::pulse::broadcast(devices, shared);
-                #[cfg(any(windows, target_os = "macos"))]
-                return super::super::native::broadcast(devices, shared);
-            }),
+            crate::catalog::units::scoped(move || Self::play(pid, &routes, shared)),
         )?;
         Ok(Self {
             pid,
@@ -210,8 +211,61 @@ impl Session {
             handle: Some(handle),
         })
     }
+    fn play(pid: u16, routes: &impl Routing, shared: Live) -> Result<()> {
+        if shared.bus.stopped() {
+            return Ok(());
+        }
+        let devices = Wiring::open(pid, routes)?;
+        if shared.bus.stopped() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        return super::super::pulse::broadcast(devices, shared);
+        #[cfg(any(windows, target_os = "macos"))]
+        return super::super::native::broadcast(devices, shared);
+    }
     pub fn started(&self) -> bool {
         self.live.bus.opened.load(Ordering::Acquire) && !self.live.bus.stopped()
+    }
+    /// Report the current desktop mic signal path, including live fader
+    /// changes and the playback-only monitor level. Never infer it from a
+    /// saved profile, which may still be waiting for approval.
+    pub fn mic_destinations(&self) -> [Option<Key>; BUSES] {
+        use console::fx::MIC;
+        if self.pid == console::PID && matches!(self.routes.feeds[MIC], Some(Feed::Input(_))) {
+            self.destinations(MIC)
+        } else {
+            [None; BUSES]
+        }
+    }
+
+    pub fn feed(&self, index: usize) -> Option<Feed> {
+        self.routes
+            .feeds
+            .get(index)
+            .copied()
+            .flatten()
+            .filter(|_| self.started())
+    }
+
+    pub fn destinations(&self, index: usize) -> [Option<Key>; BUSES] {
+        if self.feed(index).is_some()
+            && !(self.pid == console::PID
+                && index == console::fx::MIC
+                && self.live.bleep.load(Ordering::Acquire))
+            && let Ok(levels) = self.live.levels.lock()
+        {
+            std::array::from_fn(|i| self.routes.outputs[i].filter(|_| levels.gains[i][index] > 0.))
+        } else {
+            [None; BUSES]
+        }
+    }
+
+    pub fn client_check(&self, index: usize) -> Option<super::super::clients::Query> {
+        let Feed::Output(key) = self.feed(index)? else {
+            return None;
+        };
+        super::super::clients::Query::playback(&self.live.bus, key)
     }
     pub fn peaks(&self) -> [u8; N + BUSES] {
         std::array::from_fn(|i| self.live.peaks[i].swap(0, Ordering::Relaxed))
@@ -350,4 +404,45 @@ impl Render for Mixdown {
         }
         self.live.meter(N + self.bus, peak);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mic_destinations_follow_actual_routes_and_live_levels_only() {
+    use console::fx::MIC;
+    let mut c = console::Console::default();
+    c.sources[MIC] = Some(Feed::Input([5; 32]));
+    c.destinations = std::array::from_fn(|i| Some([i as u8 + 1; 32]));
+    for bus in &mut c.routing {
+        bus[MIC] = true;
+    }
+    let mut s = Session {
+        pid: console::PID,
+        routes: c.patch(),
+        live: Live::new(&c),
+        handle: None,
+    };
+    let none = [None; BUSES];
+    assert_eq!(s.mic_destinations(), none);
+    s.live.bus.opened.store(true, Ordering::Release);
+    assert_eq!(s.mic_destinations(), c.destinations);
+    c.monitor.enabled = false;
+    c.muted[1][MIC] = true;
+    c.outputs[2].value = 0;
+    s.adjust_console(&c).unwrap();
+    assert_eq!(s.mic_destinations(), [None, None, None, Some([4; 32])]);
+    s.bleep(true);
+    assert_eq!(s.mic_destinations(), none);
+    s.bleep(false);
+    c.inputs[MIC].enabled = false;
+    s.adjust_console(&c).unwrap();
+    assert_eq!(s.mic_destinations(), none);
+    c.inputs[MIC].enabled = true;
+    s.adjust_console(&c).unwrap();
+    let feed = s.routes.feeds[MIC].take();
+    assert_eq!(s.mic_destinations(), none);
+    s.routes.feeds[MIC] = feed;
+    assert_eq!(s.mic_destinations()[3], c.destinations[3]);
+    s.stop();
+    assert_eq!(s.mic_destinations(), none);
 }

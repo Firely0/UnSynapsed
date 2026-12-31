@@ -17,6 +17,7 @@ struct Burst {
     start: Instant,
     keys: BTreeMap<Chord, backlight::Action>,
     request: Request,
+    lights: room::Levels,
 }
 #[derive(Default)]
 pub(super) struct Pending {
@@ -50,18 +51,57 @@ impl App {
                 }
             }
         }
+        // Capture the physical receiver too. A reconnect can put a
+        // different mouse on the same editor route and profile number.
+        let dedicated = if self.online && self.snap.slot > 0 {
+            let pid = route(self.pid).pid;
+            self.hardware
+                .lighting_arrival(pid)
+                .filter(|_| self.hardware.allows_lighting(pid))
+                .map(|unit| (self.pid, self.snap.slot, unit))
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let dedicated = dedicated.filter(|(id, _, unit)| {
+            // The active connection may be a child of a receiver or a
+            // dock with its own paired mouse. Respect both LampArrays.
+            [Some(unit.pid), route(*id).paired()]
+                .into_iter()
+                .flatten()
+                .all(|pid| {
+                    crate::catalog::dynamic_lighting::blocked(&self.hardware.owners, pid).is_none()
+                })
+        });
+        let mut identities = BTreeMap::new();
+        let mut remember = |pid, slot, key: Option<Slot>| {
+            if let Some(key) = key.filter(|k| Some(k.id) == slot && k.stable_identity().is_some()) {
+                identities.insert(pid, key);
+            }
+        };
+        for (&pid, &(_, slot)) in &products {
+            remember(pid, slot, self.switching.identities.get(&pid).cloned());
+        }
+        let mut dock = None;
+        if let Some((id, slot, _)) = dedicated {
+            let pid = route(id).pid;
+            remember(pid, Some(slot), self.current_mouse_slot());
+            if route(id).paired().is_some() {
+                dock = self.hardware.receiver_slots.get(&pid).copied();
+            }
+        }
         Targets {
-            dedicated: (self.online
-                && self.snap.slot > 0
-                && !self.hardware.lighting_opted_out(route(self.pid).pid))
-            .then_some((self.pid, self.snap.slot)),
+            dedicated,
             products,
+            identities,
+            dock,
         }
     }
 
-    pub(super) fn queue_brightness(&mut self, key: Chord, action: backlight::Action) {
+    pub(super) fn queue_brightness(&mut self, key: Chord, action: backlight::Action, at: Instant) {
         let targets = self.brightness_targets();
-        if targets.is_empty() {
+        let lights = self.light_press(key, &Destination::GlobalBrightness(action), at);
+        if targets.is_empty() && lights.empty() {
             self.msg = "No available Chroma lighting outputs.".into();
             return;
         }
@@ -74,6 +114,7 @@ impl App {
         let b = pending.waiting.get_or_insert_with(|| Burst {
             start: Instant::now(),
             keys: BTreeMap::new(),
+            lights: Default::default(),
             request: Request {
                 targets,
                 turns: Turns::default(),
@@ -81,6 +122,7 @@ impl App {
         });
         if b.request.turns.push(action) {
             b.keys.insert(key, action);
+            b.lights.push(key, action, lights);
         }
     }
     pub(super) fn flush_brightness(&mut self) {
@@ -102,6 +144,10 @@ impl App {
         {
             return;
         }
+        b.lights.flush(self, b.start);
+        if b.request.targets.is_empty() {
+            return;
+        }
         self.send(Job::GlobalBrightness(b.request));
         self.shortcuts.levels.running = self.pending.is_some();
     }
@@ -114,6 +160,76 @@ impl App {
 mod tests {
     use super::*;
     use crate::catalog::units::Unit;
+
+    #[test]
+    fn brightness_burst_binds_each_observed_profile_and_shared_dock() {
+        let mut app = App::workspace(&Context::default());
+        let keyboard = 0x026c;
+        app.online = true;
+        app.snap.slot = 2;
+        app.pid = DOCK;
+        for pid in [DOCK, keyboard] {
+            app.hardware.connected.push(pid);
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"device", 1));
+        }
+        let bank = |byte| Slot {
+            id: 2,
+            label: "Work".into(),
+            identity: Some([byte; 16]),
+        };
+        let directory = |slots| {
+            let mut dock = unsynapsed_engine::simulation::dock(slots);
+            crate::pairing::Inventory::read(&mut dock).unwrap()
+        };
+        let mouse = route(DOCK).paired().unwrap() as u8;
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, directory([2, 1, 0, mouse, 0, 255, 255]));
+        app.snap.named_slot = Some(bank(7));
+        app.switching.observe(keyboard, 2, Some(bank(8)));
+        let before = app.brightness_targets();
+        assert!(before.dedicated.is_some() && before.products.contains_key(&keyboard));
+        app.snap.named_slot = Some(bank(9));
+        assert_ne!(app.brightness_targets(), before);
+        app.snap.named_slot = Some(bank(7));
+        app.switching.observe(keyboard, 2, Some(bank(9)));
+        assert_ne!(app.brightness_targets(), before);
+        app.switching.observe(keyboard, 2, Some(bank(8)));
+        assert_eq!(app.brightness_targets(), before);
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, directory([2, 0, 255, 255, 1, 0, mouse]));
+        assert_ne!(app.brightness_targets(), before);
+    }
+
+    #[test]
+    fn queued_dedicated_brightness_cannot_follow_the_same_pid_after_replug() {
+        let mut app = App::workspace(&Context::default());
+        app.online = true;
+        app.snap.slot = 1;
+        app.pid = DOCK;
+        app.hardware.connected.push(DOCK);
+        let first = Unit::new(DOCK, b"dock", 1);
+        app.hardware.arrivals.insert(DOCK, first);
+        let before = app.brightness_targets();
+        assert!(before.dedicated.is_some());
+        #[cfg(windows)]
+        for owner in [DOCK, route(DOCK).paired().unwrap()] {
+            app.hardware
+                .owners
+                .insert(owner, crate::catalog::dynamic_lighting::Owner::Windows);
+            assert!(app.brightness_targets().dedicated.is_none());
+            app.hardware.owners.remove(&owner);
+        }
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"dock", 2));
+        assert_ne!(app.brightness_targets(), before);
+        app.hardware.arrivals.clear();
+        assert!(app.brightness_targets().dedicated.is_none());
+    }
 
     #[test]
     fn queued_brightness_cannot_follow_a_replugged_receiver() {

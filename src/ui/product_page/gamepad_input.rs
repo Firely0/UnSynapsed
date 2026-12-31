@@ -1,9 +1,12 @@
 //! Opt-in, page-scoped controller snapshots. Never infer legends from
 //! indices: drivers may order or combine the same physical inputs differently.
+mod clutch;
+mod identify;
+mod meters;
 use super::{App, PRODUCTS, Product, Screen};
 use crate::{
     catalog::{
-        gamepad::input::{self, Failure, Reading, Session},
+        gamepad::input::{self, Failure, Mapped, Reading, Session},
         units::Unit,
     },
     i18n::tr,
@@ -12,8 +15,54 @@ use crate::{
 use eframe::egui::*;
 use std::time::Duration;
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Target {
+    #[default]
+    Overview,
+    Triggers,
+    Sticks,
+    Dpad,
+}
+
+impl Target {
+    fn tab(p: &Product, section: &str) -> Option<Self> {
+        let has = |group| {
+            p.controls
+                .iter()
+                .any(|c| matches!(c, crate::catalog::Control::Gamepad(s) if s.group() == group))
+        };
+        match section {
+            "Overview" => Some(Self::Overview),
+            "Customize" if has("D-pad Directions") || has("SOCD Settings") => Some(Self::Dpad),
+            "Thumbsticks" if has("Deadzone") => Some(Self::Sticks),
+            "Triggers" if has("Left Trigger Mode") && has("Right Trigger Mode") => {
+                Some(Self::Triggers)
+            }
+            _ => None,
+        }
+    }
+    fn named(self, mapping: Mapped) -> bool {
+        match self {
+            Self::Overview => false,
+            Self::Dpad => mapping.dpad.is_some(),
+            Self::Sticks => mapping.sticks.is_some(),
+            Self::Triggers => mapping.triggers.is_some(),
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Test inputs",
+            Self::Dpad => "D-pad",
+            Self::Sticks => "Thumbsticks",
+            Self::Triggers => "Triggers",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Test {
+    target: Target,
+    guide: Option<identify::Guide>,
     session: Option<Session>,
     last: Option<Reading>,
     error: Option<(Unit, Failure)>,
@@ -27,16 +76,47 @@ impl Test {
             .or(self.error.map(|(u, _)| u))
     }
 
+    fn mapped(&self) -> Option<Mapped> {
+        let sample = self.last.as_ref()?;
+        if self.target.named(sample.mapped) {
+            return Some(sample.mapped);
+        }
+        self.guide.as_ref()?.confirmed(self.target, sample)
+    }
+
+    fn layout_changed(&self, next: &Reading) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            last.axes.len() != next.axes.len()
+                || last.buttons.len() != next.buttons.len()
+                || last.hats.len() != next.hats.len()
+                || self.target.named(last.mapped) != self.target.named(next.mapped)
+        })
+    }
+
     fn poll(&mut self, ctx: &Context) {
         let Some(session) = &mut self.session else {
             return;
         };
-        match session.poll() {
-            Ok(Some(reading)) => self.last = Some(reading),
+        let unit = session.unit;
+        let result = session.poll().and_then(|sample| {
+            if sample.as_ref().is_some_and(|s| self.layout_changed(s)) {
+                Err(Failure::Changed)
+            } else {
+                Ok(sample)
+            }
+        });
+        match result {
+            Ok(Some(reading)) => {
+                if let Some(guide) = &mut self.guide {
+                    guide.sample(self.target, &reading);
+                }
+                self.last = Some(reading);
+            }
             Ok(None) => (),
             Err(e) => {
                 *self = Self {
-                    error: Some((session.unit, e)),
+                    target: self.target,
+                    error: Some((unit, e)),
                     ..Default::default()
                 };
                 return;
@@ -47,12 +127,18 @@ impl Test {
 }
 
 impl App {
+    fn pad_target(&self, pid: u16) -> Option<Target> {
+        let p = PRODUCTS.get(&pid)?;
+        Target::tab(p, p.tabs().get(self.product.section)?)
+    }
     fn live_pad_unit(&self, ctx: &Context, pid: u16) -> Option<Unit> {
         if self.page != Screen::Product
             || self.closing
             || self.exit_after_io
-            || self.stopped
+            || !self.inventory_available()
             || self.product.preview
+            || self.product.assigning()
+            || self.catalog_preview(pid)
             || self.product.memory.open
             || self.product.manage
             || self.confirmation.is_some()
@@ -63,27 +149,67 @@ impl App {
             || !self.product.opened(pid)
             || !self.hardware.connected.contains(&pid)
             || !input::supported(pid)
-            || PRODUCTS[&pid].tabs().get(self.product.section) != Some(&"Overview")
+            || self.pad_target(pid).is_none()
             || !ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
         {
             return None;
         }
-        self.hardware
-            .arrival(pid)
-            .filter(|u| u.pid == pid && !u.bluetooth)
+        self.hardware.arrival(pid).filter(|u| {
+            u.pid == pid
+                && !u.bluetooth
+                && *u != u.persistent()
+                && !self
+                    .hardware
+                    .units
+                    .iter()
+                    .any(|other| other.pid == pid && other != u)
+        })
     }
 
     pub(in crate::ui) fn guard_pad_input(&mut self, ctx: &Context) {
         if let Some(unit) = self.product.input_test.unit()
-            && self.live_pad_unit(ctx, unit.pid) != Some(unit)
+            && (self.live_pad_unit(ctx, unit.pid) != Some(unit)
+                || self.pad_target(unit.pid) != Some(self.product.input_test.target))
         {
             self.product.input_test = Test::default();
         }
     }
 
     pub(super) fn controller_input_test(&mut self, ui: &mut Ui, p: &Product) {
+        self.pad_test(ui, p, Target::Overview);
+    }
+
+    pub(super) fn controller_tuning_test(&mut self, ui: &mut Ui, p: &Product, section: &str) {
+        if let Some(target) = Target::tab(p, section).filter(|target| *target != Target::Overview) {
+            card(ui, |ui| {
+                heading(
+                    ui,
+                    &format!("{} · {}", tr("Test inputs"), tr(target.label())),
+                );
+                self.pad_test(ui, p, target);
+            });
+        }
+    }
+
+    pub(super) fn controller_meter(&self, ui: &mut Ui, p: &Product, group: &str) {
+        let test = &self.product.input_test;
+        if test.unit().is_none_or(|unit| unit.pid != p.pid) || test.session.is_none() {
+            return;
+        }
+        if group == "SOCD Settings" && p.controls.iter()
+            .any(|c| matches!(c, crate::catalog::Control::Gamepad(s) if s.group() == "D-pad Directions")) {
+            return;
+        }
+        if let Some(mapped) = test.mapped() {
+            meters::card(ui, group, mapped);
+        }
+    }
+
+    fn pad_test(&mut self, ui: &mut Ui, p: &Product, target: Target) {
         self.guard_pad_input(ui.ctx());
-        let unit = self.live_pad_unit(ui.ctx(), p.pid);
+        let unit = self
+            .live_pad_unit(ui.ctx(), p.pid)
+            .filter(|_| self.pad_target(p.pid) == Some(target));
         let test = &mut self.product.input_test;
         caption(
             ui,
@@ -102,10 +228,12 @@ impl App {
         {
             *test = match Session::start(unit) {
                 Ok(session) => Test {
+                    target,
                     session: Some(session),
                     ..Default::default()
                 },
                 Err(e) => Test {
+                    target,
                     error: Some((unit, e)),
                     ..Default::default()
                 },
@@ -124,7 +252,23 @@ impl App {
                 },
             );
         } else if let Some(sample) = &test.last {
-            values(ui, sample);
+            if target == Target::Overview {
+                meters::preview(ui, sample.mapped);
+                values(ui, sample);
+            } else if !target.named(sample.mapped) {
+                if let Some(guide) = &mut test.guide {
+                    if !guide.show(ui, target, sample) {
+                        test.guide = None;
+                    }
+                } else if target.can_identify(sample)
+                    && command(ui, tr("Identify controls…")).clicked()
+                {
+                    test.guide = Some(identify::Guide::default());
+                }
+                if test.mapped().is_none() {
+                    values(ui, sample);
+                }
+            }
         } else if test.session.is_some() {
             caption(ui, tr("Reading…"));
         } else if !self.hardware.connected.contains(&p.pid) {
@@ -246,6 +390,7 @@ mod tests {
             buttons: (0..14).map(|n| matches!(n, 0 | 1 | 6)).collect(),
             axes: vec![0.21, 0.66, 0.5, 0.5, 0.0, 0.875],
             hats: vec![2],
+            mapped: Default::default(),
         }
     }
 
@@ -327,6 +472,201 @@ mod tests {
         assert_eq!(active(&mut app, true), None);
     }
 
+    fn named() -> Reading {
+        Reading {
+            mapped: Mapped {
+                sticks: Some([[0.125, -0.75], [0., 1.]]),
+                triggers: Some([0.375, 0.875]),
+                dpad: Some([true, false, true, false]),
+            },
+            ..sample()
+        }
+    }
+
+    #[test]
+    fn settings_tests_are_limited_to_the_corresponding_pc_cards() {
+        let mut counts = [0; 3];
+        for p in PRODUCTS.values() {
+            for section in p.tabs() {
+                match Target::tab(p, section) {
+                    Some(Target::Triggers) => {
+                        counts[0] += 1;
+                        assert_eq!(section, "Triggers");
+                        assert_ne!(p.pid, 0xa5a);
+                    }
+                    Some(Target::Sticks) => {
+                        counts[1] += 1;
+                        assert_eq!(section, "Thumbsticks");
+                    }
+                    Some(Target::Dpad) => {
+                        counts[2] += 1;
+                        assert_eq!(section, "Customize");
+                    }
+                    _ => continue,
+                }
+                assert!(input::supported(p.pid) && !p.controller_mode_only());
+            }
+        }
+        assert_eq!(counts, [14, 15, 16]);
+    }
+
+    #[test]
+    fn live_meters_follow_the_card_and_stop_on_tab_focus_or_identity_change() {
+        let ctx = Context::default();
+        let (mut app, unit) = setup(&ctx, 0xa74);
+        let p = &PRODUCTS[&unit.pid];
+        for (target, section, group, expected) in [
+            (
+                Target::Sticks,
+                "Thumbsticks",
+                "Deadzone",
+                "X +12.5%   Y -75.0%",
+            ),
+            (Target::Triggers, "Triggers", "Left Trigger Mode", "37.5%"),
+            (Target::Triggers, "Triggers", "Right Trigger Mode", "87.5%"),
+            (Target::Dpad, "Customize", "D-pad Directions", "D-pad"),
+        ] {
+            app.open_section(p.tabs().iter().position(|s| *s == section).unwrap());
+            assert!(app.product.input_test.unit().is_none());
+            let render = |app: &mut App, focused| {
+                offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        focused,
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 450., 900.)),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.controller_tuning_test(ui, p, section);
+                        app.controller_meter(ui, p, group);
+                    },
+                )
+            };
+            let frame = render(&mut app, true);
+            assert!(has(&frame, tr("Start test")));
+            assert!(!has(&frame, tr(expected)));
+            let start = |app: &mut App, sample: Reading| {
+                app.product.input_test = Test {
+                    target,
+                    session: Some(Session::simulated(unit, sample.clone())),
+                    last: Some(sample),
+                    ..Default::default()
+                };
+            };
+            start(&mut app, named());
+            let frame = render(&mut app, true);
+            assert!(has(&frame, tr("Stop test")));
+            assert!(has(&frame, tr(expected)), "{group}");
+            assert!(!has(&frame, tr("Identify controls…")));
+            render(&mut app, false);
+            assert!(app.product.input_test.last.is_none());
+            start(&mut app, sample());
+            let raw = render(&mut app, true);
+            assert!(has(&raw, tr("Identify controls…")) && has(&raw, tr("Axes")));
+            app.product.input_test.guide = Some(Default::default());
+            app.hardware.units.push(Unit::new(unit.pid, b"other", 2));
+            render(&mut app, true);
+            assert!(
+                app.product.input_test.unit().is_none() && app.product.input_test.guide.is_none()
+            );
+            app.hardware.units.clear();
+            start(&mut app, named());
+            app.product.selected_catalog_profile();
+            assert!(app.product.input_test.unit().is_none());
+            start(&mut app, named());
+            app.open_section(p.tabs().len() - 1);
+            assert!(app.product.input_test.unit().is_none());
+        }
+    }
+
+    #[test]
+    fn the_real_settings_cards_include_live_values_without_starting_a_job() {
+        let ctx = Context::default();
+        let (mut app, unit) = setup(&ctx, 0x1027);
+        let p = &PRODUCTS[&unit.pid];
+        let (worker, script) = crate::ui::Worker::scripted();
+        app.worker = worker;
+        app.hardware.discard_read(unit.pid);
+        for (section, label) in [
+            ("Customize", "D-pad"),
+            ("Triggers", "37.5%"),
+            ("Thumbsticks", "X +12.5%   Y -75.0%"),
+        ] {
+            app.open_section(p.tabs().iter().position(|t| *t == section).unwrap());
+            app.product.input_test = Test {
+                target: app.pad_target(unit.pid).unwrap(),
+                session: Some(Session::simulated(unit, named())),
+                last: Some(named()),
+                ..Default::default()
+            };
+            let out = offscreen_frame(
+                &ctx,
+                RawInput {
+                    focused: true,
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1050., 2250.)),
+                    ..Default::default()
+                },
+                |ui| app.setting_cards(ui, p, section, section == "Customize"),
+            );
+            assert!(has(&out, tr("Stop test")), "{section}");
+            assert!(has(&out, tr(label)), "{section} {label}");
+            if section == "Thumbsticks" {
+                assert!(has(&out, tr("Assign a control…")));
+            }
+            assert!(script.next_request().is_none());
+        }
+    }
+
+    #[test]
+    fn a_mapping_or_layout_change_invalidates_session_labels() {
+        let current = Test {
+            target: Target::Sticks,
+            last: Some(sample()),
+            ..Default::default()
+        };
+        assert!(!current.layout_changed(&sample()));
+        assert!(current.layout_changed(&named()));
+        let mut changed = sample();
+        changed.axes.remove(0);
+        assert!(current.layout_changed(&changed));
+    }
+
+    #[test]
+    fn narrow_controller_meters_show_localized_names_and_keep_raw_values() {
+        use crate::i18n::Language;
+        let ctx = Context::default();
+        configure(&ctx);
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            let result = offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 230., 1000.)),
+                    ..Default::default()
+                },
+                |ui| {
+                    meters::preview(ui, named().mapped);
+                    assert!(ui.min_rect().width() <= 231., "{language:?}");
+                },
+            );
+            for label in [
+                "Left Trigger",
+                "Right Trigger",
+                "Left Thumbstick",
+                "Right Thumbstick",
+                "D-pad",
+            ] {
+                assert!(has(&result, tr(label)), "{language:?} {label}");
+            }
+            assert!(has(&result, "87.5%") && has(&result, "37.5%"));
+            if language == Language::Japanese {
+                assert_ne!(tr("Identify controls…"), "Identify controls…");
+            }
+        }
+        Language::English.activate();
+    }
+
     #[test]
     fn readout_shows_only_the_supplied_controls() {
         let ctx = Context::default();
@@ -345,6 +685,7 @@ mod tests {
             buttons: vec![true, false],
             axes: vec![0.625],
             hats: vec![0, 7],
+            mapped: Default::default(),
         });
         for label in ["Buttons", "Axes", "Directional switches", "62.5%"] {
             assert!(has(&frame, tr(label)), "{label}");
@@ -353,6 +694,7 @@ mod tests {
             buttons: vec![false; 12],
             axes: vec![],
             hats: vec![],
+            mapped: Default::default(),
         });
         assert!(has(&frame, "12"));
         assert!(!has(&frame, tr("Axes")));

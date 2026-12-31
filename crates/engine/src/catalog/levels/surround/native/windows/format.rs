@@ -16,7 +16,7 @@ const UNSUPPORTED: &str = "Use a standard PCM or floating point playback source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Layout {
     pub(super) channels: u8,
-    pub(super) indices: [Option<u8>; 8],
+    pub(super) indices: [Option<u8>; 12],
 }
 
 impl Layout {
@@ -27,12 +27,19 @@ impl Layout {
         let mask = if (n, mask) == (2, 0) { 3 } else { mask };
         // Interleaved order follows ascending set bits. The older 7.1
         // wide mask (0xff) includes front-of-center channels, not sides.
+        // WAVEFORMATEXTENSIBLE 7.1.4 is the 0x63f bed plus TFL,
+        // TFR, TBL and TBR. Top-center or incomplete pairs are ambiguous.
+        const HEIGHTS: u32 = 0x63f | 0x1000 | 0x4000 | 0x8000 | 0x20000;
         ensure!(
-            mask & !0x63f == 0 && mask & 3 == 3 && mask.count_ones() == u32::from(n),
-            "Choose stereo, 5.1 or 7.1 surround as the source format."
+            (mask & !0x63f == 0 || mask == HEIGHTS)
+                && mask & 3 == 3
+                && mask.count_ones() == u32::from(n),
+            "Choose stereo, 5.1, 7.1 or mapped 7.1.4 PCM as the source format."
         );
-        let indices = [1, 2, 4, 8, 16, 32, 512, 1024]
-            .map(|bit| (mask & bit != 0).then(|| (mask & (bit - 1)).count_ones() as u8));
+        let indices = [
+            1, 2, 4, 8, 16, 32, 512, 1024, 0x1000, 0x4000, 0x8000, 0x20000,
+        ]
+        .map(|bit| (mask & bit != 0).then(|| (mask & (bit - 1)).count_ones() as u8));
         Ok(Self {
             channels: n as u8,
             indices,
@@ -132,7 +139,7 @@ impl Format {
     }
 
     pub(super) fn byte_len(&self, frames: u32) -> Result<usize> {
-        // Even on 32-bit hosts one second is at most 192000 * 8 * 4 bytes.
+        // Even on 32-bit hosts one second is at most 192000 * 12 * 4 bytes.
         ensure!(frames <= self.rate, STOPPED);
         Ok(frames as usize * usize::from(self.layout.channels) * self.sample.bytes())
     }
@@ -176,11 +183,11 @@ impl Format {
                 break;
             }
             let count = (frames as usize - start).min(BLOCK);
-            tap.feed(count * 8, 8, |i| {
-                let (Some(data), Some(channel)) = (pcm, self.layout.indices[i % 8]) else {
+            tap.feed(count * 12, 12, |i| {
+                let (Some(data), Some(channel)) = (pcm, self.layout.indices[i % 12]) else {
                     return 0.;
                 };
-                let index = (start + i / 8) * channels + usize::from(channel);
+                let index = (start + i / 12) * channels + usize::from(channel);
                 self.sample.read(&data[index * width..])
             });
         }

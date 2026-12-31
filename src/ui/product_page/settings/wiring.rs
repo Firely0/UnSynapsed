@@ -4,6 +4,8 @@ use crate::catalog::{
     Control, Value,
     strips::{self, FANS, KEY, Port, Wiring},
 };
+#[cfg(not(target_os = "macos"))]
+mod board;
 
 const PREVIEW_SIZE: f32 = 96.;
 const PORT_COLUMN_GAP: f32 = 12.;
@@ -175,7 +177,9 @@ fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
             .width(104.)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut fan, false, tr("LED Strip"));
-                ui.selectable_value(&mut fan, true, tr("Fan"));
+                ui.add_enabled_ui(limit >= FANS[0], |ui| {
+                    ui.selectable_value(&mut fan, true, tr("Fan"));
+                });
             });
             change_kind(entry, fan, n);
             let count = entry.lengths.len();

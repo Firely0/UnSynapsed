@@ -109,6 +109,7 @@ impl Plan {
     // a power transition, or an offline edit. Offer one verified change at
     // a time. A mode switch invalidates the previous mode's RPM limits.
     pub fn next_change(&self, live: Setting) -> Result<Option<Setting>> {
+        self.validate(live.pid)?;
         let bank = self.bank(live.battery);
         let mode = bank.definition(live.pid, live.battery)?;
         let tune = bank.tuning();
@@ -137,13 +138,10 @@ impl Plan {
             if next == live
                 && let Some(pair) = tune.levels
             {
-                let mut current = live
+                let current = live
                     .levels
                     .context("Refresh to read the CPU and GPU presets.")?;
-                if let Some(i) = (0..2).find(|&i| current[i] != pair[i]) {
-                    current[i] = pair[i];
-                    next.levels = Some(current);
-                }
+                next.levels = Some(mode.next_levels(current, pair)?);
             }
         }
         if next == live {
@@ -167,9 +165,21 @@ impl Plan {
             &self.plugged
         }
     }
+    /// Keep both banks portable. Running the rule requires current
+    /// hardware evidence even when it starts on the AC bank.
+    pub fn validate_follow(&self, live: Setting) -> Result<()> {
+        self.validate(live.pid)?;
+        if self.battery.mode == 3
+            && let Some(reason) = saver_warning(live.pid, Some(live))
+        {
+            bail!("{reason}");
+        }
+        Ok(())
+    }
     pub fn new(pid: u16, live: Option<Setting>) -> Self {
         let mut plan = Self::default();
         if let Some(live) = live
+            && live.pid == pid
             && let Ok(m) = mode(pid, live.code, live.battery)
             && !m.pad
         {
@@ -317,6 +327,9 @@ impl Curve {
                 "Temperature is at the graph limit"
             );
             let rpm = Self::sample(points, gpu, c, min);
+            // Both curves describe *pairs*. Compare the CPU target
+            // before rounding and keep both targets from the same
+            // curve. The reference controller gives ties to CPU.
             if rpm[0] > targets[0] {
                 targets = rpm;
             }

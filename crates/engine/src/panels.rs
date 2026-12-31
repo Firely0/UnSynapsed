@@ -5,6 +5,11 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 pub mod layout;
 
+/// Companion key for raw 0..=100 gate levels. An unmarked 1..=5 in
+/// older UnSynapsed profiles is a five-position level, even on products
+/// whose Synapse microphone editor actually overrides the shared range.
+pub const GATE_SCALE: &str = "Voice Gate Scale";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Panel {
@@ -45,6 +50,12 @@ pub struct Field {
     pub directions: Vec<u8>,
     #[serde(default)]
     pub effect_speed: bool,
+}
+
+impl Field {
+    pub fn wide_gate(&self) -> bool {
+        self.label == "Voice Gate Level" && (self.min, self.max, self.step) == (0, 100, 1)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -100,7 +111,7 @@ mod tests {
     #[test]
     fn product_tabs_are_addressable() {
         assert_eq!(PANELS.len(), 335);
-        assert_eq!(PANELS.values().map(BTreeMap::len).sum::<usize>(), 1119);
+        assert_eq!(PANELS.values().map(BTreeMap::len).sum::<usize>(), 1120);
         assert!(for_tab(0, "Lighting").is_empty());
         assert!(for_tab(680, "Customize").is_empty());
         assert!(for_tab(614, "Unknown").is_empty());

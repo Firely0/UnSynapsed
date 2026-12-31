@@ -18,6 +18,7 @@ pub(in crate::ui) enum Extra {
     Brightness,
     GlobalBrightness,
     Audio,
+    Sensitivity,
     Devices,
     Lighting,
     Keymap,
@@ -34,6 +35,7 @@ impl Extra {
             Self::Brightness => "Device Brightness",
             Self::GlobalBrightness => "Global Brightness",
             Self::Audio => "Audio Function",
+            Self::Sensitivity => "Sensitivity",
             Self::Devices => "Inter-Device",
             Self::Lighting => "Switch Lighting",
             Self::Keymap => "Switch Keymap",
@@ -50,6 +52,7 @@ impl Extra {
             Self::Brightness => "DEVICE_BRIGHTNESS",
             Self::GlobalBrightness => "GLOBAL_BRIGHTNESS",
             Self::Audio => "AUDIO_FUNCTION",
+            Self::Sensitivity => "SENSITIVITY",
             Self::Devices => "INTERDEVICE",
             Self::Lighting => "SWITCH_LIGHTING",
             Self::Keymap => "SWITCH_KEYMAP",
@@ -68,7 +71,7 @@ pub(in crate::ui) enum Tab {
     Wheel(bool),
 }
 impl Tab {
-    fn label(self) -> &'static str {
+    fn label(self, model: u16) -> &'static str {
         use ActionKind::*;
         match self {
             Self::Output(k) => match k {
@@ -79,6 +82,9 @@ impl Tab {
                 ProfileSlot => "Switch to Slot",
                 Media => "Multimedia",
                 MacroRepeat => "Macro",
+                Controller if model == crate::catalog::onboard::joystick::PID => {
+                    "Onboard controller"
+                }
                 Disabled => "Disable",
                 _ => k.label(),
             },
@@ -126,6 +132,7 @@ impl Tab {
                 Extra::Windows => "grid",
                 Extra::App => "book",
                 Extra::Audio => "media",
+                Extra::Sensitivity => icon(ActionKind::Dpi),
                 Extra::Text => "text",
                 Extra::Launch => "cursor",
                 Extra::Brightness | Extra::GlobalBrightness => "☼",
@@ -194,6 +201,19 @@ impl Drawer<'_> {
                 tabs.push(Tab::Output(kind));
             }
         }
+        // A desktop-only mouse input can trigger the same app shortcut as
+        // Inter-Device. Keep this separate from the native DPI actions.
+        if self.local
+            && self.menu.is_some_and(|m| m.has("SENSITIVITY"))
+            && self.types.contains(&ActionKind::Shortcut)
+            && !self.types.contains(&ActionKind::Dpi)
+            && crate::catalog::sensitivity::Sensor::new(self.pid).is_some_and(|s| {
+                s.model == self.model
+                    && (s.stages || s.accepts(crate::catalog::sensitivity::Action::Increase))
+            })
+        {
+            tabs.push(Tab::More(Extra::Sensitivity));
+        }
         for extra in [
             Extra::App,
             Extra::Devices,
@@ -241,8 +261,9 @@ impl Drawer<'_> {
         let q = query.trim().to_lowercase();
         let mut results = vec![];
         for group in self.tabs() {
-            let group_match = tr(group.label()).to_lowercase().contains(&q)
-                || group.label().to_lowercase().contains(&q)
+            let label = group.label(self.model);
+            let group_match = tr(label).to_lowercase().contains(&q)
+                || label.to_lowercase().contains(&q)
                 || group
                     .category()
                     .to_lowercase()
@@ -264,7 +285,7 @@ impl Drawer<'_> {
                     });
                 }
             };
-            add(group.label().to_owned(), Pick::Tab(group));
+            add(label.to_owned(), Pick::Tab(group));
             if group == Tab::Output(MacroRepeat) && self.types.contains(&Shortcut) {
                 let option = Extra::DesktopMacro;
                 add(option.label().to_owned(), Pick::Tab(Tab::More(option)));
@@ -325,6 +346,11 @@ impl Drawer<'_> {
                             _ => {}
                         }
                         preset(kind, value, name);
+                    }
+                    if kind == Mouse && self.types.contains(&TurboMouse) {
+                        for &(value, title) in REPEAT_SCROLL {
+                            preset(TurboMouse, value, title);
+                        }
                     }
                 }
                 Tab::Output(Shortcut) => {
@@ -487,7 +513,7 @@ impl Drawer<'_> {
                     if nav.expanded {
                         let name = input_line(
                             ui,
-                            &crate::i18n::uppercase(tr(tab.label())),
+                            &crate::i18n::uppercase(tr(tab.label(self.model))),
                             12.,
                             r.width() - 51.,
                             color,
@@ -610,7 +636,7 @@ impl Navigator {
                             ui,
                             r.left_center() + vec2(12., 0.),
                             Align2::LEFT_CENTER,
-                            crate::i18n::uppercase(tr(row.group.label())),
+                            crate::i18n::uppercase(tr(row.group.label(drawer.model))),
                             11.,
                             SOFT,
                         );
@@ -637,7 +663,7 @@ impl Navigator {
                     let color = if selected { GREEN } else { INK };
                     let offset = if header { 12. } else { 24. };
                     let title = if header {
-                        crate::i18n::uppercase(tr(row.group.label()))
+                        crate::i18n::uppercase(tr(row.group.label(drawer.model)))
                     } else {
                         row.label.clone()
                     };
@@ -701,7 +727,7 @@ fn paint_mark(p: &Painter, tab: Tab, c: Pos2, color: Color32) {
                 seg(v * 6., v * 9.);
             }
         }
-        Tab::Output(ActionKind::Dpi) => {
+        Tab::Output(ActionKind::Dpi) | Tab::More(Extra::Sensitivity) => {
             p.circle_stroke(c, 6.1, stroke);
             for i in 0..4 {
                 let v = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_2);
@@ -720,4 +746,82 @@ fn paint_mark(p: &Painter, tab: Tab, c: Pos2, color: Color32) {
             }
         }
     }
+}
+
+#[test]
+fn keypad_keeps_local_controller_curves_separate_from_single_onboard_actions() {
+    use crate::game_keys::pad::Port;
+    let p = &PRODUCTS[&crate::catalog::onboard::joystick::PID];
+    let menu = defaults::menu(p.model, "KEY_A");
+    let drawer = Drawer {
+        id: Id::new("keypad"),
+        title: "A",
+        current: Binding::new(ActionKind::Controller),
+        display_kind: ActionKind::Controller,
+        types: &[ActionKind::Controller],
+        model: p.model,
+        pid: p.pid,
+        menu,
+        local: false,
+        dynamic: true,
+        ports: [Some(Port::Controller), Some(Port::Joystick)],
+        wheel: None,
+        restore: true,
+    };
+    let onboard = Tab::Output(ActionKind::Controller);
+    let local = Tab::Pad(Port::Controller);
+    let tabs = drawer.tabs();
+    assert!(tabs.contains(&onboard) && tabs.contains(&local));
+    assert_ne!(onboard.label(p.model), local.label(p.model));
+    assert_eq!(onboard.label(0x1025), "Controller");
+    let found = drawer.results("onboard controller", &[]);
+    assert!(found.iter().all(|r| r.group == onboard));
+    assert!(found.iter().any(|r| {
+        matches!(&r.choice, Pick::Set(b, None) if b.kind == ActionKind::Controller && b.value == 32)
+    }));
+}
+
+#[test]
+fn local_mouse_drawers_show_sensitivity_only_when_the_input_menu_allows_it() {
+    let mut seen = 0;
+    for p in PRODUCTS
+        .values()
+        .filter(|p| p.pid == p.model && p.family == "Mouse")
+    {
+        for b in &p.layout().buttons {
+            let menu = defaults::menu(p.model, &b.id);
+            if !b.assignment_allowed(p) || !menu.is_some_and(|m| m.has("SENSITIVITY")) {
+                continue;
+            }
+            let local = crate::game_keys::assignments::available(p, b)
+                || crate::catalog::onboard::inputs::route(p, b).is_some_and(|r| r.local());
+            if !local {
+                continue;
+            }
+            let mut drawer = Drawer {
+                id: Id::new("mouse"),
+                title: &b.label,
+                current: Binding::default(),
+                display_kind: ActionKind::Shortcut,
+                types: &[ActionKind::Shortcut, ActionKind::Mouse],
+                model: p.model,
+                pid: p.pid,
+                menu,
+                local,
+                dynamic: false,
+                ports: [None; 2],
+                wheel: None,
+                restore: false,
+            };
+            let tab = Tab::More(Extra::Sensitivity);
+            assert!(drawer.tabs().contains(&tab), "{:04X}/{}", p.pid, b.id);
+            drawer.types = &[ActionKind::Dpi, ActionKind::Shortcut];
+            assert!(!drawer.tabs().contains(&tab));
+            drawer.types = &[ActionKind::Shortcut];
+            drawer.menu = None;
+            assert!(!drawer.tabs().contains(&tab));
+            seen += 1;
+        }
+    }
+    assert!(seen >= 61, "{seen}");
 }

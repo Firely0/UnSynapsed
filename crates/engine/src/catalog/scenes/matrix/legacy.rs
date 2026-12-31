@@ -355,6 +355,31 @@ fn live_quick_edits_recheck_each_controller_before_writing() -> Result<()> {
 }
 
 #[test]
+fn kitty_rules_change_only_live_levels_and_never_restore_to_another_layout() -> Result<()> {
+    for (zone, cols) in [(4, 2), (4, 4), (5, 4)] {
+        let (link, state) = kitty(zone);
+        state.borrow_mut().regions[3] = cols;
+        crate::catalog::scenes::adaptive::exercise_kitty_rule(link, || {
+            let mut s = state.borrow_mut();
+            if zone == 4 {
+                s.regions[3] = 6 - cols;
+            } else {
+                s.regions[0] = 4;
+            }
+        })?;
+        assert_eq!(
+            state.borrow().writes,
+            [
+                vec![4, 0, zone, 0],
+                vec![4, 0, zone, 117],
+                vec![4, 0, zone, 0],
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn kitty_uses_the_separate_controller_for_one_live_row_only() -> Result<()> {
     let kitty_control = &PRODUCTS[&KITTY];
     assert_eq!(kitty_control.interface, Some(1));

@@ -56,8 +56,25 @@ fn shared_receiver(pid: u16) -> bool {
 }
 
 impl Source {
+    /// Only an affirmative sleep reading for this receiver's own mouse
+    /// suspends its primary report. A paired keyboard has its own report.
+    pub fn asleep(unit: Unit, slots: &Inventory, link: Option<Link>) -> bool {
+        !unit.bluetooth
+            && supported_mouse(unit.pid)
+            && crate::pairing::original::host(unit.pid)
+            && slots.receiver == unit.pid
+            && slots.asleep(unit.pid)
+            && link.is_none_or(|saved| {
+                Self {
+                    unit,
+                    mouse: unit.pid,
+                }
+                .matches(saved)
+            })
+    }
+
     pub fn identify(unit: Unit, slots: Option<&Inventory>) -> Option<Self> {
-        if unit.bluetooth {
+        if unit.bluetooth || slots.is_some_and(|s| Self::asleep(unit, s, None)) {
             return None;
         }
         let mouse = match unit.pid {
@@ -417,6 +434,86 @@ mod tests {
     }
 
     #[test]
+    fn secondary_keyboard_reports_cannot_press_or_release_the_mouse_layer() -> Result<()> {
+        let mut signal = SignalState::default();
+        let now = Instant::now();
+        let source = mouse(0xe8);
+        signal.ready();
+        assert_eq!(signal.check(source, now, now), Check::Ready);
+        let input = |s: &mut SignalState, id, key| -> Result<()> {
+            let mut frame = [0; 16];
+            frame[0] = id;
+            frame[1] = key;
+            if let Some(keys) = MouseInput::snapshot(&frame)? {
+                s.snapshot(keys, now)?;
+            }
+            Ok(())
+        };
+        for id in [1, 5, 8, 9] {
+            input(&mut signal, id, KEY)?;
+            input(&mut signal, id, 0)?;
+        }
+        assert_eq!(signal.check(source, now, now), Check::Ready);
+        input(&mut signal, 4, KEY)?;
+        assert_eq!(signal.check(source, now, now), Check::Held);
+        for id in [1, 5, 8, 9] {
+            input(&mut signal, id, 0)?;
+            input(&mut signal, id, KEY)?;
+        }
+        assert_eq!(signal.check(source, now, now), Check::Held);
+        assert!(MouseInput::snapshot(&[4, KEY]).is_err());
+        assert!(MouseInput::snapshot(&[4; 22]).is_err());
+        assert!(MouseInput::snapshot(&[8; 22])?.is_none());
+        input(&mut signal, 4, 0)?;
+        assert_eq!(
+            signal.check(source, now, now),
+            Check::Verified(source.link())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_bundled_mouse_keeps_its_own_report_with_an_awake_or_sleeping_keyboard() -> Result<()> {
+        for pid in [0x00b9u16, 0x00d4, 0x00e3, 0x00e8, 0x00ea] {
+            let unit = Unit::new(pid, b"receiver", 1);
+            let expected = Source::identify(unit, None).unwrap();
+            let [a, b] = pid.to_be_bytes();
+            let slots = |awake, other: [u8; 3]| {
+                let [on, h, l] = other;
+                Inventory::read(&mut crate::simulation::receiver(
+                    pid,
+                    [2, awake, a, b, on, h, l],
+                ))
+            };
+            assert_eq!(
+                Source::identify(unit, Some(&slots(1, [0, 255, 255])?)),
+                Some(expected)
+            );
+            for &(key, _) in crate::pairing::KEYBOARDS {
+                if crate::pairing::supports(pid, key) {
+                    let [hi, lo] = key.to_be_bytes();
+                    for on in [0, 1] {
+                        let list = slots(1, [on, hi, lo])?;
+                        assert!(list.known());
+                        assert_eq!(list.asleep(key), on == 0);
+                        assert_eq!(Source::identify(unit, Some(&list)), Some(expected));
+                        let asleep = slots(0, [on, hi, lo])?;
+                        assert!(Source::asleep(unit, &asleep, Some(expected.link())));
+                        assert!(!Source::asleep(
+                            Unit::new(pid, b"other", 2),
+                            &asleep,
+                            Some(expected.link())
+                        ));
+                        assert!(Source::identify(unit, Some(&asleep)).is_none());
+                        assert_eq!(Source::identify(unit, Some(&list)), Some(expected));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn check_starts_after_drain_and_only_accepts_a_fresh_pair_in_the_window() -> Result<()> {
         let mouse = mouse(0xe7);
         let mut s = SignalState::default();
@@ -639,6 +736,29 @@ mod tests {
             .snapshot(&sample(KEY), Instant::now())?;
         assert!(first.shifted() && second.shifted() && late.shifted());
         drop(signal);
+        assert!(!first.shifted() && !second.shifted() && !late.shifted());
+
+        // Reconnecting the same mouse creates a new source. A stale
+        // pre-session press must not carry over to either keypad.
+        let fresh = Arc::<Mutex<SignalState>>::default();
+        let hold = Hold {
+            link,
+            signal: Arc::downgrade(&fresh),
+        };
+        let resumed = cold.with_links(Default::default(), Some(hold));
+        assert_ne!(active.mouse_hold, resumed.mouse_hold);
+        fresh
+            .lock()
+            .unwrap()
+            .snapshot(&sample(KEY), Instant::now() - Duration::from_secs(1))?;
+        let next = ShiftLinks::new(&resumed);
+        assert!(!next.shifted());
+        fresh.lock().unwrap().snapshot(&sample(0), Instant::now())?;
+        fresh
+            .lock()
+            .unwrap()
+            .snapshot(&sample(KEY), Instant::now())?;
+        assert!(next.shifted());
         assert!(!first.shifted() && !second.shifted() && !late.shifted());
         Ok(())
     }

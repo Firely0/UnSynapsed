@@ -51,7 +51,7 @@ fn curve(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, fahrenhei
     super::performance::graph::external(ui, pid, program, *rpm, fahrenheit);
 }
 
-fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
+fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, unit: Option<bool>) {
     if pid == PWM {
         ui.label(tr("Mode"));
     }
@@ -90,12 +90,19 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool) {
                 true,
             );
         }
-        Mode::Curve => curve(ui, pid, program, rpm, None),
+        Mode::Curve => curve(ui, pid, program, rpm, unit),
         Mode::Off => (),
     }
 }
 
 impl App {
+    pub(super) fn system_temperatures(&mut self, ui: &mut Ui, pid: u16) -> bool {
+        if !self.stopped && !self.closing && visible_for_sampling(ui) {
+            self.poll_temperatures(ui.ctx());
+        }
+        dashboard::system(ui, pid, &self.temperatures)
+    }
+
     pub(super) fn fan_card(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
         if let Some(job) = self.fan_editor(ui, p, form) {
             self.send(job);
@@ -137,7 +144,7 @@ impl App {
         }
         let k = vent::key(pid);
         let mut plans = match form.get(&k) {
-            Some(Preference::Fans(bank)) if bank.validate(pid).is_ok() => (**bank).clone(),
+            Some(Preference::Fans(bank)) if bank.validate_saved(pid).is_ok() => (**bank).clone(),
             _ => Plans {
                 show_rpm: pid == CORE,
                 ..Default::default()
@@ -214,10 +221,8 @@ impl App {
         }
         let idle =
             self.pending.is_none() && self.confirmation.is_none() && !self.stopped && !self.closing;
-        let mut fahrenheit = false;
+        let mut fahrenheit = crate::ui::cooler::fahrenheit(ui);
         if pid == PAD {
-            let unit = channel_key.with("fahrenheit");
-            fahrenheit = ui.data(|d| d.get_temp(unit)).unwrap_or_default();
             if connected && !self.stopped && !self.closing && visible_for_sampling(ui) {
                 self.poll_temperatures(ui.ctx());
             }
@@ -237,7 +242,8 @@ impl App {
             ) {
                 return Some(Job::Inspect(PAD));
             }
-            ui.data_mut(|d| d.insert_temp(unit, fahrenheit));
+        } else if connected {
+            fahrenheit = self.system_temperatures(ui, pid);
         }
         let mut pad_click = false;
         ui.push_id(channel_key, |ui| {
@@ -251,7 +257,13 @@ impl App {
                         fahrenheit,
                     );
                 } else {
-                    channel(ui, pid, &mut program, &mut plans.show_rpm)
+                    channel(
+                        ui,
+                        pid,
+                        &mut program,
+                        &mut plans.show_rpm,
+                        connected.then_some(fahrenheit),
+                    )
                 }
             });
         });
@@ -261,6 +273,13 @@ impl App {
             caption(ui, trf!("On device · {0}", notice(v.title())));
             if let Reading::Core { low, high, .. } = v {
                 caption(ui, trf!("Available   {0}–{1} RPM", low, high));
+                caption(ui, tr("Target only · No tachometer"));
+            } else if pid == PWM {
+                let speed = rpm.get(&port).map_or_else(
+                    || tr("Fan tachometer unavailable").to_owned(),
+                    |n| format!("{n} RPM"),
+                );
+                caption(ui, format!("{} · {speed}", tr("Measured")));
             }
         } else if let Some(e) = errors.get(&port) {
             caption(ui, notice(e));
@@ -285,8 +304,12 @@ impl App {
             if pid == PWM {
                 plans.selected = Some(port);
             }
-            plans.channels.insert(port, program.clone());
-            if let Err(e) = plans.validate(pid) {
+            // Renaming an imported fan without a thermal plan must not add
+            // a synthesized program. A speed or preset edit is independent.
+            if pid != PWM || program != base || plans.channels.contains_key(&port) {
+                plans.channels.insert(port, program.clone());
+            }
+            if let Err(e) = plans.validate_saved(pid) {
                 caption(ui, notice(e.to_string()));
                 return None;
             }
@@ -321,6 +344,11 @@ impl App {
                     .map_or_else(|| v.initial(pid) != program, |prior| prior != &program)
             });
         }
+        // First fill an absent speed locally. Applying it remains a distinct
+        // button after the saved level and the live pad have been reviewed.
+        if pid == PAD && program.mode == Mode::Fixed && base.unset[usize::from(program.fixed)] {
+            activated = false;
+        }
         let mut review = activated
             && !plans.linked
             && program.mode != Mode::Curve
@@ -345,10 +373,18 @@ impl App {
                 );
             }
             if let Some(t) = status.temperature {
-                caption(
-                    ui,
-                    trf!("Temperature   {0}", dashboard::temperature(t, fahrenheit)),
-                );
+                let source = status
+                    .active
+                    .channels
+                    .values()
+                    .find(|v| v.mode == Mode::Curve);
+                let value = crate::ui::cooler::temperature(t, fahrenheit);
+                ui.horizontal_wrapped(|ui| {
+                    caption(ui, trf!("Temperature   {0}", value));
+                    if let Some(v) = source {
+                        caption(ui, format!("{} · {}", tr("Source"), tr(v.source.name())));
+                    }
+                });
             }
             for (&i, v) in &status.reported {
                 caption(
@@ -393,7 +429,17 @@ impl App {
             }
         } else {
             ui.horizontal_wrapped(|ui| {
-                if current.is_some_and(|v| v.allows(program.mode)) {
+                if pid == PAD && program.mode == Mode::Fixed && program.fixed_speed().is_none() {
+                    caption(ui, tr("Missing fixed fan speed"));
+                } else if pid == PWM
+                    && !plans.channels.contains_key(&port)
+                    && plans.names.contains_key(&port)
+                {
+                    caption(
+                        ui,
+                        tr("Only the fan name is saved. Set a mode or speed to add a fan plan."),
+                    );
+                } else if current.is_some_and(|v| v.allows(program.mode)) {
                     review |= command(ui, tr("Review fan settings")).clicked();
                 } else if current.is_some() && !(pid == PAD && program.mode == Mode::Curve) {
                     caption(ui, tr("Check the current fan speed before changing it."));

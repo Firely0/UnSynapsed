@@ -173,6 +173,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Devices_Communication",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -218,11 +219,11 @@ x11rb = { version = "0.13", features = ["dpms", "screensaver", "xtest", "randr",
 ksni = { version = "=0.3.9", features = ["blocking"] }
 kodecs-pipewire = "=0.2.0"
 pulseaudio = "=0.3.2"
-zbus = { version = "=5.19.1", default-features = false, features = ["blocking-api", "tokio"] }
+zbus = { version = "=5.19.2", default-features = false, features = ["blocking-api", "tokio"] }
 
 [package]
 name = "unsynapsed"
-version = "0.7.1"
+version = "0.8.0"
 edition.workspace = true
 license.workspace = true
 description = "Offline control panel for Razer devices"
@@ -274,6 +275,8 @@ eframe = { workspace = true, features = ["wgpu_no_default_features"] }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12"] }
 windows.workspace = true
 windows-sys.workspace = true
+# Share eframe's foreground message queue without a second input registration.
+winit = { version = "=0.30.13", default-features = false }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 raw-window-handle.workspace = true
@@ -291,6 +294,7 @@ zbus.workspace = true
 unsynapsed-engine = { workspace = true, features = ["test-support"] }
 unsynapsed-import = { workspace = true, features = ["test-support"] }
 unsynapsed-runtime = { workspace = true, features = ["test-support"] }
+unsynapsed-wifi = { workspace = true, features = ["test-support"] }
 
 [profile.dev.package.pulseaudio]
 # Keep the audio server protocol loop responsive during debug playback.

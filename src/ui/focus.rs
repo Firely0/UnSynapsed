@@ -77,6 +77,37 @@ pub(super) fn paint(ctx: &Context) {
         );
     }
 }
+/// Rearrange cards only while the layout editor is explicitly active.
+/// Keep Tab available for travelling between cards and the toolbar.
+pub(super) fn arrange_key(r: &Response) -> Option<Key> {
+    if !r.enabled() || !r.has_focus() || mode(&r.ctx).blocked {
+        return None;
+    }
+    r.ctx.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            r.id,
+            EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+    if r.gained_focus() {
+        r.ctx.request_repaint();
+        return None;
+    }
+    r.ctx.input_mut(|i| {
+        [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+        ]
+        .into_iter()
+        .find(|&key| i.consume_key(Modifiers::NONE, key))
+    })
+}
 /// Horizontal arrows step the focused slider. Tab and vertical arrows
 /// continue to traverse controls. Enter never picks the last mouse position.
 pub(super) fn adjust(r: &Response, current: f32, low: f32, high: f32, step: f32) -> Option<f32> {

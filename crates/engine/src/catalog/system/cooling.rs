@@ -11,7 +11,8 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 pub mod hyperboost;
 pub mod profile;
-pub use sensors::TemperatureHistory;
+mod saver;
+pub use sensors::{Figures, Provider, Summary, TemperatureHistory};
 pub(in crate::catalog) mod sensors;
 pub mod session;
 const THERMAL: u8 = 13;
@@ -45,7 +46,8 @@ pub struct Mode {
     supply: &'static str,
     pub reference: Limits,
     pub levels: bool,
-    cpu_boost: bool,
+    presets: [&'static [&'static str]; 2],
+    single_high: bool,
     pub fixed: bool,
     pub pad: bool,
     adapter: bool,
@@ -65,16 +67,34 @@ impl Mode {
     /// Custom CPU Boost is distinct from selector 4 (an external power
     /// override), battery boost in 07/8F and the paired HyperBoost mode.
     pub fn level_names(&self, index: usize) -> &'static [&'static str] {
-        match index {
-            0 if self.levels && self.cpu_boost => &["Low", "Medium", "High", "Boost"],
-            0 | 1 if self.levels => &["Low", "Medium", "High"],
-            _ => &[],
-        }
+        self.presets.get(index).copied().unwrap_or_default()
     }
-    pub fn allows_levels(&self, pair: [u8; 2]) -> bool {
+    // The EC may already report High/High. Keep that pair readable and
+    // allow lowering either level. External overrides remain read-only.
+    pub fn standard_levels(&self, pair: [u8; 2]) -> bool {
         pair.into_iter()
             .enumerate()
             .all(|(i, v)| usize::from(v) < self.level_names(i).len())
+    }
+    pub fn allows_levels(&self, pair: [u8; 2]) -> bool {
+        self.standard_levels(pair) && !(self.single_high && pair == [2, 2])
+    }
+
+    /// Both the single-change review and the power follower must use a
+    /// permitted intermediate pair. For example, lower GPU before raising
+    /// CPU from [1,2] to [2,1] on a single-High controller.
+    fn next_levels(&self, current: [u8; 2], target: [u8; 2]) -> Result<[u8; 2]> {
+        ensure!(
+            self.standard_levels(current) && self.allows_levels(target),
+            "Invalid CPU or GPU preset"
+        );
+        if current[0] != target[0] && self.allows_levels([target[0], current[1]]) {
+            Ok([target[0], current[1]])
+        } else {
+            let next = [current[0], target[1]];
+            ensure!(self.allows_levels(next), "Invalid CPU or GPU preset");
+            Ok(next)
+        }
     }
 }
 static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
@@ -89,6 +109,24 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
         };
         let flag = |x: &str| flags.split(',').any(|f| f == x);
         let pid = u16::from_str_radix(id, 16).expect("Cooling PID");
+        // The same 0D/07 value 3 means different things across models.
+        // Read, save and review it against the active processor and mode.
+        let levels = flag("levels");
+        let presets = [
+            (flag("cpu-max"), flag("cpu-boost")),
+            (flag("gpu-max"), false),
+        ]
+        .map(|(max, boost)| -> &'static [&'static str] {
+            if !levels {
+                &[]
+            } else if max {
+                &["Low", "Medium", "High", "Max"]
+            } else if boost {
+                &["Low", "Medium", "High", "Boost"]
+            } else {
+                &["Low", "Medium", "High"]
+            }
+        });
         map.entry(pid).or_default().push(Mode {
             name: match name {
                 "BatterySaver" => "Battery Saver",
@@ -103,8 +141,9 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
                 default: default.parse().unwrap(),
                 max: max.parse().unwrap(),
             },
-            levels: flag("levels"),
-            cpu_boost: flag("cpu-boost"),
+            levels,
+            presets,
+            single_high: flag("single-high"),
             fixed: flag("fixed"),
             pad: flag("pad"),
             adapter: flag("adapter"),
@@ -145,12 +184,28 @@ pub struct Setting {
     /// The firmware Max fan override, where it is known to be readable.
     #[serde(default)]
     max_fan: Option<bool>,
+    /// Only the Balanced battery panel on 028C exposes this status.
+    /// Never persist it as a mode preference or accept it as an edit.
+    #[serde(skip)]
+    battery_boost: Option<bool>,
     /// A worker-side check for a controller from another Blade generation.
     /// Never store system identification or accept it from a saved plan.
     #[serde(skip)]
     hyperboost_mismatch: bool,
+    #[serde(skip)]
+    saver_verified: bool,
+}
+/// Available only with a worker observation on the same controller.
+/// Legacy DC modes and models with unconditional support are unchanged.
+pub fn saver_warning(pid: u16, live: Option<Setting>) -> Option<&'static str> {
+    (saver::required(pid) && !live.is_some_and(|v| v.pid == pid && v.saver_verified))
+        .then_some(saver::BLOCKED)
 }
 impl Setting {
+    /// A stale Custom read cannot be interpreted on another system.
+    pub fn belongs_to(self, pid: u16) -> bool {
+        self.pid == pid
+    }
     pub fn adequate(self) -> bool {
         !needs_rating(self.pid, self.battery) || self.adapter.is_some_and(enough_power)
     }
@@ -193,6 +248,15 @@ impl Setting {
     }
     pub fn name(self) -> &'static str {
         mode_name(self.pid, self.code)
+    }
+    pub fn battery_boost_status(self) -> Option<&'static str> {
+        observes_battery_boost(self.pid, self.battery, self.code).then_some(
+            match self.battery_boost {
+                Some(true) => "Enabled",
+                Some(false) => "Disabled",
+                None => "Unavailable",
+            },
+        )
     }
     pub fn stop_max_fan(self) -> Option<Self> {
         (supports_max_fan(self.pid)
@@ -285,6 +349,10 @@ impl Setting {
     }
     pub fn validate_change(self, next: Self) -> Result<()> {
         ensure!(self != next, "No change");
+        ensure!(
+            self.battery_boost == next.battery_boost,
+            "Invalid or read-only setting"
+        );
         if self.max_fan != next.max_fan {
             ensure!(
                 self.stop_max_fan() == Some(next),
@@ -296,6 +364,11 @@ impl Setting {
             bail!("{reason}");
         }
         let m = mode(self.pid, next.code, self.battery)?;
+        if next.code == 3
+            && let Some(reason) = saver_warning(self.pid, Some(self))
+        {
+            bail!("{reason}");
+        }
         ensure!(
             !m.pad && (self.code != hyperboost::MODE || (m.code == 0 && !next.fixed())),
             "HyperBoost requires a compatible cooling pad and its active power policy."
@@ -325,7 +398,7 @@ impl Setting {
             let pair = next.levels.context("Choose CPU and GPU settings")?;
             ensure!(
                 !self.battery
-                    && m.allows_levels(current)
+                    && m.standard_levels(current)
                     && m.allows_levels(pair)
                     && (current[0] == pair[0] || current[1] == pair[1]),
                 "Change one standard CPU or GPU preset at a time"
@@ -424,6 +497,15 @@ fn limits(link: &mut Link) -> Result<Option<Limits>> {
     };
     Ok(a.valid().then_some(a))
 }
+// A shortcut observer needs only the active preset. Avoid probing
+// sensors, changing power, or opening a cooling session for a key event.
+pub(super) fn observed_preset(link: &mut Link) -> Result<&'static str> {
+    let battery = source()?;
+    let id = read_ids(link)?[0];
+    let (code, _) = read_mode(link, id)?;
+    Ok(mode(link.pid, code, battery)?.name)
+}
+
 fn source() -> Result<bool> {
     match Supply::sample().source {
         Some(Source::Battery) => Ok(true),
@@ -478,6 +560,14 @@ pub fn rpms(rpm: [u16; 4]) -> String {
         .map(|(i, v)| format!("{}  {v} RPM", fan_name(i as u8 + 1)))
         .collect::<Vec<_>>()
         .join("   ·   ")
+}
+
+// 028C has a separate supportCpuBoostEnabled on-battery switch.
+// Similar middleware defaults on 029D and 02B6 are insufficient. Their
+// final panels omit this setting. Never use the unmasked whole-byte
+// CPU boost SET on a shared power register.
+fn observes_battery_boost(pid: u16, battery: bool, code: u8) -> bool {
+    pid == 0x028c && battery && code == 6
 }
 
 pub fn read(link: &mut Link) -> Result<Setting> {
@@ -550,6 +640,12 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
     } else {
         None
     };
+    let battery_boost = if observes_battery_boost(link.pid, battery, code) {
+        super::get_byte(link, 15).ok().map(|flags| flags & 1 != 0)
+    } else {
+        None
+    };
+    let saver_verified = saver::verified(link.pid);
     ensure!(power()? == battery, "Power changed. Refresh and try again.");
     Ok(Setting {
         pid: link.pid,
@@ -560,6 +656,8 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
         limits,
         levels,
         max_fan,
+        battery_boost,
+        saver_verified,
         hyperboost_mismatch: hyperboost::supported(link.pid)
             && hyperboost::check_host_model(link.pid).is_err(),
     })
@@ -624,6 +722,14 @@ fn set_byte(link: &mut Link, op: u8, id: u8, value: u8) -> Result<()> {
 }
 fn ensure_power(link: &mut Link, power: Power, target: Setting) -> Result<()> {
     ensure!(power()? == target.battery, "Power source changed");
+    // Recheck before both selectors, including any attempted rollback.
+    // A readable but unsupported Battery Saver can always be left.
+    if target.code == 3 && saver::required(link.pid) {
+        ensure!(
+            target.saver_verified && saver::verified(link.pid),
+            saver::BLOCKED
+        );
+    }
     ensure!(
         target.code == 0 && !target.fixed()
             || adapter_rating(link, target.battery)?.is_none_or(enough_power),
@@ -913,11 +1019,31 @@ fn restore(link: &mut Link, power: Power, old: Setting, new: Setting, touched: [
     })
     .len()
 }
+const CHANGED: &str = "Fan settings changed. Refresh before applying this edit.";
+
+// Adapter negotiation and firmware checks can outlast an external mode
+// switch. Check the live selectors after those waits. Read the opposing
+// level last so a switch to High cannot rely on a stale lower value.
+fn confirm_levels(link: &mut Link, old: Setting, pair: [u8; 2], edited: usize) -> Result<()> {
+    let ids = read_ids(link)?;
+    ensure!(ids == old.fans.map(|f| f.id), CHANGED);
+    for id in ids.into_iter().filter(|id| *id != 0) {
+        ensure!(read_mode(link, id)? == (old.code, old.fixed()), CHANGED);
+    }
+    if supports_max_fan(old.pid) {
+        ensure!(super::get_byte(link, 15)? & MAX_FAN == 0, CHANGED);
+    }
+    for i in [edited, 1 - edited] {
+        ensure!(read_byte(link, 0x87, i as u8 + 1)? == pair[i], CHANGED);
+    }
+    Ok(())
+}
+
 fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Result<()> {
     old.validate_change(new)?;
     ensure!(
         old.pid == link.pid && read_with(link, power)? == old,
-        "Fan settings changed. Refresh before applying this edit."
+        CHANGED
     );
     if old.max_fan != new.max_fan {
         // Read the whole shared byte on both sides of the final AC check.
@@ -943,6 +1069,8 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
         let b = new.levels.context("Select CPU or GPU level")?;
         let idx = usize::from(a[0] == b[0]);
         ensure_power(link, power, new)?;
+        confirm_levels(link, old, a, idx)?;
+        ensure!(!power()?, "Power source changed");
         set_byte(link, 7, idx as u8 + 1, b[idx])
             .context("Performance preset could not be confirmed. Refresh before trying again.")?;
         ensure!(

@@ -69,6 +69,14 @@ pub struct LocalInput {
     run_loop: Ref,
     mode: Owned,
     state: Rc<State>,
+    exclusive: Option<macos::Exclusive>,
+}
+
+fn grants() -> macos::Grants {
+    macos::Grants {
+        listen: objc2_core_graphics::CGPreflightListenEventAccess(),
+        post: objc2_core_graphics::CGPreflightPostEventAccess(),
+    }
 }
 
 pub(super) fn descriptor(d: &Owned, key: &Owned) -> Result<Option<Vec<u8>>> {
@@ -312,6 +320,8 @@ impl LocalInput {
         // Each read pumps only this listener's sources on the worker.
         let name = std::ffi::CString::new(format!("UnSynapsed.Local.{pid}.{mask}"))?;
         let mode = cf_string(&name)?;
+        let exclusive =
+            (options == 1).then(|| macos::Exclusive::new(grants(), std::time::Instant::now()));
         let device = open_handle(d, options)?;
         let state = Rc::new(State {
             sender: device.0.0,
@@ -339,10 +349,14 @@ impl LocalInput {
             run_loop,
             mode,
             state,
+            exclusive,
         })
     }
 
     pub fn read(&self, buf: &mut [u8; MAX_REPORT]) -> Result<usize> {
+        if let Some(lease) = &self.exclusive {
+            lease.check(std::time::Instant::now(), grants)?;
+        }
         // Unrelated reports on the same interface must not starve the
         // requested collection. Bound work and never wait for new input.
         for _ in 0..QUEUE_LIMIT {

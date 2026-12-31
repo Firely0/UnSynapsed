@@ -92,7 +92,10 @@ impl Layers {
 impl Device {
     pub(super) fn timeline(&self, clip: &Animation) -> Result<Timeline> {
         ensure!(self.kind == clip.kind(), MISMATCH);
-        ensure!(clip.duration() <= Duration::from_secs(300), COMPLEX);
+        ensure!(
+            clip.duration() <= Duration::from_millis(u64::from(MAX_LENGTH)),
+            COMPLEX
+        );
         // Round cumulative positions, never individual holds. Repeat a
         // sub-100 ms loop as a whole to keep the same playback speed.
         let mut elapsed = Duration::ZERO;
@@ -123,9 +126,13 @@ impl Device {
                     changes.push((*time, rgb));
                 }
             }
-            // A matrix clears unselected cells. A zone-only output needs
+            // A matrix clears unselected cells. Independent effects need
             // an explicit dark layer for any zones that never light up.
-            if self.pixels() && colored && changes.as_slice() == [(0, [0; 3])] {
+            if self.pixels()
+                && !crate::catalog::scenes::independent_effects(self.output)
+                && colored
+                && changes.as_slice() == [(0, [0; 3])]
+            {
                 continue;
             }
             flat.add(light.id(), &changes, length, false);

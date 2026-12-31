@@ -14,6 +14,7 @@ pub(super) struct Session<T> {
     dialect: Dialect,
     broken: bool,
     pub(super) owner: Option<[u8; 6]>,
+    pub(super) verified: Option<Light>,
 }
 
 fn clock() -> Result<[u8; 9]> {
@@ -72,6 +73,9 @@ fn decode(f: &[u8], class: u8, op: u8, fixed: bool) -> Result<Vec<u8>> {
 }
 
 impl<T: Read + Write> Session<T> {
+    pub(super) fn interrupted(&self) -> bool {
+        self.broken
+    }
     pub(super) fn is_aether(&self) -> bool {
         self.dialect == Dialect::Variable
     }
@@ -95,6 +99,7 @@ impl<T: Read + Write> Session<T> {
             dialect,
             broken: false,
             owner: None,
+            verified: None,
         })
     }
     pub(super) fn command(&mut self, class: u8, op: u8, payload: &[u8]) -> Result<Vec<u8>> {
@@ -238,8 +243,5 @@ pub(super) fn frame_v2(region: u8, rows: u8, cols: u8, rgb: &[[u8; 3]]) -> Resul
 impl Session<TcpStream> {
     pub(super) fn tcp(&self) -> &TcpStream {
         &self.channel
-    }
-    pub(super) fn interrupted(&self) -> bool {
-        self.broken
     }
 }

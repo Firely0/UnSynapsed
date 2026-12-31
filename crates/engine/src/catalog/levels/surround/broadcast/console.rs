@@ -81,6 +81,11 @@ impl Console {
         self.validate_routes()?;
         for (i, feed) in self.feeds() {
             ensure!(
+                !devices.returns_to(feed, &self.destinations),
+                "{} would feed back into its own source.",
+                INPUTS[i]
+            );
+            ensure!(
                 devices
                     .source(feed)
                     .available

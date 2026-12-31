@@ -2,6 +2,8 @@
 //! from the hardware-only USB microphone path. An edit names one endpoint
 //! and one field. Only an explicit default-microphone shortcut resolves
 //! the default input. Playback routing requires its own deliberate action.
+#[cfg(windows)]
+pub mod monitor;
 pub mod outputs;
 pub mod rates;
 pub mod surround;
@@ -103,14 +105,29 @@ pub fn standalone(pid: u16) -> bool {
     standalone_flow(pid, Flow::Playback) || standalone_flow(pid, Flow::Capture)
 }
 
+// These profiles can contain both a connection-specific USB setting
+// and a model preference for the OS capture mixer.
+pub fn separate_mic(pid: u16) -> bool {
+    matches!(pid, 0x529 | 0x52d | 0x58c)
+}
+
 pub fn binding(p: &Product, flow: Flow) -> Option<Binding> {
+    // These are playback-only panels. A Blade or dock with no verified
+    // sink must never turn into a system-default volume shortcut.
+    let playback = flow == Flow::Playback
+        && ((p.family == "Laptop"
+            && cfg!(any(windows, target_os = "linux"))
+            && surround::blade::supported(p.pid))
+            || (p.family == "Accessory" && matches!(p.pid, 0xf20 | 0xf21 | 0xf52)));
     if p.bluetooth
         || p.pid == super::emote::PID
         || p.variant == "Shared"
-        || !(matches!(
-            p.family,
-            "Audio" | "Speaker" | "Earbuds" | "Audio earphones" | "Microphone" | "Chair"
-        ) || (p.family == "Camera" && p.pid == 0x0e01))
+        || !(playback
+            || matches!(
+                p.family,
+                "Audio" | "Speaker" | "Earbuds" | "Audio earphones" | "Microphone" | "Chair"
+            )
+            || (p.family == "Camera" && p.pid == 0x0e01))
     {
         return None;
     }
@@ -152,10 +169,15 @@ pub fn binding(p: &Product, flow: Flow) -> Option<Binding> {
         });
     }
     let (tab, group, level) = match flow {
+        Flow::Playback if matches!(p.pid, 0xf20 | 0xf21) => ("Audio", "Volume", "Volume"),
         Flow::Playback => ("Sound", "Volume", "Volume"),
         // On Linux a separate PipeWire/Pulse software fader can remain useful
         // even when a USB mixer reports no writable volume or mute switch.
-        Flow::Capture if cfg!(windows) && super::microphone::supported(p.pid) => return None,
+        Flow::Capture
+            if cfg!(windows) && super::microphone::supported(p.pid) && !separate_mic(p.pid) =>
+        {
+            return None;
+        }
         Flow::Capture => ("Mic", "Microphone", "Microphone Volume"),
     };
     let panel = crate::panels::for_tab(p.model, tab)
@@ -181,6 +203,14 @@ pub fn binding(p: &Product, flow: Flow) -> Option<Binding> {
     })
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbControls {
+    pub volume: bool,
+    pub mute: bool,
+    #[cfg(windows)]
+    pub sidetone: Option<monitor::Status>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Channel {
     // Kept in memory only. Never export device instance IDs in a profile.
@@ -190,10 +220,19 @@ pub struct Channel {
     // checks. A rounded UI percentage is insufficient.
     pub levels: Vec<f32>,
     pub muted: Option<bool>,
+    // Hardware-backed fields remain visible to microphone safety checks
+    // but are never writable through the software mixer as well.
+    pub usb: UsbControls,
 }
 impl Channel {
+    pub fn system_mute(&self) -> Option<bool> {
+        if self.usb.mute { None } else { self.muted }
+    }
     pub fn percent(&self) -> Option<u8> {
-        if self.levels.is_empty() || self.levels.iter().any(|n| !(0.0..=1.0).contains(n)) {
+        if self.usb.volume
+            || self.levels.is_empty()
+            || self.levels.iter().any(|n| !(0.0..=1.0).contains(n))
+        {
             return None;
         }
         Some((self.levels.iter().copied().fold(0.0, f32::max) * 100.).round() as u8)
@@ -201,7 +240,9 @@ impl Channel {
     fn matches(&self, change: Change) -> bool {
         match change {
             Change::Volume(n) => self.percent() == Some(n),
-            Change::Mute(m) => self.muted == Some(m),
+            Change::Mute(m) => self.system_mute() == Some(m),
+            #[cfg(windows)]
+            Change::Sidetone(target) => target.matches(self.usb.sidetone),
         }
     }
 }
@@ -240,6 +281,8 @@ impl MicAction {
             Change::Mute(true) => "Microphone muted".into(),
             Change::Mute(false) => "Microphone unmuted".into(),
             Change::Volume(n) => format!("Microphone · {n}%"),
+            #[cfg(windows)]
+            Change::Sidetone(_) => anyhow::bail!("Invalid or unchanged audio setting"),
         })
     }
     pub(super) fn desired(self, level: Option<u8>, mute: Option<bool>) -> Result<Change> {
@@ -307,6 +350,8 @@ fn paired_mute_never_opens_a_mic_on_disagreement_or_output_failure() {
 pub enum Change {
     Volume(u8),
     Mute(bool),
+    #[cfg(windows)]
+    Sidetone(monitor::Target),
 }
 #[derive(Clone, Debug)]
 pub struct Edit {
@@ -322,7 +367,9 @@ impl Edit {
         ensure!(
             match self.change {
                 Change::Volume(n) => n <= 100 && current.percent().is_some(),
-                Change::Mute(_) => current.muted.is_some(),
+                Change::Mute(_) => current.system_mute().is_some(),
+                #[cfg(windows)]
+                Change::Sidetone(target) => target.project(current).is_some(),
             } && !current.matches(self.change),
             "Invalid or unchanged audio setting"
         );
@@ -339,12 +386,35 @@ pub struct Request {
 pub type Channels = Result<Vec<Channel>, String>;
 impl Request {
     pub fn run(&self) -> Result<Vec<Channel>> {
+        #[cfg(windows)]
+        if matches!(
+            self.edit.as_ref().map(|e| e.change),
+            Some(Change::Sidetone(_))
+        ) {
+            ensure!(
+                !crate::TEST_SUPPORT
+                    && self.flow == Flow::Capture
+                    && monitor::controls(self.pid).is_some(),
+                "Invalid or unchanged audio setting"
+            );
+        }
         let p = PRODUCTS.get(&self.pid).context("Unknown audio device")?;
         // Headsets with independent USB gain controls still need a capture
         // endpoint picker. This exception is strictly read-only.
         if !(self.edit.is_none() && self.flow == Flow::Capture && surround::voice::supported(p.pid))
         {
-            binding(p, self.flow).context("No volume control for this connection")?;
+            let b = binding(p, self.flow).context("No volume control for this connection")?;
+            ensure!(
+                b.enable_key.is_some()
+                    || !matches!(
+                        &self.edit,
+                        Some(Edit {
+                            change: Change::Mute(_),
+                            ..
+                        })
+                    ),
+                "No mute control"
+            );
         }
         self.execute(
             || backend::list(self.pid, self.flow),
@@ -357,11 +427,16 @@ impl Request {
         write: impl FnOnce(&Edit) -> Result<()>,
     ) -> Result<Vec<Channel>> {
         let current = list()?;
-        ensure!(
-            !current.is_empty(),
-            "No active {} channel on this USB device.",
-            self.flow.label().to_lowercase()
-        );
+        if current.is_empty() {
+            ensure!(
+                !surround::blade::supported(self.pid),
+                "This Blade’s audio port could not be verified. Check the output and refresh devices."
+            );
+            anyhow::bail!(
+                "No active {} channel on this USB device.",
+                self.flow.label().to_lowercase()
+            );
+        }
         for (i, c) in current.iter().enumerate() {
             ensure!(
                 !c.id.is_empty() && !current[..i].iter().any(|r| r.id == c.id),
@@ -371,6 +446,16 @@ impl Request {
         let Some(edit) = &self.edit else {
             return Ok(current);
         };
+        #[cfg(windows)]
+        if let Change::Sidetone(target) = edit.change {
+            ensure!(
+                self.flow == Flow::Capture
+                    && target
+                        .project(&edit.before)
+                        .is_some_and(|r| r.arrival.pid == self.pid),
+                "Invalid or unchanged audio setting"
+            );
+        }
         let find = |c: &&Channel| c.id == edit.before.id;
         edit.verify(
             current
@@ -382,10 +467,13 @@ impl Request {
         let after = list().context("Audio setting may have changed. Refresh to check.")?;
         ensure!(
             after.iter().filter(find).count() == 1
-                && after
-                    .iter()
-                    .find(find)
-                    .is_some_and(|c| c.matches(edit.change)),
+                && after.iter().find(find).is_some_and(|c| {
+                    #[cfg(windows)]
+                    if let Change::Sidetone(target) = edit.change {
+                        return target.confirmed(&edit.before, c);
+                    }
+                    c.matches(edit.change)
+                }),
             "The audio device reported a different value. Refresh to check."
         );
         Ok(after)
@@ -421,12 +509,14 @@ mod tests {
     }
     fn selected_channel(pid: u16) {
         let mut game = Channel {
+            usb: Default::default(),
             id: "dev-game".into(),
             label: "Game".into(),
             levels: vec![0.50],
             muted: Some(false),
         };
         let chat = Channel {
+            usb: Default::default(),
             id: "dev-chat".into(),
             label: "Chat".into(),
             levels: vec![0.49],
@@ -578,6 +668,74 @@ mod tests {
         }
         selected_channel(0x000e);
         selected_channel(0x0524);
+    }
+
+    #[test]
+    fn capture_faders_are_never_also_usb_profile_values() {
+        use crate::{
+            catalog::Control,
+            product::{Preference, Preferences, preference_key},
+        };
+        for pid in [0x529, 0x52d, 0x58c] {
+            let p = &PRODUCTS[&pid];
+            let b = binding(p, Flow::Capture).unwrap();
+            assert_eq!(
+                (b.tab, b.group, b.level),
+                ("Mic", "Microphone", "Microphone Volume")
+            );
+            assert_eq!(b.enable_key.is_some(), pid != 0x529);
+            let mut prefs = Preferences::from([(
+                preference_key(b.tab, b.group, b.level),
+                Preference::Number(62),
+            )]);
+            if let Some(on) = b.enable_key {
+                prefs.insert(
+                    preference_key(b.tab, b.group, on),
+                    Preference::Toggle(false),
+                );
+            }
+            assert!(p.profile_values(&prefs).next().is_none());
+            for control in [Control::MicrophoneMute, Control::MicrophoneVolume] {
+                assert_eq!(
+                    p.controls.contains(&control),
+                    super::super::microphone::supported(pid)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn volume_panels_bind_only_selected_playback_paths() {
+        for pid in [
+            0x2b6, 0x2b7, 0x2b8, 0x2c5, 0x2c6, 0x2c7, 0x2e0, 0x2e1, 0xf20, 0xf21, 0xf52,
+        ] {
+            let p = &PRODUCTS[&pid];
+            assert!(binding(p, Flow::Capture).is_none());
+            let b = binding(p, Flow::Playback);
+            if surround::blade::supported(pid) && !cfg!(any(windows, target_os = "linux")) {
+                assert!(b.is_none());
+                continue;
+            }
+            let b = b.unwrap_or_else(|| panic!("{pid:04X}"));
+            assert_eq!(
+                b.tab,
+                if matches!(pid, 0xf20 | 0xf21) {
+                    "Audio"
+                } else {
+                    "Sound"
+                }
+            );
+            assert_eq!(
+                (b.group, b.level, b.enable_key),
+                ("Volume", "Volume", Some("Enabled"))
+            );
+            selected_channel(pid);
+        }
+        for pid in [0x309, 0x530, 0x534, 0x562, 0x572, 0x57e, 0x57f] {
+            for flow in [Flow::Capture, Flow::Playback] {
+                assert!(binding(&PRODUCTS[&pid], flow).is_none());
+            }
+        }
     }
 
     #[test]

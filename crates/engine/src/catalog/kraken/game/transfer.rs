@@ -38,6 +38,8 @@ pub(in crate::catalog::kraken) fn open_selected(unit: Unit) -> Result<Box<dyn Re
 }
 
 pub(super) enum Target {
+    Inspect,
+    Dark,
     Color([u8; 3]),
     Restore,
 }
@@ -163,6 +165,13 @@ pub(super) fn update(
     };
     let mut expected = current;
     match target {
+        Target::Inspect => ensure!(previous.is_none(), TARGET),
+        Target::Dark => {
+            ensure!(previous.is_some() && !receipt.changed(), CHANGED);
+            // Off needs only the volatile mode byte (the editor also
+            // uses mode 0). Keep RGB and intensity as ownership checks.
+            expected.mode = 0;
+        }
         Target::Color(rgb) => {
             expected.mode = 1;
             expected.colour[..3].copy_from_slice(&rgb);

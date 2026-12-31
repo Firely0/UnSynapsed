@@ -12,13 +12,14 @@ doctest = false
 [features]
 # Exposes simulator fixtures and selects test hardware guards for consumers.
 # Only enable in dev-dependencies. Tests must still supply a mock transport.
-test-support = []
+test-support = ["unsynapsed-base/test-support"]
 
 [build-dependencies]
 snap.workspace = true
 
 [dev-dependencies]
 toml.workspace = true
+unsynapsed-base = { workspace = true, features = ["test-support"] }
 
 [dependencies]
 unsynapsed-base.workspace = true
@@ -60,13 +61,13 @@ objc2-core-audio-types.workspace = true
 objc2-core-bluetooth.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
-objc2-foundation.workspace = true
+objc2-foundation = { workspace = true, features = ["NSError", "NSPropertyList"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["ApplicationModel_Core", "Devices_Haptics", "Management_Deployment", "Win32_Media_Audio_Endpoints", "Win32_Media_KernelStreaming"] }
 windows-core.workspace = true
 windows-future.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_System_RemoteDesktop"] }
 vigem-client.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

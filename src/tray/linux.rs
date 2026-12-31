@@ -67,6 +67,18 @@ impl ksni::Tray for Indicator {
             .into(),
         ];
         for group in self.entries.chunk_by(Item::same_device) {
+            if group[0].action == super::Action::StopAppMic {
+                let item = group[0].clone();
+                menu.push(
+                    StandardItem {
+                        label: text(&item.title),
+                        activate: Box::new(move |s: &mut Self| s.actions.choose(item.clone())),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+                continue;
+            }
             let mut submenu = vec![];
             for row in group {
                 let item = row.clone();

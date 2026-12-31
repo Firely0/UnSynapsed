@@ -10,7 +10,7 @@ receiver = { id = "00AB", interface = 0, transaction_id = "1F" }
 # Mouse Dock V2 Pro, Mouse Dock Pro and HyperPolling Wireless Dongle
 dock = { id = "00AB", through = ["00F1", "00A4", "00B3"], transaction_id = "1F" }
 hyperflux = { id = "00AB", through = ["00CF"], transaction_id = "1F" }
-bluetooth = { id = "00AC" } # identified only, no controls
+bluetooth = { id = "00AC", gatt = { battery = "known", sleep = "known", low_battery_warning = "known", dpi_stages = "known" } }
 
 [features]
 dpi_stages = { status = "known" }

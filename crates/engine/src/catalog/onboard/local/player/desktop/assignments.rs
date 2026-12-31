@@ -13,6 +13,23 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Actions(Vec<Program>);
 impl Actions {
+    /// Check the expanded program, including calls in a saved macro.
+    /// A foreground switch cannot introduce an output that can invoke
+    /// its own shortcut or another shortcut in the same workspace.
+    pub fn presses(&self, key: u8) -> bool {
+        self.0.iter().any(|program| match program {
+            Program::Chord(keys) => keys.contains(&key),
+            Program::Direct(Key::Keyboard(k)) => *k == key,
+            Program::Turbo(keys, _) => keys.contains(&Key::Keyboard(key)),
+            Program::Macro(_, _, steps) => steps.iter().any(|step| match step {
+                Step::Down(k) => *k == key,
+                Step::Text(_) if cfg!(target_os = "linux") => key == PASTE.usage,
+                _ => false,
+            }),
+            _ => false,
+        })
+    }
+
     pub fn insert(&mut self, a: &Assignment, library: &[Sequence], pulse: bool) -> Result<usize> {
         let program = Program::compile(a, library)?;
         program.check_trigger(pulse)?;
@@ -28,10 +45,52 @@ impl Actions {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    pub fn is_macro(&self, i: usize) -> bool {
+        matches!(self.0.get(i), Some(Program::Macro(..)))
+    }
 }
 enum Event {
     Edge(usize, bool),
-    LayerChanged,
+    LayerChanged(u16),
+    MapChanged(Arc<[usize]>),
+    Interrupt(Arc<[usize]>),
+}
+
+// Keep pending and running voices on the same worker as ordinary edges.
+// A late physical release must not start the release part of a cancelled
+// macro. A fresh press always starts cleanly.
+#[derive(Default)]
+struct Breaks(std::collections::BTreeSet<usize>);
+
+impl Breaks {
+    fn interrupt<S: Sink>(
+        &mut self,
+        player: &mut Player<S>,
+        table: &Actions,
+        indices: &[usize],
+    ) -> Result<()> {
+        for &index in indices {
+            ensure!(
+                table.is_macro(index) && index < player.voices.len(),
+                "Unknown assignment"
+            );
+        }
+        player.queue.retain(|i| !indices.contains(i));
+        for &index in indices {
+            player.release(index)?;
+            self.0.insert(index);
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, index: usize, down: bool) -> bool {
+        if down {
+            self.0.remove(&index);
+            true
+        } else {
+            !self.0.contains(&index)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -98,6 +157,22 @@ impl OutputBank {
         muted: Vec<u8>,
         layered: Vec<usize>,
     ) -> Result<Self> {
+        Self::start_with_sources(
+            table,
+            target,
+            muted,
+            layered.into_iter().map(|i| (i, 0)).collect(),
+        )
+    }
+
+    /// A shared player owns all output keys. Changing one keypad's layer
+    /// cancels only that source's toggles and queued actions.
+    pub fn start_with_sources(
+        table: Actions,
+        target: foreground::Target,
+        muted: Vec<u8>,
+        layered: BTreeMap<usize, u16>,
+    ) -> Result<Self> {
         let (channel, input) = mpsc::sync_channel(128);
         let done = Arc::new(AtomicBool::new(false));
         let stop = done.clone();
@@ -112,6 +187,7 @@ impl OutputBank {
                 #[cfg(target_os = "linux")]
                 let output = Mapped::game(target.window, &muted, &table.0)?;
                 let active = || can_output(&stop, || target.focused());
+                let mut breaks = Breaks::default();
                 Player::new(guard::output(output, active), table.0.len()).run_checked(|player| {
                     if ready.send(()).is_err() {
                         return Ok(());
@@ -129,12 +205,20 @@ impl OutputBank {
                             return Ok(());
                         }
                         match recv {
-                            Ok(Event::LayerChanged) => {
-                                player.cancel_switched(|i| layered.contains(&i))?;
+                            Ok(Event::LayerChanged(source)) => {
+                                player.cancel_switched(|i| layered.get(&i) == Some(&source))?;
+                            }
+                            Ok(Event::MapChanged(programs)) => {
+                                player.cancel_switched(|i| programs.contains(&i))?;
                             }
                             Ok(Event::Edge(i, down)) => {
                                 let program = table.0.get(i).context("Unknown assignment")?;
-                                player.event(i, program, down)?;
+                                if breaks.accept(i, down) {
+                                    player.event(i, program, down)?;
+                                }
+                            }
+                            Ok(Event::Interrupt(indices)) => {
+                                breaks.interrupt(player, &table, &indices)?
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => (),
                             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -168,8 +252,17 @@ impl OutputBank {
     pub fn send(&mut self, index: usize, down: bool) -> bool {
         self.enqueue(Event::Edge(index, down))
     }
+    pub fn interrupt(&mut self, indices: Arc<[usize]>) -> bool {
+        self.enqueue(Event::Interrupt(indices))
+    }
     pub fn layer_changed(&mut self) {
-        self.enqueue(Event::LayerChanged);
+        self.layer_changed_on(0);
+    }
+    pub fn layer_changed_on(&mut self, source: u16) {
+        self.enqueue(Event::LayerChanged(source));
+    }
+    pub fn map_changed(&mut self, programs: Arc<[usize]>) {
+        self.enqueue(Event::MapChanged(programs));
     }
     fn enqueue(&mut self, event: Event) -> bool {
         if self.done.load(Ordering::Acquire) {
@@ -208,6 +301,49 @@ impl Drop for OutputBank {
     fn drop(&mut self) {
         let _ = self.finish();
     }
+}
+
+#[test]
+fn interrupt_clears_queued_and_held_macro_voices_without_touching_other_keys() -> Result<()> {
+    use Key::Keyboard;
+    struct Trace(Vec<(Key, bool)>);
+    impl Sink for &mut Trace {
+        fn send(&mut self, k: Key, down: bool) -> Result<()> {
+            self.0.push((k, down));
+            Ok(())
+        }
+    }
+    let mut trace = Trace(vec![]);
+    let table = Actions(vec![
+        Program::Macro(ActionKind::MacroHeld, 1, vec![]),
+        Program::Macro(ActionKind::MacroQueue, 1, vec![]),
+        Program::Chord(vec![224]),
+    ]);
+    let mut interrupts = Breaks::default();
+    let mut player = Player::new(&mut trace, 3);
+    player.event(2, &table.0[2], true)?;
+    player.event(1, &table.0[1], true)?;
+    player.change(0, Keyboard(224), true)?;
+    player.change(0, Keyboard(4), true)?;
+    assert!(interrupts.interrupt(&mut player, &table, &[2]).is_err());
+    interrupts.interrupt(&mut player, &table, &[0, 1])?;
+    assert!(player.queue.is_empty());
+    assert!(!interrupts.accept(0, false));
+    assert!(interrupts.accept(0, true));
+    assert!(interrupts.accept(0, false));
+    assert_eq!(player.voices[2].held, [Keyboard(224)]);
+    player.release_all()?;
+    drop(player);
+    assert_eq!(
+        trace.0,
+        [
+            (Keyboard(224), true),
+            (Keyboard(4), true),
+            (Keyboard(4), false),
+            (Keyboard(224), false)
+        ]
+    );
+    Ok(())
 }
 
 #[test]

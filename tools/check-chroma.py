@@ -50,6 +50,18 @@ def check(build, arch, stage):
             run("lipo", library, "-verify_arch", "x86_64", "arm64")
             run("codesign", "--force", "--sign", "-", "--timestamp=none", library)
             run("codesign", "--verify", "--all-architectures", library)
+        elif sys.platform == "win32":
+            library = stage / ("UnSynapsedChroma64.dll" if arch == "x64" else "UnSynapsedChroma.dll")
+        else:
+            library = stage / "libUnSynapsedChroma.so"
+        for source in ["UnSynapsedChroma.h", "UnSynapsedChromaLoader.h", "probe.cpp", "sample.cpp"]:
+            if not (stage / source).is_file():
+                raise RuntimeError(f"Missing native client source {source}")
+        # Validate the installed release artifact independently of the
+        # test-only library. Neither command opens a session on port 54235.
+        probe = exe.with_name("chroma-probe" + exe.suffix)
+        run(probe, library)
+        run(exe, "--exports", library)
 
 
 def secure_test(root):
@@ -84,7 +96,7 @@ Choose the architecture of the program using the library.
 - [64-bit client](x64/README.md)
 - [32-bit client](Win32/README.md)
 
-Each folder includes a library, a C header, a C++ example and the license.
+Each folder includes a library, the C header, a C++20 loader, two examples and the license.
 Games compatible with local REST only need the running app.
 """
 
@@ -93,6 +105,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", type=Path, help="new directory for release kit files")
     args = parser.parse_args()
+    run(sys.executable, "-B", "-s", "integrations/lighting/test_partner.py")
+    integration_test("chroma::partner::tests::python_companion",
+                     UNSYNAPSED_TEST_PARTNER_PY=str(Path(sys.executable).absolute()))
     stage = args.stage.resolve() if args.stage else None
     if stage:
         stage.mkdir(parents=True)
@@ -109,8 +124,13 @@ def main():
                 check(root / arch, arch, stage / arch if stage else None)
             if stage:
                 for arch in ("x64", "Win32"):
-                    if not (stage / arch / "README.md").is_file():
+                    guide = stage / arch / "README.md"
+                    if not guide.is_file():
                         raise SystemExit(f"Missing {arch} kit instructions")
+                    # The Windows kit adds an architecture directory inside integrations/chroma.
+                    contents = guide.read_text(encoding="utf-8")
+                    guide.write_text(contents.replace("](../../docs/", "](../../../docs/"),
+                                     encoding="utf-8", newline="\n")
                 (stage / "README.md").write_text(WINDOWS_INDEX, encoding="utf-8", newline="\n")
         else:
             check(root / "native", None, stage)

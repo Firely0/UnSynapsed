@@ -4,7 +4,8 @@ use super::{Band, Frame, Mode, Pair, TAU, spatial::Plan};
 
 mod dynamics;
 mod hrtf;
-use dynamics::{Equalizer, Limiter};
+mod reference;
+pub(super) use dynamics::{Equalizer, Limiter};
 use hrtf::{Filter, Responses};
 
 #[derive(Clone, Copy)]
@@ -50,12 +51,13 @@ impl Tone {
     }
 }
 pub(super) struct Renderer {
+    pub(super) preserve_stereo: bool,
     responses: Responses,
     speakers: [Filter; 11],
     eq: Equalizer,
     limiter: Limiter,
     blend: f32,
-    gains: [f32; 8],
+    gains: [f32; 12],
     distance: f32,
     competitive: f32,
     normalize: f32,
@@ -72,12 +74,13 @@ impl Renderer {
     pub fn new(rate: u32, p: Plan) -> Self {
         let responses = Responses::new(rate);
         let mut r = Self {
+            preserve_stereo: false,
             speakers: std::array::from_fn(|_| Filter::new(&responses)),
             responses,
             eq: Equalizer::new(rate, p),
             limiter: Limiter::new(rate),
             blend: f32::from(p.enabled),
-            gains: p.levels.map(|v| f32::from(v) * 0.01),
+            gains: p.gains().map(|v| f32::from(v) * 0.01),
             distance: f32::from(p.distance) * 0.01,
             competitive: f32::from(p.competitive),
             normalize: f32::from(p.normalize) * 0.01,
@@ -150,15 +153,13 @@ impl Renderer {
                 .surround
                 .iter_mut()
                 .zip(&mut self.gains)
-                .zip(self.plan.levels)
+                .zip(self.plan.gains())
             {
                 let goal = f32::from(percent) * 0.01;
                 *gain += (goal - *gain).clamp(-self.step, self.step);
                 *sample *= *gain;
             }
-            x[..7].copy_from_slice(
-                &super::super::system::SPEAKER_CHANNELS.map(|i| input.surround[i]),
-            );
+            x = super::super::system::SPEAKER_CHANNELS.map(|i| input.surround[i]);
         }
         let low = if !test { input.surround[3] * 0.32 } else { 0. };
         // Keep subwoofer content centred in both paths. Take 5 ms to switch
@@ -188,9 +189,12 @@ impl Renderer {
         }
         if self.blend < 1. {
             let k = std::f32::consts::FRAC_1_SQRT_2;
+            // A stereo Blade EQ at 0 dB preserves the front channels.
+            // Surround contributions still use the downmix headroom.
+            let front = if self.preserve_stereo { 1. } else { 0.6 };
             let dry = [
-                low + (x[6] + (x[0] + x[4] + x[5] + x[9] + x[10]) * k) * 0.6,
-                low + (x[1] + (x[0] + x[2] + x[3] + x[7] + x[8]) * k) * 0.6,
+                low + x[6] * front + (x[0] + x[4] + x[5] + x[9] + x[10]) * k * 0.6,
+                low + x[1] * front + (x[0] + x[2] + x[3] + x[7] + x[8]) * k * 0.6,
             ];
             y = std::array::from_fn(|i| dry[i] + (y[i] - dry[i]) * self.blend);
         }

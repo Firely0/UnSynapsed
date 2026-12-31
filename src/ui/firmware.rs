@@ -11,6 +11,8 @@ use crate::catalog::{
 };
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+mod components;
+mod features;
 mod history;
 use history::{Record, now};
 
@@ -108,7 +110,7 @@ impl State {
         match (result, self.unit) {
             (Ok(value), Some(unit)) => {
                 let record = Record::reading(target, unit, value);
-                if record.value != Installed::default() {
+                if !unit.bluetooth && record.value != Installed::default() {
                     let _ = record.remember();
                 }
                 self.installed = Some(record);
@@ -129,6 +131,10 @@ impl State {
     pub(super) fn stopped(&mut self, reason: &str) {
         if self.reading.take().is_some() {
             self.read_failed(reason.into());
+        } else if let Some(previous) = &mut self.installed {
+            // An idle worker can fail after a successful read, including
+            // while a manual website request is still in flight.
+            previous.live = false;
         }
     }
 }
@@ -155,10 +161,28 @@ fn prerequisites_met(browser: &hardware::Browser, required: &[u16]) -> bool {
         })
 }
 
+fn article(id: u32) -> String {
+    format!("https://mysupport.razer.com/app/answers/detail/a_id/{id}")
+}
+
+// Support publishes some guides separately from the connected product's
+// Synapse listing. A USB identity cannot confirm the printed model number.
+// Keep these manual links out of Publication and every version comparison.
+fn support_guide(model: u16) -> Option<(&'static str, u32)> {
+    match model {
+        0x0085 => Some(("RZ01-0316", 4554)),   // Basilisk V2
+        0x0091 => Some(("RZ01-03580", 4540)),  // Viper 8KHz
+        0x028d => Some(("RZ03-0468x", 13898)), // BlackWidow V4 Pro
+        0x051c => Some(("RZ04-02680", 1640)),  // Nari
+        0x0c01 => Some(("RZ02-025001", 1637)), // Goliathus Chroma
+        _ => None,
+    }
+}
+
 fn support(p: &Product) -> String {
     // Verified model support pages with downloads or firmware notes.
     // Keep the generic search for editions without a precise article.
-    let article = match p.model {
+    let page = match p.model {
         0x0084 => Some(3717),  // DeathAdder V2
         0x00b6 => Some(20158), // DeathAdder V3 Pro
         0x00de => Some(20579), // Viper V3 Pro SE
@@ -168,8 +192,8 @@ fn support(p: &Product) -> String {
         0x0e05 => Some(4104),  // Kiyo Pro
         _ => None,
     };
-    if let Some(id) = article {
-        return format!("https://mysupport.razer.com/app/answers/detail/a_id/{id}");
+    if let Some(id) = page {
+        return article(id);
     }
     let name = p
         .name
@@ -205,6 +229,23 @@ fn comparison(
 }
 
 impl App {
+    fn firmware_readable(&self, selected: Target) -> bool {
+        !self.stopped
+            && !self.hardware.inventory_failed()
+            && selected.readable()
+            && self.firmware.target == Some(selected)
+            && target(&self.hardware, selected.pid) == selected
+            && self.hardware.connected_models().contains(&selected.pid)
+            && self.firmware.unit.is_some_and(|unit| {
+                selected.accepts_unit(unit)
+                    && self.hardware.arrivals.get(&unit.pid) == Some(&unit)
+                    && self
+                        .devices
+                        .current
+                        .is_none_or(|(active, _)| active == unit)
+            })
+    }
+
     pub(super) fn retain_firmware_target(&mut self) {
         let retained = self.firmware.target.filter(|previous| {
             self.hardware.connected_models().contains(&previous.pid)
@@ -256,6 +297,7 @@ impl App {
             ui.add_enabled_ui(!self.firmware.busy(), |ui| {
                 ComboBox::from_id_salt("firmware-product")
                     .width(ui.available_width())
+                    .truncate()
                     .selected_text(label(p))
                     .show_ui(ui, |ui| {
                         for p in &products {
@@ -285,16 +327,16 @@ impl App {
             if p.family == "Laptop" {
                 caption(
                     ui,
-                    tr("Check BIOS and embedded controller updates separately on Razer Support."),
+                    tr(
+                        "Check BIOS, embedded controller and GPU firmware (VBIOS) updates separately on Razer Support.",
+                    ),
                 );
             }
             let guide = self.show_firmware_versions(ui, selected);
             ui.separator();
             let wait = publication::cooldown_remaining(p.model);
             let ready = !self.firmware.busy() && self.pending.is_none() && !self.pair.busy();
-            let readable = selected.readable()
-                && !self.stopped
-                && self.firmware.unit.is_some_and(|u| !u.bluetooth);
+            let readable = self.firmware_readable(selected);
             let check = if available {
                 let label = if wait > 0 {
                     ui.ctx()
@@ -344,11 +386,25 @@ impl App {
             if self.firmware.busy() {
                 caption(ui, tr("Checking firmware…"));
             }
-            if !readable {
+            if self.stopped {
+                caption(
+                    ui,
+                    tr("Device worker stopped. Reopen UnSynapsed to reconnect."),
+                );
+            } else if !selected.readable() {
                 caption(ui, tr("This connection does not report firmware"));
+            } else if !readable {
+                caption(ui, tr("Reconnect the device and try again."));
             }
-            if let Some(url) = guide {
-                self.website_link(ui, tr("Razer firmware updater guide"), url);
+            let link = guide
+                .map(|url| (tr("Razer firmware updater guide").to_owned(), url))
+                .or_else(|| {
+                    support_guide(p.model).map(|(number, id)| {
+                        (trf!("Razer guide for model {0} only", number), article(id))
+                    })
+                });
+            if let Some((label, url)) = link {
+                self.website_link(ui, &label, url);
                 caption(
                     ui,
                     tr("Confirm your exact model and connection on Razer’s page before updating."),
@@ -374,7 +430,12 @@ impl App {
         }
         let listing = state.reference.as_ref().map(|r| &r.value);
         let read = state.installed.as_ref().map(|r| &r.value);
-        if listing.is_some_and(|p| p.device.is_none() && p.receiver.is_none()) {
+        if listing.is_some_and(|p| {
+            p.device.is_none()
+                && p.receiver.is_none()
+                && !p.unsupported_device
+                && !p.unsupported_receiver
+        }) {
             caption(
                 ui,
                 tr(
@@ -401,37 +462,51 @@ impl App {
         }
         // An old or failed lookup only provides historical version numbers.
         let timestamp = now();
-        let guide = state
+        let fresh_listing = state
             .reference
             .as_ref()
             .filter(|r| r.current(timestamp) && applicable && state.lookup_error.is_none())
-            .and_then(|r| r.value.guide.clone());
-        let compare = guide.is_some()
+            .map(|r| &r.value);
+        let guide = fresh_listing.and_then(|r| r.guide.clone());
+        let current = self.firmware_readable(selected)
             && !state.busy()
             && state.read_error.is_none()
             && state
                 .installed
                 .as_ref()
                 .is_some_and(|r| r.current(timestamp));
-        if let Some([major, minor, build]) = read.and_then(|v| v.stream) {
-            ui.label(format!("{} {major}.{minor}.{build}", tr("Device")));
-        } else if let Some(line) = comparison(
-            tr(selected.device_label()),
-            read.and_then(|v| v.device),
-            listing.and_then(|p| p.device),
-            compare,
-        ) {
-            ui.label(line);
+        for row in components::rows(selected, read, listing, current && guide.is_some()) {
+            if let Some(line) = row.line {
+                ui.label(line);
+            }
+            for note in row.notes {
+                caption(ui, note);
+            }
         }
-        if let Some(line) = comparison(
-            tr("Receiver"),
-            read.and_then(|v| v.receiver),
-            listing
-                .filter(|_| selected.has_receiver())
-                .and_then(|p| p.receiver),
-            compare,
+        if selected.via.is_some() {
+            caption(ui, tr("Check the shared receiver separately."));
+        }
+        for note in features::notes(
+            selected,
+            self.hardware.shared_dock,
+            read.filter(|_| current).and_then(|r| r.device),
+            fresh_listing,
         ) {
-            ui.label(line);
+            caption(ui, note);
+        }
+        if state.lookup_error.is_none()
+            && state.reference.as_ref().is_some_and(|r| {
+                r.current(timestamp)
+                    && r.value.guide.is_none()
+                    && (r.value.device.is_some() || r.value.receiver.is_some())
+            })
+        {
+            caption(
+                ui,
+                tr(
+                    "No verified updater guide for this listing. Check your exact model on Razer Support.",
+                ),
+            );
         }
         if let Some(r) = &state.installed {
             caption(
@@ -672,6 +747,42 @@ mod tests {
     }
 
     #[test]
+    fn support_only_guides_are_labeled_by_model_before_any_lookup() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for (pid, sku, id) in [
+            (0x0085, "RZ01-0316", 4554),
+            (0x0091, "RZ01-03580", 4540),
+            (0x028d, "RZ03-0468x", 13898),
+            (0x051c, "RZ04-02680", 1640),
+            (0x0c01, "RZ02-025001", 1637),
+        ] {
+            assert_eq!(support_guide(pid), Some((sku, id)));
+            app.hardware.discovered(Ok(vec![pid]));
+            let frame = offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(384., 860.))),
+                    ..Default::default()
+                },
+                |ui| app.firmware_card(ui),
+            );
+            let has = |text: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(text)))
+            };
+            assert!(has(sku), "{pid:04X}");
+            assert!(!has("Update available") && !app.firmware.busy());
+            assert!(app.firmware.reference.is_none());
+        }
+        for pid in [0x0c02, 0x0c06, 0x02b3, 0x051a, 0x00de, 0x00f1, 0x1025] {
+            assert!(support_guide(pid).is_none());
+        }
+    }
+
+    #[test]
     fn missed_refresh_keeps_numbers_but_never_claims_an_update() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -731,6 +842,11 @@ mod tests {
             live.contains("Read installed firmware")
                 && live.contains("Razer firmware updater guide")
         );
+        let guide = app.firmware.reference.as_mut().unwrap().value.guide.take();
+        let informational = draw(&mut app);
+        assert!(informational.contains("No verified updater guide"));
+        assert!(!informational.contains("Update available"));
+        app.firmware.reference.as_mut().unwrap().value.guide = guide;
         let request = app.worker.submit(Job::StopBrowser).unwrap();
         app.firmware.reading = Some(request);
         app.firmware
@@ -748,6 +864,41 @@ mod tests {
         let cached = draw(&mut app);
         assert!(cached.contains("1.0.0.2") && !cached.contains("Update available"));
         assert!(!cached.contains("Razer firmware updater guide") && !app.firmware.busy());
+
+        let (tx, rx) = channel();
+        app.firmware.incoming = Some(rx);
+        app.worker_stopped();
+        assert!(!app.firmware.installed.as_ref().unwrap().live);
+        assert!(app.firmware.read_error.is_none());
+        let mut fresh = app.firmware.reference.take().unwrap();
+        fresh.live = true;
+        assert!(tx.send(Ok(fresh)).is_ok());
+        let stopped = draw(&mut app);
+        assert!(stopped.contains("Device worker stopped") && stopped.contains("Showing saved"));
+        assert!(!stopped.contains("Update available") && !stopped.contains("Matches Razer"));
+        assert!(!app.firmware_readable(t));
+
+        // Restoring transport access alone cannot upgrade history to a live read.
+        app.stopped = false;
+        assert!(app.firmware_readable(t));
+        assert!(!draw(&mut app).contains("Update available"));
+        app.firmware.installed = Some(reading());
+        assert!(draw(&mut app).contains("Update available"));
+        app.hardware
+            .arrivals
+            .insert(t.pid, Unit::new(t.pid, b"test", 2));
+        assert!(!app.firmware_readable(t));
+        app.hardware.arrivals.insert(t.pid, u);
+        app.firmware.reading = Some(request);
+        app.worker_stopped();
+        app.firmware
+            .installed(Some(request), t, Ok(Installed::default()));
+        assert!(app.firmware.read_error.is_some());
+        assert_eq!(
+            app.firmware.installed.as_ref().unwrap().value,
+            reading().value
+        );
+        assert!(!app.firmware.installed.as_ref().unwrap().live);
     }
 
     #[test]

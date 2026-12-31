@@ -14,7 +14,9 @@ pub(super) enum Event {
 pub(super) struct Bridge {
     tx: SyncSender<Event>,
     invalid: AtomicBool,
+    lifetime: Lifetime,
     family: Option<Family>,
+    startup: protocol30::StartupStatus,
 }
 
 define_class!(
@@ -37,9 +39,16 @@ define_class!(
                 CBManagerState::PoweredOff => {
                     Event::Failure("Turn on Bluetooth in System Settings.")
                 }
-                CBManagerState::Unknown | CBManagerState::Resetting => return,
+                CBManagerState::Unknown => return,
+                CBManagerState::Resetting => {
+                    self.ivars().lifetime.signal();
+                    return;
+                }
                 _ => Event::Failure("Bluetooth is unavailable"),
             };
+            if matches!(event, Event::Failure(_)) {
+                self.ivars().lifetime.signal();
+            }
             self.emit(event);
         }
         #[unsafe(method(centralManager:didConnectPeripheral:))]
@@ -54,6 +63,7 @@ define_class!(
         }
         #[unsafe(method(centralManager:didDisconnectPeripheral:error:))]
         fn lost(&self, _c: &CBCentralManager, _p: &CBPeripheral, _e: Option<&NSError>) {
+            self.ivars().lifetime.signal();
             self.emit(Event::Failure("Bluetooth accessory disconnected"))
         }
     }
@@ -64,6 +74,7 @@ define_class!(
         }
         #[unsafe(method(peripheral:didModifyServices:))]
         fn changed(&self, _p: &CBPeripheral, _s: &NSArray<CBService>) {
+            self.ivars().lifetime.signal();
             self.emit(Event::Failure("Bluetooth service changed. Scan again."))
         }
         #[unsafe(method(peripheral:didDiscoverCharacteristicsForService:error:))]
@@ -73,6 +84,11 @@ define_class!(
         }
         #[unsafe(method(peripheral:didUpdateNotificationStateForCharacteristic:error:))]
         fn subscribed(&self, _p: &CBPeripheral, c: &CBCharacteristic, e: Option<&NSError>) {
+            // SAFETY: Core Bluetooth retains the characteristic throughout
+            // the state callback, including a lost subscription.
+            if e.is_some() || !unsafe { c.isNotifying() } {
+                self.ivars().lifetime.signal();
+            }
             self.finish(e, Event::Subscribed(key(c)))
         }
         #[unsafe(method(peripheral:didWriteValueForCharacteristic:error:))]
@@ -94,7 +110,14 @@ define_class!(
                 {
                     return;
                 }
-                self.emit(Event::Data(key(c), value));
+                let source = key(c);
+                if self.ivars().family == Some(Family::Rz30)
+                    && source == expected(Family::Rz30.ids()[2])
+                    && self.ivars().startup.consume(&value)
+                {
+                    return;
+                }
+                self.emit(Event::Data(source, value));
             } else {
                 self.emit(Event::Failure(
                     "Could not read this Bluetooth characteristic",
@@ -113,10 +136,18 @@ impl Delegate {
         let obj = Self::alloc().set_ivars(Bridge {
             tx,
             invalid: AtomicBool::new(false),
+            lifetime: Lifetime::default(),
             family,
+            startup: Default::default(),
         });
         // SAFETY: all ivars initialized, standard NSObject init.
         (unsafe { msg_send![super(obj), init] }, rx)
+    }
+    pub(super) fn subscribing(&self, pid: u16) {
+        self.ivars().startup.subscribe(pid);
+    }
+    pub(super) fn lifetime(&self) -> &Lifetime {
+        &self.ivars().lifetime
     }
     pub(super) fn valid(&self) -> Result<()> {
         ensure!(

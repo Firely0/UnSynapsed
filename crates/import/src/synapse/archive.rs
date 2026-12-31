@@ -65,7 +65,7 @@ pub(super) fn read(
         remaining -= data.len();
         *budget -= data.len();
         let decoded = vendors::text_bytes(data)?;
-        let rows = xml::parse_archive(&scope, &decoded, synapse3).with_context(|| {
+        let rows = xml::parse_member(&scope, file, &decoded, synapse3).with_context(|| {
             format!(
                 "Could not read macro file {}",
                 file.chars().take(100).collect::<String>()
@@ -119,6 +119,24 @@ mod tests {
         }
         let mut budget = TAP.len() - 1;
         assert!(read(Path::new("test.zip"), &data, &mut vec![], &mut budget).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_member_is_named_during_review_but_dtd_is_fatal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("backup.synapse3");
+        let read = |text: &str| {
+            let data = backup(&[("Macros/Tap.xml", TAP), ("Macros/Broken.xml", text)])?;
+            std::fs::write(&path, data)?;
+            super::super::read_group(std::slice::from_ref(&path))
+        };
+        let group = read("<Macro>")?;
+        assert_eq!(group.drafts.len(), 1);
+        assert_eq!(group.drafts[0].name, "Tap");
+        assert_eq!(group.skipped, 1);
+        assert!(group.warnings.iter().any(|s| s.contains("Broken.xml")));
+        assert!(read("<!DOCTYPE Macro [<!ENTITY broken 'bad'>]><Macro/>").is_err());
         Ok(())
     }
 

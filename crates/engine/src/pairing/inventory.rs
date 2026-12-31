@@ -12,11 +12,15 @@ pub struct Inventory {
     pub receiver: u16,
     slots: [Option<Device>; 2],
     count: u8,
+    // 00B3 sometimes reports two records even though the installed
+    // firmware permits one peripheral of a single class.
+    hyperpolling: Option<Kind>,
 }
 
 impl Inventory {
     pub(super) fn parse(receiver: u16, data: &[u8]) -> Result<Self> {
         let count = match (receiver, data.first()) {
+            (id, Some(2)) if original::host(id) => 2,
             (DOCK_PRO | HYPERPOLLING, Some(1)) => 1,
             (DOCK | HYPERFLUX | DOCK_PRO | HYPERPOLLING, Some(2)) => 2,
             _ => bail!("Unexpected receiver slot count"),
@@ -33,7 +37,9 @@ impl Inventory {
             }
             let id = u16::from_be_bytes([s[1], s[2]]);
             ensure!(
-                s[0] <= 1 && !matches!(id, 0 | 65535) && id != receiver,
+                s[0] <= 1
+                    && !matches!(id, 0 | 65535)
+                    && (id != receiver || original::host(receiver)),
                 "Invalid receiver slot"
             );
             slots[i] = Some(Device {
@@ -45,15 +51,68 @@ impl Inventory {
             receiver,
             slots,
             count: count as u8,
+            hyperpolling: None,
         })
     }
     pub fn read(dock: &mut Link) -> Result<Self> {
+        if original::host(dock.pid) {
+            return original::read(dock);
+        }
+        let mut slots = Self::read_slots(dock)?;
+        if dock.pid == HYPERPOLLING {
+            let versions = dock.hyperpolling_chips()?;
+            ensure!(
+                versions[..4] == versions[4..] && versions != [0; 8],
+                "The two HyperPolling firmware versions are missing or don’t match."
+            );
+            slots.hyperpolling = Some(match versions[0] {
+                0..=2 => Kind::Mouse,
+                3 => Kind::Keyboard,
+                _ => bail!("Unknown HyperPolling firmware mode."),
+            });
+        }
+        Ok(slots)
+    }
+
+    pub fn hyperpolling_mode(&self) -> Option<Kind> {
+        self.hyperpolling
+    }
+
+    fn read_slots(dock: &mut Link) -> Result<Self> {
         Self::parse(dock.pid, &dock.request(BASE, 0, 0xbf, 80, &[])?)
+    }
+
+    // The firmware cannot change on the open handle without a USB reset.
+    // Keep checking the live slots before every child write, without adding
+    // a second firmware request to every keyboard lighting row.
+    pub(super) fn refresh(&self, link: &mut Link) -> Result<Self> {
+        if self.receiver == HYPERPOLLING && link.pid == self.receiver {
+            let mut slots = Self::read_slots(link)?;
+            slots.hyperpolling = self.hyperpolling;
+            return Ok(slots);
+        }
+        Self::read(link)
     }
     /// The dedicated editor accepts a single Naga record in link::paired.
     /// Preserve its presence for reconnects. A scan cannot infer an empty
     /// second slot, authorize a pairing or release the dock lighting.
-    pub(super) fn read_for_scan(receiver: &mut Link) -> Result<Self> {
+    pub(crate) fn read_for_scan(receiver: &mut Link) -> Result<Self> {
+        if let Some(children) = fixed_children(receiver.pid) {
+            let slots = children.map(|pid| {
+                turret::probe(receiver, pid)
+                    .ok()
+                    .map(|_| Device { pid, awake: true })
+            });
+            return Ok(Self {
+                receiver: receiver.pid,
+                slots,
+                count: 2,
+                hyperpolling: None,
+            });
+        }
+        if original::host(receiver.pid) || receiver.pid == HYPERPOLLING {
+            return Self::read(receiver);
+        }
         let data = receiver.request(BASE, 0, 0xbf, 80, &[])?;
         if receiver.pid == DOCK
             && let [1, online, high, low, padding @ ..] = data.as_slice()
@@ -71,19 +130,22 @@ impl Inventory {
                     None,
                 ],
                 count: 1,
+                hyperpolling: None,
             });
         }
         Self::parse(receiver.pid, &data)
     }
-    /// The dock may still control its own live zone while the paired
-    /// mouse is charging. Never accept an unknown or replaced child.
-    pub(crate) fn dock_mouse_status(receiver: &mut Link) -> Result<Status> {
-        ensure!(receiver.pid == DOCK, "Wrong lighting connection");
-        Ok(Self::read_for_scan(receiver)?.status(DONGLE))
-    }
-
     pub fn devices(&self) -> impl Iterator<Item = Device> + '_ {
         self.slots.iter().flatten().copied()
+    }
+
+    /// The original receiver and its primary device share a PID. A verified
+    /// sleeping primary is still attached, but cannot answer sensor queries.
+    pub fn asleep(&self, pid: u16) -> bool {
+        self.known()
+            && self
+                .devices()
+                .any(|device| device.pid == pid && !device.awake)
     }
     /// The OS can merge both radio children into one mouse collection.
     /// A short dock scan identifies the Naga but cannot exclude a second slot.
@@ -94,19 +156,44 @@ impl Inventory {
             && self.devices().count() == 1
     }
     pub fn known(&self) -> bool {
+        if let Some(children) = fixed_children(self.receiver) {
+            return self.count == 2
+                && self.hyperpolling.is_none()
+                && self
+                    .slots
+                    .iter()
+                    .zip(children)
+                    .all(|(slot, pid)| slot.is_none_or(|d| d.pid == pid && d.awake));
+        }
+        let bundled = original::host(self.receiver);
+        if bundled && self.slot(self.receiver).is_none() {
+            return false;
+        }
+        if self.receiver == HYPERPOLLING && self.devices().count() > 1 {
+            return false;
+        }
         let mut classes = [false; 2];
         self.devices().all(|d| {
             let index = usize::from(keyboard(d.pid));
-            supports(self.receiver, d.pid) && !std::mem::replace(&mut classes[index], true)
+            (bundled && d.pid == self.receiver || supports(self.receiver, d.pid))
+                && self.hyperpolling.is_none_or(|kind| kind == Kind::of(d.pid))
+                && !std::mem::replace(&mut classes[index], true)
         })
     }
-    /// A sleeping Naga still owns its dock. Only a complete, recognized
-    /// two-slot list can release that dedicated route.
+    /// The physical base owns a live zone independently of its children.
+    /// A short single-Naga status cannot account for the other radio slot.
+    pub fn complete_dock(&self) -> bool {
+        self.receiver == DOCK && self.count == 2 && self.known()
+    }
+    /// A sleeping Naga still owns its stored dock profile. Only a complete,
+    /// recognized two-slot list can release that dedicated route.
     pub fn standalone_dock(&self) -> bool {
-        self.receiver == DOCK && self.known() && !self.devices().any(|d| d.pid == DONGLE)
+        self.complete_dock() && !self.devices().any(|d| d.pid == DONGLE)
     }
     pub fn available(&self, kind: Kind) -> bool {
         self.known()
+            && (self.receiver != HYPERPOLLING
+                || (self.hyperpolling == Some(kind) && self.devices().next().is_none()))
             && self.devices().count() < usize::from(self.count)
             && !self.devices().any(|d| Kind::of(d.pid) == kind)
             && kind
@@ -115,7 +202,18 @@ impl Inventory {
                 .any(|&(pid, _)| supports(self.receiver, pid))
     }
     pub fn status(&self, pid: u16) -> Status {
-        if !supports(self.receiver, pid) || !self.known() {
+        if fixed_children(self.receiver).is_some() {
+            return if self.known() && self.slot(pid).is_some() {
+                Status::Awake
+            } else {
+                Status::Occupied
+            };
+        }
+        if !supports(self.receiver, pid)
+            || !self.known()
+            || self.hyperpolling.is_some_and(|kind| kind != Kind::of(pid))
+            || self.receiver == HYPERPOLLING && self.devices().any(|d| d.pid != pid)
+        {
             return Status::Occupied;
         }
         let class = keyboard(pid);
@@ -137,6 +235,28 @@ impl Inventory {
     fn ids(&self) -> std::collections::BTreeSet<u16> {
         self.devices().map(|d| d.pid).collect()
     }
+    /// A paused dedicated lighting claim belongs to the same physical
+    /// slots. Only the two devices' awake flags may change.
+    pub(crate) fn same_pairing(&self, other: &Self) -> bool {
+        self.receiver == other.receiver
+            && self.count == other.count
+            && self.hyperpolling == other.hyperpolling
+            && self.known()
+            && other.known()
+            && self.slots.map(|s| s.map(|d| d.pid)) == other.slots.map(|s| s.map(|d| d.pid))
+    }
+    fn slot(&self, pid: u16) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.is_some_and(|d| d.pid == pid))
+    }
+
+    /// Bind a local review to one awake slot and the observed directory
+    /// size. A short inventory cannot stand in for a full one.
+    pub fn awake_slot(&self, pid: u16) -> Option<(usize, u8)> {
+        (self.status(pid) == Status::Awake).then_some((self.slot(pid)?, self.count))
+    }
+
     /// Recheck the same logical child's slot without treating another
     /// child's sleep/wake as a change of this lighting target.
     pub fn same_awake_child(&self, other: &Self, pid: u16) -> bool {
@@ -148,21 +268,19 @@ impl Inventory {
         {
             return false;
         }
-        let slot = |list: &Self| {
-            list.slots
-                .iter()
-                .position(|s| s.is_some_and(|d| d.pid == pid))
-        };
-        slot(self).is_some_and(|prior| slot(other) == Some(prior))
+        self.slot(pid)
+            .is_some_and(|prior| other.slot(pid) == Some(prior))
     }
 
     pub(super) fn unchanged(&self, other: &Self) -> Result<()> {
         ensure!(
             other.receiver == self.receiver
                 && other.count == self.count
+                && other.hyperpolling == self.hyperpolling
                 && self.known()
                 && other.known()
-                && self.ids() == other.ids(),
+                && self.ids() == other.ids()
+                && (!original::host(self.receiver) || self.same_pairing(other)),
             "Receiver pairings changed. Check the receiver again."
         );
         Ok(())
@@ -228,7 +346,9 @@ impl Review {
     }
     fn require_device(&self, pid: u16) -> Result<()> {
         ensure!(
-            self.inventory.known() && self.inventory.devices().any(|d| d.pid == pid),
+            pid != self.inventory.receiver
+                && self.inventory.known()
+                && self.inventory.devices().any(|d| d.pid == pid),
             "Choose a paired device from this receiver."
         );
         Ok(())
@@ -299,6 +419,9 @@ mod lighting_release_tests {
         let moved = Inventory::parse(DOCK, &[2, 0, 255, 255, 1, hi, lo])?;
         let sleeping = Inventory::parse(DOCK, &[2, 0, hi, lo, 0, 255, 255])?;
         assert!(old.same_awake_child(&old, DONGLE));
+        assert!(old.awake_slot(DONGLE).is_some());
+        assert_ne!(old.awake_slot(DONGLE), moved.awake_slot(DONGLE));
+        assert!(sleeping.awake_slot(DONGLE).is_none());
         assert!(!old.same_awake_child(&moved, DONGLE));
         assert!(!old.same_awake_child(&sleeping, DONGLE));
         Ok(())

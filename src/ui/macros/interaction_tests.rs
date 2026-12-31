@@ -753,6 +753,70 @@ fn key_binds_opens_customize_with_saved_name_without_changing_profile() {
 }
 
 #[test]
+fn key_binds_keeps_bluetooth_and_dedicated_profiles_distinct_when_their_names_match() {
+    let mut h = Harness::new(vec![Down(4), Up(4)]);
+    let pid = switching::NAGA_BLE;
+    let mouse = &crate::catalog::PRODUCTS[&pid];
+    let label = profiles::editor_name(pid);
+    assert_eq!(mouse.model, WIRED);
+    assert!(label.contains("Bluetooth Low Energy"));
+    h.app.hardware.discovered(Ok(vec![WIRED, pid]));
+    h.app.seq.name = "Save".into();
+    h.app.library.macros.push(h.app.seq.clone());
+    h.app.open_sequence(h.app.seq.clone(), true);
+    h.app.editor.view = 1;
+    let binding = Binding {
+        value: 0,
+        ..Binding::new(ActionKind::MacroHeld)
+    };
+    let entry = h.app.library.products.entry(WIRED).or_default();
+    let name = entry.selected.clone();
+    let key = mouse
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.accepts_macro(mouse, false))
+        .unwrap();
+    entry.entries.get_mut(&name).unwrap()[0].insert(
+        key.id.clone(),
+        crate::product::Assignment {
+            name: Some("Save".into()),
+            binding: binding.clone(),
+        },
+    );
+    h.app.library.profiles.push(Profile {
+        name: name.clone(),
+        maps: [(3, binding)].into(),
+        macro_names: [(3, "Save".into())].into(),
+        ..Default::default()
+    });
+    let before = h.app.library.clone();
+    assert!(h.app.macro_blocker("Save").unwrap().contains(&label));
+    h.text_center("For device · While held · local name");
+    h.text_center("Draft · While held · local name");
+    h.text_center(&label.to_uppercase());
+    h.click_text("ADD KEY BIND");
+    // The same device is also visible on the saved card below the modal.
+    h.frame(vec![]);
+    let frame = h.frame(vec![]);
+    let picker = frame
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label.to_uppercase() => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    h.click(picker.x, picker.y);
+    h.text_center(&label);
+    assert_eq!(h.app.library, before);
+    assert!(h.app.pending.is_none() && h.app.confirmation.is_none());
+}
+
+#[test]
 fn key_binds_follows_connected_and_saved_catalog_devices_without_a_mouse() {
     let keyboard = crate::catalog::PRODUCTS
         .values()
@@ -1250,6 +1314,7 @@ fn wayland_save_draft_preserves_only_the_local_assignment() -> Result<()> {
             ])
             .env_clear()
             .env(ROOT, dir.path())
+            .env("TMPDIR", dir.path())
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_RUNTIME_DIR", dir.path())
@@ -1261,16 +1326,19 @@ fn wayland_save_draft_preserves_only_the_local_assignment() -> Result<()> {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(dir.path().join("UnSynapsed/library.json").is_file());
+        // The child's private test store is dropped when its thread exits.
+        assert!(dir.path().read_dir()?.next().is_none());
         return Ok(());
     };
     let mut h = viper_review(0xc1);
     let model = route(h.app.pid).model;
-    let path = PathBuf::from(root).join("UnSynapsed/library.json");
-    assert_eq!(Library::path(model)?, path);
+    let path = Library::path(model)?;
+    assert!(path.starts_with(PathBuf::from(root)));
+    assert!(path.ends_with("UnSynapsed/library.json"));
     std::fs::create_dir(path.parent().unwrap())?;
     h.app.library.save(model, &Library::default())?;
     h.click_text("SAVE DRAFT");
+    assert!(path.is_file());
     assert!(!h.app.product.assigning());
     assert!(h.app.pending.is_none() && h.app.global_links().is_empty());
     let library = Library::load(model)?;
@@ -1338,9 +1406,20 @@ fn reserved_keys_open_a_local_unlink_review_instead_of_an_unavailable_assign_but
     h.app.library.macros.push(h.app.seq.clone());
     h.app.open_sequence(h.app.seq.clone(), true);
     h.app.editor.view = 1;
-    let set = h.app.library.products.entry(0x203).or_default();
+    // Unlike the BlackWidow macro column, the second layer on this
+    // keyboard's volume wheel click does not accept a local macro.
+    let p = &crate::catalog::PRODUCTS[&0x228];
+    let wheel = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.id == "DKM_KBMK_04")
+        .unwrap();
+    assert!(wheel.accepts_macro(p, false));
+    assert!(!wheel.accepts_macro(p, true));
+    let set = h.app.library.products.entry(p.model).or_default();
     set.entries.get_mut("Default").unwrap()[1].insert(
-        "DKM_M_01".into(),
+        wheel.id.clone(),
         crate::product::Assignment {
             name: Some(h.app.seq.name.clone()),
             binding: Binding {

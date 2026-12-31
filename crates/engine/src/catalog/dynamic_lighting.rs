@@ -26,6 +26,34 @@ pub enum Owner {
     Unverified,
 }
 
+/// A link to Windows Settings is the only available action for these
+/// USB connections. It says nothing about the presence of a LampArray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsConnection {
+    Usb,
+    Receiver,
+}
+
+pub fn settings_only(pid: u16) -> Option<SettingsConnection> {
+    use SettingsConnection::*;
+    let p = PRODUCTS.get(&pid)?;
+    if p.bluetooth || address(pid).is_some() {
+        return None;
+    }
+    // AudioBillieT2 (also the base class of the receiver) implements
+    // only Set Force Chroma Ctrl. AudioMabelT3CDongle uses a different
+    // Set Chroma WDL. Neither provides a usable owner reader. Their
+    // transport is not the standard 0F/90 feature report.
+    match (pid, p.model, p.variant, p.interface) {
+        (0x056b, 0x056b, "Main", Some(5)) | (0x0587, 0x0587, "Main", Some(5)) => Some(Usb),
+        (0x056c, 0x056b, "Receiver", Some(5))
+        | (0x0588, 0x0587, "Receiver", Some(5))
+        // Barracuda X Chroma has a single USB receiver, no cable PID.
+        | (0x0574, 0x0574, "Main", Some(3)) => Some(Receiver),
+        _ => None,
+    }
+}
+
 // Wired Kraken uses an output/input pair. Its 40/84 status query must
 // never be sent as a standard 0F/90 feature report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,7 +350,7 @@ fn identify(pid: u16, arrival: Option<Unit>, lamps: &[Lamp]) -> Lamps {
 
 #[cfg(windows)]
 fn lamps() -> Result<Vec<Lamp>> {
-    let api = hidapi::HidApi::new()?;
+    let api = super::units::usb_hid_api()?;
     let mut paths = std::collections::BTreeSet::new();
     let selected = super::units::selected();
     Ok(api
@@ -443,6 +471,44 @@ pub fn switch(pid: u16, expected: Owner, stop: impl FnMut() -> Result<()>) -> Re
 mod tests {
     use super::*;
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+    #[test]
+    fn settings_only_headsets_never_query_a_control_endpoint_even_with_a_lamp() {
+        use SettingsConnection::*;
+        let mut links: Vec<_> = PRODUCTS
+            .keys()
+            .filter_map(|&pid| settings_only(pid).map(|connection| (pid, connection)))
+            .collect();
+        links.sort_unstable_by_key(|&(pid, _)| pid);
+        assert_eq!(
+            links,
+            [
+                (0x056b, Usb),
+                (0x056c, Receiver),
+                (0x0574, Receiver),
+                (0x0587, Usb),
+                (0x0588, Receiver)
+            ]
+        );
+        for (pid, _) in links {
+            let unit = Some(Unit::new(pid, b"headset", 1));
+            let lamp = Lamp {
+                pid,
+                unit,
+                interface: 2,
+            };
+            assert!(address(pid).is_none());
+            assert!(
+                observe(pid, unit, &[lamp], |_, _| panic!(
+                    "no verified headset reader"
+                ))
+                .is_none()
+            );
+        }
+        for pid in [0x0589, 0x0573, 0x056d, 0x059f, 0x05b6, 0x0904, 0x0a21] {
+            assert_eq!(settings_only(pid), None);
+        }
+    }
+
     #[test]
     fn a_matching_lamp_needs_a_verified_owner_even_on_first_discovery() {
         use crate::catalog::units::{self, Unit};

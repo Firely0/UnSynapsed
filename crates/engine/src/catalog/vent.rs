@@ -10,6 +10,7 @@ mod hardware;
 pub use hardware::Reading;
 pub(super) use hardware::{pad_power, pwm, read};
 pub mod session;
+pub mod shortcut;
 #[cfg(test)]
 mod tests;
 
@@ -112,8 +113,15 @@ pub struct Program {
     pub index: u8,
     pub fixed: u8,
     pub levels: [u16; 3],
+    // A sparse imported pad preset has no speed. Its zero placeholder
+    // cannot be used as a setpoint or a complete shortcut speed table.
+    #[serde(default, skip_serializing_if = "all_present")]
+    pub unset: [bool; 3],
     pub source: Source,
     pub curves: Vec<Curve>,
+}
+fn all_present(unset: &[bool; 3]) -> bool {
+    !unset.iter().any(|v| *v)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Plans {
@@ -130,8 +138,19 @@ pub struct Plans {
 
 impl Plans {
     pub fn validate(&self, pid: u16) -> Result<()> {
+        self.check(pid, false)
+    }
+
+    /// Storage can retain PWM labels without a thermal plan and unavailable
+    /// pad speeds while the user reviews a draft. Device requests cannot.
+    pub fn validate_saved(&self, pid: u16) -> Result<()> {
+        self.check(pid, true)
+    }
+
+    fn check(&self, pid: u16, draft: bool) -> Result<()> {
+        let labels = draft && pid == PWM && !self.linked && !self.names.is_empty();
         ensure!(
-            !self.channels.is_empty() && self.channels.len() <= 8,
+            (!self.channels.is_empty() || labels) && self.channels.len() <= 8,
             "Choose at least one fan"
         );
         ensure!(
@@ -140,7 +159,11 @@ impl Plans {
         );
         for (&port, p) in &self.channels {
             ensure!(ports(pid).contains(&port), "Unrecognized fan channel");
-            p.validate(pid)?;
+            if draft {
+                p.validate_saved(pid)?;
+            } else {
+                p.validate(pid)?;
+            }
         }
         for (&port, name) in &self.names {
             ensure!(
@@ -175,6 +198,7 @@ impl Program {
                 Source::Cpu
             },
             curves: vec![],
+            unset: [false; 3],
             levels: match pid {
                 PAD => [1600, 2200, 2700],
                 CORE => [1000; 3],
@@ -182,7 +206,21 @@ impl Program {
             },
         }
     }
+    pub fn fixed_speed(&self) -> Option<u16> {
+        let i = usize::from(self.fixed);
+        (!*self.unset.get(i)?).then_some(self.levels[i])
+    }
+
     pub fn validate(&self, pid: u16) -> Result<()> {
+        self.validate_saved(pid)?;
+        ensure!(
+            self.mode != Mode::Fixed || self.fixed_speed().is_some(),
+            "Missing fixed fan speed"
+        );
+        Ok(())
+    }
+
+    pub fn validate_saved(&self, pid: u16) -> Result<()> {
         ensure!(
             modes(pid).contains(&self.mode)
                 && sources(pid).contains(&self.source)
@@ -192,9 +230,13 @@ impl Program {
         );
         let (min, max) = limits(pid);
         ensure!(
-            self.levels
-                .iter()
-                .all(|v| (min..=max).contains(v) && (pid != PAD || v % 50 == 0)),
+            self.levels.iter().zip(self.unset).all(|(v, missing)| {
+                if missing {
+                    pid == PAD && *v == 0
+                } else {
+                    (min..=max).contains(v) && (pid != PAD || v % 50 == 0)
+                }
+            }),
             "Invalid fan speed"
         );
         ensure!(self.curves.len() <= 9, "Too many fan curves");

@@ -253,7 +253,7 @@ impl App {
         }
         let side = model.plates.get(plate).copied();
         if pick.is_none() && !self.desk.scanned && self.ready() {
-            self.read_assignments();
+            self.auto_read_assignments();
         }
         let mut keys = vec![];
         let art_model = model.cable().map_or(self.pid, |r| r.pid);
@@ -539,7 +539,7 @@ impl App {
                                     ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
                                 self.artwork.symbol(ui, "pair", r.center(), 43.);
                                 if ui.link(tr("Open Pairing Utility")).clicked() {
-                                    self.pair.open_for_connected(&self.hardware.connected);
+                                    self.pair.open_for_connected(&self.hardware, self.pid);
                                 }
                             });
                         });
@@ -589,7 +589,7 @@ impl App {
                     });
                 }
                 if self.needs_apply(Section::Wheel)
-                    && self.snap.charging
+                    && self.snap.charging.active() == Some(true)
                     && route(self.pid).paired().is_some()
                     && self.p.mode != self.snap.profile.mode
                 {
@@ -682,6 +682,100 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn opening_customize_between_failed_sensor_reads_waits_unless_the_user_refreshes() {
+        for manual in [false, true] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            app.page = Screen::Customize;
+            app.pid = WIRED;
+            app.online = true;
+            app.hardware.connected.push(WIRED);
+            let tick = |app: &mut App, battery| {
+                script.deliver(
+                    None,
+                    Reply::Tick(
+                        battery,
+                        crate::catalog::Charge::Unavailable,
+                        None,
+                        String::new(),
+                    ),
+                );
+                app.replies();
+            };
+            tick(&mut app, None);
+            navigate(&ctx, &mut app, None);
+            assert!(!app.desk.scanned && script.next_request().is_none());
+            if manual {
+                app.read_assignments();
+            } else {
+                tick(&mut app, Some(80));
+                navigate(&ctx, &mut app, None);
+            }
+            assert!(matches!(
+                script.next_request(),
+                Some((_, Job::ReadKeys(WIRED, _), _))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_deferred_mouse_scan_does_not_immediately_read_assignments_on_customize() {
+        for pid in [WIRED, DONGLE, DOCK] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            app.page = Screen::Customize;
+            app.pid = pid;
+            app.online = true;
+            let unit = crate::catalog::units::Unit::new(pid, b"mouse", 1);
+            let scan = |deferred: bool| {
+                let mut scan = crate::worker::Inventory {
+                    usb: vec![pid],
+                    arrivals: [(pid, unit)].into(),
+                    deferred_mouse: deferred.then_some(pid),
+                    ..Default::default()
+                };
+                if pid == DOCK {
+                    let mut dock =
+                        unsynapsed_engine::simulation::dock([2, 1, 0, DONGLE as u8, 0, 255, 255]);
+                    scan.receiver_slots
+                        .insert(pid, crate::pairing::Inventory::read(&mut dock).unwrap());
+                    if !deferred {
+                        scan.paired_routes.insert(pid);
+                    }
+                }
+                if !deferred {
+                    scan.plates.insert(pid, 12);
+                }
+                scan
+            };
+            app.hardware.refresh(Ok(scan(false)), false);
+            app.snap
+                .bindings
+                .insert(64, Binding::default().encode().unwrap());
+            app.desk.scanned = true;
+            app.remember_mouse_read();
+            app.hardware.refresh(Ok(scan(true)), false);
+            app.recheck_device_context();
+            assert!(!app.desk.scanned && app.snap.bindings.is_empty());
+            navigate(&ctx, &mut app, None);
+            assert!(
+                !app.desk.scanned && script.next_request().is_none(),
+                "{pid:04X}"
+            );
+
+            app.hardware.refresh(Ok(scan(false)), false);
+            app.recheck_device_context();
+            navigate(&ctx, &mut app, None);
+            assert!(matches!(script.next_request(), Some((_, Job::ReadKeys(p, _), _)) if p == pid));
+            assert!(app.desk.scanned && script.next_request().is_none());
+        }
     }
 
     #[test]

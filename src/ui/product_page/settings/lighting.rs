@@ -9,6 +9,10 @@ use crate::catalog::{
 };
 use crate::studio::Output;
 use crate::ui::preset::Editor;
+mod controller_led;
+
+mod still;
+pub(in crate::ui) use still::draw_still;
 
 /// Adapt the existing dedicated Light to the shared catalog Brightness body.
 /// Keep the remembered percentage even while disabled.
@@ -93,16 +97,44 @@ pub(super) fn effect_view(ui: &mut Ui, advanced: bool) -> bool {
     mode == 1
 }
 
-pub(super) fn combined(g: &Group, has_zones: bool) -> bool {
+fn wired_tkl_hint() -> String {
+    trf!(
+        "Close other RGB apps. On USB, press Fn + Ctrl + 2 for {0}, then choose {1}. Fn + F12 raises brightness.",
+        tr("Static"),
+        tr("Read controls")
+    )
+}
+
+pub(super) fn combined(pid: u16, g: &Group, has_zones: bool) -> bool {
     match g.name {
         "Effects" => has_zones || g.fields.iter().any(|f| f.label == "Quick Effect"),
-        "Brightness" => {
+        "Brightness" if !crate::catalog::scenes::frame_effects_only(pid) => {
             has_zones
                 || g.fields
                     .iter()
                     .any(|f| matches!(f.label.as_str(), "Brightness" | "Global Brightness"))
         }
         _ => false,
+    }
+}
+
+pub(super) fn setup(ui: &mut Ui, pid: u16) {
+    if pid == 0x1013 {
+        caption(
+            ui,
+            trf!(
+                "Studio needs PC mode, a lit strip and the built-in {0} effect. Stop playback to return to that effect.",
+                tr("Spectrum Cycling")
+            ),
+        );
+    } else if crate::catalog::scenes::frame_effects_only(pid) {
+        caption(
+            ui,
+            trf!(
+                "For Studio, connect by USB, turn on lighting and select the built-in {0} effect. Stop playback to restore that effect.",
+                tr("Spectrum Cycling")
+            ),
+        );
     }
 }
 
@@ -459,7 +491,7 @@ impl App {
                     .hardware
                     .readings
                     .iter()
-                    .any(|(c, _, _)| matches!(c, Control::Effect { .. })));
+                    .any(|(c, _, _)| matches!(c, Control::Effect { mask, .. } if *mask != 0)));
         self.hardware
             .readings
             .iter()
@@ -496,6 +528,51 @@ impl App {
                 || self.live_brightness_controls(pid).is_some())
     }
 
+    fn effect_read_problem(&self, ui: &mut Ui, p: &Product, partial: bool, software: bool) {
+        if !software {
+            caption(
+                ui,
+                if partial {
+                    tr(
+                        "Some effects could not be read. Shared colors stay local. Use Individual zone controls for the available zones.",
+                    )
+                } else {
+                    tr("Color changes stay in this profile until the device confirms its effects.")
+                },
+            );
+        }
+        // Show the failed phase in Quick Effects, even if a different
+        // unavailable control owns this page's Read controls action.
+        let Some((control, Err(reason), _)) = self
+            .hardware
+            .readings
+            .iter()
+            .find(|(c, r, _)| matches!(c, Control::Effect { .. }) && r.is_err())
+        else {
+            return;
+        };
+        let label = p
+            .diagnostic_label(*control)
+            .unwrap_or_else(|| control.label());
+        caption(ui, format!("{} · {}", tr(label), notice(reason)));
+        // Both USB TKL manuals document the built-in Static shortcut.
+        // This does not authorize a write, infer an effect list, or use
+        // cable settings for the receiver or Bluetooth variants.
+        if matches!(p.pid, 0x02d7 | 0x02d4)
+            && matches!(
+                control,
+                Control::Effect {
+                    tx: 0x1f,
+                    zone: 5,
+                    ..
+                }
+            )
+            && !software
+            && !partial
+        {
+            caption(ui, wired_tkl_hint());
+        }
+    }
     pub(super) fn edit_fixed_leds(&mut self, ui: &mut Ui, p: &Product, form: &mut Form) {
         let key = effects("Quick Effect");
         let local = self.catalog_preview(p.pid) || !self.hardware.connected.contains(&p.pid);
@@ -590,6 +667,7 @@ impl App {
 
         if started {
             self.studio.live_regions(ui, target);
+            self.frame_rate_label(ui, p.pid, false);
         }
         let mut stop = false;
         let mut play = false;
@@ -678,6 +756,9 @@ impl App {
         let actual = self.live_rows(p.pid);
         let live = Live::read(p.pid, &actual);
         let preview = self.catalog_preview(p.pid);
+        if !level && !preview && p.pid == dock::CHROMA {
+            self.chroma_mouse_level(ui);
+        }
         let frame = !level && static_frame::available(p.pid, &actual);
         let standard = if level {
             None
@@ -718,6 +799,31 @@ impl App {
                 }
             });
         }
+        if frame
+            && can_write
+            && static_frame::edition_candidate(p.pid)
+            && let Some(unit) = self.hardware.arrival(p.pid)
+        {
+            self.studio.wanted = Some((p.pid, unit));
+            if let Some(panel) = self.prepared_panel(p.model)
+                && let Some(plan) = Plan::edition_orange(p.pid, &actual, &panel)
+            {
+                let ready = self.pending.is_none() && self.confirmation.is_none();
+                if ui
+                    .add_enabled(
+                        ready,
+                        Button::new(tr("Lamborghini Edition · Orange keyboard…")),
+                    )
+                    .clicked()
+                {
+                    self.confirmation = Some(Job::QuickLighting(plan));
+                }
+                caption(
+                    ui,
+                    tr("Approximate static color for the keyboard only. The lid stays unchanged."),
+                );
+            }
+        }
         let together = form.linked(p.model, level);
         if !together && can_write {
             if level {
@@ -746,7 +852,7 @@ impl App {
             && together
             && !preview
             && !software_frame
-            && can_write
+            && (can_write || crate::catalog::scenes::frame_effects_only(p.pid))
             && let Some(unit) = self.hardware.arrival(p.pid)
             && crate::catalog::scenes::candidate(p.pid)
             && crate::studio::layout::variants(p.model).any(|(_, layout)| layout.frames)
@@ -760,7 +866,7 @@ impl App {
                 })
                 && form.get(&effects("Quick Effect")).is_some()
             {
-                self.studio.show_panel_error(ui, p.pid);
+                self.show_panel_error(ui, p.pid);
             }
         }
         if frame && can_write {
@@ -777,18 +883,7 @@ impl App {
                 let any = actual
                     .iter()
                     .any(|(c, _)| matches!(c, Control::Effect { .. }));
-                caption(
-                    ui,
-                    if any {
-                        tr(
-                            "Some effects could not be read. Shared colors stay local. Use Individual zone controls for the available zones.",
-                        )
-                    } else {
-                        tr(
-                            "Only brightness is available. Colors stay local. Close other RGB apps and read the controls again.",
-                        )
-                    },
-                );
+                self.effect_read_problem(ui, p, any, software_frame);
             } else if mask.is_some_and(|m| m & 2 == 0) {
                 caption(
                     ui,
@@ -1007,6 +1102,41 @@ impl App {
             Ok(plan) => self.send(Job::QuickLighting(plan)),
             Err(e) => self.hardware.message = e.to_string(),
         }
+    }
+    fn chroma_mouse_level(&self, ui: &mut Ui) {
+        let pid = match dock::chroma_source(&self.hardware.arrivals, &self.hardware.units) {
+            dock::ChromaSource::Mouse(pid, _) => pid,
+            dock::ChromaSource::Ambiguous => {
+                caption(
+                    ui,
+                    tr("Multiple compatible mice detected. Battery source unknown."),
+                );
+                return;
+            }
+            dock::ChromaSource::None => return,
+        };
+        let name = PRODUCTS[&pid].name;
+        let Some(((level, charge), age)) = self
+            .hardware
+            .catalog_charge(pid)
+            .zip(self.hardware.battery_age(pid))
+        else {
+            caption(
+                ui,
+                format!("{name} · {}", tr("Battery temporarily unavailable")),
+            );
+            return;
+        };
+        let value = match charge {
+            crate::catalog::Charge::Known(false) => format!("{level}% • {}", tr("Not charging")),
+            _ => crate::ui::hardware::control_value(Value::Battery(level, charge)),
+        };
+        let last = if age.as_secs() < 60 {
+            trf!("Last read · {0} s ago", age.as_secs())
+        } else {
+            trf!("Last read · {0} min ago", age.as_secs() / 60)
+        };
+        caption(ui, format!("{name} · {value} · {last}"));
     }
     fn dock_effect(&mut self, ui: &mut Ui, pid: u16, level: Option<u8>, auto: bool) {
         if self.hardware.lighting_paused(pid) || self.catalog_preview(pid) {
@@ -1404,6 +1534,58 @@ mod tests {
                 Shape::Text(t) if t.galley.text() == tr("Advanced Effects"))
             });
             assert_eq!(shown, advanced);
+        }
+    }
+
+    #[test]
+    fn frame_setup_preserves_the_brightness_card_and_localizes_the_effect() {
+        use crate::i18n::Language;
+        for pid in [0x1013, 0x059f, 0x05ad, 0x05b6, 0x05b9] {
+            for card in crate::panels::for_tab(pid, "Lighting") {
+                let g = Group {
+                    name: &card.title,
+                    hardware: None,
+                    fields: card.fields.iter().collect(),
+                    model_fields: vec![],
+                };
+                assert_eq!(combined(pid, &g, false), g.name == "Effects");
+            }
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(1.5);
+            let before = Language::current();
+            for &language in Language::ALL {
+                language.activate();
+                crate::ui::configure_fonts(&ctx);
+                let out = crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(265., 272.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_width(240.);
+                        setup(ui, pid);
+                    },
+                );
+                let name = tr("Spectrum Cycling");
+                let text = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text().contains(name) => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(
+                    text.galley.size().x <= 241.,
+                    "{language:?} {:?}",
+                    text.galley.size()
+                );
+                if language == Language::Japanese {
+                    assert!(text.galley.text().contains("内蔵エフェクト"));
+                }
+            }
+            before.activate();
         }
     }
 

@@ -26,6 +26,7 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+mod mouse_buttons;
 
 /// All Windows filter entry points use the same refusal path. Keep the
 /// desktop query lazy so a test build never touches the real desktop.
@@ -244,9 +245,15 @@ unsafe extern "system" fn pointer_event(n: i32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(null_mut(), n, w, l) }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Completion {
+    Stopped,
+    SourceLost,
+}
+
 pub(super) struct Guard {
     ping: Option<mpsc::SyncSender<()>>,
-    join: Option<thread::JoinHandle<Result<()>>>,
+    join: Option<thread::JoinHandle<Result<Completion>>>,
 }
 fn finish_keys(filter: &mut Filter, release: impl FnMut(u8) -> Result<()>) -> Result<()> {
     let uncertain = match filter.exit {
@@ -279,6 +286,13 @@ fn uninstall(hooks: Vec<HHOOK>) -> Result<()> {
     Ok(())
 }
 #[cfg(test)]
+pub(super) fn finished_guard() -> Guard {
+    Guard {
+        ping: None,
+        join: None,
+    }
+}
+#[cfg(test)]
 pub(super) fn declining_guard() -> Guard {
     let (tx, rx) = mpsc::sync_channel(1);
     Guard {
@@ -291,9 +305,18 @@ pub(super) fn declining_guard() -> Guard {
 }
 impl Guard {
     pub(super) fn start(target: &Target, config: &Config) -> Result<Self> {
-        on_user_desktop(|| Self::install(target, config))
+        on_user_desktop(|| {
+            if config.requires_physical_buttons() {
+                return mouse_buttons::start(target, config);
+            }
+            Self::install(target, config)
+        })
     }
     fn install(target: &Target, config: &Config) -> Result<Self> {
+        ensure!(
+            !config.requires_physical_buttons(),
+            "Use a device-specific session in Customize."
+        );
         let mouse = config.sources().any(|&k| Button::source(k));
         let codes = config
             .sources()
@@ -320,7 +343,7 @@ impl Guard {
         let thread = thread::Builder::new().name("game-keys".into()).spawn(
             crate::catalog::units::scoped(move || {
                 if !filter.active() {
-                    return filter.keys.routing.finish();
+                    return filter.keys.routing.finish().map(|()| Completion::Stopped);
                 }
                 FILTER.with(|f| f.replace(Some(filter)));
                 // SAFETY: current executable's module, callback and message pump
@@ -405,7 +428,7 @@ impl Guard {
                         );
                     }
                 }
-                uninstall(hooks)
+                uninstall(hooks).map(|()| Completion::Stopped)
             }),
         )?;
         let mut guard = Self {
@@ -418,14 +441,19 @@ impl Guard {
         }
         Ok(guard)
     }
-    pub(super) fn finish(&mut self) -> Result<()> {
+    fn join_worker(&mut self) -> Result<Completion> {
         self.ping.take();
         if let Some(thread) = self.join.take() {
-            thread
+            return thread
                 .join()
-                .map_err(|_| anyhow::anyhow!("Game input thread stopped"))??;
+                .map_err(|_| anyhow::anyhow!("Game input thread stopped"))?;
         }
-        Ok(())
+        Ok(Completion::Stopped)
+    }
+    pub(super) fn finish(&mut self) -> Result<()> {
+        // Explicit stops require a successful release, even when the
+        // observer has already lost its sender.
+        self.join_worker().map(drop)
     }
     #[cfg(test)]
     pub(super) fn failed_release() -> Self {
@@ -441,8 +469,12 @@ impl Guard {
             }
             return Ok(true);
         }
-        self.finish()?;
-        Ok(false)
+        match self.join_worker().map_err(ReleaseError)? {
+            Completion::Stopped => Ok(false),
+            // Returning false here would let the same focused program
+            // re-open a failed observer in this very poll.
+            Completion::SourceLost => bail!(mouse_buttons::CHANGED),
+        }
     }
 }
 impl Drop for Guard {

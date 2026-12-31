@@ -270,7 +270,7 @@ fn relevant(p: &Product, t: &Targets) -> bool {
         Capability::GameLighting => p.dedicated() || scenes::game_candidate(p.pid),
         Capability::AmbientLighting => p.dedicated() || scenes::ambient_candidate(p.pid),
         Capability::SleepLighting => {
-            cfg!(any(windows, target_os = "macos")) && scenes::adaptive::idle_range(p.pid).is_some()
+            cfg!(any(windows, target_os = "macos")) && scenes::adaptive::power_rule(p.pid)
         }
         Capability::RgbLighting => {
             has(|c| matches!(c, C::Chroma(_) | C::Zone { .. } | C::Effect { .. }))
@@ -1975,7 +1975,7 @@ mod tests {
         app.exit_after_io = true;
         assert!(app.restart_blocker().is_some());
         app.exit_after_io = false;
-        app.pair.open_for_connected(&[]);
+        app.pair.open_for_connected(&app.hardware, 0);
         assert!(app.restart_blocker().is_some());
         app.pair = Default::default();
         assert!(app.restart_blocker().is_none());

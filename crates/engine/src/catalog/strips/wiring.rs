@@ -145,6 +145,7 @@ impl Wiring {
         Ok(Layout {
             frames: true,
             key_span: None,
+            horizontal_key_span: None,
             rows,
             cols,
             cells,

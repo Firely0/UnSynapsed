@@ -42,7 +42,7 @@ impl Value {
         ))
     }
 
-    fn same_property(&self, other: &Self) -> bool {
+    pub(in crate::ui) fn same_property(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Button(a, _), Self::Button(b, _)) => a == b,
             (Self::Level(a, ..), Self::Level(b, ..)) | (Self::Effect(a, _), Self::Effect(b, _)) => {
@@ -69,7 +69,7 @@ impl Value {
 
     // A missing register is not a default. Restore other verified controls
     // in the same section without depending on the unavailable value.
-    fn readable(&self, s: &Snapshot, p: &Profile, local: bool) -> bool {
+    pub(in crate::ui) fn readable(&self, s: &Snapshot, p: &Profile, local: bool) -> bool {
         use Value::*;
         let mut f = Fields::default();
         match self {
@@ -331,6 +331,19 @@ pub(in crate::ui) struct Saved {
 }
 pub(in crate::ui) type Book = Vec<Saved>;
 
+impl Saved {
+    pub(in crate::ui) fn references(&self, target: Target, name: &str) -> bool {
+        self.key.target == target && self.key.profile.as_deref() == Some(name)
+    }
+    pub(in crate::ui) fn follow(&mut self, target: Target, old: &str, new: Option<&str>) -> bool {
+        if !self.references(target, old) {
+            return true;
+        }
+        self.key.profile = new.map(str::to_owned);
+        new.is_some()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Owner {
     unit: Unit,
@@ -501,13 +514,7 @@ impl App {
         new: Option<&str>,
     ) {
         self.save_mouse_settings(|book| {
-            book.retain_mut(|saved| {
-                if saved.key.target != target || saved.key.profile.as_deref() != Some(old) {
-                    return true;
-                }
-                saved.key.profile = new.map(str::to_owned);
-                new.is_some()
-            });
+            book.retain_mut(|saved| saved.follow(target, old, new));
         });
     }
     fn owner_of(&self, target: Target) -> Option<Owner> {
@@ -634,6 +641,18 @@ impl App {
     }
 
     fn restored_edit(&self, o: &Owner, area: Section, book: &Book) -> Option<Edit> {
+        self.inspect_restored_edit(o, area, book, |_| {})
+    }
+
+    /// A matching value can already be on the device. Keep the approval
+    /// visible in that case even though no write is currently needed.
+    fn inspect_restored_edit(
+        &self,
+        o: &Owner,
+        area: Section,
+        book: &Book,
+        mut approved: impl FnMut(&Value),
+    ) -> Option<Edit> {
         if self.owner_of(o.target).as_ref() != Some(o)
             || area == Section::Lights && self.hardware.lighting_paused(route(self.pid).pid)
         {
@@ -684,6 +703,7 @@ impl App {
                             live
                         };
                 }
+                approved(change);
                 change.apply(&mut after, o.pid);
             }
         }
@@ -754,6 +774,31 @@ impl App {
                 macros.into_values().collect(),
             )
         })
+    }
+
+    pub(in crate::ui) fn mouse_restore_review(&self, target: Target) -> (Vec<Value>, usize) {
+        let Some(owner) = self.owner_of(target).filter(|_| {
+            !self.stopped
+                && self.load_error.is_none()
+                && !(target == Target::Mouse && self.game_owns_profile(self.pid))
+        }) else {
+            return (Vec::new(), 0);
+        };
+        let book = self.mouse_settings();
+        let mut values = Vec::new();
+        for area in [
+            Section::Sensor,
+            Section::Power,
+            Section::Wheel,
+            Section::Lights,
+        ] {
+            self.inspect_restored_edit(&owner, area, book, |v| values.push(v.clone()));
+        }
+        let buttons = match self.restored_buttons(&owner, book) {
+            Some(Job::RestoreKeys(_, _, p, _)) => p.maps.len(),
+            _ => 0,
+        };
+        (values, buttons)
     }
 
     pub(in crate::ui) fn poll_mouse_settings(&mut self, ctx: &Context) {

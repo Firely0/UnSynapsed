@@ -21,6 +21,40 @@ pub fn supported(pid: u16) -> bool {
 }
 const BACKLIGHT: Control = Control::Zone { tx: 31, zone: 5 };
 
+// A virtual lighting edition for Blade 16 (2023). The vendor's N (131)
+// and M (129) markers are meaningful at SystemSKU position 12 only.
+// LightingEffectConversion maps editor effect 16 to static #FF2300.
+// Send its RGB value through the existing temporary keyboard frame.
+const ORANGE: [u8; 3] = [0xff, 0x23, 0];
+
+pub fn edition_candidate(pid: u16) -> bool {
+    pid == PID_2023 && cfg!(any(windows, target_os = "linux"))
+}
+fn edition_sku(sku: &str) -> bool {
+    super::panel::part(sku).is_some_and(|part| {
+        matches!(
+            part.as_bytes(),
+            [b'0', b'4', b'8', b'3', b'R'..=b'U', _, b'N', _]
+        )
+    })
+}
+pub(in crate::catalog) fn edition_backlight(link: &mut Link, tx: u8, zone: u8) -> bool {
+    BACKLIGHT == Control::Zone { tx, zone }
+        && edition_matches(link, super::panel::system_sku).unwrap_or(false)
+}
+
+fn edition_matches(link: &mut Link, sku: impl FnOnce() -> Option<String>) -> Result<bool> {
+    // DeviceManifest_671_131 lists only US layout 1. Require the same
+    // 00/86 layout used by Studio before offering and again before sending.
+    // A virtual SKU can still report the base hardware edition (0).
+    Ok(edition_candidate(link.pid)
+        && sku().is_some_and(|s| edition_sku(&s))
+        && matches!(
+            link.request(31, 0, 0x86, 3, &[])?.as_slice(),
+            [1 | 0x81, 0 | 131, _]
+        ))
+}
+
 /// An individual Static edit on the backlight uses the same hardware path
 /// as the keyboard part of a linked edit. The lid remains a normal preset.
 pub fn keyboard_static(pid: u16, control: Control, next: Value) -> bool {
@@ -40,6 +74,7 @@ pub(in crate::catalog) struct Frame {
     pid: u16,
     guard: (Control, Value),
     pub(in crate::catalog) color: [u8; 3],
+    edition: bool,
 }
 
 // A readable keyboard endpoint is required even if effect discovery failed.
@@ -67,7 +102,20 @@ impl Frame {
         color: [u8; 3],
     ) -> Result<Self> {
         let guard = keyboard(pid, rows).context("Read the keyboard brightness first.")?;
-        Ok(Self { pid, guard, color })
+        Ok(Self {
+            pid,
+            guard,
+            color,
+            edition: false,
+        })
+    }
+    pub(in crate::catalog) fn orange(pid: u16, rows: &[(Control, Value)]) -> Option<Self> {
+        let mut frame = Self::prepare(pid, rows, ORANGE).ok()?;
+        if !edition_candidate(pid) || frame.guard.0 != BACKLIGHT {
+            return None;
+        }
+        frame.edition = true;
+        Some(frame)
     }
 
     pub(in crate::catalog) fn confirmation(&self) -> String {
@@ -95,7 +143,22 @@ impl Frame {
         link: &mut Link,
         allowed: &[(Control, Value)],
     ) -> Result<()> {
+        self.apply_with(link, allowed, super::panel::system_sku)
+    }
+
+    fn apply_with(
+        &self,
+        link: &mut Link,
+        allowed: &[(Control, Value)],
+        sku: impl FnOnce() -> Option<String>,
+    ) -> Result<()> {
         self.check(link, allowed)?;
+        if self.edition {
+            ensure!(
+                edition_matches(link, sku)?,
+                "Keyboard lighting changed. Read controls again."
+            );
+        }
         let (tx, length) = format(link.pid).context("This keyboard has no known color format")?;
         let mut data = [0u8; 4 + 16 * 3];
         data[0] = 0xff;
@@ -223,13 +286,19 @@ mod tests {
         writes: Rc<RefCell<Vec<[u8; 90]>>>,
         reply: [u8; 90],
         refuse: Option<u8>,
+        edition: Option<Vec<u8>>,
     }
     impl Transport for Blade2023 {
         fn send(&mut self, data: &[u8; 90]) -> Result<()> {
             self.reply = *data;
             self.reply[0] = 2;
             assert_eq!(data[1], 0x1f);
-            if data[7] >= 0x80 {
+            if data[6..8] == [0, 0x86] {
+                assert_eq!(data[5], 3);
+                let reply = self.edition.as_ref().expect("Unexpected edition check");
+                self.reply[5] = reply.len() as u8;
+                self.reply[8..8 + reply.len()].copy_from_slice(reply);
+            } else if data[7] >= 0x80 {
                 assert_eq!(data[6], 15);
                 let reply = match data[7] {
                     0x80 => vec![5, 0x19, 3, 6, 16, 4, 0x19, 5, 1, 1, 0],
@@ -288,6 +357,7 @@ mod tests {
                 io: Box::new(Blade2023 {
                     writes: writes.clone(),
                     reply: [0; 90],
+                    edition: None,
                     refuse,
                 }),
             };
@@ -338,6 +408,70 @@ mod tests {
     }
 
     #[test]
+    fn only_the_matching_virtual_edition_and_us_layout_can_send_orange() -> Result<()> {
+        let sku = "RZ09-0483UEN4-R3U1";
+        for invalid in [
+            "RZ09-0483UEM4-R3U1",
+            "RZ09-0483UEN",
+            "RZ09-0483UEN4-bad!",
+            "RZ09-0510UEN4",
+            "RZ09-0483AEN4",
+            "RZ09-0483UEn4",
+            "RZ09-0483UEN4-IIII-X",
+            "Not a SKU",
+            "",
+        ] {
+            assert!(!edition_sku(invalid));
+        }
+        assert!(edition_sku(sku));
+        assert!(edition_sku(" RZ09-0483UEN4\n"));
+        let rows = both_zones();
+        assert!(Frame::orange(PID, &rows).is_none());
+        assert!(Frame::orange(PID_2023, &rows[1..]).is_none());
+        if !edition_candidate(PID_2023) {
+            return Ok(());
+        }
+        let frame = Frame::orange(PID_2023, &rows).unwrap();
+        for (variant, response, ok) in [
+            (None, None, false),
+            (Some("RZ09-0483UEM4"), None, false),
+            (Some(sku), Some(vec![]), false),
+            (Some(sku), Some(vec![1, 0]), false),
+            (Some(sku), Some(vec![1, 0, 2, 0]), false),
+            (Some(sku), Some(vec![0, 131, 2]), false),
+            (Some(sku), Some(vec![2, 131, 2]), false),
+            (Some(sku), Some(vec![1, 129, 2]), false),
+            (Some(sku), Some(vec![1, 0, 2]), true),
+            (Some(sku), Some(vec![0x81, 131, 2]), true),
+        ] {
+            let writes = Rc::new(RefCell::new(Vec::new()));
+            let mut link = Link {
+                pid: PID_2023,
+                io: Box::new(Blade2023 {
+                    writes: writes.clone(),
+                    reply: [0; 90],
+                    edition: response,
+                    refuse: None,
+                }),
+            };
+            let result = frame.apply_with(&mut link, &rows, || variant.map(str::to_owned));
+            assert_eq!(result.is_ok(), ok);
+            let sent = writes.take();
+            assert_eq!(sent.len(), if ok { 7 } else { 0 });
+            for packet in sent.iter().take(6) {
+                assert_eq!(packet[5..8], [52, 3, 11]);
+                for color in packet[12..60].chunks_exact(3) {
+                    assert_eq!(color, [0xff, 0x23, 0]);
+                }
+            }
+            if ok {
+                assert_eq!(sent[6][5..10], [2, 3, 10, 5, 0]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn separate_keyboard_color_never_writes_or_replays_the_lid() -> Result<()> {
         let rows = both_zones();
         let edit = crate::catalog::Change {
@@ -367,6 +501,7 @@ mod tests {
             io: Box::new(Blade2023 {
                 writes: writes.clone(),
                 reply: [0; 90],
+                edition: None,
                 refuse: None,
             }),
         };
@@ -397,6 +532,7 @@ mod tests {
                 io: Box::new(Blade2023 {
                     writes: writes.clone(),
                     reply: [0; 90],
+                    edition: None,
                     refuse: None,
                 }),
             };
@@ -421,6 +557,7 @@ mod tests {
                 io: Box::new(Blade2023 {
                     writes: writes.clone(),
                     reply: [0; 90],
+                    edition: None,
                     refuse,
                 }),
             };

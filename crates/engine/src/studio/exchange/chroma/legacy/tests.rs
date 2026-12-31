@@ -63,6 +63,18 @@ fn solid(ids: &[u16]) -> String {
 }
 
 #[test]
+fn account_export_xml_has_the_archive_limits_and_requires_review() {
+    let mut doc = xml(KEYBOARD, &solid(&[0])).into_bytes();
+    let entries = crate::studio::exchange::legacy_profile(&doc).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].selected && entries[0].data.is_some());
+    doc.resize(MAX_XML as usize + 1, b' ');
+    assert!(matches!(legacy_profile(&doc),Err(e) if e.to_string()==TOO_LARGE));
+    assert!(legacy_profile(b"<LightingEffects/>").is_err());
+    assert!(legacy_profile(&archive(&[("test.xml", "data")])).is_err());
+}
+
+#[test]
 fn only_chroma_effects_opens_the_archive_and_only_root_profiles_are_read() -> Result<()> {
     let data = xml(KEYBOARD, &solid(&[0, 1]));
     let bytes = archive(&[
@@ -312,9 +324,14 @@ fn grouped_layers_retain_visibility_order_opacity_and_wave_parameters() {
     .concat();
     let e = single(KEYBOARD, &layers);
     assert!(e.notes.contains(effects::ALPHA));
-    assert!(
-        e.notes
-            .contains("An input-triggered animation will run on the timeline clock.")
+    assert!(e.notes.contains(trigger::INPUT_REVIEW));
+    assert_eq!(
+        e.data.as_ref().unwrap().layers[0].motion.trigger,
+        Some(Trigger::Input {
+            keys: trigger::Keys::Selected,
+            edge: trigger::Edge::Press,
+            stop: trigger::Stop::End
+        })
     );
     let t = e.data.unwrap();
     assert_eq!(
@@ -335,6 +352,52 @@ fn grouped_layers_retain_visibility_order_opacity_and_wave_parameters() {
     assert!(l.motion.split && l.motion.palette);
     assert_eq!(l.gradient(450), [0, 194, 8]);
     assert_eq!(l.gradient(1000), [0, 0, 0]);
+}
+
+#[test]
+fn xml_key_modes_survive_offline_and_never_guess_a_missing_input() {
+    use trigger::{Edge, Keys, Stop};
+    let mouse = KEYBOARD
+        .replace("599", "134")
+        .replace("<Layout>1</Layout>", "");
+    for (start, end, keys, edge, stop) in [
+        ("onkeypress", "Never", Keys::Any, Edge::Press, Stop::End),
+        (
+            "onselectedkeypress",
+            "Toggle",
+            Keys::Selected,
+            Edge::Press,
+            Stop::Toggle,
+        ),
+        (
+            "onselectedkeyrelease",
+            "Never",
+            Keys::Selected,
+            Edge::Release,
+            Stop::End,
+        ),
+        (
+            "onkeypress",
+            "onkeyrelease",
+            Keys::Any,
+            Edge::Press,
+            Stop::Release,
+        ),
+    ] {
+        let params = format!("{RAMP}<Speed>15</Speed><Start>{start}</Start><End>{end}</End>");
+        let e = single(
+            &mouse,
+            &source("wave", "Keys", "", &region(&item(&mouse, &[2]), &params)),
+        );
+        assert!(!e.selected && e.notes.contains(trigger::INPUT_REVIEW));
+        let t = e.data.unwrap();
+        assert_eq!(
+            t.layers[0].motion.trigger,
+            Some(Trigger::Input { keys, edge, stop })
+        );
+        assert!(t.layers[0].trigger_keys().is_none());
+        assert!(!Program::Layers(t).startup_safe(Output::model(134)));
+    }
 }
 
 #[test]
@@ -363,8 +426,19 @@ fn finite_effects_keep_their_repetitions_and_distinct_source_triggers() {
         KEYBOARD,
         &source("wave", "Long", "", &light(1, "auto", 100)),
     );
-    assert!(long.notes.contains(LONG_CLIP));
-    assert_eq!(long.data.unwrap().length, 300000);
+    assert!(!long.notes.contains(LONG_CLIP));
+    assert_eq!(long.data.unwrap().length, 400000);
+    let over = single(
+        KEYBOARD,
+        &source(
+            "wave",
+            "Long",
+            "",
+            &light(1, "auto", 100).replace("<Speed>15</Speed>", "<Speed>1</Speed>"),
+        ),
+    );
+    assert!(over.notes.contains(LONG_CLIP));
+    assert_eq!(over.data.unwrap().length, MAX_LENGTH);
 }
 
 #[test]
@@ -464,6 +538,40 @@ fn unsupported_or_malformed_regions_never_expand_and_valid_ones_survive() {
 }
 
 #[test]
+fn media_editions_accept_visual_ids_without_importing_physical_columns() {
+    for (pid, layout, edition, cell, accepted) in [
+        (0x0228, 2, 128, 0x13, true),
+        (0x0228, 2, 128, 0x12, false),
+        (0x0228, 4, 129, 0x13, true),
+        (0x024e, 1, 133, 0x13, false),
+        (0x024e, 1, 133, 0x515, true),
+        (0x024e, 12, 129, 0x401, true),
+        (0x024e, 1, 131, 0x515, false),
+        (0x024e, 5, 129, 0x515, false),
+    ] {
+        let dev = KEYBOARD
+            .replace("599", &pid.to_string())
+            .replace("<Layout>1", &format!("<Layout>{layout}"))
+            .replace(
+                "</Device>",
+                &format!("<Edition_ID>{edition}</Edition_ID></Device>"),
+            );
+        let selection = region(&item(&dev, &[cell]), RED);
+        let entry = single(&dev, &source("static", "Media", "", &selection));
+        assert_eq!(
+            entry.data.is_some(),
+            accepted,
+            "{pid:04X}.{edition}.{layout} {cell:X}"
+        );
+        if let Some(t) = entry.data {
+            let mask = t.layers[0].pixels.as_ref().unwrap();
+            assert_eq!(mask.layout, layout);
+            assert_eq!(mask.cells, [cell].into());
+        }
+    }
+}
+
+#[test]
 fn late_keyboard_and_mousemat_migrations_and_connection_aliases_are_explicit() {
     for (pid, layout, source_id, expected) in [
         (0x24e, 1, 0x401, 0x400),
@@ -558,12 +666,76 @@ fn blank_random_reactive_colors_and_named_presets_follow_the_studio_migration() 
     );
     assert_eq!(
         e.notes
-            .contains("Audio Meter requires Windows audio output metering"),
+            .contains("Audio Meter needs a compatible system audio meter."),
         !crate::meter::AVAILABLE
     );
     assert_eq!(t.layers[1].period(), 6000);
     assert!(t.layers[2].motion.random_color);
     assert_eq!((t.layers[2].opacity, t.layers[2].period()), (100, 2000));
+}
+
+#[test]
+fn mixed_rotated_wheel_uses_the_first_center_even_when_outside_one_device() {
+    let mouse = KEYBOARD
+        .replace("599", "134")
+        .replace("<Layout>1</Layout>", "");
+    let devices = format!("{KEYBOARD}{mouse}");
+    let position = |d: &str, x: i32, angle: i32| {
+        format!(
+            "<Item><Key>{d}</Key><Value><DevPos><X>{x}</X><Y>5</Y><Angle>{angle}</Angle></DevPos></Value></Item>"
+        )
+    };
+    let positions = format!(
+        "<DeviceLayout><DevPositions>{}{}</DevPositions></DeviceLayout>",
+        position(KEYBOARD, 5, 90),
+        position(&mouse, 50, 180)
+    );
+    let params = format!("{RAMP}<Speed>60</Speed>");
+    let controls = "<Direction>1</Direction><Center><px>10.25</px><py>12.5</py></Center>";
+    let first = region(&item(KEYBOARD, &[0]), &format!("{params}{controls}"));
+    let second = region(
+        &item(&mouse, &[2]),
+        &format!("{params}<Center><px>100</px><py>5</py></Center>"),
+    );
+    let doc = xml(
+        &devices,
+        &source("colorwheel", "Spin", "", &(first + &second)),
+    )
+    .replace("<EffectLayers>", &format!("{positions}<EffectLayers>"));
+    let entry = legacy_profile(doc.as_bytes()).unwrap().remove(0);
+    assert!(
+        !entry.notes.contains(geometry::CENTER_NOTE)
+            && !entry
+                .notes
+                .contains("Review the direction on rotated devices."),
+        "{:?}",
+        entry.notes
+    );
+    let t = entry.data.unwrap();
+    assert_eq!(t.layers.len(), 2);
+    let k = Output::model(599);
+    let m = Output::model(134);
+    assert_eq!(t.orientation(k), Orientation::Right);
+    assert_eq!(t.orientation(m), Orientation::Inverted);
+    assert!(t.extents[&k][1] > t.extents[&k][0]);
+    let anchor = t.layers[0].motion.canvas_center.unwrap();
+    assert!(
+        t.layers
+            .iter()
+            .all(|l| l.reverse && l.motion.canvas_center == Some(anchor))
+    );
+    assert!(anchor[0] < t.positions[&m][0] - (t.extents[&m][0] / 2) as i16);
+    let invalid = doc.replace("10.25", "NaN");
+    let entry = legacy_profile(invalid.as_bytes()).unwrap().remove(0);
+    assert!(entry.notes.contains(geometry::CENTER_NOTE));
+    assert!(
+        entry
+            .data
+            .unwrap()
+            .layers
+            .iter()
+            .all(|l| l.motion.canvas_center.is_none())
+    );
 }
 
 #[test]
@@ -597,11 +769,13 @@ fn unverified_xml_tidal_effect_does_not_hide_a_valid_layer() {
         "",
         &region(&item(KEYBOARD, &[1]), &format!("{RAMP}<Speed>10</Speed>")),
     );
+    const NOTE: &str =
+        "Skipped a layer. Studio cannot import Tidal from Synapse 3 XML. Add the layer manually.";
+    let skipped = single(KEYBOARD, &tidal);
+    assert!(skipped.data.is_none() && !skipped.selected);
+    assert!(skipped.notes.contains(NOTE));
     let e = single(KEYBOARD, &(solid(&[0]) + &tidal));
-    assert!(
-        e.notes
-            .contains("Skipped a layer. Unsupported Studio effect “tidal”.")
-    );
+    assert!(!e.selected && e.notes.contains(NOTE));
     let t = e.data.unwrap();
     assert_eq!(t.layers.len(), 1);
     assert_eq!(t.layers[0].kind, Kind::Static);
@@ -722,18 +896,37 @@ fn split_reviews_keep_device_specific_warnings_on_the_right_part() {
     assert_eq!(live.review_notes().collect::<Vec<_>>(), [SPLIT]);
 }
 
+fn parse_selection(model: u16, id: u8, ed: u8, cells: &[u16]) -> Entry {
+    let dev = KEYBOARD.replace("599", &model.to_string()).replace(
+        "<Layout>1",
+        &format!("<Edition_ID>{ed}</Edition_ID><Layout>{id}"),
+    );
+    single(
+        &dev,
+        &source("static", "Visual", "", &region(&item(&dev, cells), RED)),
+    )
+}
+
+#[test]
+fn reclusa_iso_coalesces_both_apostrophe_records_without_exposing_a_hidden_key() {
+    for pid in [0x02f4, 0x02f5] {
+        for id in [3, 4, 6] {
+            for cells in [&[0x20b][..], &[0x20c], &[0x20b, 0x20c, 0xf]] {
+                let t = parse_selection(pid, id, 0, cells).data.unwrap();
+                assert_eq!(t.layers[0].target, Some(Output::Product(0x02f4)));
+                let selection = t.layers[0].pixels.as_ref().unwrap();
+                assert_eq!(selection.layout, id);
+                assert_eq!(selection.cells, [0x20b].into());
+            }
+            assert!(parse_selection(pid, id, 0, &[0xf]).data.is_none());
+            assert!(parse_selection(pid, id, 128, &[0x20c]).data.is_none());
+            assert!(parse_selection(0x02f6, id, 0, &[0x20c]).data.is_none());
+        }
+    }
+}
+
 #[test]
 fn preview_only_maps_keep_exact_keys_and_never_inherit_another_edition() -> Result<()> {
-    let parse_selection = |model: u16, id, ed, cells: &[u16]| {
-        let dev = KEYBOARD.replace("599", &model.to_string()).replace(
-            "<Layout>1",
-            &format!("<Edition_ID>{ed}</Edition_ID><Layout>{id}"),
-        );
-        single(
-            &dev,
-            &source("static", "Visual", "", &region(&item(&dev, cells), RED)),
-        )
-    };
     let entry = parse_selection(0x221, 1, 128, &[1]);
     assert_eq!(entry.notes.len(), 1);
     assert!(
@@ -754,8 +947,45 @@ fn preview_only_maps_keep_exact_keys_and_never_inherit_another_edition() -> Resu
     assert!(parse_selection(0x221, 1, 128, &[1, foreign]).data.is_none());
     assert!(parse_selection(0x221, 2, 128, &[1]).data.is_none());
     assert!(parse_selection(0x221, 1, 255, &[1]).data.is_none());
+    for (pid, ed) in [(0x021e, 0), (0x0221, 0), (0x0221, 129), (0x025d, 0)] {
+        for cells in [&[0x20e][..], &[0x30f], &[0x20e, 0x30f]] {
+            let t = parse_selection(pid, 12, ed, cells).data.unwrap();
+            assert_eq!(t.layers[0].pixels.as_ref().unwrap().cells, [0x30f].into());
+        }
+        assert!(parse_selection(pid, 12, 128, &[0x20e]).data.is_none());
+    }
+    let v2 = parse_selection(0x025d, 12, 0, &[0x16, 0x10e]).data.unwrap();
+    assert!(v2.layers[0].preview_only());
+    assert_eq!(
+        v2.layers[0].pixels.as_ref().unwrap().cells,
+        [0x16, 0x10e].into()
+    );
     assert!(parse_selection(0x5c, 0, 128, &[0x602]).data.is_none());
     assert!(parse_selection(0x5c, 0, 0, &[0x602]).data.is_some());
+    let barracuda = layout::design::find(0x0574, 0).unwrap();
+    assert_eq!(
+        barracuda.all(),
+        [2, 0x103, 0x203, 0x300, 0x301, 0x302].into()
+    );
+    for ed in [0, 128, 129, 131] {
+        let entry = parse_selection(0x0574, 0, ed, &[0x103]);
+        assert!(!entry.selected && entry.notes.iter().any(|s| s.ends_with(PREVIEW)));
+        let t = entry.data.unwrap();
+        for cell in barracuda.visible() {
+            let rgb = t.pixel(0, 0, barracuda, cell, 0.)?;
+            assert_eq!(
+                rgb,
+                if cell.id == 0x103 {
+                    [255, 0, 0]
+                } else {
+                    [0; 3]
+                }
+            );
+        }
+        // A device offset is not a selection ID in these drawings.
+        assert!(parse_selection(0x0574, 0, ed, &[0]).data.is_none());
+    }
+    assert!(parse_selection(0x0574, 0, 130, &[0x103]).data.is_none());
     assert!(parse_selection(0xc00, 0, 1, &[6]).data.is_some());
     let id = layout::find(0x257, 18)
         .unwrap()
@@ -772,6 +1002,15 @@ fn preview_only_maps_keep_exact_keys_and_never_inherit_another_edition() -> Resu
     let backup = open(&path)?;
     assert_eq!(backup[0].data.as_ref(), Some(&t));
     assert_eq!(backup[0].notes, entry.notes);
+    assert!(!backup[0].selected);
+    let path = export(dir.path(), [("Media and Yen".into(), v2.clone())].into())?;
+    let backup = open(&path)?;
+    assert_eq!(backup[0].data.as_ref(), Some(&v2));
+    assert!(
+        backup[0]
+            .notes
+            .contains("Ornata V2 (12) supports offline preview only in Studio.")
+    );
     assert!(!backup[0].selected);
     // Older native backups may store an all-zones layer without pixels.
     let mut whole = t;
@@ -792,9 +1031,9 @@ fn accepted_maps_preserve_the_catalog_selection_on_every_layout() {
             continue; // Runtime wiring cannot be taken from imported data.
         }
         for (id, map) in layout::design::variants(pid) {
-            let edition = [0, 128, 129, 134]
+            let edition = [0, 128, 129, 130, 134]
                 .into_iter()
-                .find(|&ed| crate::catalog::scenes::supports_edition(pid, pid, id, ed))
+                .find(|&ed| editions::accepts(pid, pid, id, ed))
                 .unwrap();
             let dev = KEYBOARD
                 .replace(

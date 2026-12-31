@@ -163,9 +163,10 @@ impl Layout {
             || super::valkyrie::allowed(self.pid, packet)
             || super::prompts::allowed(self.pid, packet)
             || match self.protocol {
-                // Kitty V3's lighting uses the saved all-region selector.
+                // Kitty V3 has separate Cosplay and volatile lighting selectors.
                 Protocol::Kitty => {
                     super::sound::cosplay::allowed(packet)
+                        || super::scenes::wired::allowed(self.pid, packet)
                         || (cfg!(any(windows, test))
                             && matches!(packet[5..9], [1, 15, 0x90, 0] | [1, 15, 0x10, 0..=1])
                             && packet[9..88].iter().all(|&b| b == 0))
@@ -260,6 +261,15 @@ impl Layout {
     // never a Noa wire transaction. Neither ID enters the XOR (body[2..]).
     fn request(self, packet: &[u8; 90], last: &mut Option<[u8; 3]>) -> Result<[u8; 91]> {
         let mut wire = self.encode(packet)?;
+        if matches!(self.protocol, Protocol::Kitty) {
+            // Valkyrie T3 uses report 7 and the 2.5 transaction cycle.
+            // Keep the older brightness and Cosplay paths independent.
+            *last = None;
+            if super::scenes::wired::allowed(self.pid, packet) {
+                wire[2] = crate::link::fresh_transaction();
+                *last = Some([wire[2], wire[7], wire[8]]);
+            }
+        }
         if self.noa() {
             wire[2] = last.map_or(0, |[tx, ..]| (tx + 1) % 31);
         }
@@ -315,7 +325,7 @@ impl Layout {
                 continue;
             }
             let mut packet = self.decode(reply)?;
-            if !self.noa() {
+            if !(self.noa() || matches!(self.protocol, Protocol::Kitty) && expected.is_some()) {
                 return Ok(packet);
             }
             // A previous report can still be readable, even for the same
@@ -482,7 +492,7 @@ fn mxic_endpoint<'a, T, D>(
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
-    let api = hidapi::HidApi::new()?;
+    let api = super::units::usb_hid_api()?;
     let same_device = |d: &hidapi::DeviceInfo| {
         d.vendor_id() == 0x1532
             && d.product_id() == pid
@@ -509,7 +519,7 @@ pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
     if let Some(report) = inspect_report {
         ensure!(interface == 3, "Wrong USB headset interface");
         return mxic_endpoint(report, choices.map(|d| (d.path().to_bytes(), d)), |d| {
-            let device = crate::catalog::units::open_hid(d, &api)
+            let device = crate::catalog::units::open_usb_hid(d, &api)
                 .context("Cannot open USB control interface")?;
             let opened = device.get_device_info()?;
             ensure!(
@@ -531,8 +541,8 @@ pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
         ),
         "Ambiguous USB control interface"
     );
-    let device =
-        crate::catalog::units::open_hid(d, &api).context("Cannot open USB control interface")?;
+    let device = crate::catalog::units::open_usb_hid(d, &api)
+        .context("Cannot open USB control interface")?;
     let verify = super::sound::wired::registered(pid)
         || v2::supported(pid)
         || matches!(pid, 0x555 | 0x583 | 0x584)
@@ -615,7 +625,15 @@ impl Transport for Feature {
             ensure!(marci_active(&self.recv()?), "No single connected chair");
             crate::catalog::scenes::require_management()?;
         }
-        self.transmit(&wire)
+        let headset = self.layout.pid == 0x05b6 && self.last.is_some();
+        if headset && packet[7] < 128 {
+            crate::catalog::scenes::require_device_management(self.layout.pid)?;
+        }
+        self.transmit(&wire)?;
+        if headset && packet[6..8] != [15, 3] {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        Ok(())
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
         self.layout.receive(self.last, |bytes| {
@@ -842,10 +860,23 @@ mod tests {
             let mut session = Session::from_controls(link, vec![], None);
             session.battery(0x57d, &Default::default())
         };
-        assert_eq!(read(true, 0, Some(1)).unwrap(), (0, true));
-        assert_eq!(read(true, 100, Some(5)).unwrap(), (100, true));
-        for charge in [None, Some(0), Some(255)] {
-            assert_eq!(read(true, 74, charge).unwrap(), (74, false));
+        assert_eq!(
+            read(true, 0, Some(1)).unwrap(),
+            (0, crate::catalog::Charge::Known(true))
+        );
+        assert_eq!(
+            read(true, 100, Some(5)).unwrap(),
+            (100, crate::catalog::Charge::Known(true))
+        );
+        assert_eq!(
+            read(true, 74, Some(0)).unwrap(),
+            (74, crate::catalog::Charge::Known(false))
+        );
+        for charge in [None, Some(255)] {
+            assert_eq!(
+                read(true, 74, charge).unwrap(),
+                (74, crate::catalog::Charge::Unavailable)
+            );
         }
         assert!(read(true, 255, Some(1)).is_err());
         assert!(read(false, 85, None).is_err());
@@ -940,6 +971,8 @@ mod tests {
                     matches!(pid, 0x570 | 0x5a2 | 0xf66)
                         || (v2::lighting(pid) && matches!(frame[2], 0x82 | 0x84))
                         || (pid == v2::PRO && frame[2] == 2)
+                        || (pid == 0x548 && frame[2] != 4)
+                        || (pid == 0x54a && matches!(frame[2], 0x82 | 2))
                 );
             }
             let bank = u8::from(pid == 0x548);
@@ -963,7 +996,7 @@ mod tests {
             }
             for bad in [
                 [11, 8, 4, 0, 195],
-                [11, 8, 0x84, 1, 0],
+                [11, 8, 0x84, u8::from(pid != 0x54a), 0],
                 [2, 8, 2, 0, 4],
                 [2, 8, 7, bank, 8],
                 [2, 8, 7, 1 - bank, 1],
@@ -1090,6 +1123,51 @@ mod tests {
             p[7..10].copy_from_slice(&[8, selector, state]);
             assert_eq!(l.encode(&p).is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn kitty_live_rows_and_modes_have_fresh_matching_ids_and_never_target_storage() -> Result<()> {
+        let kitty = layout(0x05b6).unwrap();
+        let mut last = None;
+        let mut frames = Vec::new();
+        for cmd in [
+            &[2, 0, 0x84][..],
+            &[2, 0, 4, 3, 0],
+            &[80, 15, 0x80],
+            &[80, 15, 0x81, 4],
+            &[80, 15, 0x82, 0, 0],
+            &[6, 15, 2, 0, 0, 8, 0, 0, 0],
+            &[8, 15, 3, 0, 0, 0, 0, 0, 7, 19, 25],
+            &[6, 15, 2, 0, 0, 3, 0, 0, 0],
+            &[2, 0, 4, 0, 0],
+        ] {
+            let mut p = [0; 90];
+            p[1] = 31;
+            p[5..5 + cmd.len()].copy_from_slice(cmd);
+            p[88] = xor(&p[2..88]);
+            let wire = kitty.request(&p, &mut last)?;
+            assert_eq!(wire[0], 7);
+            assert_eq!(&wire[6..6 + cmd.len()], cmd);
+            assert!(wire[2] < 31);
+            assert_eq!(last, Some([wire[2], wire[7], wire[8]]));
+            assert_eq!(wire[62], xor(cmd));
+            if cmd[2] == 0x84 {
+                let mut reply = wire;
+                reply[1] = 2;
+                frames.push(reply);
+                let mut stale = reply;
+                stale[2] = (stale[2] + 1) % 31;
+                frames.push(stale);
+                let logical = kitty.receive(last, |buf| {
+                    buf.copy_from_slice(&frames.pop().unwrap()[..64]);
+                    Ok(64)
+                })?;
+                assert_eq!(logical[..8], [2, 31, 0, 0, 0, 2, 0, 0x84]);
+                assert!(frames.is_empty());
+            }
+            assert!(layout(0x57c).unwrap().encode(&p).is_err());
+        }
+        Ok(())
     }
 
     #[test]

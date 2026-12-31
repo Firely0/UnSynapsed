@@ -8,9 +8,10 @@ use crate::catalog::{
     system::static_frame,
 };
 mod camera;
-mod cooling;
+pub(super) mod cooling;
 mod display;
 mod dsp;
+pub(super) mod game_haptics;
 mod matching;
 mod nommo;
 mod readout;
@@ -29,6 +30,11 @@ pub(super) struct Browser {
     pub lighting_excluded: std::collections::BTreeSet<String>,
     // A valid empty scan is different from startup or an inventory outage.
     pub(super) inventory_current: bool,
+    // Bluetooth identities and receiver slots can return unchanged after
+    // an observed absence. Invalidate menu snapshots across that gap.
+    pub(super) tray_generation: u64,
+    // Verified EQ history is scoped to this editor, never a saved profile.
+    pub(super) bluetooth_eq: Option<(Id, crate::catalog::ble::equalizer::History)>,
     // Only for comparing the next successful scan with the worker's retained
     // sessions. Never expose these as connected devices during an outage.
     before_failure: Option<(Vec<u16>, crate::pairing::radio::Routes)>,
@@ -40,6 +46,14 @@ pub(super) struct Browser {
     pub raptor: Option<crate::catalog::display::Target>,
     #[cfg(windows)]
     pub owners: crate::catalog::dynamic_lighting::Owners,
+    #[cfg(windows)]
+    input_checks: std::collections::BTreeMap<
+        u16,
+        (
+            crate::catalog::units::Unit,
+            crate::catalog::onboard::local::WindowsSupport,
+        ),
+    >,
     pub(super) mixer: super::levels::State,
     pub(super) defaults: super::levels::defaults::Defaults,
     pub(super) mic_source: super::levels::MicSource,
@@ -51,16 +65,25 @@ pub(super) struct Browser {
     pub(super) receiver_slots: std::collections::BTreeMap<u16, crate::pairing::Inventory>,
     pub shared_dock: bool,
     pub paired_routes: std::collections::BTreeSet<u16>,
-    batteries: std::collections::BTreeMap<u16, (u8, bool)>,
+    pub(super) deferred_mouse: Option<u16>,
+    batteries: std::collections::BTreeMap<u16, crate::catalog::Battery>,
+    battery_received: std::collections::BTreeMap<u16, std::time::Instant>,
     pub(super) plates: std::collections::BTreeMap<u16, u8>,
     pub lighting_rules: crate::catalog::scenes::adaptive::Status,
     // The worker releases a reset hold on a manual lighting edit. The UI's
     // separate startup guard must still prevent old scenes from resuming.
     pub game_lighting_holds: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
+    pub classic_lights: std::collections::BTreeMap<
+        crate::catalog::units::Unit,
+        crate::catalog::scenes::classic::Ready,
+    >,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub desktop_power_capabilities: unsynapsed_base::power_events::Capabilities,
     pub power_rules: crate::catalog::system::follow::Active,
+    pub indicators: Option<crate::catalog::system::indicators::Status>,
+    pub indicator_audio: Option<crate::catalog::units::Unit>,
     pub screen: Option<Result<Box<crate::catalog::system::screen::View>, String>>,
+    pub display_links: Option<crate::catalog::display::Connections>,
     pub oled_profile: Option<(u16, String)>,
     pub displays: Vec<u16>,
     pub oled_progress: Option<crate::catalog::oled::Progress>,
@@ -78,6 +101,7 @@ pub(super) struct Browser {
     draft_profile: (u16, String, bool),
     pub(super) refresh_preview: bool,
     drafts: std::collections::BTreeMap<String, Value>,
+    draft_seeds: std::collections::BTreeMap<String, Value>,
     stage_draft: Option<(Value, StageOptions)>,
     query: String,
     connected_only: bool,
@@ -201,15 +225,28 @@ fn read_controls_hint(ui: &mut Ui) {
     );
 }
 
-fn inventory_row_end(power: Option<(u8, bool)>) -> String {
+fn inventory_row_end(power: Option<crate::catalog::Battery>) -> String {
     match power {
-        Some((n, true)) => format!("{n}% {}", tr("charging")),
-        Some((n, false)) => format!("{n}%"),
+        Some((n, charge)) => charge
+            .label()
+            .map_or_else(|| format!("{n}%"), |label| format!("{n}% {}", tr(label))),
         None => String::new(),
     }
 }
 
 impl Browser {
+    /// Opening an offline section seeds controls with examples. They are
+    /// neither edits nor saved values until a gesture changes them.
+    pub(super) fn profile_draft(&self, pid: u16, name: &str, key: &str) -> Option<Value> {
+        if self.draft_profile.0 != pid || self.draft_profile.1 != name {
+            return None;
+        }
+        self.drafts
+            .get(key)
+            .copied()
+            .filter(|v| self.draft_seeds.get(key) != Some(v))
+    }
+
     pub(super) fn inventory_failed(&self) -> bool {
         self.before_failure.is_some()
     }
@@ -260,6 +297,7 @@ impl Browser {
         if active == name && PRODUCTS.get(pid).is_some_and(|p| p.model == model) {
             self.draft_profile = Default::default();
             self.drafts.clear();
+            self.draft_seeds.clear();
             self.stage_draft = None;
             for (_, value, edit) in &mut self.readings {
                 *edit = value.as_ref().ok().copied();
@@ -328,19 +366,72 @@ impl Browser {
             .or_else(|| PRODUCTS.keys().copied().find(usable))
     }
 
-    pub(super) fn catalog_charge(&self, pid: u16) -> Option<(u8, bool)> {
+    pub(super) fn catalog_charge(&self, pid: u16) -> Option<crate::catalog::Battery> {
         self.batteries.get(&pid).copied()
+    }
+    pub(super) fn battery_age(&self, pid: u16) -> Option<std::time::Duration> {
+        self.battery_received
+            .get(&pid)
+            .map(std::time::Instant::elapsed)
     }
     pub(super) fn editor_route(&self) -> Option<&'static Route> {
         ROUTES.iter().find(|r| {
             self.connected.contains(&r.pid)
                 && (r.paired().is_none() || self.paired_routes.contains(&r.id))
+                && !self
+                    .receiver_slots
+                    .get(&r.pid)
+                    .is_some_and(|s| s.asleep(r.paired().unwrap_or(r.pid)))
         })
     }
+    #[cfg(windows)]
+    pub(super) fn record_input_check(
+        &mut self,
+        pid: u16,
+        result: Result<crate::catalog::onboard::local::WindowsSupport, String>,
+    ) -> String {
+        self.input_checks.remove(&pid);
+        let check = match result {
+            Ok(check) => check,
+            Err(e) => return e,
+        };
+        let report = check.summary();
+        if let Some(unit) = self.arrival(pid)
+            && self.connected.contains(&pid)
+            && !self.radios.contains_key(&pid)
+        {
+            self.input_checks.insert(pid, (unit, check));
+        }
+        report
+    }
+
+    #[cfg(windows)]
+    pub(super) fn input_check(
+        &self,
+        pid: u16,
+    ) -> Option<&crate::catalog::onboard::local::WindowsSupport> {
+        let (unit, check) = self.input_checks.get(&pid)?;
+        (self.connected.contains(&pid)
+            && !self.radios.contains_key(&pid)
+            && self.arrival(pid) == Some(*unit))
+        .then_some(check)
+    }
+
     pub(super) fn arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
         self.arrivals
             .get(self.radios.get(&pid).unwrap_or(&pid))
             .copied()
+    }
+    pub(super) fn seat_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        self.arrival(pid).filter(|unit| {
+            self.inventory_current
+                && crate::catalog::freyja::supported(pid)
+                && unit.pid == pid
+                && !unit.bluetooth
+                && *unit != unit.persistent()
+                && !self.radios.contains_key(&pid)
+                && self.connected.iter().filter(|&&p| p == pid).count() == 1
+        })
     }
     pub(super) fn lighting_arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
         #[cfg(target_os = "linux")]
@@ -358,7 +449,7 @@ impl Browser {
         }
         crate::worker::smart_dimming_arrival(pid, &self.connected, &self.radios, &self.arrivals)
     }
-    pub(super) fn route_charge(&self, id: u16) -> Option<(u8, bool)> {
+    pub(super) fn route_charge(&self, id: u16) -> Option<crate::catalog::Battery> {
         let r = route(id);
         if !self.connected.contains(&r.pid)
             || (r.paired().is_some() && !self.paired_routes.contains(&id))
@@ -410,7 +501,7 @@ impl Browser {
         if let Some(route) = self.dock_route(p.pid) {
             return format!("{} {:04X}", tr("Via dock"), route.pid);
         }
-        let tag = if p.bluetooth {
+        let tag = if p.bluetooth_address() {
             "Bluetooth"
         } else if p.variant == "Main" {
             tr(main)
@@ -430,7 +521,7 @@ impl Browser {
         if p.variant == "Monitor" || p.controller_test_only() {
             return p.connection_id().into();
         }
-        if p.bluetooth {
+        if p.bluetooth_address() {
             return "Bluetooth".into();
         }
         self.dock_route(p.pid)
@@ -497,6 +588,13 @@ impl Browser {
             Ok(mut data) => {
                 let previous = self.editor_route().map(|r| r.id);
                 data.usb.extend(data.radios.keys().copied());
+                if self.connected != data.usb
+                    || self.radios != data.radios
+                    || self.paired_routes != data.paired_routes
+                    || self.receiver_slots != data.receiver_slots
+                {
+                    self.tray_generation = self.tray_generation.wrapping_add(1);
+                }
                 let changed =
                     previous.is_some_and(|id| !self.same_connection(route(id).pid, &data));
                 let was_awake = previous.is_some_and(|pid| self.batteries.contains_key(&pid));
@@ -535,12 +633,21 @@ impl Browser {
                 }
                 self.before_failure = None;
                 self.units = data.units;
+                #[cfg(windows)]
+                self.input_checks.retain(|pid, (unit, _)| {
+                    self.connected.contains(pid)
+                        && !data.radios.contains_key(pid)
+                        && data.arrivals.get(pid) == Some(unit)
+                });
                 self.arrivals = data.arrivals;
                 self.radios = data.radios;
                 self.receiver_slots = data.receiver_slots;
                 self.shared_dock = data.shared_dock;
                 self.paired_routes = data.paired_routes;
+                self.deferred_mouse = data.deferred_mouse;
                 self.batteries = data.battery;
+                let now = std::time::Instant::now();
+                self.battery_received = self.batteries.keys().map(|&pid| (pid, now)).collect();
                 let current = self.editor_route().map(|r| r.id);
                 if changed
                     || previous != current
@@ -554,11 +661,21 @@ impl Browser {
                 }
                 self.plates = data.plates;
                 if let Some(pid) = self.selected {
-                    for (control, value, _) in &mut self.readings {
+                    for (control, value, edit) in &mut self.readings {
+                        if *control == Control::ReceiverQuality {
+                            *edit = data
+                                .receiver_quality
+                                .get(&pid)
+                                .filter(|_| !self.radios.contains_key(&pid))
+                                .copied()
+                                .map(Value::ReceiverQuality);
+                            *value =
+                                edit.ok_or_else(|| "Connection quality unavailable".to_owned());
+                        }
                         // An inventory GET cannot confirm that an earlier
                         // temporary mode switch was restored. Keep that
                         // warning until the user rereads the controls.
-                        if matches!(control, Control::Battery(_))
+                        if control.is_battery()
                             && !value.as_ref().is_err_and(|error| {
                                 error.starts_with(crate::catalog::sound::RESTORE_FAILED)
                             })
@@ -568,6 +685,9 @@ impl Browser {
                                 .get(&pid)
                                 .map(|&(n, c)| Value::Battery(n, c))
                                 .ok_or_else(|| "Battery temporarily unavailable".to_owned());
+                            // Read-only rows need a matching display value,
+                            // including when the initial inspection failed.
+                            *edit = value.as_ref().ok().copied();
                         }
                     }
                 }
@@ -586,16 +706,22 @@ impl Browser {
         }
     }
     pub fn discovered(&mut self, result: Result<Vec<u16>, String>) {
+        self.bluetooth_eq = None;
+        #[cfg(windows)]
+        self.input_checks
+            .retain(|pid, _| result.as_ref().is_ok_and(|ids| ids.contains(pid)));
         if result.is_err() {
             self.arriving = None;
         }
         self.batteries.clear();
+        self.battery_received.clear();
         self.plates.clear();
         self.paired_routes.clear();
         self.radios.clear();
         self.receiver_slots.clear();
         self.message.clear();
         self.screen = None;
+        self.display_links = None;
         self.readings.clear();
         self.mixer = Default::default();
         self.rates = Default::default();
@@ -634,6 +760,15 @@ impl Browser {
             self.discovered_selection = Some(next);
         }
     }
+    pub(super) fn display_connections(&mut self, links: crate::catalog::display::Connections) {
+        if self.selected == Some(links.pid)
+            && self.connected.contains(&links.pid)
+            && crate::catalog::display::supported(links.pid)
+        {
+            self.display_links = Some(links);
+        }
+    }
+
     pub fn received(&mut self, pid: u16, result: Result<Readings, String>) {
         if self.reading == Some(pid) {
             self.reading = None;
@@ -644,9 +779,11 @@ impl Browser {
             for (control, value) in readings {
                 if let Ok(Value::Battery(n, charging)) = value {
                     self.batteries.insert(pid, (*n, *charging));
-                } else if matches!(control, Control::Battery(_)) {
+                    self.battery_received.insert(pid, std::time::Instant::now());
+                } else if control.is_battery() {
                     // A receiver can stay plugged in after its headset turns off.
                     self.batteries.remove(&pid);
+                    self.battery_received.remove(&pid);
                 }
             }
         }
@@ -654,6 +791,9 @@ impl Browser {
             return;
         }
         self.message.clear();
+        if result.is_err() {
+            self.display_links = None;
+        }
         self.refresh_preview = true;
         let drafts = std::mem::take(&mut self.readings);
         self.readings = result
@@ -701,6 +841,7 @@ impl Browser {
         if changed {
             self.draft_profile = (pid, name.to_owned(), prefer_saved);
             self.drafts.clear();
+            self.draft_seeds.clear();
             self.stage_draft = None;
         }
         for (c, result, edit) in &mut self.readings {
@@ -766,6 +907,7 @@ impl Browser {
     pub(super) fn select_raptor(&mut self, target: crate::catalog::display::Target) {
         self.raptor = Some(target);
         self.drafts.clear();
+        self.draft_seeds.clear();
         self.draft_profile = Default::default();
         self.selected = None;
         self.select(crate::catalog::display::FAST);
@@ -773,9 +915,11 @@ impl Browser {
     pub fn select(&mut self, pid: u16) {
         self.discovered_selection = None;
         if self.selected != Some(pid) {
+            self.bluetooth_eq = None;
             self.queued = None;
             self.message.clear();
             self.screen = None;
+            self.display_links = None;
             self.readings.clear();
             self.mixer = Default::default();
             self.rates = Default::default();
@@ -790,6 +934,26 @@ impl Browser {
             self.connection_label(p),
             support_text(p)
         )
+    }
+
+    fn matches_catalog(&self, p: &crate::catalog::Product, term: &str) -> bool {
+        use crate::i18n::search_key;
+        term.is_empty()
+            || search_key(&format!(
+                "razer {} {} {:04x} {:04x} {} {} {}",
+                p.name,
+                p.connection_id(),
+                p.pid,
+                p.model,
+                p.family,
+                self.connection_label(p),
+                p.support()
+            ))
+            .contains(term)
+            || (Language::current() != Language::English
+                && search_key(&self.summary(p)).contains(term))
+            || p.matches_setting(term)
+            || product_page::settings::matches_extra(p, term)
     }
 
     fn list(&mut self, ui: &mut Ui, photos: &mut photos::Photos) {
@@ -822,7 +986,7 @@ impl Browser {
             check_option(ui, &mut self.connected_only, tr("Connected"));
             check_option(ui, &mut self.configurable, tr("With controls"));
         });
-        let term = self.query.trim().to_lowercase();
+        let term = crate::i18n::search_key(&self.query);
         let term = term.strip_prefix("0x").unwrap_or(&term);
         let component = crate::catalog::components::search(term);
         let mut rows = vec![];
@@ -843,24 +1007,7 @@ impl Browser {
                 if p.pid != pid {
                     continue;
                 }
-            } else if !term.is_empty()
-                && !format!(
-                    "razer {} {} {:04x} {:04x} {} {} {}",
-                    p.name,
-                    p.connection_id(),
-                    p.pid,
-                    p.model,
-                    p.family,
-                    self.connection_label(p),
-                    p.support()
-                )
-                .to_lowercase()
-                .contains(term)
-                && (Language::current() == Language::English
-                    || !self.summary(p).to_lowercase().contains(term))
-                && !p.matches_setting(term)
-                && !product_page::settings::matches_extra(p, term)
-            {
+            } else if !self.matches_catalog(p, term) {
                 continue;
             }
             rows.push((!connected, p.name, p.pid));
@@ -961,10 +1108,16 @@ impl App {
         if primary(
             ui,
             tr("Scan paired Bluetooth"),
-            self.scan.is_none() && self.pending.is_none(),
+            !self.stopped && self.scan.is_none() && self.pending.is_none(),
         ) {
             self.send(Job::ScanBluetooth);
-            self.hardware.message = "Checking paired Bluetooth devices…".into();
+        }
+        if self.devices.paired_scan.is_some() {
+            caption(ui, tr("Checking paired Bluetooth devices…"));
+        } else if let Some(error) = &self.devices.paired_error
+            && error != &self.hardware.message
+        {
+            caption(ui, notice(error));
         }
     }
     // Do not steal an open editor if a second transport becomes available.
@@ -1200,15 +1353,22 @@ impl App {
                 .device_symbol(ui, p.family, photo.center(), 54.);
         }
         product_heading(ui, p.name);
+        let target = product_page::settings::Hit::find(p, &self.hardware.query);
+        if let Some(hit) = target {
+            hit.caption(ui);
+        }
         if self.devices.current.is_none() && self.devices.cards.iter().any(|c| c.pid == pid) {
-            let mut target = None;
+            let mut chosen = None;
             for card in self.devices.cards.iter().filter(|c| c.pid == pid) {
                 if command(ui, card.title()).clicked() {
-                    target = Some(card.unit);
+                    chosen = Some(card.unit);
                 }
             }
-            if let Some(unit) = target {
-                self.change_device(units::Destination::Device(unit, pid));
+            if let Some(unit) = chosen {
+                self.change_device(match target {
+                    Some(hit) => units::Destination::Setting(unit, pid, hit),
+                    None => units::Destination::Device(unit, pid),
+                });
             }
             return;
         }
@@ -1224,14 +1384,14 @@ impl App {
             for i in 0..self.wifi.lights.len() {
                 let light = self.wifi.lights[i];
                 if light.pid == pid
-                    && command(ui, trf!("Open {0} · {1}", light.name(), light.suffix())).clicked()
+                    && command(ui, trf!("Open {0}", self.wifi.lights.title(light))).clicked()
                 {
                     self.open_light(ui.ctx(), light);
                 }
             }
             return;
         }
-        if crate::pairing::RECEIVERS.iter().any(|r| r.0 == pid) {
+        if crate::pairing::is_receiver(pid) && !self.hardware.radios.contains_key(&pid) {
             self.receiver_summary(ui, pid);
             if command(ui, tr("Open Pairing Utility")).clicked() {
                 self.pair.receiver_for(pid);
@@ -1283,11 +1443,39 @@ impl App {
         });
         wireless::compatible_receivers(ui, p.model);
         if p.variant == "Shared" {
+            if let Some(children) = crate::pairing::fixed_children(pid) {
+                for id in children {
+                    let device = &PRODUCTS[&id];
+                    if ui
+                        .selectable_label(
+                            false,
+                            format!(
+                                "{}  ·  {}",
+                                device.name,
+                                self.hardware.connection_info(device)
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.hardware.select(id);
+                    }
+                }
+                if online && !self.hardware.radios.values().any(|&rx| rx == pid) {
+                    caption(ui, tr("Wake the paired device and refresh."));
+                }
+                return;
+            }
             caption(
                 ui,
-                tr(
-                    "Several products share this receiver. Individual device routing is unavailable.",
-                ),
+                if p.bluetooth_address() {
+                    tr(
+                        "Two earbud models share this Bluetooth ID. Connect the USB receiver to change settings.",
+                    )
+                } else {
+                    tr(
+                        "Several products share this receiver. Individual device routing is unavailable.",
+                    )
+                },
             );
             return;
         }
@@ -1295,20 +1483,20 @@ impl App {
             return;
         }
         ui.separator();
-        if let Some(screen) = Screen::dedicated(pid) {
+        if Screen::dedicated(pid).is_some() {
             if command(ui, tr("Open device editor")).clicked() {
                 if let Some(r) = paired
                     && (!self.online || self.pid != r.id)
                 {
                     self.send(Job::Open(r.id));
                 }
-                self.go(screen);
+                self.open_catalog_target(pid, target);
             }
             return;
         }
         ui.horizontal_wrapped(|ui| {
             if primary(ui, tr("Open device page"), true) {
-                self.open_product(pid);
+                self.open_catalog_target(pid, target);
             }
             if !p.controls.is_empty() {
                 self.read_controls_button(ui, pid);
@@ -1321,6 +1509,7 @@ impl App {
             }
         }
         if p.controls.is_empty() {
+            let support;
             caption(
                 ui,
                 if crate::catalog::onboard::bluetooth(pid)
@@ -1337,12 +1526,16 @@ impl App {
                     tr("System audio")
                 } else if p.has_hardware() {
                     tr("Pairing is available on this connection. Other options are stored locally.")
+                } else if p.bluetooth || matches!(p.variant, "Xbox" | "PS" | "Monitor") {
+                    support = support_text(p);
+                    &support
                 } else {
                     tr(
                         "Hardware changes are unavailable on this connection. Open the device page for local options.",
                     )
                 },
             );
+            connection_guide(ui, p);
             return;
         }
         ui.label(support_text(p));
@@ -1595,6 +1788,57 @@ impl App {
         }
     }
 
+    /// The switch can change without reconnecting. The engine independently
+    /// checks every settings write, including jobs started outside this page.
+    pub(super) fn keyboard_mode_ready(
+        &mut self,
+        ui: &mut Ui,
+        p: &crate::catalog::Product,
+        retry: bool,
+    ) -> bool {
+        if !p.controls.contains(&Control::KeyboardMode)
+            || !self.hardware.connected.contains(&p.pid)
+            || self.catalog_preview(p.pid)
+        {
+            return true;
+        }
+        let observed = self
+            .hardware
+            .readings
+            .iter()
+            .find_map(|(c, v, _)| match (c, v) {
+                (Control::KeyboardMode, Ok(Value::WindowsMode(w)))
+                    if self.hardware.selected == Some(p.pid) =>
+                {
+                    Some(*w)
+                }
+                _ => None,
+            });
+        match observed {
+            Some(true) => return true,
+            _ if self.hardware.reading == Some(p.pid) => {
+                loading_row(ui, tr("Reading device settings…"));
+                return false;
+            }
+            Some(false) => {
+                caption(ui, trf!("On device · {0}", "Mac"));
+                caption(
+                    ui,
+                    tr("Set the keyboard switch to Windows and read controls again."),
+                );
+            }
+            None => caption(
+                ui,
+                tr(
+                    "Could not read the Windows / Mac switch. Check the switch and read controls again.",
+                ),
+            ),
+        }
+        if retry && primary(ui, tr("Read controls"), self.pending.is_none()) {
+            self.send(Job::Inspect(p.pid));
+        }
+        false
+    }
     pub(super) fn product_controls(&mut self, ui: &mut Ui, pid: u16, filter: Option<(&str, &str)>) {
         if filter.is_none()
             && (self.hardware.selected == Some(pid) || self.hardware.readings.is_empty())
@@ -1645,6 +1889,13 @@ impl App {
             // with another device's settings during a page change.
             caption(ui, tr("Read the device to check its current settings."));
             return;
+        }
+        if pid == crate::catalog::emote::reference::AUDIO
+            && filter.is_none_or(|(tab, title)| {
+                tab == "Mic" && matches!(title, "Microphone" | "USB microphone")
+            })
+        {
+            self.emote_audio_references(ui, pid, true);
         }
         // Devices & Modules lists controls without the product page's
         // group filter. Do not expose a second editor for the same motion rule.
@@ -1745,6 +1996,9 @@ impl App {
             preview || (self.product.opened(pid) && self.product.preview && filter.is_some());
         self.hardware
             .display_profile(pid, &name, prefer_saved, &settings);
+        if filter.is_none() && !self.keyboard_mode_ready(ui, p, false) {
+            return;
+        }
         let rate_limit = self.hardware.rate_limit(pid);
         let polling_receiver = self.hardware.radios.get(&pid).copied();
         let shared_dock = self.hardware.shared_dock;
@@ -1846,6 +2100,7 @@ impl App {
                         // through a faster receiver. Don't preselect 1 kHz.
                         let stored = saved.filter(|v| unavailable.is_some() || compatible(pid, *v, example, *c));
                         let draft = self.hardware.drafts.entry(key.clone()).or_insert(stored.unwrap_or(example));
+                        self.hardware.draft_seeds.entry(key.clone()).or_insert(*draft);
                         let mut options = saved_options.clone().unwrap_or_default();
                         if saved_options.is_none()
                             && imported_off
@@ -1878,7 +2133,7 @@ impl App {
                         } else if !wheel_card || !wheel_editor(ui, *c, draft) {
                             value_editor(ui, pid, *c, draft, &mut options, editor_options.for_control(*c, header));
                         }
-                        if !power_card && matches!(c, Control::Threshold(_)) {
+                        if !power_card && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
                             caption(ui, threshold_status(None, stored));
                         }
                         if let Some(hz) = unavailable {
@@ -1924,7 +2179,7 @@ impl App {
                                 Control::Listening(crate::catalog::listening::Field::Source) => {
                                     tr("Connect the speakers to select USB, AUX or Bluetooth. This choice stays out of profiles.")
                                 }
-                                Control::Stages { .. } => tr("Read the device to edit its current DPI stages."),
+                                Control::Stages { .. } | Control::BluetoothStages { .. } => tr("Read the device to edit its current DPI stages."),
                                 #[cfg(not(target_os = "macos"))]
                                 Control::BoardLeds => tr("Read the mainboard to check configured LED counts."),
                                 #[cfg(not(target_os = "macos"))]
@@ -1932,7 +2187,7 @@ impl App {
                                 Control::StreamFirmware | Control::StreamBrightness => {
                                     tr("Close Loupedeck and read the controller to check the firmware and set brightness.")
                                 }
-                                Control::PodBattery | Control::BluetoothLight | Control::BluetoothSleep => {
+                                Control::PodBattery | Control::BluetoothBattery | Control::BluetoothLight | Control::BluetoothEffect { .. } | Control::BluetoothMouseSleep | Control::BluetoothThreshold | Control::BluetoothSleep | Control::BluetoothEq(_) => {
                                     tr("Scan paired Bluetooth devices and read the current settings.")
                                 }
                                 Control::Sound(_) | Control::MicMute | Control::MicrophoneMute | Control::MicrophoneVolume | Control::Camera(_) => {
@@ -2084,7 +2339,7 @@ impl App {
                 let menu = filter.is_some()
                     && !c.live_only_for(pid)
                     && !c.read_only()
-                    && !matches!(*c, Control::MicEq | Control::PlaybackEq)
+                    && !matches!(*c, Control::MicEq | Control::PlaybackEq | Control::BluetoothEq(_))
                     && result.is_ok()
                     && next.is_some()
                     && !matches!(next, Some(Value::StreamLevel(_)));
@@ -2131,14 +2386,39 @@ impl App {
                     }
                     return;
                 }
-                if !menu && !matches!(c, Control::Threshold(_)) {
-                    caption(ui, trf!("On device · {0}", reading(pid, *c, *old)));
+                if let Value::ReceiverQuality(q) = *old {
+                    let tint = match q {
+                        1 => Color32::RED,
+                        2 => Color32::from_rgb(255, 127, 0),
+                        3 => Color32::YELLOW,
+                        _ => Color32::GREEN,
+                    };
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(14., 14.), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 6., tint);
+                        ui.label(control_value(*old));
+                    });
+                    return;
                 }
-                if matches!(*c, Control::MicEq | Control::PlaybackEq) {
+                if !menu && !matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
+                    let value = match (*c, *old) {
+                        (Control::Pump, Value::Pump(temp, rpm)) => {
+                            let coolant = super::cooler::temperature(temp, super::cooler::fahrenheit(ui));
+                            format!("{rpm} RPM · {} {coolant}", tr("Coolant temperature"))
+                        }
+                        (Control::Radiator, Value::FanSpeed(rpm)) => format!("{} · {rpm} RPM", tr("Measured")),
+                        _ => reading(pid, *c, *old),
+                    };
+                    caption(ui, trf!("On device · {0}", value));
+                }
+                if matches!(*c, Control::MicEq | Control::PlaybackEq | Control::BluetoothEq(_)) {
                     caption(ui, trf!("Edit the equalizer from {0}.", tr(c.tab_for(pid))));
                     return;
                 }
                 if c.read_only() {
+                    if matches!(c, Control::BluetoothStages { .. }) {
+                        caption(ui,tr("Read only. Editing requires profile 1 to be active and all five DPI stages to be verified."));
+                    }
                     return;
                 }
                 if !polling_preview && c.polling_control() && let Value::Polling(old_hz) = *old {
@@ -2227,7 +2507,7 @@ impl App {
                     }
                     return;
                 }
-                let ready = if matches!(c, Control::Threshold(_)) && let Some(warning) = threshold_warning {
+                let ready = if matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) && let Some(warning) = threshold_warning {
                     caption(ui, notice(warning));
                     false
                 } else if *c == Control::SmartDimming && !preview && !dimming_ready {
@@ -2274,7 +2554,7 @@ impl App {
                 let unlisted_rate = matches!(*old, Value::Polling(hz)
                     if hz > rate_limit || !c.rates_for(pid).contains(&hz));
                 let rate_differs = matches!(old, Value::Polling(_)) && stored.is_some_and(|v| v != *old);
-                if !wheel_card && menu && (*old != *edit || unlisted_rate || rate_differs) && !matches!(c, Control::Threshold(_)) {
+                if !wheel_card && menu && (*old != *edit || unlisted_rate || rate_differs) && !matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
                     caption(ui, trf!("On device · {0}", reading(pid, *c, *old)));
                 }
                 let mut options = if stored == Some(*edit) || crate::catalog::local_stages(pid) && matches!(edit, Value::Dpi(..)) {
@@ -2407,6 +2687,7 @@ impl App {
                             *c,
                             Control::Tracking | Control::SurfaceTracking | Control::PerformanceMode | Control::Cooler(_) | Control::Ports
                         )
+                        || matches!(*c, Control::Camera(_))
                         || matches!(old, Value::Effect(8, _)))
                 {
                     ui.horizontal_wrapped(|ui| {
@@ -2445,7 +2726,7 @@ impl App {
         if let Some((key, v, options)) = save {
             let mut next = self.library.clone();
             let profiles = next.products.entry(p.model).or_default();
-            save_setting(profiles, name, pid, key, v, options);
+            save_setting(profiles, name, pid, key.clone(), v, options);
             if sensor_edit {
                 revision = self.active_revision(p, &next, None);
             }
@@ -2453,6 +2734,9 @@ impl App {
             // displayed profile. Only the field that completed is committed.
             if next != self.library && !self.update_library(next) {
                 return;
+            }
+            if let Some(seed) = self.hardware.draft_seeds.get_mut(&key) {
+                *seed = v;
             }
             if write.is_none() {
                 if preview && let Some(update) = revision.take() {
@@ -2474,7 +2758,9 @@ impl App {
                 return;
             }
             if crate::catalog::freyja::supported(pid)
-                && matches!(change.next, Value::Haptics { enabled: false, .. })
+                && (matches!(change.next, Value::Haptics { enabled: false, .. })
+                    || ((self.freyja.game_active() || self.freyja.impact_active().is_some())
+                        && matches!(change.control, Control::Haptics | Control::HapticZone(_))))
             {
                 self.freyja.stop();
             }
@@ -2510,6 +2796,18 @@ impl App {
         use crate::catalog::freyja::Zone;
 
         ui.add_space(12.);
+        if self.freyja.game_active() {
+            let feed = self.worker.chroma.get();
+            if self.game_haptics.live(ui, feed) {
+                self.freyja.stop();
+                self.hardware.message = "Game haptics stopped.".into();
+            }
+            return;
+        }
+        if let Some(target) = self.freyja.impact_active() {
+            self.live_impacts(ui, target);
+            return;
+        }
         if self.freyja.active() {
             caption(
                 ui,
@@ -2523,16 +2821,42 @@ impl App {
             }
             return;
         }
-        let enabled = self
-            .hardware
-            .readings
-            .iter()
-            .any(|(_, value, _)| matches!(value, Ok(Value::Haptics { enabled: true, .. })));
+        let seat = self.hardware.seat_arrival(pid);
+        let enabled = seat.is_some()
+            && self
+                .hardware
+                .readings
+                .iter()
+                .any(|(_, value, _)| matches!(value, Ok(Value::Haptics { enabled: true, .. })));
         if !enabled {
             caption(
                 ui,
                 tr("Connect via USB and enable haptic intensity to test the zones."),
             );
+        }
+        if let Some(unit) = seat {
+            let feed = self.worker.chroma.get();
+            let request = ui
+                .collapsing(tr("Game haptics"), |ui| {
+                    self.game_haptics
+                        .show(ui, unit, feed, ready && enabled, &mut self.freyja)
+                })
+                .body_returned
+                .flatten();
+            if let Some(request) = request {
+                self.send(Job::Freyja(request));
+                return;
+            }
+            if crate::meter::AVAILABLE
+                && ui
+                    .collapsing(tr("Impact pulses"), |ui| {
+                        self.impact_options(ui, unit, ready)
+                    })
+                    .body_returned
+                    == Some(true)
+            {
+                return;
+            }
         }
         ui.add_enabled_ui(ready && enabled, |ui| {
             ui.label(tr("Test one zone at the current intensity"));
@@ -2546,8 +2870,7 @@ impl App {
                         if muted {
                             button.on_disabled_hover_text(tr("Raise this region’s intensity to test it."));
                         } else if button.clicked() {
-                            let request = self.freyja.request(pid, Some(zone));
-                            self.send(Job::Freyja(request));
+                            self.seat_request(pid, Some(zone));
                         }
                     }
                 });
@@ -2555,10 +2878,16 @@ impl App {
             ui.add_space(12.);
             caption(ui, tr("Bass hits on your default audio output trigger short pulses across the four zones, one at a time. Audio stays local. Hiding the window stops playback."));
             if primary(ui, tr("Start audio pulses"), true) {
-                let request = self.freyja.request(pid, None);
-                self.send(Job::Freyja(request));
+                self.seat_request(pid, None);
             }
         });
+    }
+
+    fn seat_request(&mut self, pid: u16, zone: Option<crate::catalog::freyja::Zone>) {
+        match self.freyja.request(pid, zone) {
+            Ok(request) => self.send(Job::Freyja(request)),
+            Err(e) => self.hardware.message = e.to_string(),
+        }
     }
 }
 
@@ -2643,7 +2972,9 @@ fn power_or_polling(c: Control) -> bool {
         || matches!(
             c,
             Control::Threshold(_)
+                | Control::BluetoothThreshold
                 | Control::Sleep(_)
+                | Control::BluetoothMouseSleep
                 | Control::Polling(_)
                 | Control::ProfilePolling(_)
                 | Control::FastPolling { .. }
@@ -2906,7 +3237,7 @@ fn profile_threshold(pid: u16, raw: u8) -> Option<u8> {
 fn savable(pid: u16, c: Control, v: Value) -> bool {
     use crate::catalog::camera::Property;
     !matches!(v, Value::Effect(8, _))
-        && !matches!((c, v), (Control::Sleep(_), Value::Sleep(seconds)) if !power::valid_timeout(pid, seconds))
+        && !matches!((c, v), (Control::Sleep(_) | Control::BluetoothMouseSleep, Value::Sleep(seconds)) if !power::valid_timeout(pid, seconds))
         && !matches!(v, Value::Threshold(raw) if profile_threshold(pid, raw).is_none())
         && !matches!((c,v),(Control::Camera(Property::Isp(f)),Value::Optics(d)) if f.coarse(d))
 }
@@ -2915,12 +3246,16 @@ fn power_description(pid: u16, c: Control) -> Option<&'static str> {
         return None;
     }
     match c {
-        Control::Sleep(_) if !power::short_timeouts(pid) => {
+        Control::Sleep(_) | Control::BluetoothMouseSleep if !power::short_timeouts(pid) => {
             Some(tr("Enter sleep mode if idle for (minutes)"))
         }
-        Control::Threshold(_) if power::threshold_grid(pid).is_some() => Some(tr(
-            "When wireless, enter Low Power Mode if the battery level is below (%)",
-        )),
+        Control::Threshold(_) | Control::BluetoothThreshold
+            if power::threshold_grid(pid).is_some() =>
+        {
+            Some(tr(
+                "When wireless, enter Low Power Mode if the battery level is below (%)",
+            ))
+        }
         _ => None,
     }
 }
@@ -2981,6 +3316,7 @@ fn compact_idle_duration(pid: u16, c: Control) -> bool {
                 _
             ) | Control::SilenceTimeout
                 | Control::Sleep(_)
+                | Control::BluetoothMouseSleep
         )
 }
 
@@ -3114,7 +3450,9 @@ fn profile_menu(
         if let Some(v) = stored {
             details.push(trf!("Saved · {0}", reading(pid, c, v)));
         }
-        if power_detail.is_some() && matches!(c, Control::Threshold(_)) {
+        if power_detail.is_some()
+            && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold)
+        {
             details.push(threshold_status(
                 live.and_then(|v| match v {
                     Value::Threshold(n) => Some(n),
@@ -3123,7 +3461,9 @@ fn profile_menu(
                 stored,
             ));
         }
-        if matches!(c, Control::Threshold(_)) && !savable(pid, c, value) {
+        if matches!(c, Control::Threshold(_) | Control::BluetoothThreshold)
+            && !savable(pid, c, value)
+        {
             details.push(tr("Choose a percentage on the slider to save it to the profile.").into());
         }
         let mut actions = Vec::new();
@@ -3244,7 +3584,9 @@ fn profile_menu(
                 ui.set_min_width(186.);
                 ui.set_max_width(312.);
                 overline(ui, tr(control_title(pid, c)));
-                if power_detail.is_some() && matches!(c, Control::Threshold(_)) {
+                if power_detail.is_some()
+                    && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold)
+                {
                     caption(
                         ui,
                         threshold_status(
@@ -3264,7 +3606,7 @@ fn profile_menu(
                 }
                 ui.separator();
                 let can_save = savable(pid, c, value);
-                if !can_save && matches!(c, Control::Threshold(_)) {
+                if !can_save && matches!(c, Control::Threshold(_) | Control::BluetoothThreshold) {
                     caption(
                         ui,
                         tr("Choose a percentage on the slider to save it to the profile."),
@@ -3306,16 +3648,42 @@ fn profile_menu(
     action
 }
 
+pub(super) fn connection_guide(ui: &mut Ui, p: &crate::catalog::Product) {
+    let alternatives = p
+        .pc_routes()
+        .map(|alt| notice(alt.connection_id()))
+        .collect::<Vec<_>>();
+    if alternatives.is_empty() {
+        return;
+    }
+    // This can be the first line below the navigation bar. Leave room
+    // above the font ascent for stacked accents.
+    let ids = alternatives.join(" / ");
+    let text = match p.variant {
+        "PS" | "Xbox" => trf!("Use PC mode to change settings. Select {0}.", ids),
+        _ if p.bluetooth && p.can_write() => trf!("For more device settings, use {0}.", ids),
+        _ if p.bluetooth && matches!(p.family, "Speaker" | "Audio" | "Earbuds") => trf!(
+            "For audio playback over Bluetooth, use system sound settings. Configure the device via {0}.",
+            ids
+        ),
+        _ => trf!("To change device settings, use {0}.", ids),
+    };
+    let width = (ui.available_width() - 32.).clamp(1., 2. * 520. + CARD_COLUMN_GAP);
+    ui.add_space(12.);
+    centered_card_grid(ui, width, |ui| {
+        if crate::catalog::onboard::bluetooth(p.pid) {
+            caption(ui, support_text(p));
+        }
+        caption(ui, text);
+    });
+}
+
 fn support_text(p: &crate::catalog::Product) -> String {
-    let support = p.support();
     if Language::current() == Language::English {
-        return support;
+        return p.support();
     }
-    if tr(&support) != support {
-        return tr(&support).to_owned();
-    }
-    support
-        .split(" · ")
+    p.support_labels()
+        .iter()
         .map(|entry| match entry.strip_suffix(" (read only)") {
             Some(label) => trf!("{0} (read only)", tr(label)),
             None => tr(entry).to_owned(),
@@ -3370,21 +3738,23 @@ pub(super) fn complete_argb_live_brightness(
     live.iter().any(|&found| found) && (0..6).all(|i| live[i] == (ports.length(i) != 0))
 }
 
+// The same five timer values have different triggers. Keep the stable
+// SilenceDetection and SilenceTimeout profile keys for all three seats.
+pub(super) fn seat_sleep_source(pid: u16) -> Option<&'static str> {
+    match pid {
+        0xf64 | 0xf6d => Some("Sleep when the computer is idle"),
+        0xf66 => Some("Sleep when no audio is playing"),
+        _ => None,
+    }
+}
+
 pub(super) fn control_title(pid: u16, c: Control) -> &'static str {
     match c {
         Control::FreeSpin => "Scrolling Mode",
         Control::Indicator(_) => "LED Indicator",
-        Control::SilenceDetection | Control::SilenceTimeout
-            if crate::catalog::PRODUCTS
-                .get(&pid)
-                .is_some_and(|p| p.family == "Chair") =>
-        {
-            if c == Control::SilenceDetection {
-                "Enter sleep mode when idle"
-            } else {
-                "Sleep after"
-            }
-        }
+        Control::SilenceDetection => seat_sleep_source(pid).unwrap_or_else(|| c.label()),
+        Control::SilenceTimeout if matches!(pid, 0xf64 | 0xf6d) => "Computer idle time",
+        Control::SilenceTimeout if pid == 0xf66 => "Time without audio playback",
         _ => c.label(),
     }
 }
@@ -3649,7 +4019,10 @@ pub(in crate::ui) fn header_control(
         (
             Control::Sidetone(_) | Control::Sound(crate::catalog::sound::Setting::SideLevel),
             Some(Value::MonitorLevel(_)),
-        ) => pid == crate::catalog::kraken::INLINE,
+        ) => {
+            pid == crate::catalog::kraken::INLINE
+                || crate::catalog::sidetone::avnera_steps(pid).is_some()
+        }
         _ => false,
     };
     eligible.then_some(c)
@@ -3666,10 +4039,8 @@ pub(crate) fn control_group(c: Control) -> &'static str {
         Control::BluetoothLight => "Brightness",
         Control::BluetoothSleep => "Wireless Power Saving",
         Control::Sound(s) => s.group(),
-        Control::MicrophoneMute | Control::MicrophoneVolume if cfg!(target_os = "linux") => {
-            "USB microphone"
-        }
-        Control::MicMute | Control::MicrophoneMute | Control::MicrophoneVolume => "Microphone",
+        Control::MicrophoneMute | Control::MicrophoneVolume => "USB microphone",
+        Control::MicMute => "Microphone",
         Control::Display(f) => f.group(),
         Control::Camera(p) => p.group(),
         Control::Gamepad(s) => s.group(),
@@ -3692,11 +4063,14 @@ pub(crate) fn control_group(c: Control) -> &'static str {
         Control::Cooler(s) => s.label(),
         Control::CoolingLights => "Brightness",
         Control::Ports => "ARGB Port",
-        Control::Dpi { .. } | Control::Stages { .. } => "Sensitivity",
+        Control::Dpi { .. } | Control::Stages { .. } | Control::BluetoothStages { .. } => {
+            "Sensitivity"
+        }
         Control::Polling(_) | Control::ProfilePolling(_) | Control::FastPolling { .. } => {
             "Polling Rate"
         }
-        Control::Threshold(_) => "Low Power Mode",
+        Control::Threshold(_) | Control::BluetoothThreshold => "Low Power Mode",
+        Control::ReceiverQuality => Control::ReceiverLeds.label(),
         Control::FluxIndicator(_) | Control::FluxColor => "Power Indicator",
         Control::Indicator(_) => "LED Indicator",
         Control::Surface => "Mouse Mat Surface Calibration",
@@ -3704,6 +4078,7 @@ pub(crate) fn control_group(c: Control) -> &'static str {
         Control::Timer(which, _) if which.dim() => "Dim Lighting",
         Control::Timer(..)
         | Control::Sleep(_)
+        | Control::BluetoothMouseSleep
         | Control::SilenceTimeout
         | Control::SilenceDetection => "Wireless Power Saving",
         Control::Brightness { .. } | Control::BladeBrightness | Control::Zone { .. } => {
@@ -3712,6 +4087,7 @@ pub(crate) fn control_group(c: Control) -> &'static str {
         Control::NxpLight
         | Control::Kraken { rgb: true }
         | Control::Effect { .. }
+        | Control::BluetoothEffect { .. }
         | Control::Chroma(_) => "Effects",
         Control::SwitchOptimization => "Keyswitch Optimization",
         Control::Acceleration | Control::FreeSpin | Control::SmartReel | Control::Scroll(_) => {
@@ -3885,8 +4261,8 @@ fn saved_tracking(prefs: &Preferences, asymmetric: bool) -> Option<Distances> {
     v.validate().ok()?;
     Some(v)
 }
-fn save_tracking(prefs: &mut Preferences, active: Distances) {
-    if active.validate().is_err() {
+pub(super) fn save_tracking(prefs: &mut Preferences, active: Distances) {
+    if active.validate().is_err() || matches!(active, Distances::Surface(_)) {
         return;
     }
     prefs.insert(
@@ -3894,6 +4270,7 @@ fn save_tracking(prefs: &mut Preferences, active: Distances) {
         Preference::Toggle(matches!(active, Distances::Asymmetric { .. })),
     );
     match active {
+        Distances::Surface(_) => (),
         Distances::Standard(n) => {
             let label = ["Low", "Medium", "High"][usize::from(n - 1)];
             prefs.insert(
@@ -3990,7 +4367,9 @@ impl DependentControls {
                 Property::Exposure => self.manual_exposure = d.auto != Some(true),
                 Property::Isp(HdrMode) if self.hdr_off => ui.disable(),
                 Property::Isp(FocusMode | Tracking) if self.manual_focus => ui.disable(),
-                Property::Isp(Meter | Compensation) if self.manual_exposure => ui.disable(),
+                Property::Isp(Meter | Compensation | ExposureLimit) if self.manual_exposure => {
+                    ui.disable()
+                }
                 _ => {}
             }
         }
@@ -4172,11 +4551,94 @@ fn wheel_editor(ui: &mut Ui, c: Control, edit: &mut Value) -> bool {
     true
 }
 
+pub(super) fn tracking_editor(
+    ui: &mut Ui,
+    pid: u16,
+    sensor: &mut Distances,
+    tracking_modes: [Option<Distances>; 2],
+    header: Option<CardHeaderSwitch>,
+) {
+    use crate::catalog::calibration::Distances::*;
+    if matches!(sensor, Surface(_)) {
+        caption(ui, tr("Calibrated surface"));
+        return;
+    }
+    let Some(family) = crate::catalog::calibration::Family::for_pid(pid) else {
+        return;
+    };
+    let mut asymmetric = matches!(sensor, Asymmetric { .. });
+    let id = ui.id().with(("calibration", pid));
+    let changed = family.maximum().is_some()
+        && if let Some(header) = header {
+            tracking_mode_header(ui, header, &mut asymmetric)
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let changed =
+                    check_option(ui, &mut asymmetric, tr("Enable Asymmetric Cut-off")).changed();
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
+                help(
+                    ui,
+                    r.center(),
+                    tr("Set independent lift-off and landing distances."),
+                );
+                changed
+            })
+            .inner
+        };
+    if changed {
+        let was = *sensor;
+        *sensor = ui.data_mut(|d| {
+            d.insert_temp(id.with(!asymmetric), was);
+            d.get_temp(id.with(asymmetric))
+                .or(tracking_modes[usize::from(asymmetric)])
+                .filter(|v| family.supports(*v))
+                .unwrap_or_else(|| family.fallback(asymmetric))
+        });
+    }
+    ui.add_space(8.);
+    if !family.supports(*sensor) {
+        ui.label(tr("Unknown tracking distance"));
+        return;
+    }
+    tracking_editor_body(ui, family, sensor);
+}
+pub(super) fn tracking_defaults(
+    p: &crate::catalog::Product,
+    ps: Option<&crate::product::Profiles>,
+    live: Option<Value>,
+) -> Option<(Distances, [Option<Distances>; 2])> {
+    let family = crate::catalog::calibration::Family::model(p.model)?;
+    let prefs = ps.and_then(|v| v.preferences.get(&v.selected));
+    let modes = [false, true].map(|a| {
+        prefs
+            .and_then(|p| saved_tracking(p, a))
+            .filter(|d| family.supports(*d))
+    });
+    let asymmetric = matches!(
+        prefs.and_then(|v| v.get(&tracking_key("Asymmetric Cut-Off"))),
+        Some(Preference::Toggle(true))
+    );
+    let smart = |value| match value {
+        Value::Tracking(d) if !matches!(d, Distances::Surface(_)) && family.supports(d) => Some(d),
+        _ => None,
+    };
+    let current = ps
+        .and_then(|v| v.settings.get(&v.selected))
+        .and_then(|maps| maps.get(&p.pid))
+        .and_then(|m| m.get(&setting_key(Control::Tracking)))
+        .copied()
+        .and_then(smart)
+        .or(modes[usize::from(asymmetric)])
+        .or_else(|| live.and_then(smart))
+        .unwrap_or_else(|| family.fallback(false));
+    Some((current, modes))
+}
+
 fn tracking_caption(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).size(14.).color(INK));
 }
 
-fn asymmetric_fields(ui: &mut Ui, lift: &mut u8, land: &mut u8, limit: u8) {
+pub(super) fn asymmetric_fields(ui: &mut Ui, lift: &mut u8, land: &mut u8, limit: u8) {
     tracking_caption(ui, tr("LIFT-OFF DISTANCE"));
     if amount(ui, "lift", lift, 2..=limit, 1, "", true) {
         *land = (*land).min(*lift - 1);
@@ -4203,6 +4665,7 @@ pub(super) fn tracking_editor_body(
     tracking_diagram(ui, family, *sensor);
     ui.add_space(8.);
     match sensor {
+        Distances::Surface(_) => return false,
         Distances::Standard(distance) => {
             tracking_caption(ui, tr("TRACKING DISTANCE"));
             tracking_distance_rail(ui, family.levels(), distance);
@@ -4220,6 +4683,7 @@ pub(super) fn tracking_editor_body(
 /// Illustrate selected settings, not a measured sensor height.
 fn tracking_diagram(ui: &mut Ui, family: crate::catalog::calibration::Family, sensor: Distances) {
     let (lift, landing, lift_label) = match sensor {
+        Distances::Surface(_) => return,
         Distances::Standard(distance) => {
             let levels = family.levels();
             let Some(index) = levels.iter().position(|&(n, _)| n == distance) else {
@@ -4682,10 +5146,17 @@ fn value_editor(
             use crate::catalog::system::panel::{Field, Path, Setting};
             if let Some(values) = setting.choices() {
                 preset_choices(ui, setting, &values, |v| tr(v.label()).into());
-                if field != Field::Trackpad {
+                if matches!(field, Field::Resolution | Field::Gpu) {
                     caption(ui, tr("Switches across all profiles after a restart."));
+                } else if matches!(field, Field::LocalDimming | Field::Startup) {
+                    caption(ui, tr(field.warning()));
                 }
-            } else if *setting == Setting::SingleResolution {
+            } else if matches!(
+                *setting,
+                Setting::SingleResolution
+                    | Setting::LocalDimming(None)
+                    | Setting::StartupUnavailable
+            ) {
                 caption(ui, tr(setting.label()));
             } else if matches!(
                 *setting,
@@ -4714,6 +5185,12 @@ fn value_editor(
             });
         }
         (Control::System(_), Value::Optimizer(rule)) => {
+            if rule.battery_warning {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr("The laptop reports a battery compatibility warning. Check with Razer Support."),
+                );
+            }
             if rule.missing_override(pid) {
                 caption(
                     ui,
@@ -4891,7 +5368,8 @@ fn value_editor(
                 });
                 return;
             }
-            if pid == crate::catalog::kraken::INLINE {
+            let avnera = sidetone::avnera_steps(pid).is_some();
+            if pid == crate::catalog::kraken::INLINE || avnera {
                 let memory = ui.id().with(("inline-sidetone", pid));
                 if *n > 0 {
                     ui.data_mut(|d| d.insert_temp(memory, *n));
@@ -4899,7 +5377,8 @@ fn value_editor(
                 let mut on = *n > 0;
                 if master_switch(ui, header, &mut on, tr("Enabled")).changed() {
                     *n = if on {
-                        ui.data(|d| d.get_temp::<u8>(memory)).unwrap_or(8)
+                        ui.data(|d| d.get_temp::<u8>(memory))
+                            .unwrap_or(if avnera { 4 } else { 8 })
                     } else {
                         0
                     };
@@ -4913,6 +5392,14 @@ fn value_editor(
                 && let Some(value) = sidetone::raw(pid, v)
             {
                 *n = value;
+            }
+            if avnera {
+                caption(
+                    ui,
+                    tr(
+                        "This sets the headset level. Sidetone may require a voice app using the microphone.",
+                    ),
+                );
             }
         }
         (Control::Prompt(crate::catalog::prompts::Setting::Volume), Value::MonitorLevel(n)) => {
@@ -4988,6 +5475,14 @@ fn value_editor(
                 trf!("{0} min", sec / 60)
             });
         }
+        (Control::BluetoothStages { editable: true }, value @ Value::Stages { .. }) => {
+            if let Some(field) = PRODUCTS
+                .get(&pid)
+                .and_then(|p| crate::panels::sensitivity(p.model))
+            {
+                sensitivity::catalog(ui, pid, field.max as u16, value, options, header);
+            }
+        }
         (Control::Dpi { max, .. }, value @ Value::Dpi(..))
         | (Control::Stages { max, .. }, value @ Value::Stages { .. }) => {
             let prior = *value;
@@ -5026,7 +5521,7 @@ fn value_editor(
                 tr(if manual {
                     "Manual Calibration"
                 } else {
-                    "Smart Tracking"
+                    "Automatic"
                 })
                 .into()
             });
@@ -5044,46 +5539,7 @@ fn value_editor(
             }
         }
         (Control::Tracking, Value::Tracking(sensor)) => {
-            use crate::catalog::calibration::Distances::*;
-            let Some(family) = crate::catalog::calibration::Family::for_pid(pid) else {
-                return;
-            };
-            let mut asymmetric = matches!(sensor, Asymmetric { .. });
-            let id = ui.id().with(("calibration", pid));
-            let changed = family.maximum().is_some()
-                && if let Some(header) = header {
-                    tracking_mode_header(ui, header, &mut asymmetric)
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        let changed =
-                            check_option(ui, &mut asymmetric, tr("Enable Asymmetric Cut-off"))
-                                .changed();
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
-                        help(
-                            ui,
-                            r.center(),
-                            tr("Set independent lift-off and landing distances."),
-                        );
-                        changed
-                    })
-                    .inner
-                };
-            if changed {
-                let was = *sensor;
-                *sensor = ui.data_mut(|d| {
-                    d.insert_temp(id.with(!asymmetric), was);
-                    d.get_temp(id.with(asymmetric))
-                        .or(tracking_modes[usize::from(asymmetric)])
-                        .filter(|v| family.supports(*v))
-                        .unwrap_or_else(|| family.fallback(asymmetric))
-                });
-            }
-            ui.add_space(8.);
-            if !family.supports(*sensor) {
-                ui.label(tr("Unknown tracking distance"));
-                return;
-            }
-            tracking_editor_body(ui, family, sensor);
+            tracking_editor(ui, pid, sensor, tracking_modes, header)
         }
         (Control::FreeSpin, Value::Toggle(free)) => {
             wheel_mode(ui, free);
@@ -5195,7 +5651,9 @@ fn value_editor(
                 }
             }
         }
-        (Control::Sleep(_), Value::Sleep(seconds)) if power::short_timeouts(pid) => {
+        (Control::Sleep(_) | Control::BluetoothMouseSleep, Value::Sleep(seconds))
+            if power::short_timeouts(pid) =>
+        {
             preset_choices(ui, seconds, &power::SHORT_TIMEOUTS, |time| {
                 if time < 60 {
                     trf!("{0} sec", time)
@@ -5204,14 +5662,27 @@ fn value_editor(
                 }
             });
         }
-        (Control::Sleep(_), Value::Sleep(seconds)) if !power::valid_timeout(pid, *seconds) => {
+        (Control::Sleep(_) | Control::BluetoothMouseSleep, Value::Sleep(seconds))
+            if !power::valid_timeout(pid, *seconds) =>
+        {
             // Show exactly what the timer returned. Do not snap it to the
             // nearest minute on render or make that minute unselectable.
-            ui.label(if seconds.is_multiple_of(60) {
+            let reading = if seconds.is_multiple_of(60) {
                 trf!("{0} min", *seconds / 60)
             } else {
                 trf!("{0} min {1} sec", *seconds / 60, *seconds % 60)
-            });
+            };
+            if !(60..=900).contains(seconds) {
+                ui.label(trf!("Device reading · {0}", reading));
+                caption(
+                    ui,
+                    tr(
+                        "This reading is outside the 1–15 minute range. The actual sleep time is unknown.",
+                    ),
+                );
+            } else {
+                ui.label(reading);
+            }
             caption(
                 ui,
                 tr("If you change this timer, UnSynapsed can’t restore the exact value shown."),
@@ -5332,9 +5803,21 @@ fn value_editor(
             );
             super::preset::zone(ui, pid, crate::catalog::sound::cosplay::MASK, v);
         }
-        (Control::Effect { mask, .. }, v @ (Value::Effect(..) | Value::Preset(_))) => {
-            super::preset::zone(ui, pid, mask, v)
+        (Control::BluetoothEffect { mask, .. }, v @ Value::Effect(..))
+            if pid == crate::catalog::ble::PRO_TYPE =>
+        {
+            ui.horizontal_wrapped(|ui| {
+                for (id, label) in [(1, "Static"), (2, "Breathing")] {
+                    if mask & (1 << id) != 0 {
+                        ui.selectable_value(v, Value::Effect(id, [255; 3]), tr(label));
+                    }
+                }
+            });
         }
+        (
+            Control::Effect { mask, .. } | Control::BluetoothEffect { mask, .. },
+            v @ (Value::Effect(..) | Value::Preset(_)),
+        ) => super::preset::zone(ui, pid, mask, v),
         (Control::Kraken { rgb: true }, Value::Effect(id, rgb)) => {
             let before = *id;
             preset_choices(ui, id, &[0, 1, 2, 3], |i| {
@@ -5384,7 +5867,9 @@ mod tests {
         let first = 0x02b3;
         let second = 0x00aa;
         app.hardware.connected = vec![first, second];
-        app.hardware.batteries.insert(second, (72, false));
+        app.hardware
+            .batteries
+            .insert(second, (72, crate::catalog::Charge::Known(false)));
         app.hardware.select(first);
         let draw = |app: &mut App, events| {
             crate::ui::offscreen_frame(
@@ -6599,6 +7084,47 @@ mod tests {
     }
 
     #[test]
+    fn localized_catalog_terms_follow_the_current_language_without_replacing_product_names() {
+        let p = &PRODUCTS[&0x0046];
+        let name = p.name;
+        let browser = Browser::default();
+        for &lang in Language::ALL {
+            lang.labels(|| {
+                assert!(
+                    browser.matches_catalog(p, &crate::i18n::search_key(tr("Sensitivity Matcher")))
+                );
+                for key in ["sensitivity matcher", "0046", "mamba"] {
+                    assert!(browser.matches_catalog(p, key));
+                }
+                assert_eq!(p.name, name);
+            });
+        }
+        Language::German
+            .labels(|| assert!(browser.matches_catalog(p, "empfindlichkeit abgleichen")));
+        Language::English
+            .labels(|| assert!(!browser.matches_catalog(p, "empfindlichkeit abgleichen")));
+    }
+
+    #[test]
+    fn catalog_translates_complete_control_names_before_joining_them() {
+        for &language in Language::ALL {
+            language.labels(|| {
+                for p in PRODUCTS.values() {
+                    let summary = support_text(p);
+                    for label in p.support_labels() {
+                        let name = label.strip_suffix(" (read only)").unwrap_or(&label);
+                        assert!(
+                            summary.contains(tr(name)),
+                            "{language:?} {:04X} {name} · {summary}",
+                            p.pid
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn all_catalog_titles_and_summaries_fit_the_space_before_the_connection_id() {
         let context = Context::default();
         style::configure(&context);
@@ -6625,7 +7151,7 @@ mod tests {
     #[test]
     fn nonstandard_idle_values_stay_visible_without_changing_the_timer() {
         let warning = "If you change this timer, UnSynapsed can’t restore the exact value shown.";
-        for (seconds, label) in [(10_800, "180 min"), (125, "2 min 5 sec")] {
+        for (seconds, label) in [(10_800, "Device reading · 180 min"), (125, "2 min 5 sec")] {
             let ctx = Context::default();
             let mut value = Value::Sleep(seconds);
             let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
@@ -6641,6 +7167,10 @@ mod tests {
             });
             assert_eq!(value, Value::Sleep(seconds));
             assert!(!savable(0x3f, Control::Sleep(0xff), value));
+            let out_of_range = output.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("actual sleep time is unknown"))
+            });
+            assert_eq!(out_of_range, seconds == 10_800);
             for text in [label, warning, "1 min", "15 min"] {
                 assert!(
                     output
@@ -6895,6 +7425,15 @@ mod tests {
         }
         assert_eq!(PRODUCTS[&0x2a8].connection_id(), "Catalog ID 02A8");
         assert_eq!(PRODUCTS[&0x576].connection_id(), "USB 1532:0576");
+        let shared = &PRODUCTS[&0xa65];
+        assert_eq!(shared.variant, "Shared");
+        assert!(!shared.bluetooth && !shared.has_controls() && !shared.can_write());
+        assert_eq!(browser.connection_info(shared), "Bluetooth 0A65");
+        assert_eq!(
+            browser.connection_choice(shared, "Primary"),
+            "Bluetooth 0A65"
+        );
+        assert_eq!(browser.connection_label(shared), "Bluetooth");
         for pid in [0x575, 0x566, 0x562, 0xf36] {
             let p = &PRODUCTS[&pid];
             assert!(p.bluetooth);
@@ -7065,6 +7604,26 @@ mod tests {
     }
 
     #[test]
+    fn shared_naga_polling_proof_expires_on_a_different_keyboard_or_failed_read() {
+        use unsynapsed_engine::{pairing::Inventory, simulation};
+        let mut app = App::workspace(&Context::default());
+        app.pid = DOCK;
+        app.online = true;
+        app.hardware.shared_dock = true;
+        app.snap.shared_2k_peer = Some(0x290);
+        assert_eq!(app.mouse_rates().last(), Some(&1000));
+        for (peer, limit) in [(0x90, 2000), (0x5c, 1000), (0x90, 2000)] {
+            let mut dock = simulation::dock([2, 1, 0, 0xe8, 0, 2, peer]);
+            app.hardware
+                .receiver_slots
+                .insert(DOCK, Inventory::read(&mut dock).unwrap());
+            assert_eq!(app.mouse_rates().last(), Some(&limit));
+        }
+        app.snap.update_polling(None);
+        assert_eq!(app.mouse_rates().last(), Some(&1000));
+    }
+
+    #[test]
     fn shared_basilisk_polling_only_offers_two_khz_after_live_discovery() {
         use crate::catalog::polling;
         let pid = 0xe3;
@@ -7191,6 +7750,184 @@ mod tests {
         }
     }
 
+    fn scan_labels(app: &mut App, ctx: &Context, events: Vec<Event>) -> Vec<(String, Pos2)> {
+        let frame = offscreen_frame(
+            ctx,
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 650.))),
+                ..Default::default()
+            },
+            |ui| app.connected_devices(ui),
+        );
+        frame
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn click_scan(app: &mut App, ctx: &Context, label: &str) {
+        let (_, pos) = scan_labels(app, ctx, vec![])
+            .into_iter()
+            .find(|(text, _)| text == tr(label))
+            .expect("scan button");
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        scan_labels(app, ctx, vec![Event::PointerMoved(pos), click(true)]);
+        scan_labels(app, ctx, vec![click(false)]);
+    }
+
+    #[test]
+    fn paired_scan_finishes_when_the_same_list_comes_back() {
+        use crate::{catalog::units::Unit, worker::Inventory};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        let scan = Inventory {
+            units: vec![Unit::paired(0x00e9, b"peer")],
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+            let Some((id, Job::ScanBluetooth, _)) = script.next_request() else {
+                panic!("Expected the paired scan");
+            };
+            script.deliver(None, Reply::Products(Ok(scan.clone()), false));
+            app.replies();
+            let checking = |app: &mut App| {
+                scan_labels(app, &ctx, vec![])
+                    .iter()
+                    .any(|(text, _)| text == tr("Checking paired Bluetooth devices…"))
+            };
+            assert!(checking(&mut app));
+            script.deliver(Some(id), Reply::Products(Ok(scan.clone()), true));
+            app.replies();
+            assert!(!checking(&mut app));
+            assert_ne!(app.msg, "Waiting for device…");
+        }
+    }
+
+    #[test]
+    fn paired_scan_error_survives_unrelated_completions_and_usb_refresh() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        let reason =
+            "No supported paired Bluetooth device found. Connect it in Windows and scan again";
+        let count = |app: &mut App| {
+            scan_labels(app, &ctx, vec![])
+                .iter()
+                .filter(|(text, _)| *text == notice(reason))
+                .count()
+        };
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        let (id, _, _) = script.next_request().unwrap();
+        script.deliver(Some(id), Reply::Error(reason.into()));
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        script.deliver(
+            None,
+            Reply::Products(
+                Ok(Inventory {
+                    usb: vec![0xb7],
+                    ..Default::default()
+                }),
+                false,
+            ),
+        );
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        app.send(Job::Inspect(0xb7));
+        let Some((other, Job::Inspect(0xb7), _)) = script.next_request() else {
+            panic!("Expected an unrelated request");
+        };
+        script.deliver(
+            Some(other),
+            Reply::Error("Device connection changed".into()),
+        );
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        click_scan(&mut app, &ctx, "Rescan USB");
+        let Some((usb, Job::Discover, _)) = script.next_request() else {
+            panic!("Expected USB refresh");
+        };
+        assert_eq!(count(&mut app), 1);
+        script.deliver(
+            Some(usb),
+            Reply::Products(
+                Ok(Inventory {
+                    usb: vec![0xb7],
+                    ..Default::default()
+                }),
+                true,
+            ),
+        );
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        assert_ne!(app.hardware.message, "Checking USB devices…");
+        for &language in Language::ALL {
+            language.labels(|| assert_eq!(count(&mut app), 1, "{language:?}"));
+        }
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        let (retry, _, _) = script.next_request().unwrap();
+        assert_eq!(count(&mut app), 0);
+        script.deliver(Some(retry), Reply::Products(Ok(Inventory::default()), true));
+        app.replies();
+        assert_eq!(count(&mut app), 0);
+    }
+
+    #[test]
+    fn paired_inventory_error_keeps_its_detail_and_worker_shutdown_ends_progress() {
+        use crate::worker::Inventory;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        let reason = "No supported paired Bluetooth device found. Connect it in system settings and scan again.";
+        let count = |app: &mut App| {
+            scan_labels(app, &ctx, vec![])
+                .iter()
+                .filter(|(text, _)| *text == notice(reason))
+                .count()
+        };
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        let (id, _, _) = script.next_request().unwrap();
+        script.deliver(Some(id), Reply::Products(Err(reason.into()), true));
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        script.deliver(None, Reply::Products(Ok(Inventory::default()), false));
+        app.replies();
+        assert_eq!(count(&mut app), 1);
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        assert!(app.devices.paired_scan.is_some());
+        assert_eq!(count(&mut app), 0);
+        let (retry, _, _) = script.next_request().unwrap();
+        script.deliver(Some(retry), Reply::Products(Ok(Inventory::default()), true));
+        app.replies();
+        assert_eq!(count(&mut app), 0);
+        click_scan(&mut app, &ctx, "Scan paired Bluetooth");
+        assert!(app.devices.paired_scan.is_some());
+        drop(script);
+        app.replies();
+        assert!(app.stopped && app.devices.paired_scan.is_none());
+        assert!(
+            !scan_labels(&mut app, &ctx, vec![])
+                .iter()
+                .any(|(text, _)| text == tr("Checking paired Bluetooth devices…"))
+        );
+    }
+
     #[test]
     fn failed_inventory_keeps_the_slot_baseline_for_the_same_mouse_only() {
         use crate::{catalog::units::Unit, worker::Inventory};
@@ -7229,7 +7966,7 @@ mod tests {
             usb: vec![DOCK],
             arrivals: [(DOCK, Unit::new(DOCK, b"dock", arrival))].into(),
             paired_routes: [DOCK].into(),
-            battery: [(DOCK, (80, false))].into(),
+            battery: [(DOCK, (80, crate::catalog::Charge::Known(false)))].into(),
             ..Default::default()
         };
         observe(&mut app, Ok(scan(1)));
@@ -7288,6 +8025,46 @@ mod tests {
     }
 
     #[test]
+    fn sleeping_naga_receiver_stays_visible_without_reopening_the_editor() {
+        use crate::{catalog::units::Unit, worker::Inventory};
+        for second in [false, true] {
+            let mut browser = Browser::default();
+            let scan = |awake: bool| {
+                let mut receiver = unsynapsed_engine::simulation::receiver(
+                    DONGLE,
+                    [2, awake.into(), 0, 0xe8, 0, 255, 255],
+                );
+                let slots = crate::pairing::Inventory::read(&mut receiver).unwrap();
+                let mut scan = Inventory {
+                    usb: vec![DONGLE],
+                    arrivals: [(DONGLE, Unit::new(DONGLE, b"receiver", 1))].into(),
+                    receiver_slots: [(DONGLE, slots)].into(),
+                    ..Default::default()
+                };
+                if second {
+                    scan.usb.push(0xb7);
+                    scan.arrivals.insert(0xb7, Unit::new(0xb7, b"other", 1));
+                }
+                if awake {
+                    scan.battery
+                        .insert(DONGLE, (78, crate::catalog::Charge::Known(false)));
+                }
+                scan
+            };
+            for _ in 0..3 {
+                browser.refresh(Ok(scan(false)), false);
+                assert!(browser.connected.contains(&DONGLE));
+                assert!(browser.editor_route().is_none() && browser.arriving.is_none());
+                browser.refresh(Ok(scan(true)), false);
+                assert_eq!(browser.arriving.take(), Some(DONGLE));
+                browser.refresh(Ok(scan(true)), false);
+                assert!(browser.arriving.is_none());
+                assert_eq!(browser.connected.contains(&0xb7), second);
+            }
+        }
+    }
+
+    #[test]
     fn changing_dock_sharing_reopens_the_awake_mouse_once() {
         use crate::{catalog::units::Unit, worker::Inventory};
         let mut b = Browser::default();
@@ -7295,7 +8072,7 @@ mod tests {
             usb: vec![DOCK, 0xa7],
             arrivals: [(DOCK, Unit::new(DOCK, b"dock", 1))].into(),
             paired_routes: [DOCK].into(),
-            battery: [(DOCK, (80, false))].into(),
+            battery: [(DOCK, (80, crate::catalog::Charge::Known(false)))].into(),
             ..Default::default()
         };
         b.refresh(Ok(scan.clone()), true);
@@ -7309,7 +8086,10 @@ mod tests {
             b.refresh(Ok(scan.clone()), false);
             assert_eq!(b.arriving.take(), Some(DOCK));
             assert_eq!(b.mouse_rates(DOCK).last(), Some(&limit));
-            assert_eq!(b.route_charge(DOCK), Some((80, false)));
+            assert_eq!(
+                b.route_charge(DOCK),
+                Some((80, crate::catalog::Charge::Known(false)))
+            );
             assert_eq!(b.readings[0].2, Some(Value::Sleep(600)));
             assert!(b.lost_connections(&scan).is_empty());
             b.refresh(Ok(scan.clone()), false);
@@ -7394,13 +8174,23 @@ mod tests {
         let mut data = Inventory {
             usb: vec![DOCK],
             radios: [(0xa8, DOCK), (0x25c, DOCK)].into(),
-            battery: [(0xa8, (80, false)), (0x25c, (66, true))].into(),
+            battery: [
+                (0xa8, (80, crate::catalog::Charge::Known(false))),
+                (0x25c, (66, crate::catalog::Charge::Known(true))),
+            ]
+            .into(),
             ..Default::default()
         };
         b.refresh(Ok(data.clone()), true);
         assert_eq!(b.connected_models(), [DOCK, 0xa8, 0x25c]);
-        assert_eq!(b.catalog_charge(0xa8), Some((80, false)));
-        assert_eq!(b.catalog_charge(0x25c), Some((66, true)));
+        assert_eq!(
+            b.catalog_charge(0xa8),
+            Some((80, crate::catalog::Charge::Known(false)))
+        );
+        assert_eq!(
+            b.catalog_charge(0x25c),
+            Some((66, crate::catalog::Charge::Known(true)))
+        );
         b.select(0xa8);
         b.received(0xa8, Ok(vec![(Control::Sleep(31), Ok(Value::Sleep(240)))]));
         assert!(!b.readings.is_empty());
@@ -7413,7 +8203,7 @@ mod tests {
         assert!(b.connected_models().is_empty());
         assert_eq!(b.catalog_charge(0xa8), None);
     }
-    fn profile_charge(browser: &Browser, model: u16) -> Option<(u8, bool)> {
+    fn profile_charge(browser: &Browser, model: u16) -> Option<crate::catalog::Battery> {
         browser
             .profile_connection(model)
             .and_then(|pid| browser.catalog_charge(pid))
@@ -7427,18 +8217,87 @@ mod tests {
         browser.refresh(
             Ok(crate::worker::Inventory {
                 usb: vec![cable, receiver],
-                battery: [(cable, (80, true)), (receiver, (79, false))].into(),
+                battery: [
+                    (cable, (80, crate::catalog::Charge::Known(true))),
+                    (receiver, (79, crate::catalog::Charge::Known(false))),
+                ]
+                .into(),
                 ..Default::default()
             }),
             true,
         );
         browser.select(receiver);
-        assert_eq!(profile_charge(&browser, cable), Some((79, false)));
+        assert_eq!(
+            profile_charge(&browser, cable),
+            Some((79, crate::catalog::Charge::Known(false)))
+        );
         browser.received(receiver, Ok(vec![(battery, Err("Headset asleep".into()))]));
         assert_eq!(profile_charge(&browser, cable), None);
-        assert_eq!(browser.catalog_charge(cable), Some((80, true)));
-        browser.received(receiver, Ok(vec![(battery, Ok(Value::Battery(0, true)))]));
-        assert_eq!(profile_charge(&browser, cable), Some((0, true)));
+        assert_eq!(
+            browser.catalog_charge(cable),
+            Some((80, crate::catalog::Charge::Known(true)))
+        );
+        browser.received(
+            receiver,
+            Ok(vec![(
+                battery,
+                Ok(Value::Battery(0, crate::catalog::Charge::Known(true))),
+            )]),
+        );
+        assert_eq!(
+            profile_charge(&browser, cable),
+            Some((0, crate::catalog::Charge::Known(true)))
+        );
+    }
+
+    #[test]
+    fn a_skipped_bluetooth_battery_is_never_republished_as_a_fresh_sample() {
+        use crate::{
+            catalog::{Charge, units::Unit},
+            worker::Inventory,
+        };
+        let mut catalog = Browser::default();
+        let mut scan = Inventory {
+            usb: vec![0xe9, 0xba],
+            arrivals: [
+                (0xe9, Unit::paired(0xe9, b"mouse")),
+                (0xba, Unit::paired(0xba, b"other")),
+            ]
+            .into(),
+            battery: [(0xe9, (37, Charge::Known(false)))].into(),
+            ..Default::default()
+        };
+        catalog.refresh(Ok(scan.clone()), true);
+        assert!(catalog.battery_age(0xe9).is_some());
+        assert_eq!(
+            catalog.catalog_charge(0xe9),
+            Some((37, Charge::Known(false)))
+        );
+        catalog.select(0xe9);
+        let battery = Control::BluetoothBattery;
+        catalog.received(
+            0xe9,
+            Ok(vec![(
+                battery,
+                Err("Battery temporarily unavailable".into()),
+            )]),
+        );
+        assert_eq!(catalog.readings[0].2, None);
+        catalog.refresh(Ok(scan.clone()), false);
+        let restored = Value::Battery(37, Charge::Known(false));
+        assert_eq!(catalog.readings[0], (battery, Ok(restored), Some(restored)));
+        scan.battery = [(0xba, (88, Charge::LevelOnly))].into();
+        for unit in [b"mouse".as_slice(), b"replacement"] {
+            scan.arrivals.insert(0xe9, Unit::paired(0xe9, unit));
+            catalog.refresh(Ok(scan.clone()), false);
+            assert!(catalog.battery_age(0xe9).is_none());
+            assert_eq!(catalog.catalog_charge(0xe9), None);
+            assert_eq!(catalog.catalog_charge(0xba), Some((88, Charge::LevelOnly)));
+            if unit == b"mouse" {
+                assert!(catalog.readings[0].1.is_err());
+                assert_eq!(catalog.readings[0].2, None);
+            }
+        }
     }
 
     #[test]
@@ -7449,22 +8308,32 @@ mod tests {
             shared_dock: false,
             usb: vec![0xa7, DOCK],
             paired_routes: [DOCK].into(),
-            battery: [(0xa7, (95, true))].into(),
+            battery: [(0xa7, (95, crate::catalog::Charge::Known(true)))].into(),
             ..Default::default()
         };
         catalog.refresh(Ok(scan.clone()), true);
         assert_eq!(catalog.connected_models(), vec![0xa7, DOCK, WIRED]);
         assert_eq!(catalog.connected, vec![0xa7, DOCK]);
-        assert_eq!(profile_charge(&catalog, NAGA_V2), Some((95, true)));
+        assert_eq!(
+            profile_charge(&catalog, NAGA_V2),
+            Some((95, crate::catalog::Charge::Known(true)))
+        );
         catalog.select(DOCK);
-        assert_eq!(profile_charge(&catalog, NAGA_V2), Some((95, true)));
+        assert_eq!(
+            profile_charge(&catalog, NAGA_V2),
+            Some((95, crate::catalog::Charge::Known(true)))
+        );
         catalog.select(0xa7);
         catalog.received(0xa7, Ok(vec![(Control::Sleep(31), Ok(Value::Sleep(300)))]));
         catalog.readings[0].2 = Some(Value::Sleep(600));
-        scan.battery.insert(0xa7, (85, false));
+        scan.battery
+            .insert(0xa7, (85, crate::catalog::Charge::Known(false)));
         scan.paired_routes.clear();
         catalog.refresh(Ok(scan.clone()), false);
-        assert_eq!(profile_charge(&catalog, NAGA_V2), Some((85, false)));
+        assert_eq!(
+            profile_charge(&catalog, NAGA_V2),
+            Some((85, crate::catalog::Charge::Known(false)))
+        );
         assert_eq!(catalog.readings[0].2, Some(Value::Sleep(600)));
         assert_eq!(catalog.connected_models(), vec![0xa7, DOCK]);
         scan.paired_routes.insert(DOCK);
@@ -7516,7 +8385,13 @@ mod tests {
         browser.queue_read(pid);
         assert_eq!(browser.queued, None);
         let control = Control::Battery(0x1f);
-        browser.received(pid, Ok(vec![(control, Ok(Value::Battery(80, false)))]));
+        browser.received(
+            pid,
+            Ok(vec![(
+                control,
+                Ok(Value::Battery(80, crate::catalog::Charge::Known(false))),
+            )]),
+        );
         assert_eq!(browser.reading, None);
         assert_eq!(browser.readings.len(), 1);
         browser.queue_read(pid);
@@ -7527,7 +8402,7 @@ mod tests {
     fn inventory_cannot_clear_a_receiver_restoration_warning() {
         let mut browser = Browser::default();
         let pid = 0x53a;
-        let scan = |power: Option<(u8, bool)>| crate::worker::Inventory {
+        let scan = |power: Option<crate::catalog::Battery>| crate::worker::Inventory {
             usb: vec![pid],
             battery: power.map(|v| (pid, v)).into_iter().collect(),
             ..Default::default()
@@ -7540,13 +8415,25 @@ mod tests {
             crate::catalog::sound::RESTORE_FAILED
         );
         browser.received(pid, Ok(vec![(control, Err(error.clone()))]));
-        for power in [None, Some((61, false))] {
+        for power in [None, Some((61, crate::catalog::Charge::Known(false)))] {
             browser.refresh(Ok(scan(power)), false);
             assert_eq!(browser.readings[0].1, Err(error.clone()));
         }
-        browser.received(pid, Ok(vec![(control, Ok(Value::Battery(61, false)))]));
-        browser.refresh(Ok(scan(Some((62, true)))), false);
-        assert_eq!(browser.readings[0].1, Ok(Value::Battery(62, true)));
+        browser.received(
+            pid,
+            Ok(vec![(
+                control,
+                Ok(Value::Battery(61, crate::catalog::Charge::Known(false))),
+            )]),
+        );
+        browser.refresh(
+            Ok(scan(Some((62, crate::catalog::Charge::Known(true))))),
+            false,
+        );
+        assert_eq!(
+            browser.readings[0].1,
+            Ok(Value::Battery(62, crate::catalog::Charge::Known(true)))
+        );
     }
 
     #[test]
@@ -7650,6 +8537,37 @@ mod tests {
     }
 
     #[test]
+    fn receiver_signal_refresh_expires_without_clobbering_an_indicator_edit() {
+        let mut browser = Browser::default();
+        let scan = |signal: Option<u8>| {
+            Ok(crate::worker::Inventory {
+                usb: vec![0xe6],
+                receiver_quality: signal.into_iter().map(|q| (0xe6, q)).collect(),
+                ..Default::default()
+            })
+        };
+        browser.refresh(scan(None), true);
+        browser.received(
+            0xe6,
+            Ok(vec![
+                (Control::ReceiverLeds, Ok(Value::ReceiverLeds([2, 1, 3]))),
+                (Control::ReceiverQuality, Ok(Value::ReceiverQuality(1))),
+            ]),
+        );
+        let edit = Some(Value::ReceiverLeds([2, 1, 4]));
+        browser.readings[0].2 = edit;
+        for q in [Some(3), None, Some(4)] {
+            browser.refresh(scan(q), false);
+            assert_eq!(browser.readings[0].2, edit);
+            assert_eq!(
+                browser.readings[1].1.as_ref().ok().copied(),
+                q.map(Value::ReceiverQuality)
+            );
+            assert_eq!(browser.readings[1].2, q.map(Value::ReceiverQuality));
+        }
+    }
+
+    #[test]
     fn unrelated_receivers_and_paired_children_remain_available() {
         for (radio, other) in [
             (0x0568, 0x0567),
@@ -7687,16 +8605,25 @@ mod tests {
         assert_eq!(catalog.profile_connection(NAGA_V2), Some(0xa8));
         catalog.received(
             0xa8,
-            Ok(vec![(Control::Battery(31), Ok(Value::Battery(71, true)))]),
+            Ok(vec![(
+                Control::Battery(31),
+                Ok(Value::Battery(71, crate::catalog::Charge::Known(true))),
+            )]),
         );
-        assert_eq!(profile_charge(&catalog, NAGA_V2), Some((71, true)));
+        assert_eq!(
+            profile_charge(&catalog, NAGA_V2),
+            Some((71, crate::catalog::Charge::Known(true)))
+        );
         catalog.discovered(Ok(vec![0xa7]));
         assert_eq!(catalog.profile_connection(NAGA_V2), Some(0xa7));
         assert_eq!(profile_charge(&catalog, NAGA_V2), None);
         catalog.select(0x46);
         catalog.received(
             0x46,
-            Ok(vec![(Control::Battery(31), Ok(Value::Battery(30, false)))]),
+            Ok(vec![(
+                Control::Battery(31),
+                Ok(Value::Battery(30, crate::catalog::Charge::Known(false))),
+            )]),
         );
         assert_eq!(profile_charge(&catalog, NAGA_V2), None);
     }
@@ -7734,6 +8661,24 @@ mod tests {
         migrate_editor_values(0xb00a, &mut draft);
         assert_eq!(draft["Polling"], Value::Polling(500));
     }
+    #[test]
+    fn offline_examples_stay_out_of_the_pending_profile_summary() {
+        let mut browser = Browser::default();
+        let pid = 0xa7;
+        browser.display_profile(pid, "A", false, &Default::default());
+        let initial = Value::Dpi(800, 800);
+        browser.draft_seeds.insert("DPI".into(), initial);
+        browser.drafts.insert("DPI".into(), initial);
+        assert!(browser.profile_draft(pid, "A", "DPI").is_none());
+        let changed = Value::Dpi(1200, 1200);
+        browser.drafts.insert("DPI".into(), changed);
+        assert_eq!(browser.profile_draft(pid, "A", "DPI"), Some(changed));
+        assert!(browser.profile_draft(pid, "B", "DPI").is_none());
+        assert!(browser.profile_draft(0xa8, "A", "DPI").is_none());
+        browser.display_profile(pid, "B", false, &Default::default());
+        assert!(browser.draft_seeds.is_empty() && browser.drafts.is_empty());
+    }
+
     #[test]
     fn drafts_stay_scoped_to_their_connection_and_profile() {
         let mut library = Library::default();

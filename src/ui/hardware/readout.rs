@@ -93,7 +93,13 @@ pub(in crate::ui) fn control_value(value: Value) -> String {
         return value.display();
     }
     match value {
-        Value::Battery(level, true) => trf!("{0}% • charging", level),
+        Value::Battery(level, crate::catalog::Charge::Known(true)) => {
+            trf!("{0}% • charging", level)
+        }
+        Value::Battery(level, charge) => charge.label().map_or_else(
+            || format!("{level}%"),
+            |label| format!("{level}% • {}", tr(label)),
+        ),
         Value::EarbudLevels(levels) => {
             Value::earbud_display(levels, [tr("Left"), tr("Right"), tr("Unavailable")])
         }
@@ -138,9 +144,11 @@ pub(in crate::ui) fn control_value(value: Value) -> String {
         | Value::Preset(_)
         | Value::ReceiverLeds(_)
         | Value::NommoEq(_)
+        | Value::SoundbarEq(_)
         | Value::HeadphoneEq(_)
         | Value::BandEq(_)
         | Value::MicEq(_)
+        | Value::BluetoothEq(_)
         | Value::Processor(Setting::Reverb { .. } | Setting::Suppression { .. }) => value
             .display()
             .split(" · ")
@@ -218,7 +226,7 @@ mod tests {
             [tr("Off"), tr("Battery"), tr("Polling rate")].join(" · ")
         );
         assert_eq!(
-            control_value(Value::Battery(86, true)),
+            control_value(Value::Battery(86, crate::catalog::Charge::Known(true))),
             trf!("{0}% • charging", 86)
         );
         assert_eq!(

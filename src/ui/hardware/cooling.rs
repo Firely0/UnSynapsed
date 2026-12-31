@@ -1,5 +1,28 @@
 use super::*;
-use crate::catalog::system::cooling::{Setting, modes};
+use crate::catalog::system::cooling::{Mode, Setting, modes, saver_warning};
+
+pub(in crate::ui) fn presets(ui: &mut Ui, mode: &Mode, pair: &mut [u8; 2]) {
+    if mode.standard_levels([2, 2]) && !mode.allows_levels([2, 2]) {
+        caption(ui, tr("Only one processor can use High at a time."));
+    }
+    for (idx, kind) in ["CPU", "GPU"].into_iter().enumerate() {
+        ui.push_id(kind, |ui| {
+            ui.label(kind);
+            let labels = mode
+                .level_names(idx)
+                .iter()
+                .map(|s| tr(s))
+                .collect::<Vec<_>>();
+            if let Some(i) = enabled_option_strip_click(ui, &labels, usize::from(pair[idx]), |i| {
+                let mut next = *pair;
+                next[idx] = i as u8;
+                mode.allows_levels(next)
+            }) {
+                pair[idx] = i as u8;
+            }
+        });
+    }
+}
 
 pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     let current = modes(pid)
@@ -50,33 +73,23 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         .position(|m| v.code == m.code(battery))
         .unwrap_or(choices.len());
     let adequate = v.adequate();
+    let warning = saver_warning(pid, Some(*v));
     if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |i| {
-        adequate || choices[i].code(false) == 0
+        let code = choices[i].code(false);
+        (adequate || code == 0) && (code != 3 || warning.is_none())
     }) {
         v.select(choices[i].code(battery));
+    }
+    if battery && let Some(reason) = warning {
+        caption(ui, tr(reason));
     }
     if v.code != initial {
         return;
     }
     let adequate = v.adequate();
     if let Some(levels) = v.levels.as_mut() {
-        if current.allows_levels(*levels) {
-            ui.add_enabled_ui(adequate, |ui| {
-                for (idx, n) in levels.iter_mut().enumerate() {
-                    let kind = ["CPU", "GPU"][idx];
-                    ui.push_id(kind, |ui| {
-                        ui.label(kind);
-                        let labels = current
-                            .level_names(idx)
-                            .iter()
-                            .map(|s| tr(s))
-                            .collect::<Vec<_>>();
-                        if let Some(i) = option_strip(ui, &labels, usize::from(*n)) {
-                            *n = i as u8;
-                        }
-                    });
-                }
-            });
+        if current.standard_levels(*levels) {
+            ui.add_enabled_ui(adequate, |ui| presets(ui, current, levels));
         } else {
             caption(
                 ui,

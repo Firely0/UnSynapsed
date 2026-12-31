@@ -102,13 +102,31 @@ pub fn fields(pid: u16) -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub struct Options(Vec<(Setting, String)>, actuation::Tuning);
+pub struct Options {
+    settings: Vec<(Setting, String)>,
+    switches: actuation::Tuning,
+    pub(super) skipped: Vec<String>,
+}
 pub fn project(p: &Product, profiles: &Profiles) -> Options {
     let Some(prefs) = profiles.preferences.get(&profiles.selected) else {
         return Options::default();
     };
-    Options(
-        SETTINGS
+    let mut switches = actuation::Tuning::get(prefs).cloned().unwrap_or_default();
+    let mut skipped = vec![];
+    if actuation::active_table_only(p.pid) {
+        let dual = actuation::priority::Feature::Dual;
+        if switches.priority.remove(&dual).is_some() {
+            skipped.push(dual.title().into());
+        }
+        if let Some(rows) = switches.gaming.combos.take() {
+            skipped.push(format!(
+                "Gaming Mode · {} custom combinations",
+                rows.iter().flatten().count()
+            ));
+        }
+    }
+    Options {
+        settings: SETTINGS
             .into_iter()
             .filter_map(|s| {
                 if s.choices(p.pid).is_empty() {
@@ -123,8 +141,9 @@ pub fn project(p: &Product, profiles: &Profiles) -> Options {
                 Some((s, choice.clone()))
             })
             .collect(),
-        actuation::Tuning::get(prefs).cloned().unwrap_or_default(),
-    )
+        switches,
+        skipped,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -145,7 +164,7 @@ pub struct Plan {
 impl Options {
     pub fn review(&self, l: &mut Link, slot: u8) -> Result<Plan> {
         let mut changes = vec![];
-        for (key, value) in &self.0 {
+        for (key, value) in &self.settings {
             let wanted = key
                 .choices(l.pid)
                 .iter()
@@ -167,7 +186,7 @@ impl Options {
             pid: l.pid,
             slot,
             changes,
-            switches: actuation::Plan::review(l, slot, &self.1)?,
+            switches: actuation::Plan::review(l, slot, &self.switches)?,
         })
     }
 }

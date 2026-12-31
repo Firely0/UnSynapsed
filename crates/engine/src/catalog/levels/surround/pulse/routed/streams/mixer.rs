@@ -178,8 +178,58 @@ struct Input {
     owner_module: Value,
     properties: Value,
     mute: Option<bool>,
+    #[serde(default)]
+    corked: Value,
     channel_map: Option<String>,
     volume: Option<Value>,
+}
+
+// This check also supports native PulseAudio. Never use these untrusted
+// properties to authorize a move or a level edit. The stricter identities
+// checked by Input::entry below remain mandatory for every such command.
+fn app_name(input: &Input, sink: u32) -> Option<String> {
+    if input.sink != sink
+        || input.corked != false
+        || !input.owner_module.is_null()
+        || input.client.is_null()
+    {
+        return None;
+    }
+    let p = &input.properties;
+    let pid = p["application.process.id"].as_str()?.parse::<u32>().ok()?;
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    Some(p["application.process.binary"].as_str()?.to_owned())
+}
+
+pub(in crate::catalog::levels::surround) fn playback_clients(
+    key: outputs::Key,
+) -> Result<Vec<String>> {
+    let socket = Socket::read()?;
+    let server = Server::connect()?;
+    let graph = server.graph()?;
+    let mut sources = graph
+        .sinks
+        .iter()
+        .filter(|s| s.name.to_str().is_ok_and(|name| outputs::key(name) == key));
+    let source = sources
+        .next()
+        .filter(|_| sources.next().is_none())
+        .and_then(Id::read)
+        .context(UNAVAILABLE)?;
+    let bytes = socket.run(Instant::now() + TIMEOUT, None)?;
+    let inputs: Vec<Input> = serde_json::from_slice(&bytes)?;
+    ensure!(
+        inputs.len() <= 256
+            && Socket::read()? == socket
+            && server.graph()?.exact(&source).is_some(),
+        UNAVAILABLE
+    );
+    Ok(inputs
+        .iter()
+        .filter_map(|input| app_name(input, source.index))
+        .collect())
 }
 
 impl Input {
@@ -386,6 +436,22 @@ mod tests {
             entry.properties["media.category"] = json!("Playback");
         }
         (entry, owner)
+    }
+
+    #[test]
+    fn playback_check_excludes_corked_unrelated_and_own_streams() {
+        let (mut input, _) = fixture(true);
+        input.properties["application.process.id"] = json!((std::process::id() + 1).to_string());
+        input.properties["application.process.binary"] = json!("vlc");
+        assert_eq!(app_name(&input, 25), None);
+        input.corked = json!(false);
+        assert_eq!(app_name(&input, 25).as_deref(), Some("vlc"));
+        assert_eq!(app_name(&input, 42), None);
+        input.corked = json!(true);
+        assert_eq!(app_name(&input, 25), None);
+        input.corked = json!(false);
+        input.properties["application.process.id"] = json!(std::process::id().to_string());
+        assert_eq!(app_name(&input, 25), None);
     }
 
     #[test]
