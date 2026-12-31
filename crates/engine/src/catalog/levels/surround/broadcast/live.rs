@@ -173,6 +173,21 @@ pub struct Session {
     handle: Option<JoinHandle<Result<()>>>,
 }
 impl Session {
+    #[cfg(feature = "test-support")]
+    pub fn simulated_stream_mic() -> Self {
+        let mut preset = Preset::default();
+        preset.channels[MIC].source = Some(Feed::Input([1; 32]));
+        preset.outputs[0] = Some([2; 32]);
+        let live = Live::new(&preset);
+        live.bus.opened.store(true, Ordering::Release);
+        Self {
+            pid: 0x0d06,
+            routes: preset.patch(),
+            live,
+            handle: None,
+        }
+    }
+
     pub fn start(pid: u16, p: &Preset) -> Result<Self> {
         p.validate_routes()?;
         ensure!(supported(pid), "Select a device with Stream Mixer.");

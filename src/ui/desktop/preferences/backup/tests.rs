@@ -709,17 +709,41 @@ fn closing_off_the_settings_page_waits_for_the_accepted_backup() -> Result<()> {
 
 #[test]
 fn a_backup_failure_on_the_quit_tick_cannot_keep_the_app_mic_open() {
-    use crate::catalog::levels::{Flow::Capture, surround::Session};
+    use crate::catalog::levels::{
+        Flow::{Capture, Playback},
+        surround::Session,
+    };
     let ctx = Context::default();
     let mut app = App::workspace(&ctx);
     app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
     app.app_audio
         .insert(Capture, Session::simulated_app_mic(0x555).into());
     app.app_audio.get_mut(&Capture).unwrap().keep_mic = true;
+    app.app_audio.insert(
+        Playback,
+        Session::simulated_monitor(0x555, Default::default()).into(),
+    );
     app.desk.prefs.backup.phase =
         Phase::Writing(Pending::completed(Err(anyhow::anyhow!("private path"))));
     let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
     assert!(!app.app_audio[&Capture].opened());
+    assert!(app.app_audio[&Playback].opened());
+    assert!(!app.exit_after_io && !app.closing);
+    assert_eq!(app.desk.message.as_deref(), Some(WRITE_ERROR));
+}
+
+#[test]
+fn a_failed_backup_cannot_keep_stream_mixer_capturing_after_quit() {
+    use crate::catalog::levels::surround::broadcast::{MIC, Session};
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
+    app.mixer.session = Some(Session::simulated_stream_mic());
+    assert!(app.mixer.session.as_ref().unwrap().feed(MIC).is_some());
+    app.desk.prefs.backup.phase =
+        Phase::Writing(Pending::completed(Err(anyhow::anyhow!("private path"))));
+    let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+    assert!(!app.mixer.session.as_ref().unwrap().started());
     assert!(!app.exit_after_io && !app.closing);
     assert_eq!(app.desk.message.as_deref(), Some(WRITE_ERROR));
 }

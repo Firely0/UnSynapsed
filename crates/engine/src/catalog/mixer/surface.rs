@@ -57,6 +57,18 @@ pub struct Reader {
     stop: Arc<AtomicBool>,
 }
 impl Reader {
+    #[cfg(feature = "test-support")]
+    pub fn simulated() -> (Self, mpsc::Sender<Update>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                rx,
+                stop: Default::default(),
+            },
+            tx,
+        )
+    }
+
     pub fn start(unit: Unit) -> Result<Self> {
         Self::open(unit, true)
     }

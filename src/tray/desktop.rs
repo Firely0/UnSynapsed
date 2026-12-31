@@ -173,9 +173,10 @@ impl Tray {
     pub(crate) fn take_item(&self) -> Option<Item> {
         self.actions.state().chosen.item.take()
     }
-    pub(crate) fn requires_mic_stop(&self) -> bool {
+    pub(crate) fn capture_request(&self) -> Option<super::CaptureRequest> {
         let mut state = self.actions.state();
-        std::mem::take(&mut state.chosen.stop_mic) || state.exit
+        let exit = state.exit;
+        state.chosen.capture_request(exit)
     }
     #[cfg(test)]
     pub(crate) fn mock_choose(&self, item: Item) {

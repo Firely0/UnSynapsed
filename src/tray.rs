@@ -42,7 +42,24 @@ struct Selection {
     stop_mic: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureRequest {
+    StopAppMic,
+    Quit,
+}
+
 impl Selection {
+    // Consume Stop only. Quit still has to pass through the normal exit
+    // flow after any in-progress device handoff or lighting restoration.
+    fn capture_request(&mut self, quit: bool) -> Option<CaptureRequest> {
+        let stop = std::mem::take(&mut self.stop_mic);
+        if quit {
+            Some(CaptureRequest::Quit)
+        } else {
+            stop.then_some(CaptureRequest::StopAppMic)
+        }
+    }
+
     fn choose(&mut self, item: Item) {
         if item.action == Action::StopAppMic {
             self.stop_mic = true;

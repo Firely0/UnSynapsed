@@ -85,13 +85,13 @@ impl App {
         }
     }
 
-    fn end_capture(&mut self, to_tray: bool) {
-        self.stop_animation_preview();
-        self.stop_meter();
-        self.stop_bridge();
+    // Revoke input consent before a pending write or a failed backup can
+    // defer or cancel Quit. Cancel a pending mixer surface as well, so its
+    // first report cannot open the microphone while the exit is waiting.
+    pub(super) fn close_audio_inputs(&mut self, to_tray: bool) {
         self.close_app_mic(to_tray);
-        self.freyja.stop();
-        self.mixer.close_desk();
+        self.product.stop_mic_check();
+        self.mixer.stop_live_desk();
         self.mixer.stop_taps();
         if let Some(s) = &self.mixer.session {
             s.stop();
@@ -101,6 +101,15 @@ impl App {
         {
             s.stop();
         }
+    }
+
+    fn end_capture(&mut self, to_tray: bool) {
+        self.stop_animation_preview();
+        self.stop_meter();
+        self.stop_bridge();
+        self.mixer.close_desk();
+        self.close_audio_inputs(to_tray);
+        self.freyja.stop();
         self.product.stop_previews();
         self.studio.stop_ambient_preview();
         self.product.oled.leave();
@@ -161,7 +170,7 @@ impl App {
         // Queued edits are committed by the visible editor. Wait for it to
         // drain the queue before giving up the native surface.
         if self.edits_pending() {
-            self.close_app_mic(self.tray.as_ref().is_some_and(crate::tray::Tray::can_hide));
+            self.close_audio_inputs(self.tray.as_ref().is_some_and(crate::tray::Tray::can_hide));
             self.close_after_edits = true;
             ctx.request_repaint();
             return;
@@ -217,12 +226,9 @@ impl App {
     }
 
     fn advance_exit(&mut self, ctx: &Context, exit: bool) {
-        // Stop live sessions on Quit even if a failed backup vetoes the
-        // close or a pending worker defers request_exit.
         if exit {
-            self.close_app_mic(false);
+            self.close_audio_inputs(false);
             self.stop_bridge();
-            self.mixer.stop_taps();
             self.product.stop_previews();
         }
         if let Some(error) = self.poll_backup_write(ctx)
@@ -586,6 +592,52 @@ mod tests {
         assert!(app.exit_after_io && !app.closing);
         assert!(app.pending.is_some() && app.tray.is_some());
         finish_tray_exit(app, &ctx, RawInput::default());
+    }
+
+    #[test]
+    fn deferred_quit_stops_mic_monitors_and_cancel_does_not_restart_them() {
+        use crate::catalog::levels::surround::{Mode, Session};
+        for mode in [Mode::Mic, Mode::Sidetone, Mode::Live] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            app.seq.steps.push(Step::Delay(100));
+            app.send(Job::StopPairing);
+            let (id, Job::StopPairing, _) = script.next_request().unwrap() else {
+                panic!("missing work")
+            };
+            let mut session = Session::simulated_monitor(0x560, Default::default());
+            session.mode = mode;
+            app.surround = Some(session);
+            app.advance_exit(&ctx, true);
+            assert!(app.exit_after_io && !app.closing);
+            assert_eq!(app.surround.as_ref().unwrap().opened(), mode == Mode::Live);
+            script.deliver(Some(id), Reply::Acknowledged);
+            app.replies();
+            app.poll_tray(&ctx);
+            assert!(app.confirming_exit());
+            let escape = Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            for events in [vec![], vec![], vec![escape]] {
+                offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.macro_dialog(ui.ctx()),
+                );
+            }
+            assert!(!app.closing && !app.exit_after_io && !app.confirming_exit());
+            assert!(app.dirty());
+            assert_eq!(app.surround.as_ref().unwrap().opened(), mode == Mode::Live);
+        }
     }
 
     #[test]

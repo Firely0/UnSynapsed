@@ -309,6 +309,13 @@ impl State {
         }
         Ok(())
     }
+    // A deferred Quit can still be vetoed. Only a live desk or one
+    // awaiting its first report owns capture. Leave idle edits alone.
+    pub(in crate::ui) fn stop_live_desk(&mut self) {
+        if self.desk.active.is_some() {
+            self.close_desk();
+        }
+    }
     pub(in crate::ui) fn close_desk(&mut self) {
         if self.pid == Some(PID) {
             self.routes.cancel();
@@ -406,6 +413,67 @@ mod tests {
             mic_jack: true,
             line_in: true,
         }
+    }
+    #[test]
+    fn deferred_quit_keeps_idle_desk_edits_and_reviews_until_actual_close() {
+        for editing in [true, false] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let (worker, script) = Worker::scripted();
+            app.worker = worker;
+            app.send(Job::StopPairing);
+            let (id, Job::StopPairing, _) = script.next_request().unwrap() else {
+                panic!("missing work")
+            };
+            let (name, mut draft) = selected(&app.library);
+            draft.inputs[0].value = 37;
+            let edit = editing.then_some((name.clone(), draft));
+            let review = (!editing).then_some((name, draft, None));
+            app.mixer.desk.editing = edit.clone();
+            app.mixer.desk.review = review.clone();
+            app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
+            let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+            assert!(app.exit_after_io && !app.closing);
+            assert_eq!(app.mixer.desk.editing, edit);
+            assert_eq!(app.mixer.desk.review, review);
+            script.deliver(Some(id), Reply::Acknowledged);
+            app.replies();
+            let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+            assert!(app.mixer.desk.editing.is_none() && app.mixer.desk.review.is_none());
+            assert!(app.mixer.session.is_none());
+        }
+    }
+    #[test]
+    fn quit_revokes_a_surface_waiting_for_its_first_report_before_io_finishes() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let (worker, script) = Worker::scripted();
+        app.worker = worker;
+        app.send(Job::StopPairing);
+        let (id, Job::StopPairing, _) = script.next_request().unwrap() else {
+            panic!("missing work")
+        };
+        let (reader, sender) = Reader::simulated();
+        let unit = Unit::new(PID, b"mixer", 1);
+        app.hardware.connected = vec![PID];
+        app.hardware.arrivals.insert(PID, unit);
+        app.mixer.pid = Some(PID);
+        app.mixer.desk.active = Some(selected(&app.library));
+        app.mixer.desk.surface = Some(Surface {
+            unit,
+            reader,
+            initial: Instant::now(),
+            previous: None,
+            live: Console::default(),
+            save: None,
+        });
+        assert!(app.mixer.desk.waiting());
+        app.tray = Some(crate::tray::Tray::mock(&ctx, true, true));
+        let _ = ctx.run_logic(&RawInput::default(), |ctx| app.poll_tray(ctx));
+        assert!(app.exit_after_io && app.pending == Some(id));
+        assert!(app.mixer.desk.active.is_none() && !app.mixer.desk.waiting());
+        assert!(sender.send(Ok(starting())).is_err());
+        assert!(app.mixer.session.is_none());
     }
     #[test]
     fn status_by_itself_never_adjusts_audio_or_hides_an_unknown_reading() {

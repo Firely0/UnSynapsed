@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn mic_check_never_crosses_profile_focus_endpoint_or_usb_arrival() {
         let pid = 0x58e;
-        for fault in 0..12 {
+        for fault in 0..14 {
             let ctx = Context::default();
             let (mut app, input) = open(&ctx, pid);
             simulated(&mut app, pid, &input);
@@ -365,6 +365,8 @@ mod tests {
                         .unwrap()
                         .signature = vec![2];
                 }
+                12 => app.close_audio_inputs(false),
+                13 => app.close_audio_inputs(true),
                 _ => {}
             }
             crate::ui::offscreen_frame(

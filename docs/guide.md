@@ -1639,6 +1639,8 @@ Open the tray menu and choose a device to see its profiles. Choosing a linked na
 
 If you reconnect a device or change a pairing while the menu is open, reopen the menu before choosing a profile. Each entry belongs to the connection that supplied it, even when only one device was present. UnSynapsed leaves devices without an identifiable connection out of the menu.
 
+Choosing **Quit UnSynapsed** stops microphone sessions and mixers immediately, even while a save finishes. If you cancel the exit or a backup fails, start those sessions again when you’re ready.
+
 Opening another copy with the same local data directory brings back the existing window. Only one instance of UnSynapsed can manage the devices at a time. This also applies across portable folders. Quit other device controllers before changing settings. They do not share UnSynapsed’s lock.
 
 Use **Settings > General > Auto-launch > Quit UnSynapsed** to exit the app. When **X** hides the window, you can also right-click **X** and choose **Quit UnSynapsed**. Both actions use the same checks for pending work and unsaved changes as **Exit** in the tray. Without a working tray, **X** requests an exit too.

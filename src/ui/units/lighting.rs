@@ -351,6 +351,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_stop_app_mic_spares_a_new_mixer_but_queued_quit_stops_it_immediately() {
+        use crate::catalog::levels::{
+            Flow::Capture,
+            surround::{Session, broadcast},
+        };
+        use crate::tray::Tray;
+        for quit in [false, true] {
+            let ctx = Context::default();
+            let mut window = Window::create(|| App::workspace(&ctx));
+            let app = &mut window.main;
+            app.app_audio
+                .insert(Capture, Session::simulated_app_mic(0x555).into());
+            let stale = app.tray_items().remove(0);
+            app.app_audio.clear();
+            app.mixer.session = Some(broadcast::Session::simulated_stream_mic());
+            let tray = Tray::mock(&ctx, true, quit);
+            tray.mock_choose(stale);
+            app.tray = Some(tray);
+            let (_ack, ticket) = std::sync::mpsc::channel();
+            window.lighting_transition = Some(LightingTransition {
+                action: LightingRelease::All,
+                tickets: vec![ticket],
+                deadline: Instant::now() + exit::RECOVERY_LIMIT,
+                errors: Vec::new(),
+            });
+            let _ = ctx.run_logic(&RawInput::default(), |ctx| assert!(!window.tick(ctx)));
+            assert!(window.lighting_transition.is_some());
+            assert_eq!(window.main.mixer.session.as_ref().unwrap().started(), !quit);
+            let tray = window.main.tray.as_ref().unwrap();
+            assert_eq!(tray.take_exit(), quit);
+            assert!(tray.capture_request().is_none());
+        }
+    }
+
+    #[test]
     fn stop_mic_survives_newer_navigation_and_quit_survives_a_release_barrier() {
         use crate::catalog::levels::{Flow::Capture, surround::Session};
         use crate::tray::{Action, Tray};
@@ -405,7 +440,7 @@ mod tests {
             } else {
                 assert_eq!(tray.take_item().unwrap().action, Action::Open);
             }
-            assert!(!tray.requires_mic_stop());
+            assert!(tray.capture_request().is_none());
         }
     }
 

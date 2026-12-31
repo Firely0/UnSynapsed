@@ -140,14 +140,17 @@ impl Tray {
     pub(crate) fn take_item(&self) -> Option<Item> {
         self.0.chosen.borrow_mut().item.take()
     }
-    pub(crate) fn requires_mic_stop(&self) -> bool {
+    pub(crate) fn capture_request(&self) -> Option<super::CaptureRequest> {
         // A lighting release or keyboard handoff can veto this frame's
         // WM_CLOSE. Remember its arrival so Quit still runs after the veto.
         if self.0.exit.get() == Exit::Posted && self.0.ctx.input(|i| i.viewport().close_requested())
         {
             self.0.exit.set(Exit::Repaint);
         }
-        std::mem::take(&mut self.0.chosen.borrow_mut().stop_mic) || self.0.exit.get() != Exit::Idle
+        self.0
+            .chosen
+            .borrow_mut()
+            .capture_request(self.0.exit.get() != Exit::Idle)
     }
     pub(crate) fn show(&self) {
         self.0.show();

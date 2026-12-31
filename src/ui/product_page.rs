@@ -439,11 +439,14 @@ impl Page {
             self.wheels.rename(old, new);
         }
     }
+    pub(super) fn stop_mic_check(&mut self) {
+        self.mic_check = None;
+    }
     pub(super) fn stop_previews(&mut self) {
         self.camera_defaults = Default::default();
         self.controller_led = None;
         self.controller_pulse = Default::default();
-        self.mic_check = None;
+        self.stop_mic_check();
         #[cfg(windows)]
         {
             self.loupedeck = None;

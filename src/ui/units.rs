@@ -864,20 +864,21 @@ impl Window {
         true
     }
     fn poll_mic_stop(&mut self, ctx: &Context) {
-        use crate::tray::Tray;
+        use crate::tray::{CaptureRequest, Tray};
         let close = ctx.input(|i| i.viewport().close_requested());
-        let closing = self.foreground(|app| {
+        let (request, to_tray) = self.foreground(|app| {
             let tray = app.tray.as_ref();
-            if tray.is_some_and(Tray::requires_mic_stop) {
-                Some(false)
-            } else {
-                close.then(|| tray.is_some_and(Tray::can_hide))
-            }
+            let request = tray.and_then(Tray::capture_request);
+            let to_tray = close && request.is_none() && tray.is_some_and(Tray::can_hide);
+            (request, to_tray)
         });
-        if let Some(to_tray) = closing {
-            self.main.close_app_mic(to_tray);
-            for app in self.peers.values() {
-                app.close_app_mic(to_tray);
+        if close || request.is_some() {
+            for app in std::iter::once(&mut self.main).chain(self.peers.values_mut()) {
+                if !close && request == Some(CaptureRequest::StopAppMic) {
+                    app.close_app_mic(false);
+                } else {
+                    app.close_audio_inputs(to_tray);
+                }
             }
         }
     }
