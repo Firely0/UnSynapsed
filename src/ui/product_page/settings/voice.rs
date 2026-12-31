@@ -451,11 +451,13 @@ impl App {
             self.refresh_speakers();
         }
         let id = ui.make_persistent_id(("mic-output", pid, local));
-        let mut output = ui.data(|d| d.get_temp::<outputs::Key>(id));
+        let mut output = None;
         match self.output_list() {
             Some(Ok(list)) => {
                 let mut devices = list.available.iter().filter(|o| o.pid == Some(pid));
-                output = output.filter(|id| devices.clone().any(|o| o.key == *id));
+                output = ui
+                    .data(|d| d.get_temp::<outputs::Key>(id))
+                    .filter(|id| devices.clone().any(|o| o.key == *id));
                 if let Some(first) = devices.next() {
                     if devices.next().is_none() {
                         output = Some(first.key);
@@ -536,6 +538,74 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_playback_scan_offers_refresh_instead_of_starting_with_a_cached_output() {
+        use crate::catalog::levels::{Channel, Flow};
+        use crate::ui::offscreen_frame;
+        use eframe::egui::Shape;
+
+        let pid = 0x560;
+        for (mode, start) in [
+            (Mode::Mic, tr("Start mic preview")),
+            (Mode::Sidetone, tr("Start local sidetone")),
+        ] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let prepare = |app: &mut App| {
+                offscreen_frame(&ctx, Default::default(), |ui| {
+                    let _ = app.hardware.mixer.preview_input(ui, pid, false);
+                });
+            };
+            prepare(&mut app);
+            app.hardware.mixer.received(
+                pid,
+                Flow::Capture,
+                Ok(vec![Channel {
+                    id: "mic".into(),
+                    label: "Headset mic".into(),
+                    usb: Default::default(),
+                    levels: vec![0.5],
+                    muted: Some(false),
+                }]),
+            );
+            prepare(&mut app);
+            let output = |id| outputs::Output {
+                key: [id; 32],
+                pid: Some(pid),
+                label: format!("Headset {id}"),
+                blade: None,
+            };
+            let mut frame = |result| {
+                app.speakers_received(false, result);
+                offscreen_frame(&ctx, Default::default(), |ui| {
+                    app.listen(ui, &PRODUCTS[&pid], Mix::sidetone(25), mode);
+                })
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+            };
+            let first = frame(Ok(outputs::List {
+                active: [1; 32],
+                available: vec![output(1)],
+            }));
+            assert!(first.iter().any(|s| s == start));
+            let failed = frame(Err("No audio devices found.".into()));
+            assert!(!failed.iter().any(|s| s == start));
+            assert!(failed.iter().any(|s| s == tr("Refresh playback devices")));
+            let recovered = frame(Ok(outputs::List {
+                active: [2; 32],
+                available: vec![output(2), output(1)],
+            }));
+            assert!(recovered.iter().any(|s| s == start));
+            assert!(recovered.iter().any(|s| s == "Headset 1"));
+            assert!(app.surround.is_none());
+        }
+    }
 
     #[test]
     fn local_sidetone_ignores_stored_consent_and_never_changes_voice_app_effects() {
