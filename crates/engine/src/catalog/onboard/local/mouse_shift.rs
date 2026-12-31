@@ -2,6 +2,8 @@
 //! One observer can feed several local keypads. It has no output, input-mode,
 //! keyboard hook or feature-report access. Never infer a hold from a binding.
 use super::{PRODUCTS, listener::MouseInput};
+mod direct;
+pub use direct::MAX_READS_PER_SECOND;
 #[cfg(target_os = "linux")]
 pub(super) mod linux;
 use crate::catalog::units::{Scope, Unit};
@@ -29,8 +31,14 @@ pub struct Link {
     usb: u16,
     mouse: u16,
     connection: [u8; 16],
+    // An existing notification link must never start polling after an update.
+    #[serde(default)]
+    direct: bool,
 }
 impl Link {
+    pub fn direct_read(self) -> bool {
+        self.direct
+    }
     pub fn mouse(self) -> u16 {
         self.mouse
     }
@@ -43,6 +51,7 @@ impl Link {
 pub struct Source {
     unit: Unit,
     mouse: u16,
+    direct: bool,
 }
 fn supported_mouse(pid: u16) -> bool {
     matches!(
@@ -68,6 +77,7 @@ impl Source {
                 Self {
                     unit,
                     mouse: unit.pid,
+                    direct: saved.direct,
                 }
                 .matches(saved)
             })
@@ -92,7 +102,21 @@ impl Source {
         if !supported_mouse(mouse) {
             return None;
         }
-        Some(Self { unit, mouse })
+        Some(Self {
+            unit,
+            mouse,
+            direct: false,
+        })
+    }
+    pub fn direct_read(self) -> bool {
+        self.direct
+    }
+    pub fn with_direct_read(self, direct: bool) -> Self {
+        Self { direct, ..self }
+    }
+    pub fn for_link(self, link: Link) -> Option<Self> {
+        let source = self.with_direct_read(link.direct);
+        source.matches(link).then_some(source)
     }
     pub fn mouse(self) -> u16 {
         self.mouse
@@ -105,6 +129,7 @@ impl Source {
             usb: self.unit.pid,
             mouse: self.mouse,
             connection: self.unit.connection_key(),
+            direct: self.direct,
         }
     }
     pub fn matches(self, link: Link) -> bool {
@@ -127,6 +152,8 @@ pub enum Status {
 pub enum Problem {
     Open,
     Lost,
+    Direct,
+    Unchanged,
     Silent,
     OtherButton,
     NoRelease,
@@ -157,8 +184,10 @@ impl Check {
 // when another press arrives between that release and the next repaint.
 struct Window {
     request: Instant,
+    began: Instant,
     end: Instant,
     evidence: Evidence,
+    armed: bool,
 }
 #[derive(Clone, Copy)]
 enum Evidence {
@@ -168,13 +197,16 @@ enum Evidence {
     Pair,
 }
 impl Window {
-    fn observe(&mut self, now: Instant, down: bool, fresh: bool) {
-        if now < self.end {
+    fn observe(&mut self, started: Instant, now: Instant, down: bool, fresh: bool) {
+        if started >= self.began && now < self.end {
+            // For requested reports, first see a released sample after the
+            // prompt. A preheld or cached report cannot start the check.
+            self.armed |= !down;
             self.evidence = match self.evidence {
                 Evidence::Pair => Evidence::Pair,
                 Evidence::Down if !down => Evidence::Pair,
                 Evidence::Down => Evidence::Down,
-                _ if fresh => Evidence::Down,
+                _ if self.armed && fresh => Evidence::Down,
                 _ => Evidence::Other,
             };
         }
@@ -185,6 +217,7 @@ impl Window {
 struct SignalState {
     status: Status,
     pressed: Option<Instant>,
+    valid_until: Option<Instant>,
     // A press predating the observer or an expired hold must end first.
     ignore: bool,
     window: Option<Window>,
@@ -192,7 +225,18 @@ struct SignalState {
     silent_hint: Option<Problem>,
 }
 impl SignalState {
+    fn opening(source: Source, now: Instant) -> Self {
+        // A saved link must not defer keypad startup forever if opening
+        // the interface or requesting the initial report stalls.
+        Self {
+            valid_until: source.direct.then_some(now + CHECK_TIME),
+            ..Default::default()
+        }
+    }
     fn status(&self, now: Instant) -> Status {
+        if self.stale(now) {
+            return Status::Unavailable;
+        }
         if self
             .pressed
             .is_some_and(|at| now.saturating_duration_since(at) >= MAX_HOLD)
@@ -207,6 +251,11 @@ impl SignalState {
         self.window = None;
         self.status = Status::Waiting;
     }
+    fn completed_pair(&self) -> Option<&Window> {
+        self.window
+            .as_ref()
+            .filter(|w| matches!(w.evidence, Evidence::Pair))
+    }
     // Start only when the UI can show the press prompt. An existing
     // listener can still be following this mouse for a different keypad.
     fn check(&mut self, source: Source, request: Instant, now: Instant) -> Check {
@@ -214,8 +263,10 @@ impl SignalState {
             return Check::Failed(issue);
         }
         if self.status == Status::Opening {
-            return if now < request + CHECK_TIME {
+            return if now < request + CHECK_TIME && !self.stale(now) {
                 Check::Opening
+            } else if source.direct {
+                Check::Failed(Problem::Direct)
             } else {
                 Check::Failed(Problem::Open)
             };
@@ -223,14 +274,21 @@ impl SignalState {
         if self.window.as_ref().is_none_or(|w| w.request != request) {
             self.window = Some(Window {
                 request,
+                began: now,
                 end: now + CHECK_TIME,
                 evidence: Evidence::None,
+                armed: !source.direct,
             });
         }
         let window = self.window.as_ref().unwrap();
         match window.evidence {
             Evidence::Pair => Check::Verified(source.link()),
             Evidence::Down if now >= window.end => Check::Failed(Problem::NoRelease),
+            Evidence::Other if source.direct && now >= window.end => {
+                Check::Failed(Problem::Unchanged)
+            }
+            Evidence::None if source.direct && now >= window.end => Check::Failed(Problem::Direct),
+            _ if self.stale(now) => Check::Failed(Problem::Direct),
             Evidence::Other if now >= window.end => Check::Failed(Problem::OtherButton),
             Evidence::None if now >= window.end => {
                 Check::Failed(self.silent_hint.unwrap_or(Problem::Silent))
@@ -241,6 +299,9 @@ impl SignalState {
         }
     }
     fn snapshot(&mut self, keys: &[u8], now: Instant) -> anyhow::Result<()> {
+        self.update(keys, now, now)
+    }
+    fn update(&mut self, keys: &[u8], started: Instant, now: Instant) -> anyhow::Result<()> {
         // A Razer mouse uses a 15-byte array. Other lengths are distinct
         // keyboard layouts. A malformed notification cannot prove release.
         anyhow::ensure!(
@@ -249,11 +310,16 @@ impl SignalState {
         );
         let down = keys.contains(&KEY);
         if let Some(w) = &mut self.window {
-            w.observe(now, down, down && !self.ignore && self.pressed.is_none());
+            w.observe(
+                started,
+                now,
+                down,
+                down && !self.ignore && self.pressed.is_none(),
+            );
         }
         if down {
             if !self.ignore {
-                self.pressed.get_or_insert(now);
+                self.pressed.get_or_insert(started);
                 self.status = Status::Held;
             }
         } else {
@@ -299,38 +365,53 @@ impl Hold {
 
 pub struct Watch {
     source: Source,
+    approved: bool,
     signal: Arc<Mutex<SignalState>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 impl Watch {
-    pub fn start(source: Source) -> Self {
-        let signal = Arc::<Mutex<SignalState>>::default();
-        let stop = Arc::<AtomicBool>::default();
-        let worker = {
-            let (state, cancel) = (signal.clone(), stop.clone());
-            thread::Builder::new()
-                .name("mouse hypershift".into())
-                .spawn(move || {
-                    let failure = observe(source, &state, &cancel)
-                        .err()
-                        .unwrap_or(Problem::Lost);
-                    if let Ok(mut s) = state.lock() {
-                        *s = SignalState {
-                            status: Status::Unavailable,
-                            failure: Some(failure),
-                            ..Default::default()
-                        };
-                    }
-                })
-                .ok()
-        };
-        Self {
+    pub fn start(source: Source, link: Option<Link>) -> Self {
+        let approved = link.is_some_and(|link| source.matches(link));
+        let mut watch = Self {
             source,
-            signal,
-            stop,
-            worker,
+            approved,
+            signal: Arc::new(Mutex::new(SignalState::opening(source, Instant::now()))),
+            stop: Arc::default(),
+            worker: None,
+        };
+        if link.is_some() && !approved {
+            return watch;
         }
+        let Ok(reader) = source
+            .direct
+            .then(|| direct::Reader::begin(source))
+            .transpose()
+        else {
+            watch.signal.lock().unwrap().failure = Some(Problem::Direct);
+            return watch;
+        };
+        let (state, cancel) = (watch.signal.clone(), watch.stop.clone());
+        watch.worker = thread::Builder::new()
+            .name("mouse hypershift".into())
+            .spawn(move || {
+                let _reader = reader;
+                let Err(failure) = observe(source, approved, &state, &cancel) else {
+                    return;
+                };
+                if let Ok(mut s) = state.lock() {
+                    *s = SignalState {
+                        status: Status::Unavailable,
+                        failure: Some(failure),
+                        ..Default::default()
+                    };
+                }
+            })
+            .ok();
+        watch
+    }
+    pub fn accepts(&self, link: Option<Link>) -> bool {
+        self.approved == link.is_some_and(|link| self.source.matches(link))
     }
     pub fn status(&self) -> Status {
         if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
@@ -344,13 +425,29 @@ impl Watch {
         let Ok(mut s) = self.signal.lock() else {
             return Check::Failed(Problem::Lost);
         };
+        // A successful standalone direct check closes its handle. Only
+        // offer Link once that worker has released the physical reader.
+        if self.source.direct
+            && !self.approved
+            && let Some(w) = s.completed_pair().filter(|w| w.request == since)
+            && let Some(worker) = &self.worker
+        {
+            return if worker.is_finished() {
+                Check::Verified(self.source.link())
+            } else if Instant::now() >= w.end {
+                Check::Failed(Problem::Direct)
+            } else {
+                Check::Held
+            };
+        }
         if s.failure.is_none() && self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
             return Check::Failed(Problem::Open);
         }
         s.check(self.source, since, Instant::now())
     }
     pub fn hold(&self, approved: Link) -> Option<Hold> {
-        (self.source.matches(approved)
+        (self.approved
+            && self.source.matches(approved)
             && matches!(
                 self.status(),
                 Status::Waiting | Status::Held | Status::Released | Status::Expired
@@ -364,20 +461,41 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if self.source.direct
+            && let Ok(mut state) = self.signal.lock()
+        {
+            // A delayed request can retain its handle. Revoke the hold
+            // immediately, before detaching a still-blocked worker.
+            state.status = Status::Unavailable;
+            state.pressed = None;
+        }
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
-            let _ = worker.join();
+            if !self.source.direct || worker.is_finished() {
+                let _ = worker.join();
+            }
         }
     }
 }
 
-fn observe(source: Source, state: &Mutex<SignalState>, cancel: &AtomicBool) -> Result<(), Problem> {
+fn observe(
+    source: Source,
+    approved: bool,
+    state: &Mutex<SignalState>,
+    cancel: &AtomicBool,
+) -> Result<(), Problem> {
+    if crate::TEST_SUPPORT {
+        return Err(Problem::Open);
+    }
     #[cfg(target_os = "linux")]
     let (io, hint) = Scope::Device(source.unit).run(|| MouseInput::open(source.unit.pid))?;
     #[cfg(not(target_os = "linux"))]
     let io = Scope::Device(source.unit)
         .run(|| MouseInput::open(source.unit.pid))
         .map_err(|_| Problem::Open)?;
+    if source.direct {
+        return direct::observe(approved, || io.current(), state, cancel);
+    }
     // An already-held button must come up before the first fresh press.
     let mut initial = SignalState {
         #[cfg(target_os = "linux")]
@@ -628,7 +746,18 @@ mod tests {
         use super::super::{Assignment, Library, Player, selected_rules, tests::Log};
         use crate::bindings::{ActionKind, Binding};
 
-        for pid in [0x022b, 0x0244] {
+        let receiver = crate::pairing::HYPERPOLLING;
+        let slots = Inventory::read(&mut crate::simulation::receiver(
+            receiver,
+            [1, 1, 0, 0xe8, 0, 0, 0],
+        ))?;
+        let radio = Source::identify(Unit::new(receiver, b"receiver", 1), Some(&slots)).unwrap();
+        for (pid, source) in [
+            (0x022b, mouse(0xe8)),
+            (0x0244, mouse(0xe8)),
+            (0x022b, mouse(0xe7).with_direct_read(true)),
+            (0x022b, radio.with_direct_read(true)),
+        ] {
             let p = &PRODUCTS[&pid];
             let mut library = Library::default();
             let set = library.products.entry(p.model).or_default();
@@ -651,7 +780,7 @@ mod tests {
                 plan.record_layer(p, &library, false, &["KEY_5"], shift)?;
             }
             let signal = Arc::<Mutex<SignalState>>::default();
-            let link = mouse(0xe8).link();
+            let link = source.link();
             plan.mouse_shift = Some(link);
             let hold = Hold {
                 link,
@@ -668,24 +797,31 @@ mod tests {
                 player.external_shift(links.shifted())?;
                 player.event(0, key, down)
             };
+            let input = |key: u8| -> Result<()> {
+                let mut s = signal.lock().unwrap();
+                let now = Instant::now();
+                if source.direct {
+                    let keys = MouseInput::request(|report| {
+                        assert_eq!(report[0], 4);
+                        report[1] = key;
+                        Ok(16)
+                    })?;
+                    s.sample(&keys, now, now, true).unwrap();
+                } else {
+                    s.snapshot(&sample(key), now)?;
+                }
+                Ok(())
+            };
             // Press first, then lift the mouse modifier before releasing Key 5.
-            signal
-                .lock()
-                .unwrap()
-                .snapshot(&sample(KEY), Instant::now())?;
+            input(0)?;
+            input(KEY)?;
             event(true)?;
-            signal
-                .lock()
-                .unwrap()
-                .snapshot(&sample(0), Instant::now())?;
+            input(0)?;
             event(false)?;
             event(true)?;
             event(false)?;
             // Losing the mouse must neither strand 8 nor shift the next press.
-            signal
-                .lock()
-                .unwrap()
-                .snapshot(&sample(KEY), Instant::now())?;
+            input(KEY)?;
             event(true)?;
             drop(signal);
             event(false)?;

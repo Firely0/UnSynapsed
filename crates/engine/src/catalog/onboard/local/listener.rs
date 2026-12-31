@@ -177,6 +177,27 @@ impl MouseInput {
         ensure!(report.len() == 16, "Unexpected special-key report");
         Ok(Some(&report[1..]))
     }
+    // GET_INPUT_REPORT asks for the same private array selected at open.
+    // It cannot select keyboard input, feature reports or an output report.
+    pub(super) fn current(&self) -> Result<[u8; 15]> {
+        Self::request(|report| {
+            #[cfg(target_os = "macos")]
+            return self.0.mouse_report(report);
+            #[cfg(not(target_os = "macos"))]
+            Ok(self.0.get_input_report(report)?)
+        })
+    }
+    pub(super) fn request(read: impl FnOnce(&mut [u8; 16]) -> Result<usize>) -> Result<[u8; 15]> {
+        let mut report = [0; 16];
+        report[0] = 4;
+        ensure!(
+            read(&mut report)? == report.len(),
+            "Unexpected special-key report"
+        );
+        Ok(Self::snapshot(&report)?
+            .context("Unexpected special-key report")?
+            .try_into()?)
+    }
     fn read(&self, wait: bool, consume: &mut impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
         let mut buf = [0; 256];
         #[cfg(target_os = "macos")]

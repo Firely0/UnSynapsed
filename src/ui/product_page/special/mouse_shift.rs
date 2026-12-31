@@ -3,11 +3,13 @@
 //! the link. The same live observer can serve more than one keypad.
 use super::*;
 use crate::catalog::{
-    onboard::local::mouse_shift::{Check as Progress, Hold, Problem, Source, Status, Watch},
+    onboard::local::mouse_shift::{
+        Check as Progress, Hold, MAX_READS_PER_SECOND, Problem, Source, Status, Watch,
+    },
     units::Unit,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
@@ -41,6 +43,16 @@ fn source_name(pid: u16, usb: u16) -> String {
     }
 }
 
+fn direct_notice(ui: &mut Ui) {
+    caption(
+        ui,
+        trf!(
+            "Direct reads are experimental. During the check and while linked, UnSynapsed reads the mouse buttons up to {0} times per second. This may reduce battery life.",
+            MAX_READS_PER_SECOND
+        ),
+    );
+}
+
 fn check_problem(ui: &mut Ui, problem: Problem) {
     caption(
         ui,
@@ -51,6 +63,8 @@ fn check_problem(ui: &mut Ui, problem: Problem) {
             Problem::Lost => {
                 "Cannot read the mouse buttons. Check USB access and reconnect the mouse."
             }
+            Problem::Direct => "The mouse did not return a valid button report in time.",
+            Problem::Unchanged => "The mouse answered, but Hypershift did not change.",
             Problem::Silent => {
                 "The mouse button interface opened, but no special button reports arrived."
             }
@@ -167,18 +181,25 @@ impl App {
             || self.recorder.is_some()
             || self.editor.game_take.is_some()
             || self.import_modal()
+            || self.pair.busy()
             || !self.hardware.inventory_current
         {
             self.mouse_shifts = MouseShifts::default();
             return;
         }
         let sources = self.shift_sources();
-        let mut needed = BTreeSet::new();
+        let mut needed = BTreeMap::new();
         if let Some(mut test) = self.mouse_shifts.check.take() {
             let pid = test.target.pid;
             let active = self.page == Screen::Product
                 && self.product.opened(pid)
                 && !self.product.preview
+                && PRODUCTS[&pid].tabs().get(self.product.section) == Some(&"Customize")
+                && ctx.input(|i| {
+                    i.focused
+                        && i.viewport().focused != Some(false)
+                        && i.viewport().minimized != Some(true)
+                })
                 && !self.foreground_inputs(pid)
                 && self
                     .playback
@@ -188,7 +209,7 @@ impl App {
                 && self.shift_target(pid).is_some_and(|(a, name)| {
                     !a.paused && a.mouse_shift.is_none() && name == test.profile
                 })
-                && sources.contains(&test.mouse);
+                && sources.contains(&test.mouse.with_direct_read(false));
             if active {
                 if !test.progress.finished()
                     && let Some(w) = self.mouse_shifts.watching.get(&test.mouse)
@@ -198,7 +219,7 @@ impl App {
                 // Keep the result on this arrival and profile, not the input
                 // handle. An existing link on another keypad may still need it.
                 if !test.progress.finished() {
-                    needed.insert(test.mouse);
+                    needed.insert(test.mouse, None);
                     ctx.request_repaint_after(Duration::from_millis(65));
                 }
                 self.mouse_shifts.check = Some(test);
@@ -216,18 +237,20 @@ impl App {
                     .playback
                     .get(&pid)
                     .is_none_or(local::Session::automatic)
-                && let Some(&s) = sources.iter().find(|s| s.matches(link))
+                && let Some(s) = sources.iter().find_map(|s| s.for_link(link))
             {
-                needed.insert(s);
+                needed.insert(s, Some(link));
             }
         }
-        self.mouse_shifts.watching.retain(|s, _| needed.contains(s));
-        for source in needed {
+        self.mouse_shifts
+            .watching
+            .retain(|s, watch| needed.get(s).is_some_and(|&link| watch.accepts(link)));
+        for (source, link) in needed {
             let w = self
                 .mouse_shifts
                 .watching
                 .entry(source)
-                .or_insert_with(|| Watch::start(source));
+                .or_insert_with(|| Watch::start(source, link));
             if w.status() == Status::Opening {
                 ctx.request_repaint_after(Duration::from_millis(65));
             }
@@ -282,7 +305,7 @@ impl App {
             let status = match row.map(|(_, w)| w.status()) {
                 _ if plan.paused => "Paused",
                 _ if asleep => "Asleep",
-                None if candidates.iter().any(|s| s.matches(link)) => "Unavailable",
+                None if candidates.iter().any(|s| s.for_link(link).is_some()) => "Unavailable",
                 None => "Disconnected",
                 Some(Status::Opening) => "Reading…",
                 Some(Status::Waiting | Status::Released) => "Linked",
@@ -292,6 +315,9 @@ impl App {
             };
             let label = source_name(link.mouse(), link.usb());
             ui.label(format!("{label} · {}", tr(status)));
+            if link.direct_read() {
+                direct_notice(ui);
+            }
             if let Some((&source, watch)) = row
                 && watch.status() == Status::Unavailable
             {
@@ -310,9 +336,12 @@ impl App {
             t.target.pid == pid
                 && self.hardware.arrivals.get(&pid) == Some(&t.target)
                 && t.profile == profile
-                && candidates.contains(&t.mouse)
+                && candidates.contains(&t.mouse.with_direct_read(false))
         }) {
             ui.label(source_name(test.mouse.mouse(), test.mouse.usb()));
+            if test.mouse.direct_read() {
+                direct_notice(ui);
+            }
             match test.progress {
                 Progress::Verified(link) => {
                     if primary(
@@ -335,9 +364,18 @@ impl App {
                 Progress::Held => caption(ui, tr("Hypershift held")),
                 Progress::Failed(problem) => {
                     check_problem(ui, problem);
-                    if command(ui, tr("Retry")).clicked()
+                    let direct = if problem == Problem::Silent && !test.mouse.direct_read() {
+                        direct_notice(ui);
+                        command(ui, tr("Try a direct read")).clicked()
+                    } else {
+                        false
+                    };
+                    if (command(ui, tr("Retry")).clicked() || direct)
                         && let Some(test) = self.mouse_shifts.check.as_mut()
                     {
+                        if direct {
+                            test.mouse = test.mouse.with_direct_read(true);
+                        }
                         test.started = Instant::now();
                         test.progress = Progress::Opening;
                         if self
@@ -416,6 +454,7 @@ mod tests {
     #[test]
     fn link_check_is_local_translated_and_limited_to_saved_keypad_layers() -> anyhow::Result<()> {
         let ctx = Context::default();
+        ctx.set_pixels_per_point(1.5);
         configure(&ctx);
         let dir = tempfile::tempdir()?;
         let mut app = App::workspace(&ctx);
@@ -456,6 +495,7 @@ mod tests {
             );
             assert!(shown.contains(tr("Mouse Hypershift")));
             assert!(!shown.contains(tr("Link Hypershift")));
+            assert!(!shown.contains(tr("Try a direct read")));
             app.mouse_shifts.check = Some(Check {
                 target,
                 profile: "Default".into(),
@@ -490,6 +530,42 @@ mod tests {
                 let failed = labels(&ctx, &mut app, pid);
                 assert!(failed.contains(tr("Retry")));
                 assert!(!failed.contains(tr("Link Hypershift")));
+                assert_eq!(
+                    failed.contains(tr("Try a direct read")),
+                    issue == Problem::Silent,
+                    "{failed}"
+                );
+                if issue == Problem::Silent {
+                    assert!(failed.contains("40"), "{failed}");
+                    if language != Language::English {
+                        assert!(!failed.contains("Direct reads are experimental"));
+                        assert_ne!(tr("Try a direct read"), "Try a direct read");
+                    }
+                }
+            }
+            for (problem, message) in [
+                (
+                    Problem::Direct,
+                    "The mouse did not return a valid button report in time.",
+                ),
+                (
+                    Problem::Unchanged,
+                    "The mouse answered, but Hypershift did not change.",
+                ),
+            ] {
+                let test = app.mouse_shifts.check.as_mut().unwrap();
+                test.mouse = test.mouse.with_direct_read(true);
+                test.progress = Progress::Failed(problem);
+                let failed = labels(&ctx, &mut app, pid);
+                assert!(
+                    failed.contains(tr(message)) && failed.contains("40"),
+                    "{failed}"
+                );
+                if language != Language::English {
+                    assert_ne!(tr(message), message);
+                }
+                assert!(!failed.contains(tr("Try a direct read")));
+                assert!(!failed.contains(tr("Link Hypershift")));
             }
             app.mouse_shifts.check = None;
         }
@@ -497,6 +573,8 @@ mod tests {
         assert_eq!(before, std::fs::read(dir.path().join("desktop.json"))?);
         app.page = Screen::Product;
         app.product.pid = Some(pid);
+        app.product
+            .switch(p.tabs().iter().position(|&t| t == "Customize").unwrap());
         app.mouse_shifts.check = Some(Check {
             target,
             profile: "Default".into(),
@@ -539,6 +617,23 @@ mod tests {
         assert!(app.mouse_shifts.check.is_none());
         assert!(app.mouse_shifts.watching.is_empty());
         assert!(app.local_approvals()[&pid].mouse_shift.is_none());
+        // A pending direct check cannot continue after switching to a game.
+        app.mouse_shifts.check = Some(Check {
+            target,
+            profile: "Default".into(),
+            mouse: app.shift_sources()[0].with_direct_read(true),
+            started: Instant::now(),
+            progress: Progress::Ready,
+        });
+        let _ = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |ui| app.poll_mouse_shifts(ui.ctx()),
+        );
+        assert!(app.mouse_shifts.check.is_none() && app.mouse_shifts.watching.is_empty());
         app.hardware.arrivals.remove(&mouse);
         assert!(!app.keypad_shift_hint(p).contains("mouse"));
         Ok(())

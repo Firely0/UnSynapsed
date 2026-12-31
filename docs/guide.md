@@ -532,6 +532,12 @@ To change maps from another device, use **Inter-Device** or **App Shortcuts** an
 
 The check is available on select Naga and Basilisk connections. A separate dock or shared accessory must identify a single awake mouse with no other paired device. On a mouse's original receiver, a paired keyboard uses a separate report. If that receiver reports the mouse asleep, wake the mouse and refresh the device list. The result stays on the page while the same devices and profile are active. A failed check leaves the link and mouse unchanged. If the interface opens but no special button reports arrive, check that holding the button actually shifts another assignment on the mouse. Some firmware switches layers internally without reporting the hold to the computer.
 
+**If no special button reports arrive**, choose **Try a direct read**. This experimental check requests the current state of the same private mouse buttons. Leave the button released until the prompt. Then hold it briefly and release it within 20 seconds. Keep the check in the foreground. For a Naga V3 Pro, leave **Ring finger click** assigned to **Hypershift**. Test the cable and the receiver separately.
+
+Choose **Link Hypershift** only after both events are detected. Direct reads run up to 40 times per second during the check and while the link is active, which may reduce battery life. A delayed or invalid response stops the link. Release the button and choose **Retry**. An existing link based on notifications continues to use notifications.
+
+Support depends on the mouse and connection. If the direct read fails or the mouse responds without a change in Hypershift, UnSynapsed cannot verify a shared hold. The check leaves the mouse assignments and mode intact. No keyboard recording or USB capture is needed.
+
 On Linux the button interface can need separate permission even when mouse settings work. If **Check** reports access denied and shows **Linux device permissions**, expand it and review the optional command. It grants apps in the active desktop session access to that model’s button interface, which can also carry keystrokes. Only use it on a trusted computer. Run the command, reconnect the USB device and check again.
 
 Unlinking a mouse leaves the Linux permission in place. It also applies to matching receivers and devices paired to them later. To revoke it, remove the matching `70-unsynapsed-xxxx-hypershift.rules` file from `/etc/udev/rules.d/`, reload udev and reconnect. Leave the normal control rule in place.
