@@ -219,18 +219,19 @@ impl Direction {
             pending.cancel();
         }
         let scanned = self.poll(ctx);
+        let now = Instant::now();
         if scanned && !enabled {
-            self.next = Some(Instant::now() + Duration::from_secs(10));
+            self.next = Some(now + Duration::from_secs(10));
         }
         if !enabled {
             self.policy.interrupted();
-        } else if scanned && let Some(change) = self.decision(&rules, presence) {
+        } else if scanned && let Some(change) = self.decision(&rules, now, presence) {
             self.start(ctx, flow, Request::Select(change), mode);
         }
         if (visible || enabled) && self.pending.is_none() {
-            let wait = self.next.map_or(Duration::ZERO, |t| {
-                t.saturating_duration_since(Instant::now())
-            });
+            let wait = self
+                .next
+                .map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
             if wait.is_zero() {
                 let requested = if enabled {
                     selected_receivers(&rules)
@@ -247,10 +248,11 @@ impl Direction {
     fn decision(
         &mut self,
         rules: &ModeRules<'_>,
+        now: Instant,
         presence: impl Fn(u16) -> Option<(Instant, bool)>,
     ) -> Option<AutomaticChange> {
         let list = self.list.as_ref()?;
-        let previous = self.last_observation.replace(Instant::now());
+        let previous = self.last_observation;
         let reused = std::cell::Cell::new(false);
         let sample = |pid| {
             let (time, online) = presence(pid)?;
@@ -259,12 +261,18 @@ impl Direction {
             }
             Some(online)
         };
-        let next = self.policy.observe(rules, list, sample, &self.headsets)?;
-        if reused.get() {
+        let next = self.policy.observe(rules, list, sample, &self.headsets);
+        if let Some(next) = next
+            && reused.get()
+        {
+            // The worker reads one receiver at a time. Keep the first
+            // observation as the cutoff until every required link has
+            // refreshed, even if their replies span several OS scans.
             self.policy.await_fresh_link(next);
             return None;
         }
-        Some(AutomaticChange::new(next, list, &self.headsets))
+        self.last_observation = Some(now);
+        Some(AutomaticChange::new(next?, list, &self.headsets))
     }
 
     fn cancel(&mut self) {

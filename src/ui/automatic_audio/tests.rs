@@ -107,14 +107,68 @@ fn reusing_one_link_read_does_not_count_as_two_observations() {
         ..Direction::default()
     };
     let first = Instant::now();
-    for _ in 0..3 {
-        assert!(state.decision(&mode, |_| Some((first, true))).is_none());
+    for i in 0..3 {
+        assert!(
+            state
+                .decision(&mode, first + INTERVAL * i, |_| Some((first, true)))
+                .is_none()
+        );
     }
+    let fresh = first + INTERVAL * 3;
     assert!(
         state
-            .decision(&mode, |_| Some((Instant::now(), true)))
+            .decision(&mode, fresh, |_| Some((fresh, true)))
             .is_some()
     );
+}
+
+#[test]
+fn two_receivers_can_refresh_on_different_scans_without_reusing_a_sample() {
+    use crate::catalog::levels::outputs::Output;
+    let output = |id, pid| Output {
+        key: [id; 32],
+        label: format!("Device {id}"),
+        pid,
+        blade: None,
+    };
+    let list = List {
+        active: [1; 32],
+        available: vec![
+            output(1, None),
+            output(2, Some(0x568)),
+            output(3, Some(0x574)),
+        ],
+    };
+    let normal = Rules {
+        enabled: true,
+        order: list.available[1..].iter().map(Entry::from).collect(),
+    };
+    let mode = ModeRules {
+        normal: &normal,
+        gaming: &Rules::default(),
+        keep: false,
+        active: None,
+    };
+    let mut state = Direction {
+        list: Some(list),
+        ..Direction::default()
+    };
+    let scan = |state: &mut Direction, now, a, b| {
+        state.decision(&mode, now, |pid| match pid {
+            0x568 => Some((a, false)),
+            0x574 => Some((b, true)),
+            _ => unreachable!(),
+        })
+    };
+    // Reproduce the worker completing one presence request per scan.
+    let first = Instant::now();
+    let second = first + INTERVAL;
+    let third = second + INTERVAL;
+    assert!(scan(&mut state, first, first, first).is_none());
+    assert!(scan(&mut state, second, second, first).is_none());
+    assert!(scan(&mut state, third, second, first).is_none());
+    let fourth = third + INTERVAL;
+    assert!(scan(&mut state, fourth, second, fourth).is_some());
 }
 
 #[test]
