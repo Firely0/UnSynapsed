@@ -601,6 +601,11 @@ impl App {
         let Some(sensor) = Sensor::new(self.pid) else {
             return Vec::new();
         };
+        // The global shortcut can outlive this profile's opt-out. Offering
+        // it here would put a plain function key on the mouse with no action.
+        if !sensitivity::fly_enabled(self, sensor.model) {
+            return Vec::new();
+        }
         self.global_links()
             .iter()
             .filter(|link| {
@@ -2142,6 +2147,16 @@ mod tests {
             assert!(app.pending.is_none());
         }
         assert!(!App::dedicated_fly_available(0x2b3));
+        app.pid = WIRED;
+        app.online = true;
+        let profiles = app.library.products.get_mut(&WIRED).unwrap();
+        profiles
+            .preferences
+            .get_mut(&profiles.selected)
+            .unwrap()
+            .insert(sensitivity::FLY_ENABLED.into(), Preference::Toggle(false));
+        assert!(app.dedicated_fly_bindings(4).is_empty());
+        assert_eq!(app.global_links().len(), 1);
     }
 
     #[test]
