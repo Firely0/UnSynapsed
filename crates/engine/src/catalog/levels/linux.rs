@@ -424,7 +424,7 @@ fn endpoints_with_receivers(
             {
                 return None;
             }
-            let label = row["description"].as_str().unwrap_or(name);
+            let label = outputs::node_description(name, row["description"].as_str());
             let card = name
                 .starts_with(match flow {
                     Flow::Playback => "alsa_output.",
@@ -436,7 +436,7 @@ fn endpoints_with_receivers(
                 receivers.insert(name.to_owned());
             }
             let pid = card.and_then(adapter).map(|a| a.0);
-            Some((name.to_owned(), label.to_owned(), pid))
+            Some((name.to_owned(), label, pid))
         })
         .collect();
     Ok(((default_endpoint(flow)?, list), receivers))

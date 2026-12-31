@@ -201,6 +201,16 @@ pub(super) fn distinguish_labels<'a, K: Ord>(entries: impl Iterator<Item = (K, &
     }
 }
 
+// Linux audio servers may use the node identifier (often including a
+// serial number) as a fallback. Never save that as a priority label.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn node_description(id: &str, description: Option<&str>) -> String {
+    description
+        .filter(|label| label.trim() != id)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 pub(super) fn describe((current, devices): &Endpoints) -> Result<List> {
     ensure!(
         (1..=1024).contains(&devices.len()),
@@ -323,6 +333,23 @@ mod tests {
         for (id, name, _) in rows {
             assert_eq!(list.label(key(id)), name);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_labels_never_copy_the_raw_node_fallback() -> Result<()> {
+        let raw = "alsa_output.usb-Generic_AUDIO_SERIAL_12345-00.analog-stereo";
+        let devices = describe(&(
+            raw.into(),
+            vec![
+                (raw.into(), node_description(raw, Some(raw)), None),
+                ("other".into(), node_description("other", None), None),
+            ],
+        ))?;
+        assert_eq!(devices.label(key(raw)), "Audio device");
+        assert_eq!(devices.label(key("other")), "Audio device (2)");
+        let rule = automatic::Entry::from(&devices.available[0]);
+        assert!(!serde_json::to_string(&rule)?.contains("SERIAL_12345"));
         Ok(())
     }
 

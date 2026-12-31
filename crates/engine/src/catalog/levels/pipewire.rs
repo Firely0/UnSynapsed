@@ -306,7 +306,7 @@ pub(super) fn endpoints_with_receivers(
             }
             (
                 n.name.to_owned(),
-                n.label.to_owned(),
+                outputs::node_description(n.name, Some(n.label)),
                 n.card.and_then(adapter).map(|a| a.0),
             )
         })

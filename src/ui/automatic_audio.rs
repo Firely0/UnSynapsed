@@ -762,18 +762,18 @@ fn entry_status(
     state: &Direction,
     presence: impl Fn(u16) -> Option<bool>,
 ) -> Option<&'static str> {
+    let list = state.list.as_ref()?;
+    let status = availability(entry, list, &presence, &state.headsets);
+    // A disconnected ordinary endpoint can have the very same saved label
+    // as another live one. Mark its absence without claiming hardware state.
     if !verified_headset(entry, &state.headsets) {
-        return None;
+        return (status != Availability::Ready).then(|| tr("Unavailable"));
     }
-    state.list.as_ref().map(|list| {
-        tr(
-            match availability(entry, list, &presence, &state.headsets) {
-                Availability::Ready => "Connected",
-                Availability::Offline => "Disconnected",
-                Availability::Unknown => "Unknown",
-            },
-        )
-    })
+    Some(tr(match status {
+        Availability::Ready => "Connected",
+        Availability::Offline => "Disconnected",
+        Availability::Unknown => "Unknown",
+    }))
 }
 
 fn audio_row(ui: &mut Ui, inside: impl FnOnce(&mut Ui)) {
@@ -885,8 +885,6 @@ fn direction(
                         ui.spacing_mut().item_spacing.y = 2.;
                         let label = entry_display_label(entry, state.list.as_ref());
                         check_option(ui, &mut checked, &label);
-                        // Only an endpoint with a verified physical presence
-                        // signal gets a connection-status line.
                         if let Some(status) = entry_status(entry, state, &presence) {
                             ui.horizontal(|ui| {
                                 ui.add_space(30.);
@@ -1233,6 +1231,34 @@ mod tests {
         );
         assert!(normal.bottom() < gaming.top());
         assert_eq!(&saved, app.automatic_audio_settings());
+    }
+
+    #[test]
+    fn an_absent_saved_device_is_distinct_from_a_live_one_with_the_same_label() {
+        let active = crate::catalog::levels::outputs::Output {
+            key: [1; 32],
+            label: "Desk".to_string(),
+            pid: None,
+            blade: None,
+        };
+        let live = Entry::from(&active);
+        let absent = Entry {
+            key: [2; 32],
+            ..live.clone()
+        };
+        let state = Direction {
+            list: Some(List {
+                active: live.key,
+                available: vec![active],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            entry_status(&absent, &state, |_| None),
+            Some(tr("Unavailable"))
+        );
+        assert_eq!(entry_status(&live, &state, |_| None), None);
+        assert_eq!(entry_status(&absent, &Direction::default(), |_| None), None);
     }
 
     #[test]
