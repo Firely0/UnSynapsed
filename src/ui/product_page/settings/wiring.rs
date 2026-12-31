@@ -143,6 +143,7 @@ fn count_field(ui: &mut Ui, fan: bool, value: &mut u8, max: u8) {
     if fan {
         card_combo(ui, "leds", value.to_string())
             .width(62.)
+            .wrap_mode(eframe::egui::TextWrapMode::Extend)
             .show_ui(ui, |ui| {
                 for n in FANS {
                     ui.add_enabled_ui(n <= max, |ui| {
@@ -159,7 +160,39 @@ fn count_field(ui: &mut Ui, fan: bool, value: &mut u8, max: u8) {
         );
     }
 }
+fn kind_width(ui: &Ui) -> f32 {
+    // Leave room for the arrow and padding of the shared card selector.
+    let label = text_width(ui, tr("Fan"), 14.).max(text_width(ui, tr("LED Strip"), 14.));
+    (label
+        + ui.spacing().icon_width
+        + ui.spacing().icon_spacing
+        + 2. * ui.spacing().button_padding.x
+        + 8.)
+        .max(104.)
+}
+
+fn fields_width(ui: &Ui, entry: &Port) -> f32 {
+    let count = text_width(ui, tr("No. of LEDs"), 14.).max(70.);
+    let remove = if entry.lengths.len() > 1 {
+        text_width(ui, tr("Remove"), 14.) + 28.
+    } else {
+        0.
+    };
+    kind_width(ui).max(text_width(ui, tr("Device type"), 14.)) + count + remove + 20.
+}
+
 fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
+    let compact = ui.available_width() < fields_width(ui, entry);
+    let remove_button = |ui: &mut Ui| {
+        let label = tr("Remove");
+        if compact {
+            let button = small(ui, "×").on_hover_text(label);
+            button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+            button.clicked()
+        } else {
+            small(ui, label).clicked()
+        }
+    };
     let mut remove = None;
     Grid::new("port-layout")
         .num_columns(3)
@@ -174,7 +207,8 @@ fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
                 "device-type",
                 if fan { tr("Fan") } else { tr("LED Strip") },
             )
-            .width(104.)
+            .width(kind_width(ui))
+            .wrap_mode(eframe::egui::TextWrapMode::Extend)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut fan, false, tr("LED Strip"));
                 ui.add_enabled_ui(limit >= FANS[0], |ui| {
@@ -193,7 +227,7 @@ fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
                 let max = max_for(entry.lengths[0]);
                 count_field(ui, fan, &mut entry.lengths[0], max);
             });
-            if count > 1 && small(ui, tr("Remove")).clicked() {
+            if count > 1 && remove_button(ui) {
                 remove = Some(0);
             }
             ui.end_row();
@@ -207,7 +241,7 @@ fn layout_fields(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
                     let max = max_for(*length);
                     count_field(ui, fan, length, max);
                 });
-                if small(ui, tr("Remove")).clicked() {
+                if remove_button(ui) {
                     remove = Some(i);
                 }
                 ui.end_row();
@@ -261,7 +295,7 @@ fn edit_port(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {
     // Account for the actual horizontal gap as well as the preview.
     // Stack on narrower cards so the editor cannot widen its column.
     let fields = ui.available_width() - PREVIEW_SIZE - ui.spacing().item_spacing.x;
-    if fields >= 300. {
+    if fields >= fields_width(ui, entry).max(300.) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(fields);
@@ -628,6 +662,50 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_strip_and_fan_choices_fit_the_port_card() {
+        let prior = Language::current();
+        let ctx = Context::default();
+        for &lang in Language::ALL {
+            lang.activate();
+            configure_fonts(&ctx);
+            for (fan, label) in [(false, tr("LED Strip")), (true, tr("Fan"))] {
+                let mut port = Port {
+                    fan,
+                    lengths: vec![12, 12],
+                    ..Default::default()
+                };
+                for width in [350., 460.] {
+                    let mut area = Rect::NOTHING;
+                    let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                        ui.set_width(width);
+                        area = Rect::from_min_size(ui.next_widget_position(), vec2(width, 500.));
+                        edit_port(ui, &mut port, 24, 80);
+                    });
+                    let mut found = false;
+                    for item in frame.shapes {
+                        if let Shape::Text(t) = item.shape {
+                            if t.galley.text() == label {
+                                found = true;
+                                assert!(!t.galley.elided, "{lang:?} {label} {width}");
+                            }
+                            assert!(
+                                area.expand(1.).contains_rect(t.visual_bounding_rect()),
+                                "{lang:?} {width} {} {:?}",
+                                t.galley.text(),
+                                t.visual_bounding_rect()
+                            );
+                        }
+                    }
+                    assert!(found, "{lang:?} {label}");
+                    assert_eq!(port.lengths, [12, 12]);
+                    assert_eq!(port.fan, fan);
+                }
+            }
+        }
+        prior.activate();
+    }
+
     #[test]
     fn port_columns_keep_the_controller_card_edges() {
         for width in [760., 1080.] {
