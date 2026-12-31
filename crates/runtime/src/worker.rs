@@ -2412,9 +2412,10 @@ impl Worker {
                         let deferred_work = deferred.is_some();
                         #[cfg(not(windows))]
                         let deferred_work = false;
-                        if let Some(scan) = state.background_scan(|| {
-                            deferred_work || waiting_for_worker(&mut queued, &request)
-                        }) {
+                        if let Some(scan) = state.background_scan(
+                            || deferred_work || waiting_for_worker(&mut queued, &request),
+                            &send,
+                        ) {
                             send(Reply::Products(scan.map_err(|e| e.to_string()), false));
                         }
                         input_modes.forget_replaced_hybrid(|pid| state.arrival(pid));
@@ -3132,14 +3133,19 @@ impl Session {
 
     // Check USB presence without reading settings or invalidating an in-flight
     // edit. Keep heavier plate and receiver discovery on its own schedule.
-    fn background_scan(&mut self, waiting: impl FnMut() -> bool) -> Option<Result<Inventory>> {
-        self.check_presence(crate::catalog::units::discover, waiting)
+    fn background_scan(
+        &mut self,
+        waiting: impl FnMut() -> bool,
+        send: &impl Fn(Reply),
+    ) -> Option<Result<Inventory>> {
+        self.check_presence(crate::catalog::units::discover, waiting, send)
     }
 
     fn check_presence(
         &mut self,
         discover: impl FnOnce() -> Result<crate::catalog::units::Discovery>,
         mut waiting: impl FnMut() -> bool,
+        send: &impl Fn(Reply),
     ) -> Option<Result<Inventory>> {
         if self.last_presence?.elapsed() < PRESENCE_INTERVAL {
             return None;
@@ -3187,7 +3193,8 @@ impl Session {
                     .is_ok()
                 },
             );
-        let result = (required || wake).then(|| Ok(self.scan_usb_while_idle(found, waiting)));
+        let result =
+            (required || wake).then(|| Ok(self.scan_usb_while_idle(found, waiting, Some(send))));
         self.last_presence = Some(Instant::now());
         result
     }
@@ -3217,12 +3224,13 @@ impl Session {
         }
     }
     fn scan_usb(&mut self, found: crate::catalog::units::Discovery) -> Inventory {
-        self.scan_usb_while_idle(found, || false)
+        self.scan_usb_while_idle(found, || false, None)
     }
     fn scan_usb_while_idle(
         &mut self,
         found: crate::catalog::units::Discovery,
         waiting: impl FnMut() -> bool,
+        background: Option<&dyn Fn(Reply)>,
     ) -> Inventory {
         // A partial inventory will retire unnumbered connections. Give
         // only an existing player a chance to verify and release itself
@@ -3390,11 +3398,21 @@ impl Session {
             }
         }
         let mut paired_routes = std::collections::BTreeSet::new();
+        // A background scan runs immediately before the editor tick. Share
+        // its retry delay only on the same open route, after updating the
+        // USB arrival, receiver slots and child routing. Explicit scans
+        // can always check again.
+        let mut paused = None;
         for r in ROUTES.iter().filter(|r| devices.contains(&r.pid)) {
             if receiver_slots
                 .get(&r.pid)
                 .is_some_and(|s| s.asleep(r.paired().unwrap_or(r.pid)))
             {
+                continue;
+            }
+            let active = self.link.as_ref().is_some_and(|l| l.pid == r.id);
+            if active && background.is_some() && self.retrying_mouse() {
+                paused = Some(r.id);
                 continue;
             }
             let unit = self.arrival(r.pid);
@@ -3410,20 +3428,25 @@ impl Session {
                     &mut temporary
                 }
             };
-            if link.verify().is_err() {
-                continue;
-            }
-            if r.paired().is_some() {
-                paired_routes.insert(r.id);
-            }
             // Also serve --status and the dashboard before the editor opens.
-            if r.model.wireless
-                && let Ok(power) = link.power()
-            {
+            let probe = link.verify().and_then(|()| {
+                if r.paired().is_some() {
+                    paired_routes.insert(r.id);
+                }
+                r.model.wireless.then(|| link.power()).transpose()
+            });
+            if let Ok(Some(power)) = probe {
                 battery.insert(r.id, power);
-                if self.link.as_ref().is_some_and(|active| active.pid == r.id) {
+                if active {
                     self.failed_mouse_read = None;
                 }
+            } else if probe.is_err()
+                && active
+                && let Some(send) = background
+                && discovery::MouseConnection::current(self).is_some()
+            {
+                paused = Some(r.id);
+                send(self.mouse_unavailable());
             }
         }
         let mut plates = std::collections::BTreeMap::new();
@@ -3440,6 +3463,7 @@ impl Session {
                 _ => {
                     let Some(r) = ROUTES.iter().find(|r| {
                         r.pid == pid
+                            && paused != Some(r.id)
                             && !r.model.plates.is_empty()
                             && (r.paired().is_none() || paired_routes.contains(&r.id))
                     }) else {
