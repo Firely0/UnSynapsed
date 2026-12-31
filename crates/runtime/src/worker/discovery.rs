@@ -33,6 +33,63 @@ impl MouseConnection {
             profile: session.observed_slot,
         })
     }
+
+    fn sleeping_original(self) -> bool {
+        self.route == self.unit.pid
+            && route(self.route).connection == crate::routes::Connection::Receiver
+            && pairing::original::host(self.route)
+            && self
+                .slots
+                .is_some_and(|s| s.receiver == self.route && s.asleep(self.route))
+    }
+
+    pub(super) fn sensor_retry(self) -> Duration {
+        // A slot report can itself be stale. Bound the delay from the
+        // failed sensor read, independently of subsequent inventories.
+        if self.sleeping_original() {
+            INVENTORY_INTERVAL
+        } else {
+            RETRY
+        }
+    }
+}
+
+impl Session {
+    // A direct receiver remains open when its mouse switches transports.
+    // Check its slots between sensor retries only after a failed mouse
+    // read on the same receiver with a verified sleeping primary.
+    pub(super) fn check_sleeping_receiver(&mut self, waiting: impl FnOnce() -> bool) {
+        let Some((connection, at)) = self.failed_mouse_read else {
+            return;
+        };
+        if !connection.sleeping_original()
+            || !(RETRY..INVENTORY_INTERVAL).contains(&at.elapsed())
+            || self.mouse_wake.checked.is_some_and(|t| t.elapsed() < RETRY)
+            || MouseConnection::current(self) != Some(connection)
+            || waiting()
+        {
+            return;
+        }
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        let slots = pairing::Inventory::read(link);
+        self.mouse_wake.checked = Some(Instant::now());
+        if let Ok(slots) = slots
+            && slots.known()
+        {
+            // Publish the change through normal discovery. A slot check
+            // alone cannot reassign a child or establish a new connection.
+            if Some(slots) != connection.slots {
+                self.last_scan = None;
+            }
+            if slots.asleep(connection.route) {
+                return;
+            }
+        }
+        // A wake or unreliable slot list needs the ordinary sensor check.
+        self.failed_mouse_read = None;
+    }
 }
 
 #[derive(Default)]
@@ -84,6 +141,7 @@ impl MouseWake {
 mod tests {
     use super::*;
     use crate::catalog::{Charge, units::Discovery};
+    use crate::link::Transport;
     use std::{cell::Cell, rc::Rc};
 
     fn slots(receiver: u16, pid: u16, awake: bool) -> pairing::Inventory {
@@ -91,6 +149,155 @@ mod tests {
         let mut link =
             crate::simulation::receiver(receiver, [2, awake.into(), hi, lo, 0, 255, 255]);
         pairing::Inventory::read(&mut link).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Requests {
+        slots: Cell<usize>,
+        sensor: Cell<usize>,
+    }
+
+    struct OriginalReceiver {
+        receiver: Option<Link>,
+        mouse: Link,
+        probing: bool,
+        requests: Rc<Requests>,
+    }
+
+    impl Transport for OriginalReceiver {
+        fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+            assert_ne!(d[7] & 0x80, 0, "Unexpected write during wake check");
+            self.probing = matches!((d[6], d[7]), (0, 0xbf | 0xc5));
+            if self.probing {
+                self.requests.slots.set(self.requests.slots.get() + 1);
+                self.receiver.as_mut().context("No slot list")?.io.send(d)
+            } else {
+                self.requests.sensor.set(self.requests.sensor.get() + 1);
+                self.mouse.io.send(d)
+            }
+        }
+
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            if self.probing {
+                self.receiver.as_mut().unwrap().io.recv()
+            } else {
+                self.mouse.io.recv()
+            }
+        }
+    }
+
+    fn sleeping_editor(awake: Option<bool>) -> (Session, Rc<Requests>) {
+        let requests = Rc::new(Requests::default());
+        let receiver = awake.map(|value| {
+            crate::simulation::receiver(DONGLE, [2, value.into(), 0, 0xe8, 0, 255, 255])
+        });
+        let mut session = Session {
+            link: Some(Link {
+                pid: DONGLE,
+                io: Box::new(OriginalReceiver {
+                    receiver,
+                    mouse: crate::simulation::power_reports(|| (255, 0, 0)),
+                    requests: requests.clone(),
+                    probing: false,
+                }),
+            }),
+            usb: vec![DONGLE],
+            arrivals: [(
+                DONGLE,
+                crate::catalog::units::Unit::new(DONGLE, b"receiver", 1),
+            )]
+            .into(),
+            receiver_slots: [(DONGLE, slots(DONGLE, DONGLE, false))].into(),
+            last_scan: Some(Instant::now()),
+            observed_slot: Some(1),
+            ..Default::default()
+        };
+        let _ = session.mouse_unavailable();
+        session.failed_mouse_read.as_mut().unwrap().1 = Instant::now() - RETRY;
+        (session, requests)
+    }
+
+    #[test]
+    fn open_editor_checks_only_sleeping_receiver_until_sensor_retry_is_due() {
+        let (mut session, requests) = sleeping_editor(Some(false));
+        let _ = session.mouse_unavailable();
+        session.check_sleeping_receiver(|| unreachable!());
+        assert_eq!(requests.slots.get(), 0);
+        session.failed_mouse_read.as_mut().unwrap().1 = Instant::now() - RETRY;
+        for _ in 0..20 {
+            session.check_sleeping_receiver(|| false);
+            assert!(session.tick().is_none());
+        }
+        assert!(session.last_scan.is_some());
+        assert_eq!(requests.slots.get(), 2);
+        assert_eq!(requests.sensor.get(), 0);
+        session.mouse_wake.checked = Some(Instant::now() - RETRY);
+        session.check_sleeping_receiver(|| false);
+        assert_eq!(requests.slots.get(), 4);
+        assert!(session.tick().is_none());
+        // Firmware can keep reporting sleep even after the sensor is awake.
+        session.failed_mouse_read.as_mut().unwrap().1 = Instant::now() - INVENTORY_INTERVAL;
+        session.check_sleeping_receiver(|| unreachable!());
+        assert!(matches!(session.tick(), Some(Reply::Tick(Some(100), ..))));
+        assert!(requests.sensor.get() > 0);
+    }
+
+    #[test]
+    fn open_editor_resumes_sensor_after_wake_or_unavailable_slot_report() {
+        for awake in [Some(true), None] {
+            let (mut session, requests) = sleeping_editor(awake);
+            session.check_sleeping_receiver(|| true);
+            assert!(session.retrying_mouse());
+            assert_eq!(requests.slots.get(), 0);
+            session.check_sleeping_receiver(|| false);
+            assert!(!session.retrying_mouse());
+            assert!(requests.slots.get() > 0);
+            assert_eq!(requests.sensor.get(), 0);
+            assert_eq!(session.last_scan.is_none(), awake == Some(true));
+            assert!(matches!(session.tick(), Some(Reply::Tick(Some(100), ..))));
+            assert!(requests.sensor.get() > 0);
+        }
+    }
+
+    #[test]
+    fn sleeping_original_does_not_delay_other_routes_or_a_same_path_replug() {
+        use crate::catalog::units::Unit;
+        let (mut session, requests) = sleeping_editor(Some(false));
+        session.arrivals.insert(0xb7, Unit::new(0xb7, b"second", 1));
+        assert!(session.retrying_mouse());
+        session.arrivals.insert(0xb7, Unit::new(0xb7, b"second", 2));
+        assert!(session.retrying_mouse());
+        session
+            .arrivals
+            .insert(DONGLE, Unit::new(DONGLE, b"receiver", 2));
+        session.check_sleeping_receiver(|| unreachable!());
+        assert!(!session.retrying_mouse());
+        assert_eq!(requests.slots.get(), 0);
+        assert!(matches!(session.tick(), Some(Reply::Tick(Some(100), ..))));
+
+        let (mut session, _) = sleeping_editor(Some(false));
+        let delay = |session: &Session| MouseConnection::current(session).unwrap().sensor_retry();
+        assert_eq!(delay(&session), INVENTORY_INTERVAL);
+        for route in [DOCK, WIRED] {
+            session.link.as_mut().unwrap().pid = route;
+            session
+                .arrivals
+                .insert(route, Unit::new(route, b"other route", 1));
+            assert_eq!(delay(&session), RETRY);
+        }
+        session.link.as_mut().unwrap().pid = DONGLE;
+        session.radios.insert(DONGLE, 0x271);
+        session
+            .arrivals
+            .insert(0x271, Unit::new(0x271, b"shared", 1));
+        assert_eq!(delay(&session), RETRY);
+        session.radios.clear();
+        session.receiver_slots.clear();
+        assert_eq!(delay(&session), RETRY);
+        session
+            .receiver_slots
+            .insert(DONGLE, slots(DONGLE, DONGLE, true));
+        assert_eq!(delay(&session), RETRY);
     }
 
     #[test]

@@ -3117,6 +3117,9 @@ impl Session {
         let required = self.units != found.units
             || self.arrivals != found.arrivals
             || self.needs_scan(&found.usb);
+        if !required && self.link.is_some() {
+            self.check_sleeping_receiver(&mut waiting);
+        }
         let wake = !required
             && self.link.is_none()
             && !waiting()
@@ -4950,7 +4953,7 @@ impl Session {
 
     fn retrying_mouse(&self) -> bool {
         self.failed_mouse_read.is_some_and(|(connection, at)| {
-            at.elapsed() < discovery::RETRY
+            at.elapsed() < connection.sensor_retry()
                 && discovery::MouseConnection::current(self) == Some(connection)
         })
     }
