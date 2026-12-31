@@ -13,6 +13,7 @@ mod art;
 mod assignment;
 mod audio_route;
 mod automatic;
+mod automatic_audio;
 mod boards;
 mod characters;
 mod control_target;
@@ -170,6 +171,7 @@ pub struct App {
     turns: Vec<crate::catalog::turn::Rule>,
     pending_turn: Option<crate::catalog::turn::Pending>,
     mixer: mixer::State,
+    automatic_audio: automatic_audio::State,
     surround: Option<crate::catalog::levels::surround::Session>,
     audio_route: audio_route::State,
     game_lights: game_lighting::State,
@@ -289,6 +291,7 @@ impl App {
         Self {
             devices: Default::default(),
             mixer: Default::default(),
+            automatic_audio: Default::default(),
             surround: None,
             audio_route: Default::default(),
             game_lights: Default::default(),
@@ -1501,7 +1504,14 @@ impl App {
                         self.hardware.message = status;
                     }
                 }
-                Reply::WirelessPresence(unit, result) => self.reconnect.presence(unit, result),
+                Reply::WirelessPresence(unit, result) => {
+                    let automatic = self
+                        .automatic_audio
+                        .presence(event.completed, unit, &result);
+                    if !automatic {
+                        self.reconnect.presence(unit, result);
+                    }
+                }
                 Reply::SettingsRestored(unit, result, _) => self.settings_restored(unit, result),
                 Reply::Products(result, explicit) => {
                     self.pair
@@ -2213,6 +2223,8 @@ impl App {
         }
         let mut queue = false;
         let mut local_mouse = None;
+        let fly_bindings = self.dedicated_fly_bindings(key);
+        let mut fly = None;
         ui.vertical(|ui| {
             let a = &mut self.action;
             match a.kind {
@@ -2256,7 +2268,17 @@ impl App {
                         queue = true;
                     }
                 }
-                Dpi => choice(ui, "dpi", DPI, &mut a.value),
+                Dpi => {
+                    choice(ui, "dpi", DPI, &mut a.value);
+                    for (label, binding) in &fly_bindings {
+                        if ui
+                            .link(format!("{} · {label}", tr("On-the-fly Sensitivity")))
+                            .clicked()
+                        {
+                            fly = Some(binding.clone());
+                        }
+                    }
+                }
                 Profile => choice(ui, "slot", SLOTS, &mut a.value),
                 Media => choice(ui, "media", MEDIA, &mut a.value),
                 DpiClutch => {
@@ -2274,6 +2296,11 @@ impl App {
                 | LocalKeymap => {}
             }
         });
+        if let Some(binding) = fly {
+            self.reset_assignment_link();
+            self.action = binding;
+            self.local_macro = None;
+        }
         if let Some(request) = local_mouse
             && let Some(binding) = self.propose(request.action(WIRED))
         {
@@ -2747,6 +2774,11 @@ impl App {
                     Screen::Lighting | Screen::DockLighting => self.lights(ui),
                     Screen::Power => self.power(ui),
                     Screen::Calibration => self.calibration(ui),
+                    Screen::Scrolling => {
+                        ui.add_space(CARD_GAP);
+                        let width = (ui.available_width() - 32.).clamp(1., 520.);
+                        centered_card_grid(ui, width, |ui| self.scroll_panel(ui));
+                    }
                     _ => {
                         ui.add_space(12.);
                         ui.horizontal_top(|ui| {
@@ -2754,14 +2786,7 @@ impl App {
                             ui.add_space(((ui.available_width() - width) * 0.5).max(10.));
                             ui.vertical(|ui| {
                                 ui.set_width(width);
-                                match self.page {
-                                    Screen::Scrolling => {
-                                        let (r, _) = ui
-                                            .allocate_exact_size(vec2(660., 646.), Sense::hover());
-                                        self.scroll_panel(ui, r.min + vec2(30., 0.));
-                                    }
-                                    _ => self.settings(ui),
-                                }
+                                self.settings(ui);
                             });
                         });
                     }

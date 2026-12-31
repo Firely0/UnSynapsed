@@ -389,7 +389,88 @@ pub struct Plan {
     global_wave: bool,
     shared_argb: Option<(super::strips::Ports, u16, Value)>,
 }
+/// Independent fixed LED channels already registered on this exact
+/// connection. Global and docked brightness have different scopes and must
+/// not be combined with per-zone values. Ambiguous profile keys are rejected.
+pub fn fixed_brightness_controls(pid: u16) -> Vec<Control> {
+    let Some(p) = PRODUCTS.get(&pid) else {
+        return Vec::new();
+    };
+    let controls: Vec<_> = p
+        .controls
+        .iter()
+        .copied()
+        .filter(|c| matches!(c, Control::Brightness { .. }))
+        .collect();
+    if controls.len() < 2
+        || controls.iter().any(|c| {
+            matches!(c, Control::Brightness { zone: 0 | 15, .. })
+                || c.label() == "Brightness"
+                || controls
+                    .iter()
+                    .filter(|other| other.label() == c.label())
+                    .count()
+                    != 1
+        })
+    {
+        return Vec::new();
+    }
+    controls
+}
+
 impl Plan {
+    /// Batch existing catalog controls, never invent a global USB selector.
+    /// The ordinary session preflight, readback and rollback still apply.
+    pub fn fixed_brightness(pid: u16, actual: &[(Control, Value)], raw: u8) -> Result<Self> {
+        let controls = fixed_brightness_controls(pid);
+        ensure!(
+            !controls.is_empty() && super::strips::spec(pid).is_none(),
+            "No live lighting endpoint on this connection"
+        );
+        let mut edits = Vec::new();
+        for control in controls {
+            let mut rows = actual.iter().filter(|(c, _)| *c == control);
+            let Some(&(_, previous @ Value::Brightness(_))) = rows.next() else {
+                bail!("Read the live brightness levels first");
+            };
+            ensure!(rows.next().is_none(), "Ambiguous lighting zone");
+            edits.push(Change {
+                pid,
+                control,
+                previous,
+                next: Value::Brightness(raw),
+            });
+        }
+        ensure!(
+            edits.iter().any(|c| c.previous != c.next),
+            "All live zones already match"
+        );
+        Ok(Self {
+            pid,
+            edits,
+            zones: Vec::new(),
+            global_wave: false,
+            shared_argb: None,
+            stored: None,
+            write_only: None,
+        })
+    }
+
+    pub fn fixed_brightness_only(&self) -> bool {
+        if !self.zones.is_empty()
+            || self.edits.is_empty()
+            || super::strips::spec(self.pid).is_some()
+        {
+            return false;
+        }
+        let controls = fixed_brightness_controls(self.pid);
+        controls.len() == self.edits.len()
+            && controls.iter().zip(&self.edits).all(|(control, edit)| {
+                *control == edit.control
+                    && edit.pid == self.pid
+                    && matches!(edit.next, Value::Brightness(_))
+            })
+    }
     pub(super) fn argb_native(ports: super::strips::Ports, mask: u16, effect: Value) -> Self {
         Self {
             pid: super::strips::USB,
@@ -693,6 +774,16 @@ impl Plan {
         new: Value,
         attempted: impl FnOnce(),
     ) -> Result<()> {
+        if self.fixed_brightness_only() {
+            // change_from checks the selected bank and the old level again
+            // before SET. A conflicting GET is not our change to undo.
+            let mut evidence = Some(super::WriteEvidence::NotSent);
+            let result = control.change_from(l, old, new, baseline, None, &mut evidence);
+            if !matches!(evidence, Some(super::WriteEvidence::NotSent)) {
+                attempted();
+            }
+            return result;
+        }
         if matches!(control, Control::Brightness { .. }) {
             // Pin the reviewed bank even if the user cycles profiles during
             // verification. A late acknowledgement only warrants another GET.
@@ -809,6 +900,10 @@ impl Plan {
         msg
     }
     fn verify_zones(&self, l: &mut Link) -> Result<()> {
+        if self.fixed_brightness_only() {
+            // Fixed catalog controls are not discovered Chroma regions.
+            return Ok(());
+        }
         let mut all = Vec::new();
         for c in &PRODUCTS[&self.pid].controls {
             if let Control::Chroma(tx) = c {
@@ -936,6 +1031,7 @@ impl Session {
         ensure!(
             l.pid == plan.pid
                 && (scenes::candidate(l.pid)
+                    || plan.fixed_brightness_only()
                     || monochrome(l.pid)
                     || (matrix::supported(l.pid)
                         && matches!(
@@ -1160,6 +1256,47 @@ mod tests {
     use super::*;
     const TX: u8 = 0x1f;
     const ZONES: [u8; 2] = [4, 5];
+    #[test]
+    fn fixed_brightness_requires_complete_verified_channels() -> Result<()> {
+        for pid in [0x59, 0x5a, 0x60, 0x6f, 0x70] {
+            let controls = fixed_brightness_controls(pid);
+            assert_eq!(controls.len(), 4);
+            let actual: Vec<_> = controls
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (c, Value::Brightness(20 + i as u8)))
+                .collect();
+            let plan = Plan::fixed_brightness(pid, &actual, 150)?;
+            assert!(plan.fixed_brightness_only());
+            assert_eq!(plan.live_edits().len(), controls.len());
+            for (edit, &(c, old)) in plan.live_edits().iter().zip(&actual) {
+                assert!(edit.control == c && edit.previous == old);
+                assert_eq!(edit.next, Value::Brightness(150));
+            }
+            assert!(Plan::fixed_brightness(pid, &actual[1..], 150).is_err());
+            let mut duplicate = actual.clone();
+            duplicate.push(actual[0]);
+            assert!(Plan::fixed_brightness(pid, &duplicate, 150).is_err());
+        }
+        assert!(fixed_brightness_controls(0xffff).is_empty());
+        Ok(())
+    }
+    #[test]
+    fn fixed_brightness_discovery_uses_catalog_capabilities() -> Result<()> {
+        for pid in [0x43, 0x6e, 0x71] {
+            let controls = fixed_brightness_controls(pid);
+            assert_eq!(controls.len(), 2);
+            let actual: Vec<_> = controls
+                .iter()
+                .map(|&c| (c, Value::Brightness(20)))
+                .collect();
+            assert!(Plan::fixed_brightness(pid, &actual, 150)?.fixed_brightness_only());
+        }
+        // A global stored value is not a third independent channel.
+        assert!(fixed_brightness_controls(0xcc).is_empty());
+        assert!(fixed_brightness_controls(0xcd).is_empty());
+        Ok(())
+    }
     #[test]
     fn basilisk_global_wave_uses_only_verified_routes_and_complete_zones() {
         let wave = Value::Preset(presets::Preset::Wave {

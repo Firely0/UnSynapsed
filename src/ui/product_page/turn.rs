@@ -125,32 +125,17 @@ impl App {
         self.product.turn = Some(game);
         ui.add_space(6.);
         overline(ui, tr("Direction"));
-        let (area, _) = ui.allocate_exact_size(vec2(width, 36.), Sense::hover());
         let b = &mut self.product.draft.binding;
-        let mut direction = usize::from(b.mods);
-        segments(
-            ui,
-            area,
-            "turn-direction",
-            &[tr("Right"), tr("Left")],
-            &mut direction,
-        );
-        b.mods = direction as u8;
-        overline(ui, tr("Turn amount"));
-        ui.horizontal(|ui| {
-            ui.add(
-                DragValue::new(&mut b.value)
-                    .range(100..=5000)
-                    .suffix(format!(" {}", tr("reports"))),
-            );
+        preset_choices(ui, &mut b.mods, &[0, 1], |n| {
+            tr(if n == 0 { "Right" } else { "Left" }).to_owned()
+        });
+        ui.horizontal_wrapped(|ui| {
+            overline(ui, &format!("{} ({})", tr("Turn amount"), tr("reports")));
             if small(ui, tr("Reset")).clicked() {
                 b.value = Binding::new(ActionKind::Perfect180).value;
             }
         });
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = width;
-            ui.add(Slider::new(&mut b.value, 100..=5000).show_value(false));
-        });
+        amount(ui, "turn-amount", &mut b.value, 100..=5000, 1, "", true);
         let wrong_slot = self.hardware.connected.contains(&p.pid)
             && self.active_catalog_slot(p.pid).is_some_and(|s| s != 1)
             && !self.catalog_preview(p.pid);

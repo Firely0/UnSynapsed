@@ -29,6 +29,7 @@ pub(super) struct Card {
     pub pid: u16,
     pub(super) number: usize,
     pub status: String,
+    pub connection: String,
     pub charge: Option<crate::catalog::Battery>,
 }
 impl Card {
@@ -651,6 +652,7 @@ impl Window {
                     pid,
                     number,
                     status: app.card_status(pid).to_owned(),
+                    connection: app.hardware.inventory_connection(pid),
                     charge: Self::cached_charge(app, pid),
                 });
             }
@@ -1073,6 +1075,7 @@ impl Window {
         // logic ticks but may never draw another frame before Exit.
         self.save_audio_changes(ctx);
         if closing || waiting || !allow_startup {
+            self.main.automatic_audio.cancel();
             self.lighting_confirmation = None;
         }
         if closing {
@@ -1089,6 +1092,14 @@ impl Window {
                 return false;
             }
             self.synchronize(ctx, allow_startup);
+            // Even when a numbered editor owns the foreground, there is only
+            // one OS default per direction and one worker checking priorities.
+            let audio_ready =
+                allow_startup && !self.peers.values().any(|app| app.blocks_automatic_audio());
+            self.primary.run(|| {
+                self.main
+                    .poll_automatic_audio(ctx, audio_ready, &self.peers)
+            });
             self.poll_notices(ctx);
             self.configure_chroma();
             let enabled = self.main.game_lighting_enabled();
@@ -1128,6 +1139,14 @@ impl eframe::App for Window {
         } else {
             None
         };
+        let audio_editor = self.active.filter(|unit| {
+            self.peers
+                .get(unit)
+                .is_some_and(|a| a.page == Screen::AudioSettings)
+        });
+        if let Some(peer) = audio_editor.and_then(|unit| self.peers.get_mut(&unit)) {
+            self.main.lend_audio_editor(peer);
+        }
         let (next, lighting, tabs, language, request) = self.foreground(|a| {
             if let Some(rules) = rules {
                 a.game_lights.rules = rules;
@@ -1152,6 +1171,9 @@ impl eframe::App for Window {
                 a.devices.window_request.take(),
             )
         });
+        if let Some(peer) = audio_editor.and_then(|unit| self.peers.get_mut(&unit)) {
+            self.primary.run(|| self.main.reclaim_audio_editor(peer));
+        }
         if self.foreground(|app| app.closing) {
             root.ctx().request_repaint();
             return;

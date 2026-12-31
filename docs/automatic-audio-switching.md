@@ -1,0 +1,123 @@
+# Automatic audio switching
+
+Under **Settings > Audio > Audio devices**, you can choose which speakers,
+headphones or microphone become the system default when a device connects.
+Automatic switching is off by default. Playback and microphone settings are
+independent.
+
+## Set up a priority list
+
+1. Connect the devices and check that the operating system lists them in its sound settings.
+2. Under **Playback**, pick a device and choose **Add**. Add a fallback and use
+   the arrows to put your first choice at the top.
+3. Turn on **Automatic** for playback. Set up **Microphone** separately if you
+   want the default input to follow a priority list too.
+
+For example, put your headset above your speakers. When the headset is
+available, the app selects it. When it disconnects, the speakers take over.
+An empty list or a list with no available devices leaves the default alone.
+
+Each list holds up to 16 devices. The app saves display names and hashed
+endpoint identifiers on this computer. The lists apply across profiles and
+numbered device editors. You can close the window and keep UnSynapsed running
+in the tray. Turning off **Automatic** or exiting leaves the current default
+in place. Use your system sound settings to change it.
+
+## What to expect
+
+- Allow a few seconds for a switch. The app looks for two matching observations,
+  checks the device list and default again before switching, then waits four
+  seconds after a change. A receiver may need longer to report its link.
+- Manually changing the default while the old device is still available pauses
+  that direction. Choose **Check again** to resume, or wait until the highest
+  available choice changes. The app can also see a change made by another program.
+- An unavailable device is skipped. If the state of a higher-priority receiver
+  is unknown, the app waits for verification. This can happen with two
+  identical receivers, a missing reply or a stale reading.
+- Apps pinned to a specific device may stay there. Automatic switching does
+  not open a playback or recording stream. Active mixer, surround, microphone
+  test and audio routing sessions can pause switching. If the operating
+  system has no current default, set one in its sound settings first.
+- If a device shows as unavailable after a driver change, check its name in
+  system sound settings. Remove the old entry and add the current one.
+
+## Use different devices in Gaming Mode
+
+Enable the **Gaming Mode** card in **Settings > Audio**. Turn on the directions
+you want to override and check devices from the corresponding normal list.
+Their order follows that list. You can leave normal automatic switching off
+and use just a gaming list.
+
+The app watches supported Gaming Mode indicators and active keyboard blocking
+sessions. Opening a game by itself does not confirm Gaming Mode. One confirmed
+active device is enough. If no device reports active and a relevant reading is
+unknown, the app waits.
+
+**Restore previous settings** returns to the pre-game default only if that
+device is available and the last switch made by the app still applies. A manual
+switch, an unverified change or an unavailable original device can prevent
+restoration. **Keep** leaves the gaming default in place. Turning off the
+override or exiting ends the session without restoring. The pre-game default
+is kept only in memory.
+
+## Exclude fullscreen apps from Gaming Mode and Smart Polling
+
+Open **Settings > Devices > Gaming Mode** even if you have no keyboard
+connected. Under **Fullscreen exceptions (all devices)**, enter one name
+or absolute folder path per line, then choose **Save changes**.
+
+| Platform | Application name to enter |
+| --- | --- |
+| Windows | Executable filename, such as `chrome.exe`. |
+| Linux X11 | Window class, such as `firefox`. Check the second string of `WM_CLASS` with `xprop WM_CLASS`. |
+| Linux Wayland | Executable filename, such as `firefox`. The compositor or focus helper must provide the app identity and fullscreen state. |
+| macOS | Process name, such as `Safari`. Fullscreen detection needs Accessibility permission. |
+
+Names match exactly and ignore case. Use `*` to match any number of characters
+in a name, as in `steamwebhelper.exe*`. A folder includes every subfolder.
+For example, `E:\Games\*` and `E:\Games` are equivalent, and `E:\*` covers
+the drive. Use **Add folder** to browse for a directory. Blank lines
+and duplicates are ignored. Correct any invalid lines and keep the list to
+128 unique entries before saving.
+
+The app checks the path of the running executable without scanning directories.
+Windows drive paths ignore case. Linux and macOS paths are case-sensitive.
+Folders saved for another platform stay in the list but have no effect there.
+With a folder exception active, UnSynapsed needs the absolute executable path
+to activate either automatic feature. Some Wayland focus helpers omit it.
+
+All profiles share the list on this computer. An excluded app counts as
+leaving fullscreen for both automatic features. Manual Gaming Mode and Linked
+Games still work independently. Audio follows the confirmed Gaming Mode state.
+
+## Platform and receiver limits
+
+| Platform | System defaults |
+| --- | --- |
+| Windows | Uses the Windows sound devices and preserves independently configured communications roles. |
+| Linux | Uses local PulseAudio, PipeWire-Pulse or native PipeWire with WirePlumber. |
+| macOS | Uses the CoreAudio input and output devices. |
+
+An operating system can keep a wireless receiver available while the headset
+is off. For supported Razer receivers, the app also checks a verified link
+when it can identify a single matching connection. Ordinary USB, Bluetooth
+and analog devices follow the OS availability report.
+
+### Corsair HS80 MAX Wireless
+
+On Windows, a selected HS80 MAX receiver in an enabled, active list can receive
+read requests for its identity, headset presence and battery status. The check
+requires USB `1B1C:0A97` and a single matching HID control interface in the
+same physical device container. Simply opening Audio does not start this
+check. It changes no headset settings and requires no Corsair application.
+
+This check is experimental. A receiver can report a headset present without
+responding to the battery request. An inconclusive reply stays unknown. Linux
+and macOS skip the HID check and treat a recognized HS80 receiver as unknown.
+If the OS does not expose the receiver's identity, a newly added device can
+appear as an ordinary audio device. A previously recognized HS80 entry still
+requires verification.
+
+The implementation references the [Windows interface and live battery request](https://github.com/BrokeSkill/hs80-max-control)
+and the [Bragi receiver protocol](https://github.com/ToastKiste21/corsair-hs80-max-re/blob/master/docs/bragi_protocol.md).
+See the [protocol notices](hs80-protocol-notice.txt).

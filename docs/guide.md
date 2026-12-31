@@ -16,7 +16,9 @@ Choose **Arrange** on the dashboard. Drag cards within Devices or Modules. With 
 
 Right-click a supported receiver card or its routed device for pairing details. **Open Pairing Utility** selects the receiver for review. For a numbered unit, select its own card first.
 
-Open **UnSynapsed → Devices & Modules**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
+Open **UnSynapsed > Devices & Modules**. Select a row in **Connected hardware** or search the **Device catalog** by product or connection ID. Choose **Open device page** or, for a dedicated editor, **Open device editor**. On supported connections, **Read controls** sits beside **Open device page** even when **Additional controls** is collapsed.
+
+**Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
 
 When you connect two copies of the same model, look for **(1)** and **(2)** on the dashboard and device tabs. Choose the numbered device before editing profiles, changing lighting or assigning buttons. Return to the dashboard to access the main library. For Bluetooth devices, use **Scan paired Bluetooth** first. [Multiple Raptor monitors on Linux](#multiple-raptor-monitors-on-linux) have a separate selection procedure.
 
@@ -316,6 +318,8 @@ Choose **Stop test** to finish. Changing tabs, switching apps or disconnecting t
 A [USB ID](controller-input.md) can identify a controller even when the system provides no readable controller input. This includes older models such as the Serval, Raiju, Panthera and Wolverine Tournament Edition. Connect one controller of that model, check that your system recognizes it as a game controller, then choose **Rescan USB**. Windows requires a matching Windows.Gaming.Input controller. Linux requires read access to a separate gamepad input node. On macOS the test uses an existing Input Monitoring grant and a matching USB gamepad or joystick interface. It never requests permission. The test is unavailable over Bluetooth and on the Wolverine V2 Pro in PC mode (1010 and 1011).
 
 ### Audio and haptics
+
+Under **Settings > Audio > Audio devices**, you can set separate priorities for playback and microphone devices. [Automatic audio switching](automatic-audio-switching.md) follows the first available device in each enabled list while the app is running. The **Gaming Mode** card can override those choices temporarily.
 
 - On Linux, headset volume and mute can use `pactl` or native PipeWire with `pw-dump` and `wpctl`. Uneven channel levels use `pw-cli` to preserve your balance. The app checks which USB device owns the output or microphone before adjusting it.
 - For mic EQ and local enhancements in games or calls, see [Linux audio for other apps](controls.md#linux-audio-for-other-apps). If playback EQ cannot read the receiver, check [USB audio permissions](#usb-audio-permissions).

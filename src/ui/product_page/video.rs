@@ -291,6 +291,7 @@ mod tests {
                 pid,
                 number: i + 1,
                 status: String::new(),
+                connection: String::new(),
                 charge: None,
             });
         }

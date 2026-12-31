@@ -547,8 +547,82 @@ impl App {
         }
         buttons
     }
+    fn dedicated_fly_buttons(
+        &self,
+        p: &crate::catalog::Product,
+        sensor: Sensor,
+        chord: Chord,
+    ) -> Vec<String> {
+        if self.sensitivity_scope(sensor).is_none() {
+            return Vec::new();
+        }
+        p.layout()
+            .buttons
+            .iter()
+            .flat_map(|input| {
+                let id = crate::catalog::buttons::mouse_id(p, &input.input, &input.view);
+                [false, true].into_iter().filter_map(move |shift| {
+                    let key = u16::from(id?) + 256 * u16::from(shift);
+                    let binding = Binding::from_report(self.snap.bindings.get(&key)?)?;
+                    (binding == chord.binding()).then(|| {
+                        let name = crate::i18n::input_caption(&input.label);
+                        if shift {
+                            format!("{name} (Hypershift)")
+                        } else {
+                            name
+                        }
+                    })
+                })
+            })
+            .collect()
+    }
+
+    fn fly_sensor(&self, p: &crate::catalog::Product) -> Option<Sensor> {
+        if p.dedicated() {
+            let sensor = Sensor::new(self.pid)?;
+            if p.model == sensor.model && Self::dedicated_fly_available(sensor.pid) {
+                return Some(sensor);
+            }
+            return None;
+        }
+        Sensor::new(p.pid)
+    }
+
+    /// The dedicated editor can reuse an explicitly configured global
+    /// shortcut. Do not publish a new wheel link before a hardware write.
+    pub(in crate::ui) fn dedicated_fly_bindings(&self, key: u16) -> Vec<(String, Binding)> {
+        if !Self::dedicated_fly_available(self.pid)
+            || !route(self.pid).model.has_key(key as u8)
+            || matches!(key as u8, 1 | 9 | 10)
+            || !assignment::mouse_kind(key, ActionKind::Shortcut)
+        {
+            return Vec::new();
+        }
+        let Some(sensor) = Sensor::new(self.pid) else {
+            return Vec::new();
+        };
+        // The global shortcut can outlive this profile's opt-out. Offering
+        // it here would put a plain function key on the mouse with no action.
+        if !sensitivity::fly_enabled(self, sensor.model) {
+            return Vec::new();
+        }
+        self.global_links()
+            .iter()
+            .filter(|link| {
+                link.enabled
+                    && link.action
+                        == (Destination::Sensitivity {
+                            model: sensor.model,
+                            action: Adjustment::OnTheFly,
+                        })
+                    && sensitivity::can_bind(&link.action, link.chord)
+            })
+            .map(|link| (link.chord.label(), link.chord.binding()))
+            .collect()
+    }
+
     pub(in crate::ui) fn software_fly_card(&mut self, ui: &mut Ui, p: &crate::catalog::Product) {
-        let Some(sensor) = Sensor::new(p.pid) else {
+        let Some(sensor) = self.fly_sensor(p) else {
             return;
         };
         let Some(field) = crate::panels::sensitivity(sensor.model) else {
@@ -576,7 +650,8 @@ impl App {
                 }
             }
             let enabled = sensitivity::fly_enabled(self, p.model);
-            let mappable = p.layout().buttons.iter().any(|b| {
+            let dedicated = p.dedicated();
+            let mappable = dedicated || p.layout().buttons.iter().any(|b| {
                 crate::catalog::buttons::physical(p, &b.input, &b.view).is_some()
                     && App::wheel_button_input(p, b, false)
             });
@@ -595,7 +670,7 @@ impl App {
             ui.label(tr("DPI step"));
             let current = sensitivity::fly_step(self, p.model);
             let steps = sensitivity::fly_steps(p.model);
-            let choice = ui.add_enabled_ui(enabled && !self.fly_controls_pid(p.pid), |ui| {
+            let choice = ui.add_enabled_ui(enabled && !self.fly_controls_pid(sensor.pid), |ui| {
                 crate::ui::hardware::numeric_choices(ui, &steps, 500, Some(current as u16), "DPI")
             }).inner;
             if let Some(step) = choice {
@@ -607,31 +682,29 @@ impl App {
                 self.update_library(next);
             }
             ui.add_space(8.);
-            egui::Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .corner_radius(4)
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let range = trf!("{0}–{1} DPI", field.min, field.max);
-                    let width = ui.available_width();
-                    let title = tr("Live sensitivity");
-                    let measure = |text: &str| ui.painter().layout_no_wrap(
-                        text.to_owned(), egui::FontId::proportional(14.), ui.visuals().text_color(),
-                    ).size().x;
-                    if measure(title) + measure(&range) + 24. <= width {
-                        ui.allocate_ui_with_layout(egui::vec2(width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.label(title);
-                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                caption(ui, range);
-                            });
-                        });
-                    } else {
+            // Keep the live row on the card's own background and inset,
+            // so its shared catalog rail aligns with the main DPI rail.
+            ui.scope(|ui| {
+                ui.set_min_width(ui.available_width());
+                let range = trf!("{0}–{1} DPI", field.min, field.max);
+                let width = ui.available_width();
+                let title = tr("Live sensitivity");
+                let measure = |text: &str| ui.painter().layout_no_wrap(
+                    text.to_owned(), egui::FontId::proportional(14.), ui.visuals().text_color(),
+                ).size().x;
+                if measure(title) + measure(&range) + 24. <= width {
+                    ui.allocate_ui_with_layout(egui::vec2(width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.label(title);
-                        caption(ui, range);
-                    }
-                    self.software_fly_live_row(ui, p, true);
-                });
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            caption(ui, range);
+                        });
+                    });
+                } else {
+                    ui.label(title);
+                    caption(ui, range);
+                }
+                self.software_fly_live_row(ui, p, true);
+            });
             ui.add_space(10.);
             ui.separator();
             ui.add_space(8.);
@@ -642,7 +715,11 @@ impl App {
             let has_shortcut = !links.is_empty();
             let mut assigned = false;
             for link in links {
-                let buttons = self.saved_shortcut_buttons(p, link.chord);
+                let buttons = if dedicated {
+                    self.dedicated_fly_buttons(p, sensor, link.chord)
+                } else {
+                    self.saved_shortcut_buttons(p, link.chord)
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Shortcut"));
                     ui.label(RichText::new(link.chord.label()).color(GREEN));
@@ -660,7 +737,12 @@ impl App {
                     ui.colored_label(Color32::LIGHT_RED, notice(error));
                 }
             }
-            if !assigned && !mappable {
+            if dedicated && !has_shortcut {
+                if ui.link(tr("Edit app shortcuts")).clicked() {
+                    self.go(Screen::Shortcuts);
+                }
+                caption(ui, tr(sensitivity::HOLD_KEY));
+            } else if !assigned && !mappable {
                 caption(ui, tr("This mouse has no verified button mapping. Use a function key in App Shortcuts."));
             } else if !assigned {
                 ui.add_space(8.);
@@ -683,7 +765,7 @@ impl App {
         p: &crate::catalog::Product,
         stage_row: bool,
     ) {
-        let Some(sensor) = Sensor::new(p.pid) else {
+        let Some(sensor) = self.fly_sensor(p) else {
             return;
         };
         let Some(field) = crate::panels::sensitivity(sensor.model) else {
@@ -698,7 +780,7 @@ impl App {
             && live.is_some()
             && !separate
             && self.scene_ready()
-            && !self.fly_controls_pid(p.pid);
+            && !self.fly_controls_pid(sensor.pid);
         let before = live.map(|v| v[0]).unwrap_or(field.min as u16);
         // Invalidate a drag and its commit when either identity changes,
         // including a slot replaced with another profile at the same DPI.
@@ -712,8 +794,8 @@ impl App {
                 s.key.as_ref().map(|k| (&k.label, k.identity)),
             )
         });
-        let id = ui.id().with(("fly-live-dpi", p.pid, identity, live));
-        if let Some(dpi) = slider::live_dpi(ui, id, field, before, ready, stage_row)
+        let id = ui.id().with(("fly-live-dpi", sensor.pid, identity, live));
+        if let Some(dpi) = slider::live_dpi(ui, id, field, before, ready, live.is_some(), stage_row)
             && let Some(scope) = scope.as_ref()
             && let Some(request) = self.fly_manual(p, scope, [before; 2], [dpi; 2])
         {
@@ -723,7 +805,8 @@ impl App {
             caption(ui, format!("X {x} DPI · Y {y} DPI"));
         } else if live.is_none() || scope.is_none() {
             caption(ui, tr("Read controls on the same mouse first"));
-            if enabled
+            if !p.dedicated()
+                && enabled
                 && self.hardware.selected == Some(p.pid)
                 && self.hardware.connected.contains(&p.pid)
                 && ui.is_enabled()
@@ -738,6 +821,17 @@ impl App {
         }
     }
     fn fly_live(&self, p: &crate::catalog::Product) -> Option<[u16; 2]> {
+        if p.dedicated() {
+            let sensor = self.fly_sensor(p)?;
+            self.sensitivity_scope(sensor)?;
+            let field = crate::panels::sensitivity(sensor.model)?;
+            return self
+                .snap
+                .dpi
+                .iter()
+                .all(|dpi| (field.min..=field.max).contains(&i32::from(*dpi)))
+                .then_some(self.snap.dpi);
+        }
         if self.hardware.selected != Some(p.pid) || self.catalog_preview(p.pid) {
             return None;
         }
@@ -757,10 +851,10 @@ impl App {
         old: [u16; 2],
         target: [u16; 2],
     ) -> Option<crate::catalog::sensitivity::Request> {
-        let sensor = Sensor::new(p.pid)?;
+        let sensor = self.fly_sensor(p)?;
         if !self.scene_ready()
             || !sensitivity::fly_enabled(self, p.model)
-            || self.fly_controls_pid(p.pid)
+            || self.fly_controls_pid(sensor.pid)
             || self.fly_live(p) != Some(old)
             || old[0] != old[1]
             || self.sensitivity_scope(sensor).as_ref() != Some(scope)
@@ -1986,6 +2080,83 @@ mod tests {
         }
         assert!(app.global_links().is_empty());
         assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn dedicated_fly_uses_verified_route_snapshot_and_existing_shortcut() {
+        use crate::catalog::units::Unit;
+        use crate::product::Preference;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        let p = &PRODUCTS[&WIRED];
+        let chord = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        let link = Link {
+            enabled: true,
+            chord,
+            action: Destination::Sensitivity {
+                model: WIRED,
+                action: Adjustment::OnTheFly,
+            },
+        };
+        let profiles = app.library.products.entry(WIRED).or_default();
+        profiles
+            .preferences
+            .entry(profiles.selected.clone())
+            .or_default()
+            .insert(sensitivity::FLY_ENABLED.into(), Preference::Toggle(true));
+        assert!(app.save_global_links(vec![link]));
+        for route in ROUTES {
+            assert!(App::dedicated_fly_available(route.id));
+            app.pid = route.id;
+            app.online = true;
+            app.p.name = "On mouse".into();
+            app.snap.slot = 1;
+            app.snap.dpi = [800; 2];
+            app.hardware.arrivals.clear();
+            app.hardware
+                .arrivals
+                .insert(route.id, Unit::new(route.id, b"mouse", 1));
+            let sensor = Sensor::new(route.id).unwrap();
+            assert_eq!(app.fly_sensor(p), Some(sensor));
+            assert_eq!(app.fly_live(p), Some([800; 2]));
+            let scope = app.sensitivity_scope(sensor).unwrap();
+            let request = app.fly_manual(p, &scope, [800; 2], [1200; 2]).unwrap();
+            assert_eq!(request.sensor, sensor);
+            assert_eq!(request.expected, Some(1));
+            assert_eq!(request.expected_key, app.snap.active_key());
+            assert!(
+                app.dedicated_fly_bindings(4)
+                    .iter()
+                    .any(|(_, b)| *b == chord.binding())
+            );
+            assert!(app.dedicated_fly_bindings(1).is_empty());
+            assert!(app.dedicated_fly_bindings(9).is_empty());
+            app.snap.dpi = [900; 2];
+            assert!(app.fly_manual(p, &scope, [800; 2], [1200; 2]).is_none());
+            app.snap.dpi = [800; 2];
+            app.hardware
+                .arrivals
+                .insert(route.id, Unit::new(route.id, b"mouse", 2));
+            assert!(app.fly_manual(p, &scope, [800; 2], [1200; 2]).is_none());
+            app.online = false;
+            assert!(app.fly_live(p).is_none());
+            assert!(app.pending.is_none());
+        }
+        assert!(!App::dedicated_fly_available(0x2b3));
+        app.pid = WIRED;
+        app.online = true;
+        let profiles = app.library.products.get_mut(&WIRED).unwrap();
+        profiles
+            .preferences
+            .get_mut(&profiles.selected)
+            .unwrap()
+            .insert(sensitivity::FLY_ENABLED.into(), Preference::Toggle(false));
+        assert!(app.dedicated_fly_bindings(4).is_empty());
+        assert_eq!(app.global_links().len(), 1);
     }
 
     #[test]

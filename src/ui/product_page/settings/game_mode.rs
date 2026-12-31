@@ -725,7 +725,7 @@ impl App {
             return;
         }
         let game = if active.fullscreen {
-            crate::foreground::polling_active().is_some_and(|(full, _)| full)
+            crate::foreground::gaming::active() == Some(true)
         } else {
             self.games.game_open()
         };

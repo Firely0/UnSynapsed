@@ -313,6 +313,7 @@ impl Editor {
                 let min = (pad::limits(p.model).0 / 1000) as u8;
                 strokes::slider(
                     ui,
+                    "analog-threshold",
                     &mut self.threshold,
                     min,
                     max,
@@ -321,7 +322,14 @@ impl Editor {
             }
             ui.separator();
             overline(ui, tr("Preview"));
-            strokes::slider(ui, &mut self.preview, 0, max, ui.available_width() - 88.);
+            strokes::slider(
+                ui,
+                "analog-preview",
+                &mut self.preview,
+                0,
+                max,
+                ui.available_width() - 88.,
+            );
             if let Some(rule) = self.rule() {
                 let value = rule.value(p.model, u16::from(self.preview) * 1000);
                 let label = if !target.analog() {
@@ -390,25 +398,9 @@ impl App {
             caption(ui, notice(e.to_string()));
         }
         let valid = (remove || rule.is_some() && result.is_ok()) && self.pending.is_none();
-        let mut cancel = false;
-        let mut save = false;
-        footer.horizontal(|ui| {
-            cancel = ui
-                .add_sized([84., 26.], Button::new(tr("CANCEL")))
-                .clicked();
-            save = ui
-                .add_enabled(
-                    valid,
-                    Button::new(RichText::new(tr("SAVE LOCALLY")).color(if valid {
-                        BLACK
-                    } else {
-                        SOFT
-                    }))
-                    .min_size(vec2(121., 26.))
-                    .fill(if valid { GREEN } else { TILE }),
-                )
-                .clicked();
-        });
+        let (cancel, save_button) =
+            assignment::save_actions(footer, assignment::SaveKind::Local, valid);
+        let save = save_button.clicked();
         self.desk.changes.note(
             &self.product.draft.binding,
             self.product.draft.name.as_deref(),

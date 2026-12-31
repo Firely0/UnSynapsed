@@ -191,14 +191,23 @@ impl App {
                         self.photos.draw(ui, p.model, bounds.shrink(8.));
                     } else {
                         heading(ui, tr("Test the performance of your thumbstick"));
-                        ui.columns(2, |cols| {
-                            for (i, col) in cols.iter_mut().enumerate() {
-                                col.vertical_centered(|ui| {
-                                    stick(ui, e.state.map(|s| s.sticks[i]), None);
-                                    caption(ui, tr(Part::STICKS[i].name()));
-                                });
+                        let draw = |ui: &mut Ui, i: usize| {
+                            ui.vertical_centered(|ui| {
+                                stick(ui, e.state.map(|s| s.sticks[i]), None);
+                                caption(ui, tr(Part::STICKS[i].name()));
+                            });
+                        };
+                        if ui.available_width() >= 376. {
+                            ui.columns(2, |cols| {
+                                for (i, col) in cols.iter_mut().enumerate() {
+                                    draw(col, i);
+                                }
+                            });
+                        } else {
+                            for i in 0..2 {
+                                draw(ui, i);
                             }
-                        });
+                        }
                         ui.add_space(22.);
                         ui.label(tr("Would you like to recalibrate your thumbsticks?"));
                     }
@@ -213,15 +222,9 @@ impl App {
                         if !spec.triggers() && parts[0].trigger() {
                             continue;
                         }
-                        ui.columns(2, |cols| {
-                            for (col, part) in cols.iter_mut().zip(parts) {
-                                col.vertical_centered(|ui| {
-                                    if primary(ui, &crate::i18n::uppercase(tr(part.name())), can_start) {
-                                        e.queued = Some(Action::Begin(part));
-                                    }
-                                });
-                            }
-                        });
+                        if let Some(part) = calibration_pair(ui, parts, can_start) {
+                            e.queued = Some(Action::Begin(part));
+                        }
                     }
                     if !e.message.is_empty() {
                         ui.label(crate::i18n::notice(&e.message));
@@ -419,9 +422,80 @@ fn trigger_meter(ui: &mut Ui, s: State) {
     );
 }
 
+// Keep left and right under their respective sides of the controller.
+// Stack a pair when a translation cannot fit in half of the card.
+fn calibration_pair(ui: &mut Ui, parts: [Part; 2], enabled: bool) -> Option<Part> {
+    let labels = parts.map(|part| crate::i18n::uppercase(tr(part.name())));
+    let half = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+    let inline = labels
+        .iter()
+        .all(|s| text_width(ui, s, 14.).ceil() + 2. * ui.spacing().button_padding.x + 6. <= half);
+    let mut clicked = None;
+    let mut draw = |ui: &mut Ui, index: usize| {
+        ui.vertical_centered(|ui| {
+            if primary(ui, &labels[index], enabled) {
+                clicked = Some(parts[index]);
+            }
+        });
+    };
+    if inline {
+        ui.columns(2, |cols| {
+            for (i, col) in cols.iter_mut().enumerate() {
+                draw(col, i);
+            }
+        });
+    } else {
+        draw(ui, 0);
+        draw(ui, 1);
+    }
+    clicked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn left_and_right_targets_align_or_stack_in_each_language() {
+        let old = crate::i18n::Language::current();
+        let ctx = Context::default();
+        for &lang in crate::i18n::Language::ALL {
+            lang.activate();
+            crate::ui::style::configure(&ctx);
+            for width in [238., 528.] {
+                for pair in [Part::TRIGGERS, Part::STICKS] {
+                    let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                        ui.set_width(width);
+                        assert_eq!(calibration_pair(ui, pair, true), None);
+                    });
+                    let labels: Vec<_> = frame
+                        .shapes
+                        .iter()
+                        .filter_map(|s| {
+                            let Shape::Text(t) = &s.shape else {
+                                return None;
+                            };
+                            let rect = t.visual_bounding_rect();
+                            assert!(!t.galley.elided && s.clip_rect.expand(2.).contains_rect(rect));
+                            Some(rect)
+                        })
+                        .collect();
+                    assert_eq!(labels.len(), 2, "{}", lang.code());
+                    let (a, b) = (labels[0], labels[1]);
+                    if a.bottom() >= b.top() {
+                        assert!(
+                            a.right() < width * 0.5 && b.left() > width * 0.5,
+                            "{}",
+                            lang.code()
+                        );
+                    } else {
+                        assert!((a.center().x - b.center().x).abs() < 3.);
+                    }
+                }
+            }
+        }
+        old.activate();
+    }
 
     fn sample(part: Part, step: usize) -> State {
         State {

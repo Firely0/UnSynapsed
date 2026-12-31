@@ -33,8 +33,9 @@ mod tests {
     #[test]
     fn uses_the_full_sensitivity_range_when_available() {
         assert_eq!(limits(0x0062), Some((200, 7_200, 100)));
-        assert_eq!(limits(0x00c7), Some((100, 30_000, 50)));
-        assert_eq!(limits(0x00c8), Some((100, 30_000, 50)));
+        for pid in [0x00c7, 0x00c8, 0x00d0, 0x00d1] {
+            assert_eq!(limits(pid), Some((100, 30_000, 50)));
+        }
         assert_eq!(limits(0xffff), None);
     }
 }

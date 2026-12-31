@@ -7,13 +7,14 @@ use crate::{
 };
 use std::collections::BTreeMap;
 mod adaptive;
-pub(in crate::ui) use adaptive::power_description;
+pub(in crate::ui) use adaptive::{power_description, profile_switch_off_card, switch_off_rows};
 mod app_audio;
 pub(crate) use app_audio::app_audio_routes;
 #[cfg(any(windows, target_os = "macos"))]
 pub(in crate::ui) use app_audio::picker::CablePicker;
 mod audio;
 mod boss;
+mod controller_grid;
 mod display;
 mod equalizer;
 mod fans;
@@ -24,6 +25,7 @@ pub(super) mod instructions;
 mod layout;
 mod lighting;
 pub(in crate::ui) use lighting::draw_still;
+pub(in crate::ui) use lighting::profile_brightness;
 #[cfg(windows)]
 pub(super) mod loupedeck;
 mod performance;
@@ -32,7 +34,7 @@ mod power_sources;
 mod rates;
 pub(super) mod report;
 pub(super) mod setup;
-pub(in crate::ui) use layout::{Hit, matches_extra};
+pub(in crate::ui) use layout::{Hit, matches_extra, shared_catalog_card};
 mod speakers;
 mod surround;
 mod voice;
@@ -93,7 +95,21 @@ fn explicit_master_field(g: &Group) -> Option<&'static str> {
 }
 
 fn local_header_field(g: &Group) -> Option<&'static str> {
-    if (g.hardware.is_some() && g.name != "Volume")
+    // Model-only connections can retain a saved sensitivity mode without
+    // exposing a live stage table. Use the same dynamic header as native DPI.
+    if g.hardware.is_none() && g.name == "Sensitivity" {
+        return g.fields.iter().find_map(|&f| {
+            (f.kind == "toggle" && f.label == "Sensitivity Stages").then_some(f.label.as_str())
+        });
+    }
+    // Mixer brightness is a verified hardware range, but its accompanying
+    // Enabled preference belongs to the local profile. Keep those routes
+    // independent while placing the explicit local switch in the header.
+    let mixer_lighting = matches!(
+        (g.name, g.hardware),
+        ("Fader Base", Some("Fader Base")) | ("Bleep Button", Some("Bleep Button"))
+    );
+    if (g.hardware.is_some() && g.name != "Volume" && !mixer_lighting)
         || matches!(
             g.name,
             "Smart Dimming" | "Switch Off Lighting" | "Effects" | "Audio Enhancement"
@@ -127,14 +143,11 @@ fn edit(
                 _ => "",
             };
             if f.options.len() <= 6 {
-                let names = f.options.iter().map(|s| tr(s)).collect::<Vec<_>>();
-                let index = f
-                    .options
-                    .iter()
-                    .position(|s| s == selected)
-                    .unwrap_or(names.len());
-                if let Some(i) = option_strip(ui, &names, index) {
-                    change = Some(Preference::Choice(f.options[i].clone()));
+                let choices: Vec<_> = f.options.iter().map(String::as_str).collect();
+                let mut choice = selected;
+                preset_choices(ui, &mut choice, &choices, |value| tr(value).into());
+                if choice != selected {
+                    change = Some(Preference::Choice(choice.into()));
                 }
             } else {
                 card_combo(
@@ -194,15 +207,38 @@ fn edit(
     change
 }
 
-fn smart_polling_header(ui: &mut Ui, p: &Product, requested: &mut bool, enabled: bool) {
-    header_row(ui, |ui| {
-        ui.add_enabled_ui(enabled, |ui| {
-            leading_header_switch(ui, requested, tr("SMART POLLING RATE SWITCHER")).on_hover_text(
-                tr("Select different desktop and full-screen rates to start or stop switching."),
-            );
-        });
-        crate::ui::style::FeatureDisclosure::polling(p).show_inline(ui);
-    });
+/// Generic UI state for the shared full-screen polling editor. The caller
+/// owns rule validation, confirmation and persistence.
+pub(in crate::ui) struct SmartPollingFields<'a> {
+    pub requested: &'a mut bool,
+    pub switch_enabled: bool,
+    pub disclosure: FeatureDisclosure,
+    pub rates: &'a [u16],
+    pub limit: u16,
+    pub selected: Option<u16>,
+    pub rates_enabled: bool,
+}
+
+pub(in crate::ui) fn smart_polling_fields(
+    ui: &mut Ui,
+    fields: SmartPollingFields<'_>,
+    notes: impl FnOnce(&mut Ui),
+) -> Option<u16> {
+    ui.add_space(10.);
+    polling_switch_header(
+        ui,
+        fields.requested,
+        fields.switch_enabled,
+        fields.disclosure,
+    );
+    notes(ui);
+    ui.add_enabled_ui(fields.rates_enabled, |ui| {
+        ui.push_id("fullscreen-polling", |ui| {
+            hardware::rate_choices(ui, fields.rates, fields.limit, fields.selected)
+        })
+        .inner
+    })
+    .inner
 }
 
 fn switcher_rule(
@@ -651,6 +687,28 @@ fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
             model_fields: vec![],
         });
     }
+    // A discoverable lighting interface owns its common Brightness card
+    // even before individual zones have been read. The fields below are
+    // subsequently merged into that same card instead of a local duplicate.
+    if section == "Lighting"
+        && !crate::studio::quick::separate_brightness(p.pid)
+        && (p
+            .controls
+            .iter()
+            .any(|c| matches!(c, crate::catalog::Control::Brightness { .. }))
+            || crate::catalog::scenes::candidate(p.pid)
+                && p.controls
+                    .iter()
+                    .any(|c| matches!(c, crate::catalog::Control::Chroma(_))))
+        && !groups.iter().any(|g| g.hardware == Some("Brightness"))
+    {
+        groups.push(Group {
+            name: "Brightness",
+            hardware: Some("Brightness"),
+            fields: vec![],
+            model_fields: vec![],
+        });
+    }
     for panel in panels::for_tab(p.model, section) {
         if screens::handles(p.pid, &panel.title)
             || screens::laptop_rate(p.pid) == Some(panel.title.as_str())
@@ -873,6 +931,138 @@ struct Form {
     report: Option<(&'static str, String)>,
 }
 
+// Keep each effect's level beside its own switch without changing keys
+// or hiding unpaired ranges on other devices.
+fn ordered_fields(group: &Group) -> Vec<&'static Field> {
+    if !matches!(
+        group.name,
+        "Mic Enhancement" | "Mic Enhancements" | "Audio Enhancement" | "Enhancements"
+    ) {
+        return group.fields.clone();
+    }
+    let mut result = Vec::with_capacity(group.fields.len());
+    for &field in &group.fields {
+        if field.kind == "range"
+            && let Some(name) = field.label.strip_suffix(" Level")
+            && group
+                .fields
+                .iter()
+                .any(|f| f.kind == "toggle" && f.label == name)
+        {
+            continue;
+        }
+        result.push(field);
+        if field.kind == "toggle" {
+            let label = format!("{} Level", field.label);
+            if let Some(&level) = group
+                .fields
+                .iter()
+                .find(|f| f.kind == "range" && f.label == label)
+            {
+                result.push(level);
+            }
+        }
+    }
+    result
+}
+
+/// One effect switch and its optional strength slider. The callers retain
+/// their own native/local state, defaults, legacy conversions and save paths.
+fn effect_control(
+    ui: &mut Ui,
+    header: Option<CardHeaderSwitch>,
+    label: &str,
+    on: &mut bool,
+    level: Option<(&Field, &mut i32)>,
+) -> (bool, bool) {
+    let switched = master_switch(ui, header, on, label).changed();
+    let adjusted = level.is_some_and(|(field, value)| {
+        amount(
+            ui,
+            "effect-level",
+            value,
+            field.min..=field.max,
+            field.step,
+            &unit(field),
+            *on,
+        )
+    });
+    (switched, adjusted)
+}
+
+// Pair only actual local fields that describe one effect. In particular,
+// a hardware mute, a microphone volume or an unrelated slider isn't a pair.
+fn effect_level_for(section: &str, group: &Group, toggle: &Field) -> Option<&'static Field> {
+    if toggle.kind != "toggle"
+        || group.hardware.is_some()
+        || !matches!(section, "Mic" | "Enhancement" | "Sound")
+    {
+        return None;
+    }
+    let named = format!("{} Level", toggle.label);
+    let single = toggle.label == "Enabled"
+        && matches!(
+            group.name,
+            "Bass Boost" | "Sound Normalization" | "Voice Clarity"
+        );
+    if !single
+        && !matches!(
+            group.name,
+            "Audio Enhancement"
+                | "Mic Enhancement"
+                | "Mic Enhancements"
+                | "Enhancements"
+                | "Microphone"
+        )
+    {
+        return None;
+    }
+    let mut matching = group.fields.iter().copied().filter(|field| {
+        field.kind == "range" && (field.label == named || (single && field.label == group.name))
+    });
+    let level = matching.next()?;
+    matching.next().is_none().then_some(level)
+}
+
+fn power_preference_field(section: &str, group: &Group, f: &Field) -> bool {
+    section == "Power"
+        && match (f.label.as_str(), f.unit.as_str(), f.kind.as_str()) {
+            ("Timeout", "min", "range" | "choice") => matches!(
+                group.name,
+                "Wireless Power Saving" | "Power Saving" | "Dim Lighting"
+            ),
+            ("Battery Threshold", "%", "range") => {
+                matches!(group.name, "Low Power Mode" | "Low Battery Effects")
+            }
+            _ => false,
+        }
+}
+
+fn power_preference(ui: &mut Ui, f: &Field, current: Option<&Preference>) -> Option<Preference> {
+    let current = current.filter(|v| valid(f, v));
+    ui.label(tr(&f.label));
+    if f.kind == "choice" {
+        let selected = match current {
+            Some(Preference::Choice(s)) => s.as_str(),
+            _ => "",
+        };
+        let choices: Vec<_> = f.options.iter().map(String::as_str).collect();
+        let mut next = selected;
+        preset_choices(ui, &mut next, &choices, |value| trf!("{0} min", tr(value)));
+        return (next != selected).then(|| Preference::Choice(next.into()));
+    }
+    let mut value = match current {
+        Some(Preference::Number(n)) => *n,
+        _ => f.min,
+    };
+    let changed = if f.unit == "min" {
+        hardware::power_minutes_fields(ui, "model-level", &mut value, f.min..=f.max, f.step)
+    } else {
+        hardware::power_percent_fields(ui, "model-level", &mut value, f.min..=f.max, f.step)
+    };
+    changed.then_some(Preference::Number(value))
+}
+
 impl Form {
     fn model_values(&self, section: &str, group: &Group) -> Vec<String> {
         group
@@ -910,21 +1100,82 @@ impl Form {
         section: &str,
         group: &Group,
         header: Option<(&str, CardHeaderSwitch)>,
+        pid: Option<u16>,
     ) {
-        for f in &group.fields {
+        for f in ordered_fields(group) {
             if f.label == "Quick Effect" {
+                continue;
+            }
+            if group.fields.iter().any(|toggle| {
+                effect_level_for(section, group, toggle).is_some_and(|level| level.label == f.label)
+            }) {
                 continue;
             }
             let k = key(section, group.name, &f.label);
             ui.push_id(&k, |ui| {
+                if let Some(level) = effect_level_for(section, group, f) {
+                    let level_key = key(section, group.name, &level.label);
+                    let mut on = matches!(self.get(&k), Some(Preference::Toggle(true)));
+                    let mut value = match self.get(&level_key).filter(|v| valid(level, v)) {
+                        Some(Preference::Number(n)) => *n,
+                        _ => level.min,
+                    };
+                    let (switched, adjusted) = effect_control(
+                        ui,
+                        header
+                            .filter(|(label, _)| *label == f.label)
+                            .map(|(_, slot)| slot),
+                        tr(&f.label),
+                        &mut on,
+                        Some((level, &mut value)),
+                    );
+                    if switched {
+                        self.set(k.clone(), Preference::Toggle(on));
+                    }
+                    if adjusted {
+                        self.set(level_key, Preference::Number(value));
+                    }
+                    return;
+                }
+                if power_preference_field(section, group, f) {
+                    if let Some(value) = power_preference(ui, f, self.get(&k)) {
+                        self.set(k.clone(), value);
+                    }
+                    return;
+                }
                 // Preserve the same saved preference and completed-edit path.
                 if let Some((label, slot)) = header
                     && f.label == label
                     && f.kind == "toggle"
                 {
                     let mut on = matches!(self.get(&k), Some(Preference::Toggle(true)));
-                    if slot.show(ui, &mut on, tr(&f.label)).changed() {
+                    let response = if group.name == "Sensitivity" && f.label == "Sensitivity Stages"
+                    {
+                        slot.dynamic(ui, &mut on, tr("Sensitivity"), tr("Sensitivity Stages"))
+                    } else {
+                        slot.show(ui, &mut on, tr(&f.label))
+                    };
+                    if response.changed() {
                         self.set(k.clone(), Preference::Toggle(on));
+                    }
+                    return;
+                }
+                if let Some(pid) = pid
+                    && section == "Performance"
+                    && group.name == "Sensitivity"
+                    && group.hardware.is_none()
+                    && f.kind == "range"
+                    && f.label == "Sensitivity"
+                    && f.unit == "DPI"
+                {
+                    let before = match self.get(&k).filter(|v| valid(f, v)) {
+                        Some(Preference::Number(n)) => *n,
+                        _ => f.min,
+                    };
+                    let mut dpi = before as u16;
+                    sensitivity::model_sensitivity(ui, f, &mut dpi, pid);
+                    if before != i32::from(dpi) {
+                        self.set(k.clone(), Preference::Number(dpi.into()));
                     }
                     return;
                 }
@@ -948,6 +1199,103 @@ impl Form {
 }
 
 impl Form {
+    fn sensor_fields(
+        &mut self,
+        ui: &mut Ui,
+        section: &str,
+        group: &Group,
+        header: Option<CardHeaderSwitch>,
+    ) {
+        use crate::catalog::advanced::MODES;
+        let enabled_key = key(section, group.name, "Enabled");
+        let mut enabled = matches!(self.get(&enabled_key), Some(Preference::Toggle(true)));
+        let toggled = if let Some(slot) = header {
+            slot.show(ui, &mut enabled, tr("Enabled")).changed()
+        } else {
+            field_switch(ui, &mut enabled, tr("Enabled")).changed()
+        };
+        if toggled {
+            self.set(enabled_key, Preference::Toggle(enabled));
+        }
+        if group.name == "Rotation" {
+            let k = key(section, group.name, "Rotation");
+            let mut degrees = match self.get(&k) {
+                Some(Preference::Number(n)) => (*n).clamp(-44, 44) as i8,
+                _ => 0,
+            };
+            let before = degrees;
+            hardware::sensor::rotation_body(ui, enabled, &mut degrees);
+            if degrees != before {
+                self.set(k, Preference::Number(i32::from(degrees)));
+            }
+        } else {
+            let k = key(section, group.name, "Curve");
+            let mut mode = match self.get(&k) {
+                Some(Preference::Choice(name)) => MODES.iter().position(|m| *m == name.as_str()),
+                _ => None,
+            }
+            .unwrap_or(0);
+            let before = mode;
+            let labels = MODES.map(tr);
+            ui.add_enabled_ui(enabled, |ui| {
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+                segments(ui, r, "dynamic-mode", &labels, &mut mode);
+            });
+            if mode != before {
+                self.set(k, Preference::Choice(MODES[mode].into()));
+            }
+            hardware::sensor::preset_preview(ui, mode, enabled);
+        }
+    }
+
+    fn mixer_mapping_fields(&mut self, ui: &mut Ui, section: &str, group: &Group) {
+        let mut remaining = group.fields.clone();
+        let pair = |ui: &mut Ui, form: &mut Form, fields: &[&'static Field]| {
+            let mut field = |ui: &mut Ui, f: &'static Field| {
+                let row = Group {
+                    name: group.name,
+                    hardware: group.hardware,
+                    fields: vec![f],
+                    model_fields: vec![],
+                };
+                form.fields(ui, section, &row, None, None);
+            };
+            if fields.len() == 2 && ui.available_width() >= 360. {
+                ui.columns(2, |cols| {
+                    for (col, &f) in cols.iter_mut().zip(fields) {
+                        field(col, f);
+                    }
+                });
+            } else {
+                for &f in fields {
+                    field(ui, f);
+                }
+            }
+        };
+        for channel in 1..=4 {
+            let prefix = format!("Channel {channel} ");
+            let fields: Vec<_> = group
+                .fields
+                .iter()
+                .copied()
+                .filter(|f| f.label.starts_with(prefix.as_str()))
+                .collect();
+            remaining.retain(|f| !f.label.starts_with(prefix.as_str()));
+            if !fields.is_empty() {
+                ui.push_id(channel, |ui| pair(ui, self, &fields));
+                ui.add_space(6.);
+            }
+        }
+        if !remaining.is_empty() {
+            ui.separator();
+            overline(ui, tr("Button Mapping"));
+            for (i, fields) in remaining.chunks(2).enumerate() {
+                ui.push_id(("buttons", i), |ui| pair(ui, self, fields));
+            }
+        }
+    }
+
     fn completed(&self, keys: &[String]) -> Preferences {
         keys.iter()
             .filter_map(|key| self.draft.get(key).cloned().map(|v| (key.clone(), v)))
@@ -959,35 +1307,30 @@ impl App {
         crate::game_keys::software_snap_tap(p) && local_keyboard_session()
     }
     fn brightness_zones_ready(&self, pid: u16) -> bool {
-        self.hardware.selected == Some(pid)
-            && self.hardware.connected.contains(&pid)
-            && !self.hardware.pending_read(pid)
-            && !self.catalog_preview(pid)
-            && self.hardware.readings.iter().any(|(c, result, _)| {
-                matches!(c, crate::catalog::Control::Zone { .. }) && result.is_ok()
-            })
-            && !self.hardware.readings.iter().any(|(c, result, _)| {
-                matches!(
-                    c,
-                    crate::catalog::Control::Zone { .. } | crate::catalog::Control::Chroma(_)
-                ) && result.is_err()
-            })
+        self.live_brightness_controls(pid).is_some()
     }
 
-    fn brightness_zone_controls(&mut self, ui: &mut Ui, p: &Product, section: &str, group: &str) {
-        let ready = self.brightness_zones_ready(p.pid);
-        ui.add_enabled_ui(ready, |ui| {
-            expandable_subcard(
-                ui,
-                "Individual zone controls",
-                if ready { None } else { Some(false) },
-                |ui| {
-                    if ready {
-                        self.product_controls(ui, p.pid, Some((section, group)));
-                    }
-                },
-            );
-        });
+    fn brightness_zone_controls(&mut self, ui: &mut Ui, p: &Product) {
+        use crate::catalog::Control;
+        let targets = self.live_brightness_controls(p.pid);
+        // Ports are independently addressable even when only one is
+        // occupied. Before discovery, show the disclosure without guessing
+        // attached strips or sending a write to an unverified port.
+        let ports = crate::catalog::strips::spec(p.pid).is_some_and(|(_, count, _)| count > 1);
+        let known_multi = p
+            .controls
+            .iter()
+            .filter(|c| matches!(c, Control::Brightness { zone, .. } if *zone != 0 && *zone != 15))
+            .count()
+            > 1;
+        let waiting = targets.is_none() && known_multi;
+        self.individual_brightness_controls(
+            ui,
+            p.pid,
+            targets.as_deref().unwrap_or_default(),
+            ports || waiting,
+            targets.is_some(),
+        );
     }
 
     // Move only this gesture's fields into the selected profile. An open
@@ -1107,52 +1450,55 @@ impl App {
         let verified = initial.is_some();
         let editing = self.rate_queued(p.pid);
         let shown = active.filter(|_| !preview).map(|s| self.shown_rule(s));
-        ui.add_space(10.);
         let mut requested = running;
-        smart_polling_header(
-            ui,
-            p,
-            &mut requested,
-            ready && !editing && (running || start_rule.is_some()),
-        );
-        if saved_rate.is_some()
-            && let Some(Preference::Toggle(on)) =
-                form.get(&crate::catalog::polling::imported_switch())
-        {
-            caption(
-                ui,
-                trf!(
-                    "In-game polling in Synapse · {0}",
-                    if *on { tr("On") } else { tr("Off") }
-                ),
-            );
-        }
-        if let Some(hz) = saved_rate.filter(|&hz| !supported(hz)) {
-            caption(
-                ui,
-                trf!(
-                    "Saved full-screen rate · {0} Hz. Unavailable on this connection.",
-                    hz
-                ),
-            );
-        }
-        if other_profile {
-            caption(
-                ui,
-                tr(
-                    "Smart Polling is active for a different profile. Stop it before editing rates here.",
-                ),
-            );
-        }
         let selected = shown.map(|r| r.fullscreen).or(rate);
-        let choice = ui.add_enabled_ui(
-            ready
-                && (preview || !self.hardware.connected.contains(&p.pid) || verified)
-                && !other_profile
-                && (!running || active.is_some_and(|s| s.rate.is_some())),
-            |ui| hardware::rate_choices(ui, c.rates_for(p.pid), limit, selected),
+        let choice = smart_polling_fields(
+            ui,
+            SmartPollingFields {
+                requested: &mut requested,
+                switch_enabled: ready && !editing && (running || start_rule.is_some()),
+                disclosure: FeatureDisclosure::polling(p),
+                rates: c.rates_for(p.pid),
+                limit,
+                selected,
+                rates_enabled: ready
+                    && (preview || !self.hardware.connected.contains(&p.pid) || verified)
+                    && !other_profile
+                    && (!running || active.is_some_and(|s| s.rate.is_some())),
+            },
+            |ui| {
+                if saved_rate.is_some()
+                    && let Some(Preference::Toggle(on)) =
+                        form.get(&crate::catalog::polling::imported_switch())
+                {
+                    caption(
+                        ui,
+                        trf!(
+                            "In-game polling in Synapse · {0}",
+                            if *on { tr("On") } else { tr("Off") }
+                        ),
+                    );
+                }
+                if let Some(hz) = saved_rate.filter(|&hz| !supported(hz)) {
+                    caption(
+                        ui,
+                        trf!(
+                            "Saved full-screen rate · {0} Hz. Unavailable on this connection.",
+                            hz
+                        ),
+                    );
+                }
+                if other_profile {
+                    caption(
+                        ui,
+                        tr(
+                            "Smart Polling is active for a different profile. Stop it before editing rates here.",
+                        ),
+                    );
+                }
+            },
         );
-        if let Some(hz) = choice.inner {
+        if let Some(hz) = choice {
             if let (Some(status), Some(rule)) = (active.filter(|_| !preview), shown) {
                 if hz == rule.fullscreen {
                     return;
@@ -1473,18 +1819,7 @@ impl App {
             return;
         }
         if section == "Performance" && g.name == "Sensitivity Matcher" {
-            header_row(ui, |ui| {
-                ui.label(
-                    RichText::new(crate::i18n::uppercase(tr(g.name)))
-                        .size(15.)
-                        .color(GREEN),
-                );
-                if layout::unofficial_matcher(p) {
-                    crate::ui::style::FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show(ui);
-                }
-            });
-            ui.add_space(4.);
-            self.matcher_controls(ui, Some(p.pid));
+            self.shared_matcher_body(ui, Some(p.pid), layout::unofficial_matcher(p));
             return;
         }
         if g.name == "Snap Tap" && crate::game_keys::section(p) == Some(section) {
@@ -1493,6 +1828,30 @@ impl App {
         }
         if section == "Customize" && g.name.eq_ignore_ascii_case(crate::catalog::gaming::TITLE) {
             self.gaming_card(ui, p, g, form);
+            return;
+        }
+        if section == "Lighting"
+            && g.name == "Brightness"
+            && g.hardware == Some("Brightness")
+            && crate::catalog::strips::spec(p.pid).is_none()
+            && !crate::catalog::quick_lighting::fixed_brightness_controls(p.pid).is_empty()
+            && (!self.hardware.connected.contains(&p.pid)
+                || self.catalog_preview(p.pid)
+                || !self.shared_brightness_available(p.pid))
+        {
+            self.fixed_zone_brightness(ui, p);
+            return;
+        }
+        if section == "Lighting"
+            && lighting::local_brightness(g)
+            && !crate::catalog::scenes::candidate(p.pid)
+            && !power_sources::panel(p.pid, g.name)
+            && !crate::studio::quick::separate_brightness(p.pid)
+        {
+            self.local_gesture(ui, p, form, lighting::local_brightness_fields);
+            if live {
+                caption(ui, tr("Edits save to this local profile only."));
+            }
             return;
         }
         let has_zones = self.live_lighting_zones(p.pid)
@@ -1547,7 +1906,10 @@ impl App {
                     crate::ui::style::software_heading(ui, tr(title));
                 }
             } else if spatial_header || field_header.is_some() {
-                local_header = Some(CardHeaderSwitch::reserve(ui, tr(title), None));
+                let alternate = (g.name == "Sensitivity"
+                    && field_header == Some("Sensitivity Stages"))
+                .then(|| tr("Sensitivity Stages"));
+                local_header = Some(CardHeaderSwitch::reserve(ui, tr(title), alternate));
             } else if let Some(control) = g
                 .hardware
                 .and_then(|group| hardware::header_control(p, section, group))
@@ -1769,16 +2131,7 @@ impl App {
         {
             if g.name == "Effects" {
                 lighting::setup(ui, p.pid);
-                let id = ui.id().with("lighting-effect-view");
-                let mut mode = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-                if let Some(next) =
-                    option_strip(ui, &[tr("Quick Effects"), tr("Advanced Effects")], mode)
-                {
-                    mode = next;
-                    ui.data_mut(|d| d.insert_temp(id, mode));
-                }
-                ui.add_space(8.);
-                if mode == 1 {
+                if lighting::effect_view(ui, crate::catalog::scenes::candidate(p.pid)) {
                     caption(
                         ui,
                         tr("Create custom lighting effects in UnSynapsed Studio."),
@@ -1803,15 +2156,21 @@ impl App {
                     }
                     self.keyboard_effect_control(ui, p.pid, keyboard);
                 } else {
-                    caption(ui, tr("Apply a quick effect to the linked zones."));
+                    if crate::catalog::scenes::candidate(p.pid) {
+                        caption(ui, tr("Apply a quick effect to the linked zones."));
+                    }
                     self.edit_quick_lighting(ui, p, g, form);
                 }
             } else {
                 self.edit_quick_lighting(ui, p, g, form);
             }
-            if let Some(group) = g.hardware.filter(|_| g.name != "Effects") {
-                ui.separator();
-                self.brightness_zone_controls(ui, p, section, group);
+            if g.name == "Brightness" {
+                if p.controls.contains(&crate::catalog::Control::Ports) {
+                    ui.push_id("adjust-all-ports", |ui| {
+                        self.edit_port_brightness_link(ui, p, g, form);
+                    });
+                }
+                self.brightness_zone_controls(ui, p);
             }
             return;
         }
@@ -1819,10 +2178,9 @@ impl App {
             let current = self.function_row(p, None);
             #[cfg(any(windows, target_os = "linux"))]
             if crate::product::function_row::software_media(p) {
-                let labels = ["Function Keys", "Multimedia Keys"];
+                let labels = hardware::FUNCTION_ROW_OPTIONS;
                 let k = key(section, g.name, g.name);
-                let idx = usize::from(current.multimedia);
-                let choice = option_strip(ui, &labels.map(tr), idx);
+                let choice = hardware::function_row_choice(ui, current.multimedia);
                 let external = p.family == "Keyboard";
                 if external {
                     caption(
@@ -1895,13 +2253,13 @@ impl App {
                 return;
             }
             self.local_gesture(ui, p, form, |ui, form| {
-                let labels = ["Function Keys", "Multimedia Keys"];
+                let labels = hardware::FUNCTION_ROW_OPTIONS;
                 let k = key(section, g.name, g.name);
-                let idx = match form.get(&k) {
-                    Some(Preference::Choice(name)) => usize::from(name == labels[1]),
-                    _ => usize::from(current.multimedia),
+                let multimedia = match form.get(&k) {
+                    Some(Preference::Choice(name)) => name == labels[1],
+                    _ => current.multimedia,
                 };
-                if let Some(choice) = option_strip(ui, &labels.map(tr), idx) {
+                if let Some(choice) = hardware::function_row_choice(ui, multimedia) {
                     form.set(k, Preference::Choice(labels[choice].into()))
                 }
             });
@@ -1916,6 +2274,15 @@ impl App {
                 },
             );
             return;
+        }
+        if section == "Lighting"
+            && g.name == "Effects"
+            && (g.fields.iter().any(|f| f.label == "Quick Effect")
+                || p.controls
+                    .iter()
+                    .any(|c| matches!(c, crate::catalog::Control::Effect { .. })))
+        {
+            lighting::effect_view(ui, false);
         }
         if let Some(group) = g.hardware {
             if group == "Polling Rate"
@@ -1975,6 +2342,9 @@ impl App {
                 return;
             }
         }
+        if section == "Performance" && g.name == "Sensitivity" && g.hardware.is_none() {
+            ui.label(tr("The number of dots-per-inch (DPI) of mouse movement."));
+        }
         if !g.fields.is_empty() {
             if g.hardware.is_some() {
                 ui.separator();
@@ -2009,7 +2379,17 @@ impl App {
                 caption(ui, tr("Edits save to this local profile only."));
             }
             self.local_gesture(ui, p, form, |ui, form| {
-                form.fields(ui, section, g, field_header.zip(local_header));
+                if section == "Customize" && g.name == crate::ui::mixer::console::MAPPING {
+                    form.mixer_mapping_fields(ui, section, g);
+                } else if section == "Advanced"
+                    && g.hardware.is_none()
+                    && matches!(g.name, "Rotation" | "Dynamic Sensitivity")
+                    && field_header == Some("Enabled")
+                {
+                    form.sensor_fields(ui, section, g, local_header);
+                } else {
+                    form.fields(ui, section, g, field_header.zip(local_header), Some(p.pid));
+                }
             });
         }
     }
@@ -2147,6 +2527,30 @@ impl App {
             }
         }
         let mut groups = groups(self, p, section);
+        // On some receivers charge is the whole Power page. A partial read
+        // can omit that row, and we normally move it into the page header.
+        if section == "Power" && groups.is_empty() && p.battery_control().is_some() {
+            ui.add_space(20.);
+            centered_card_grid(ui, (ui.available_width() - 32.).clamp(1., 520.), |ui| {
+                card(ui, |ui| {
+                    heading(ui, tr("Battery level"));
+                    if self.stopped || !self.hardware.connected.contains(&p.pid) {
+                        caption(ui, tr("Connect the device to read the charge level."));
+                    } else if let Some(power) = self.hardware.catalog_charge(p.pid) {
+                        ui.horizontal_wrapped(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(70., 30.), Sense::hover());
+                            Self::draw_charge(ui, r.right_center() - vec2(8., 0.), Some(power));
+                            if let Some(status) = power.1.label() {
+                                caption(ui, tr(status));
+                            }
+                        });
+                    } else {
+                        caption(ui, tr("Battery temporarily unavailable"));
+                    }
+                });
+            });
+            return;
+        }
         let has_zones = self.live_lighting_zones(p.pid)
             || p.controls.iter().any(|c| {
                 matches!(
@@ -2325,7 +2729,7 @@ impl App {
                     && let Some(group) = groups.iter().find(|g| g.name == "Effects").and_then(|g| g.hardware)
                 {
                     ui.push_id((self.card_scope(p), "individual-effects"), |ui| {
-                        expandable_card(ui, tr("Individual zone controls"), "lighting-zones", |ui| {
+                        expandable_card(ui, tr("Individual hardware effects"), "lighting-zones", |ui| {
                             self.product_controls(ui, p.pid, Some((section, group)));
                         });
                     });
@@ -2601,6 +3005,179 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enhancement_levels_follow_their_switch_without_losing_fields() {
+        let panel = panels::for_tab(1398, "Mic")
+            .iter()
+            .find(|panel| panel.title == "Mic Enhancement")
+            .unwrap();
+        let group = Group {
+            name: "Mic Enhancement",
+            hardware: None,
+            fields: panel.fields.iter().collect(),
+            model_fields: vec![],
+        };
+        let ordered = ordered_fields(&group);
+        assert_eq!(ordered.len(), group.fields.len());
+        assert_eq!(
+            ordered.iter().map(|f| f.label.as_str()).collect::<Vec<_>>(),
+            [
+                "Volume Normalization",
+                "Volume Normalization Level",
+                "Vocal Clarity",
+                "Vocal Clarity Level",
+                "Mic Noise Cancellation",
+                "Mic Noise Cancellation Level",
+                "Voice Gate",
+                "Voice Gate Level",
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_enhancement_fields_keep_native_and_local_pairs_separate() {
+        for (model, section, title, switch, strength) in [
+            (
+                1398,
+                "Mic",
+                "Mic Enhancement",
+                "Voice Gate",
+                "Voice Gate Level",
+            ),
+            (
+                1383,
+                "Enhancement",
+                "Audio Enhancement",
+                "Bass Boost",
+                "Bass Boost Level",
+            ),
+            (1306, "Enhancement", "Bass Boost", "Enabled", "Bass Boost"),
+        ] {
+            let panel = panels::for_tab(model, section)
+                .iter()
+                .find(|p| p.title == title)
+                .unwrap();
+            let mut group = Group {
+                name: title,
+                hardware: None,
+                fields: panel.fields.iter().collect(),
+                model_fields: vec![],
+            };
+            let toggle = *group.fields.iter().find(|f| f.label == switch).unwrap();
+            let level = effect_level_for(section, &group, toggle).unwrap();
+            assert_eq!(level.label, strength);
+            let switch_key = key(section, title, switch);
+            let level_key = key(section, title, strength);
+            let saved = Preferences::from([
+                (switch_key.clone(), Preference::Toggle(true)),
+                (level_key.clone(), Preference::Number(level.max)),
+            ]);
+            let mut form = Form {
+                saved: saved.clone(),
+                ..Default::default()
+            };
+            let ctx = Context::default();
+            style::configure(&ctx);
+            {
+                let mut draw = |events| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            events,
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 960.))),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.set_width(520.);
+                            form.fields(ui, section, &group, None, None);
+                        },
+                    )
+                };
+                draw(vec![]);
+                click_label(&mut draw, tr(switch));
+            }
+            assert_eq!(form.saved, saved);
+            assert_eq!(
+                form.draft,
+                Preferences::from([(switch_key, Preference::Toggle(false))])
+            );
+            assert_eq!(form.get(&level_key), Some(&Preference::Number(level.max)));
+            group.hardware = Some(title);
+            assert!(effect_level_for(section, &group, toggle).is_none());
+            group.hardware = None;
+            group.fields.retain(|f| f.label != strength);
+            assert!(effect_level_for(section, &group, toggle).is_none());
+        }
+    }
+
+    #[test]
+    fn shared_power_preference_fields_keep_model_ranges_and_saved_keys() {
+        let ctx = Context::default();
+        style::configure(&ctx);
+        for (model, title, label) in [
+            (98, "Low Battery Effects", "Battery Threshold"),
+            (89, "Wireless Power Saving", "Timeout"),
+            (1352, "Power Saving", "Timeout"),
+        ] {
+            let panel = panels::for_tab(model, "Power")
+                .iter()
+                .find(|p| p.title == title)
+                .unwrap();
+            let group = Group {
+                name: title,
+                hardware: None,
+                fields: panel.fields.iter().collect(),
+                model_fields: vec![],
+            };
+            let field = *group.fields.iter().find(|f| f.label == label).unwrap();
+            assert!(power_preference_field("Power", &group, field));
+            assert!(!power_preference_field("Lighting", &group, field));
+            let saved_value = if field.kind == "choice" {
+                Preference::Choice(field.options.last().unwrap().clone())
+            } else {
+                Preference::Number(field.max)
+            };
+            let saved = Preferences::from([(key("Power", title, label), saved_value)]);
+            let mut form = Form {
+                saved: saved.clone(),
+                ..Default::default()
+            };
+            for width in [240., 520.] {
+                crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    form.fields(ui, "Power", &group, None, None);
+                });
+                assert_eq!(form.saved, saved);
+                assert!(form.draft.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_sensitivity_profiles_use_the_same_header_without_native_duplicates() {
+        let p = &PRODUCTS[&0x62];
+        assert!(matches!(
+            hardware::header_control(p, "Performance", "Sensitivity"),
+            Some(crate::catalog::Control::Stages { .. })
+        ));
+        let panel = panels::for_tab(p.model, "Performance")
+            .iter()
+            .find(|panel| panel.title == "Sensitivity")
+            .unwrap();
+        let mut group = Group {
+            name: "Sensitivity",
+            hardware: None,
+            fields: panel.fields.iter().collect(),
+            model_fields: vec![],
+        };
+        assert_eq!(local_header_field(&group), Some("Sensitivity Stages"));
+        group.hardware = Some("Sensitivity");
+        assert_eq!(local_header_field(&group), None);
+        group.hardware = None;
+        group.fields.retain(|f| f.kind != "toggle");
+        assert_eq!(local_header_field(&group), None);
+    }
+
+    #[test]
     fn microphone_master_stays_in_header_with_voice_gate() {
         let panel = panels::for_tab(1306, "Mic")
             .iter()
@@ -2639,6 +3216,95 @@ mod tests {
         group.fields = panel.fields.iter().collect();
         group.hardware = Some("Brightness");
         assert_eq!(local_header_field(&group), None);
+    }
+
+    #[test]
+    fn local_sensor_cards_show_graphs_without_changing_saved_preferences() {
+        let ctx = Context::default();
+        for name in ["Rotation", "Dynamic Sensitivity"] {
+            let panel = panels::for_tab(0xe2, "Advanced")
+                .iter()
+                .find(|panel| panel.title == name)
+                .unwrap();
+            let group = Group {
+                name,
+                hardware: None,
+                fields: panel.fields.iter().collect(),
+                model_fields: vec![],
+            };
+            let mut form = Form::default();
+            form.saved
+                .insert(key("Advanced", name, "Enabled"), Preference::Toggle(false));
+            if name == "Rotation" {
+                form.saved
+                    .insert(key("Advanced", name, "Rotation"), Preference::Number(-13));
+            } else {
+                form.saved.insert(
+                    key("Advanced", name, "Curve"),
+                    Preference::Choice("Natural".into()),
+                );
+            }
+            let saved = form.saved.clone();
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(520.);
+                form.sensor_fields(ui, "Advanced", &group, None);
+            });
+            assert!(shows(
+                &frame,
+                if name == "Rotation" { "-13°" } else { "1.00" }
+            ));
+            assert_eq!(form.saved, saved);
+            assert!(form.draft.is_empty());
+        }
+    }
+
+    #[test]
+    fn mixer_mapping_fields_keep_every_original_profile_key() {
+        let ctx = Context::default();
+        let app = App::workspace(&ctx);
+        let pid = crate::catalog::levels::surround::broadcast::console::PID;
+        let p = &PRODUCTS[&pid];
+        let mapping = groups(&app, p, "Customize");
+        let g = mapping
+            .iter()
+            .find(|group| group.name == crate::ui::mixer::console::MAPPING)
+            .unwrap();
+        assert_eq!(g.fields.len(), 10);
+        let mut form = Form::default();
+        for f in &g.fields {
+            form.saved.insert(
+                key("Customize", g.name, &f.label),
+                Preference::Choice(crate::ui::mixer::console::default_action(&f.label).into()),
+            );
+        }
+        let saved = form.saved.clone();
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 800.))),
+                ..Default::default()
+            },
+            |ui| form.mixer_mapping_fields(ui, "Customize", g),
+        );
+        for field in &g.fields {
+            assert!(shows(&frame, tr(&field.label)));
+        }
+        assert_eq!(form.saved, saved);
+        assert!(form.draft.is_empty());
+    }
+
+    #[test]
+    fn mixer_lighting_local_master_does_not_replace_native_brightness() {
+        let app = App::workspace(&Context::default());
+        let pid = crate::catalog::levels::surround::broadcast::console::PID;
+        let p = &PRODUCTS[&pid];
+        let lighting = groups(&app, p, "Lighting");
+        for name in ["Fader Base", "Bleep Button"] {
+            let group = lighting.iter().find(|group| group.name == name).unwrap();
+            assert_eq!(group.hardware, Some(name));
+            assert_eq!(local_header_field(group), Some("Enabled"));
+            assert!(group.fields.iter().any(|field| field.label == "Enabled"));
+        }
     }
 
     #[test]
@@ -2840,7 +3506,7 @@ mod tests {
             for p in PRODUCTS.values().filter(|p| p.switching()).take(8) {
                 let start = ui.cursor().top();
                 let mut requested = true;
-                smart_polling_header(ui, p, &mut requested, true);
+                polling_switch_header(ui, &mut requested, true, FeatureDisclosure::polling(p));
                 assert!(ui.cursor().top() - start < 90.);
             }
         });
@@ -3022,6 +3688,55 @@ mod tests {
             )]),
         );
         assert!(!card(&app));
+    }
+
+    #[test]
+    fn a_battery_only_power_tab_stays_useful_after_partial_reads_and_header_updates() {
+        use crate::catalog::{Charge, Value};
+        let ctx = Context::default();
+        for pid in [0xc9, 0xd2, 0xa59, 0xa78, 0xa79, 0x1027, 0x1032] {
+            let p = &PRODUCTS[&pid];
+            let mut app = App::workspace(&ctx);
+            app.hardware.connected.push(pid);
+            app.hardware.select(pid);
+            app.stopped = false;
+            let (&other, other_value) = p
+                .controls
+                .iter()
+                .find_map(|c| {
+                    (c.tab_for(pid) != "Power")
+                        .then(|| crate::catalog::saved::starting_value(pid, *c).map(|v| (c, v)))?
+                })
+                .unwrap();
+            for available in [false, true] {
+                let mut reads = vec![(other, Ok(other_value))];
+                if available {
+                    reads.push((
+                        *p.battery_control().unwrap(),
+                        Ok(Value::Battery(73, Charge::Known(true))),
+                    ));
+                }
+                app.hardware.received(pid, Ok(reads));
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    app.setting_cards(ui, p, "Power", false);
+                });
+                let expected = if available {
+                    "73%"
+                } else {
+                    tr("Battery temporarily unavailable")
+                };
+                assert!(
+                    frame
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text().contains(expected))),
+                    "{pid:04X} {expected}"
+                );
+                assert!(app.pending.is_none());
+                assert!(app.confirmation.is_none());
+            }
+        }
     }
 
     #[test]
@@ -3416,6 +4131,102 @@ mod tests {
                 .is_some_and(|s| s.contains("Could not save profiles"))
         );
         assert!(!app.product.local.0.contains_key(&id));
+        assert!(app.pending.is_none() && app.confirmation.is_none());
+    }
+
+    #[test]
+    fn shared_brightness_targets_exclude_overlapping_stored_controls() {
+        use crate::catalog::{Control, Value};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for pid in [0xcc, 0xcd] {
+            let p = &PRODUCTS[&pid];
+            app.product.select(p);
+            app.hardware.selected = Some(pid);
+            app.hardware.connected.push(pid);
+            let targets = [1, 4, 10].map(|zone| Control::Zone { tx: 0x1f, zone });
+            let mut rows: Vec<_> = p
+                .controls
+                .iter()
+                .filter_map(|&c| {
+                    matches!(c, Control::Brightness { .. })
+                        .then_some((c, Ok(Value::Brightness(200))))
+                })
+                .collect();
+            rows.extend(targets.map(|c| (c, Ok(Value::Brightness(128)))));
+            app.hardware.received(pid, Ok(rows));
+            assert_eq!(app.live_brightness_controls(pid), Some(targets.to_vec()));
+            app.hardware.reading = Some(pid);
+            assert!(app.live_brightness_controls(pid).is_none());
+            app.hardware.reading = None;
+        }
+    }
+
+    #[test]
+    fn wireless_argb_brightness_uses_only_verified_port_editors() {
+        use crate::catalog::{Control, Value, strips};
+        let ctx = Context::default();
+        Language::English.activate();
+        let mut app = App::workspace(&ctx);
+        let pid = strips::WIRELESS;
+        let p = &PRODUCTS[&pid];
+        app.product.select(p);
+        app.hardware.selected = Some(pid);
+        app.hardware.connected.push(pid);
+        let port = Control::Zone { tx: 0x1f, zone: 26 };
+        let ports = strips::Ports {
+            physical: [12, 0, 0, 0, 0, 0],
+            configured: [12, 0, 0, 0, 0, 0],
+        };
+        app.hardware.received(
+            pid,
+            Ok(vec![
+                (Control::Ports, Ok(Value::Ports(ports))),
+                (port, Ok(Value::Brightness(128))),
+            ]),
+        );
+        assert_eq!(app.live_brightness_controls(pid), Some(vec![port]));
+        let g = groups(&app, p, "Lighting")
+            .into_iter()
+            .find(|g| g.name == "Brightness")
+            .unwrap();
+        assert_eq!(g.hardware, Some("Brightness"));
+        // Keep old imported preferences intact without exposing an inert slider.
+        let mut form = Form::default();
+        let saved = key("Lighting", "Brightness", "Port Brightness");
+        form.saved.insert(saved.clone(), Preference::Number(37));
+        let mut draw = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(520.);
+                    app.render_group(ui, p, "Lighting", &g, &mut form, true);
+                },
+            )
+        };
+        let frame = draw(vec![]);
+        assert!(shows(&frame, "Adjust All Ports"));
+        click_label(&mut draw, "Individual zone controls");
+        let frame = draw(vec![]);
+        assert!(shows(&frame, port.label()));
+        assert!(!shows(&frame, "Port Brightness"));
+        assert_eq!(form.saved.get(&saved), Some(&Preference::Number(37)));
+        assert!(form.draft.is_empty());
+        assert!(app.pending.is_none() && app.confirmation.is_none());
+
+        // The shared disclosure must not expose stale controls during a read.
+        app.hardware.reading = Some(pid);
+        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(520.);
+            app.render_group(ui, p, "Lighting", &g, &mut form, true);
+        });
+        assert!(shows(&frame, "Adjust All Ports"));
+        assert!(!shows(&frame, port.label()));
+        assert!(!shows(&frame, "Port Brightness"));
         assert!(app.pending.is_none() && app.confirmation.is_none());
     }
 

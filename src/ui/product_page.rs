@@ -1714,7 +1714,7 @@ impl App {
     }
     // Display only confirmed active Gaming Mode, never the configured toggle alone.
     fn gaming_map_keys(&self, p: &Product) -> crate::game_input::blocking::Keys {
-        use crate::catalog::{gaming, onboard};
+        use crate::catalog::gaming;
         use crate::game_input::blocking::Keys;
         let mut keys = Keys::default();
         let pid = p.pid;
@@ -1737,16 +1737,8 @@ impl App {
             return session.keys;
         }
         if gaming::control(p).is_some() {
-            let Some(unit) = self.hardware.arrival(pid) else {
+            let Some((unit, slot)) = self.gaming_indicator_target(pid) else {
                 return keys;
-            };
-            let slot = if onboard::spec(pid).is_some_and(|s| s.slots > 1) {
-                let Some(slot) = self.active_catalog_slot(pid) else {
-                    return keys;
-                };
-                Some(slot)
-            } else {
-                None
             };
             if self.worker.gaming_active(pid, unit, slot) {
                 keys.meta = true;
@@ -2655,7 +2647,36 @@ impl App {
         let kinds = Self::assignment_kinds(p, input, route);
         input.layer_editable(p, shift) && Self::held_sensitivity_input(p, input, route, &kinds)
     }
+    /// Dedicated routes use the same verified sensor and existing binding
+    /// menu. The dock product entry is not itself a mouse.
+    pub(in crate::ui) fn dedicated_fly_available(pid: u16) -> bool {
+        let Some(route) = ROUTES.iter().find(|r| r.id == pid) else {
+            return false;
+        };
+        route.model.wheel
+            && crate::catalog::sensitivity::Sensor::new(pid).is_some_and(|sensor| {
+                sensor.accepts(crate::catalog::sensitivity::Action::OnTheFly)
+                    && PRODUCTS.get(&sensor.model).is_some_and(|p| {
+                        p.layout().buttons.iter().any(|b| {
+                            crate::catalog::buttons::mouse_id(p, &b.input, &b.view).is_some_and(
+                                |key| {
+                                    route.model.has_key(key)
+                                        && !matches!(key, 1 | 9 | 10)
+                                        && assignment::mouse_kind(
+                                            u16::from(key),
+                                            ActionKind::Shortcut,
+                                        )
+                                },
+                            )
+                        })
+                    })
+            })
+    }
+
     pub(super) fn software_fly_card_available(p: &Product) -> bool {
+        if p.dedicated() {
+            return p.family == "Mouse" && Self::dedicated_fly_available(p.pid);
+        }
         Self::software_fly_model(p)
             && p.layout().buttons.iter().any(|input| {
                 let route = inputs::route(p, input);
@@ -3403,44 +3424,39 @@ impl App {
                 } else {
                     tr("Choose a valid action for this input.")
                 }));
-            footer.horizontal(|ui| {
-                let label = if live.is_some() { tr("SAVE") } else { tr("SAVE LOCALLY") };
-                if ui.add_sized([84., 26.], Button::new(tr("CANCEL"))).clicked() {
-                    cancel = true;
+            let enabled = blocked.is_none();
+            let changed_game = action.kind == ActionKind::Perfect180
+                && app.product.turn.as_ref().is_some_and(|g| {
+                    *g != app
+                        .library
+                        .products
+                        .get(&p.model)
+                        .and_then(|s| crate::catalog::turn::Game::saved(s, &input.id, layer == 1))
+                        .cloned()
+                        .unwrap_or_default()
+                });
+            app.desk
+                .changes
+                .note(action, draft.name.as_deref(), app.shortcuts.proposed() || changed_game, enabled);
+            let kind = if inactive.is_some() {
+                assignment::SaveKind::Draft
+            } else if live.is_some() {
+                assignment::SaveKind::Device
+            } else {
+                assignment::SaveKind::Local
+            };
+            let (cancelled, save_button) =
+                assignment::save_actions(footer, kind, inactive.is_some() || enabled);
+            cancel |= cancelled;
+            if let Some(local_macro) = inactive.as_ref() {
+                if save_button
+                    .on_hover_text(tr("Keep the macro in the local profile. Reopen the button to approve playback. The device stays unchanged."))
+                    .clicked()
+                {
+                    save_draft = Some(local_macro.clone());
+                    save = Some(true);
                 }
-                let enabled = blocked.is_none();
-                let changed_game = action.kind == ActionKind::Perfect180
-                    && app.product.turn.as_ref().is_some_and(|g| {
-                        *g != app
-                            .library
-                            .products
-                            .get(&p.model)
-                            .and_then(|s| crate::catalog::turn::Game::saved(s, &input.id, layer == 1))
-                            .cloned()
-                            .unwrap_or_default()
-                    });
-                app.desk
-                    .changes
-                    .note(action, draft.name.as_deref(), app.shortcuts.proposed() || changed_game, enabled);
-                if let Some(local_macro) = inactive.as_ref() {
-                    if ui.push_id("save-inactive", |ui| {
-                        ui.add_sized([121., 26.], Button::new(tr("SAVE DRAFT")))
-                            .on_hover_text(tr("Keep the macro in the local profile. Reopen the button to approve playback. The device stays unchanged."))
-                            .clicked()
-                    }).inner {
-                        save_draft = Some(local_macro.clone());
-                        save = Some(true);
-                    }
-                    return;
-                }
-                let save_button = ui.push_id(label, |ui| {
-                    ui.add_enabled(
-                        enabled,
-                        Button::new(RichText::new(label).color(if enabled { BLACK } else { SOFT }))
-                            .min_size(vec2(121., 26.))
-                            .fill(if enabled { GREEN } else { TILE }),
-                    )
-                }).inner;
+            } else {
                 let save_button = if let Some(reason) = blocked {
                     save_button.on_disabled_hover_text(reason)
                 } else {
@@ -3467,7 +3483,7 @@ impl App {
                         ));
                     }
                 }
-            });
+            }
             if inactive.is_some() {
                 caption(ui, tr("Save Draft keeps this macro in your local profile. Reopen the button and approve playback to activate it."));
             } else if let Some(reason) = blocked

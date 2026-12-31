@@ -3884,6 +3884,86 @@ mod tests {
     }
 
     #[test]
+    fn fixed_brightness_rolls_back_only_zones_this_gesture_attempted() -> Result<()> {
+        struct Zones {
+            sim: Simulated,
+            external: bool,
+            reject: bool,
+            second: u8,
+        }
+        impl crate::link::Transport for Zones {
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                if b[9] == self.second && self.sim.writes.borrow().len() == 1 {
+                    if self.external && matches!((b[6], b[7]), (3, 0x83) | (15, 0x84)) {
+                        // A different app has just selected the same level.
+                        // The GET fails our precondition before any second SET.
+                        self.sim.values.insert(key(b), vec![b[8], b[9], 65]);
+                    }
+                    self.sim.ignore_write = self.reject;
+                } else {
+                    self.sim.ignore_write = false;
+                }
+                self.sim.send(b)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                self.sim.recv()
+            }
+        }
+        for &pid in PRODUCTS.keys() {
+            let controls = quick_lighting::fixed_brightness_controls(pid);
+            if controls.is_empty() || strips::spec(pid).is_some() {
+                continue;
+            }
+            let zone = |c| match c {
+                Control::Brightness { zone, .. } => zone,
+                _ => unreachable!(),
+            };
+            let allowed: Vec<_> = controls
+                .iter()
+                .map(|&c| (c, Value::Brightness(127)))
+                .collect();
+            let slot = onboard::spec(pid).is_some_and(|s| s.slots > 1).then_some(1);
+            for (external, reject) in [(false, false), (true, false), (false, true)] {
+                let mut sim = Simulated::default();
+                sim.values.insert((5, 4, 0, 0), vec![1]);
+                let writes = sim.writes.clone();
+                let io = Box::new(Zones {
+                    sim,
+                    external,
+                    reject,
+                    second: zone(controls[1]),
+                });
+                let mut session = Session::from_controls(Link { pid, io }, allowed.clone(), slot);
+                let plan = quick_lighting::Plan::fixed_brightness(pid, &allowed, 65)?;
+                let result = session.apply_quick_lighting(plan);
+                assert_eq!(
+                    result.is_ok(),
+                    !external && !reject,
+                    "{pid:04x}: {result:?}"
+                );
+                let sent = writes
+                    .borrow()
+                    .iter()
+                    .map(|request| (request[4], request[5]))
+                    .collect::<Vec<_>>();
+                let first = zone(controls[0]);
+                let expected = if external {
+                    vec![(first, 65), (first, 127)]
+                } else if reject {
+                    vec![(first, 65), (zone(controls[1]), 65), (first, 127)]
+                } else {
+                    controls.iter().map(|&c| (zone(c), 65)).collect()
+                };
+                assert_eq!(
+                    sent, expected,
+                    "{pid:04x}, external={external}, rejected={reject}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn keyboard_brightness_targets_the_reviewed_backlight_instead_of_live_zero() -> Result<()> {
         // 0228 can ACK 0F/04 on selector zero and continue to report 100%.
         // The physical backlight and the live effect have separate routes.

@@ -9,6 +9,7 @@ pub(super) fn live_dpi(
     field: &Field,
     before: u16,
     ready: bool,
+    known: bool,
     stage_row: bool,
 ) -> Option<u16> {
     let frame = ui.ctx().cumulative_frame_nr();
@@ -27,7 +28,7 @@ pub(super) fn live_dpi(
             keyboard,
         )
     });
-    let enabled = ready && ui.is_enabled() && focused;
+    let enabled = ready && known && ui.is_enabled() && focused;
     let previous = ui
         .data_mut(|d| d.remove_temp::<(u64, u16)>(id))
         .filter(|(last, _)| {
@@ -35,13 +36,13 @@ pub(super) fn live_dpi(
         });
     let mut shown = previous.map_or(before, |(_, dpi)| dpi);
     let widget = ui.push_id(id, |ui| {
-        ui.add_enabled_ui(ready, |ui| {
-            if stage_row {
-                crate::ui::sensitivity::live_stage(ui, field, &mut shown);
-            } else {
-                crate::ui::sensitivity::preference(ui, field, &mut shown);
-            }
-        });
+        // Lock input, not the ruler painter: the same verified DPI is
+        // displayed at the same contrast as the main Sensitivity card.
+        if stage_row {
+            crate::ui::sensitivity::live_stage(ui, field, &mut shown, enabled, known);
+        } else {
+            crate::ui::sensitivity::live_preference(ui, field, &mut shown, enabled, known);
+        }
     });
     if !enabled {
         return None;
@@ -68,15 +69,26 @@ mod tests {
         None,
         Skipped,
         Disabled,
+        ReadingLost,
         FocusLost,
         DifferentProfile,
     }
 
     #[test]
     fn only_a_continuous_live_slider_drag_commits_on_release() {
+        continuous_drag(false);
+    }
+
+    #[test]
+    fn modern_live_stage_drag_has_the_same_commit_guard() {
+        continuous_drag(true);
+    }
+
+    fn continuous_drag(stage_row: bool) {
         let field = crate::panels::sensitivity(PRODUCTS[&0xa8].model).unwrap();
-        let start = pos2(168., 23.);
-        let end = pos2(305., 23.);
+        let y = if stage_row { 34. } else { 23. };
+        let start = pos2(168., y);
+        let end = pos2(if stage_row { 275. } else { 305. }, y);
         let button = |pos, pressed| Event::PointerButton {
             pos,
             pressed,
@@ -87,6 +99,7 @@ mod tests {
             Interruption::None,
             Interruption::Skipped,
             Interruption::Disabled,
+            Interruption::ReadingLost,
             Interruption::FocusLost,
             Interruption::DifferentProfile,
         ] {
@@ -114,7 +127,8 @@ mod tests {
                             field,
                             800,
                             !matches!(state, Interruption::Disabled),
-                            false,
+                            !matches!(state, Interruption::ReadingLost),
+                            stage_row,
                         )
                         .or(request);
                     },

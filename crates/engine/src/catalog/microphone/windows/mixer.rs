@@ -419,15 +419,42 @@ fn visit_active(
 }
 
 pub(in crate::catalog) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
+    audio_endpoints(flow, |_, _| {})
+}
+
+pub(in crate::catalog) fn automatic_endpoints(
+    flow: Flow,
+) -> Result<(outputs::Endpoints, outputs::automatic::HeadsetAdapters)> {
+    let mut hs80 = Vec::new();
+    let endpoints = audio_endpoints(flow, |id, adapter| {
+        if let Some(adapter) = adapter
+            && outputs::automatic::hs80_adapter(adapter)
+        {
+            let container = crate::catalog::devnode::Node::locate(adapter)
+                .and_then(|node| node.container())
+                .ok();
+            hs80.push((id.to_owned(), container));
+        }
+    })?;
+    Ok((endpoints, hs80))
+}
+
+fn audio_endpoints(
+    flow: Flow,
+    mut visit: impl FnMut(&str, Option<&str>),
+) -> Result<outputs::Endpoints> {
     use windows_sys::Win32::Media::Audio::eMultimedia;
     let (_apartment, devices) = enumerator()?;
     let mut items = Vec::new();
     visit_active(&devices, flow, |d| {
-        let product = adapter_id(&devices, d)
-            .ok()
-            .and_then(|s| usb_windows::product(&s, |_| true))
+        let adapter = adapter_id(&devices, d).ok();
+        let product = adapter
+            .as_deref()
+            .and_then(|s| usb_windows::product(s, |_| true))
             .map(|p| p.0);
-        items.push((identity(d)?, title(d).unwrap_or_default(), product));
+        let id = identity(d)?;
+        visit(&id, adapter.as_deref());
+        items.push((id, title(d).unwrap_or_default(), product));
         Ok(())
     })?;
     Ok((endpoint_default(flow, &devices, eMultimedia)?, items))
@@ -542,6 +569,12 @@ fn policy_client() -> Result<Com<Policy>> {
 mod defaults;
 pub(in crate::catalog) use defaults::{DefaultChange, switch_roles};
 
-pub(in crate::catalog) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
-    switch_roles(flow, current, target, || Ok(())).map(|_| ())
+pub(in crate::catalog) fn switch_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    roles: crate::catalog::levels::outputs::routing::Roles,
+    before_write: impl Fn() -> Result<()>,
+) -> Result<crate::catalog::levels::outputs::routing::Roles> {
+    Ok(switch_roles(flow, current, target, roles, before_write)?.roles())
 }

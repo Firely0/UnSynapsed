@@ -1,23 +1,57 @@
 //! Desktop operations use only foreground identity and fullscreen state.
 //! Window titles and the contents of other applications are never read.
+pub mod gaming;
+
+use std::path::PathBuf;
+
+/// A single foreground sample. The executable is optional and requested
+/// only for fullscreen Gaming Mode folder exclusions.
+pub struct FullscreenObservation {
+    pub full: bool,
+    pub name: String,
+    pub executable: Option<PathBuf>,
+}
+
+impl FullscreenObservation {
+    fn raw(self) -> (bool, String) {
+        (self.full, self.name)
+    }
+}
+
+pub fn polling_observation(with_path: bool) -> Option<FullscreenObservation> {
+    #[cfg(windows)]
+    {
+        windows_observation(true, with_path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_observation(with_path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::foreground_observation(with_path)
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn active() -> Option<(bool, String)> {
     windows_active(false)
 }
 
-/// Fullscreen detection for polling, without changing other foreground consumers.
-#[cfg(windows)]
+/// Fullscreen detection for Smart Polling, using the shared exceptions.
 pub fn polling_active() -> Option<(bool, String)> {
-    windows_active(true)
-}
-
-#[cfg(not(windows))]
-pub fn polling_active() -> Option<(bool, String)> {
-    active()
+    let observation = polling_observation(gaming::has_folders())?;
+    let full = gaming::decision(Some(&observation))?;
+    Some((full, observation.name))
 }
 
 #[cfg(windows)]
 fn windows_active(polling: bool) -> Option<(bool, String)> {
+    windows_observation(polling, false).map(FullscreenObservation::raw)
+}
+
+#[cfg(windows)]
+fn windows_observation(polling: bool, with_path: bool) -> Option<FullscreenObservation> {
     use windows_sys::Win32::{
         Foundation::*, Graphics::Gdi::*, System::Threading::*, UI::WindowsAndMessaging::*,
     };
@@ -26,7 +60,11 @@ fn windows_active(polling: bool) -> Option<(bool, String)> {
         let w = GetForegroundWindow();
         let mut r = RECT::default();
         if w.is_null() || w == GetShellWindow() || w == GetDesktopWindow() {
-            return Some((false, String::new()));
+            return Some(FullscreenObservation {
+                full: false,
+                name: String::new(),
+                executable: None,
+            });
         }
         if GetWindowRect(w, &mut r) == 0 {
             return None;
@@ -41,19 +79,26 @@ fn windows_active(polling: bool) -> Option<(bool, String)> {
         let mut pid = 0;
         GetWindowThreadProcessId(w, &mut pid);
         if pid == std::process::id() {
-            return Some((false, String::new()));
+            return Some(FullscreenObservation {
+                full: false,
+                name: String::new(),
+                executable: None,
+            });
         }
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         let mut data = [0u16; 1024];
         let mut n = data.len() as u32;
         let mut name = String::new();
+        let mut executable = None;
         if !h.is_null() {
             if QueryFullProcessImageNameW(h, 0, data.as_mut_ptr(), &mut n) != 0 {
-                name = String::from_utf16_lossy(&data[..n as usize])
-                    .rsplit('\\')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
+                let path = String::from_utf16_lossy(&data[..n as usize]);
+                name = path.rsplit('\\').next().unwrap_or("").to_owned();
+                if with_path {
+                    executable = String::from_utf16(&data[..n as usize])
+                        .ok()
+                        .map(PathBuf::from);
+                }
             }
             CloseHandle(h);
         }
@@ -86,7 +131,11 @@ fn windows_active(polling: bool) -> Option<(bool, String)> {
         } else {
             r.left <= a.left && r.top <= a.top && r.right >= a.right && r.bottom >= a.bottom
         };
-        Some((full && !name.eq_ignore_ascii_case("explorer.exe"), name))
+        Some(FullscreenObservation {
+            full: full && !name.eq_ignore_ascii_case("explorer.exe"),
+            name,
+            executable,
+        })
     }
 }
 
@@ -193,11 +242,24 @@ pub fn interactive() -> bool {
 pub mod wayland;
 #[cfg(target_os = "linux")]
 pub fn active() -> Option<(bool, String)> {
+    linux_observation(false).map(FullscreenObservation::raw)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_observation(with_path: bool) -> Option<FullscreenObservation> {
     if LINUX_SESSION.wayland {
         let observed = wayland::current(wayland::Use::Fullscreen)?;
-        return Some((observed.fullscreen?, observed.name().unwrap_or_default()));
+        return Some(FullscreenObservation {
+            full: observed.fullscreen?,
+            name: observed.name().unwrap_or_default(),
+            executable: if with_path {
+                observed.program.as_deref().cloned()
+            } else {
+                None
+            },
+        });
     }
-    x11::active()
+    x11::observation(with_path)
 }
 
 // Snapshot the session before winit consumes WAYLAND_SOCKET. Keep only
@@ -349,6 +411,10 @@ pub mod x11 {
     }
 
     pub fn active() -> Option<(bool, String)> {
+        observation(false).map(super::FullscreenObservation::raw)
+    }
+
+    pub(super) fn observation(with_path: bool) -> Option<super::FullscreenObservation> {
         query(|d| {
             let Some(atoms) = atoms(d)? else {
                 return Ok(None);
@@ -373,32 +439,44 @@ pub mod x11 {
                 .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?
                 .reply()?;
             let name = class.value.split(|&b| b == 0).nth(1).unwrap_or_default();
-            Ok(Some((
-                state
-                    .value32()
-                    .is_some_and(|mut it| it.any(|a| a == atoms.full)),
-                String::from_utf8_lossy(name).into_owned(),
-            )))
+            let full = state
+                .value32()
+                .is_some_and(|mut it| it.any(|a| a == atoms.full));
+            let executable = if full && with_path {
+                window_pid(d, id)
+                    .ok()
+                    .flatten()
+                    .and_then(crate::programs::process_path)
+            } else {
+                None
+            };
+            Ok(Some(super::FullscreenObservation {
+                full,
+                name: String::from_utf8_lossy(name).into_owned(),
+                executable,
+            }))
         })
+    }
+
+    fn window_pid(d: &Desktop, window: Window) -> Result<Option<u32>, ReplyError> {
+        let atom = d.conn.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
+        if atom == 0 {
+            return Ok(None);
+        }
+        let value = d
+            .conn
+            .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)?
+            .reply()?;
+        Ok(value
+            .value32()
+            .and_then(|mut a| a.next())
+            .filter(|id| *id != 0 && *id != std::process::id()))
     }
 
     // Class hints are user-facing aliases. Match a recording or shortcut
     // to the same executable name that Linked Games discovered in /proc.
     pub(super) fn executable(window: Window) -> Option<std::path::PathBuf> {
-        let pid = query(|d| {
-            let atom = d.conn.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
-            if atom == 0 {
-                return Ok(None);
-            }
-            let value = d
-                .conn
-                .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)?
-                .reply()?;
-            Ok(value
-                .value32()
-                .and_then(|mut a| a.next())
-                .filter(|id| *id != 0 && *id != std::process::id()))
-        })?;
+        let pid = query(|d| window_pid(d, window))?;
         crate::programs::process_path(pid)
     }
 }

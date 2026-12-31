@@ -5,13 +5,9 @@ impl App {
     // storage and transport intact while sharing the current card widgets.
     pub(super) fn dock_lighting_cards(&mut self, ui: &mut Ui) {
         if self.hardware.connected.contains(&DOCK) && !(self.online && self.pid == DOCK) {
-            ui.vertical_centered(|ui| {
-                let width = ui.available_width().min(600.);
-                ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(width);
-                    self.standalone_dock_cards(ui);
-                });
-            });
+            let width = device_width(ui, false);
+            ui.add_space(20.);
+            centered_card_grid(ui, width, |ui| self.standalone_dock_cards(ui));
             return;
         }
         self.dock_light = None;
@@ -26,13 +22,33 @@ impl App {
             }
         });
         if connected && read.is_none() {
-            ui.vertical_centered(|ui| {
-                ui.allocate_ui_with_layout(vec2(ui.available_width().min(600.), 0.), Layout::top_down(Align::Min), |ui| {
-                    card(ui, |ui| {
-                        heading(ui, tr("BRIGHTNESS"));
-                        caption(ui, tr("This zone could not be read. Refresh to retry or create a replacement."));
-                        if command(ui, tr("Add unread zone")).clicked() { self.p.lights.insert(zone, Light::for_zone(zone)); }
+            let width = device_width(ui, false);
+            ui.add_space(20.);
+            centered_card_grid(ui, width, |ui| {
+                card(ui, |ui| {
+                    let hint = tr(
+                        "This zone could not be read. Refresh to retry or create a replacement.",
+                    );
+                    device_heading(ui, tr("BRIGHTNESS"), hint);
+                    caption(ui, hint);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.ready() && self.scan.is_none() && !self.writes.in_progress(),
+                                Button::new(tr("Refresh")).small(),
+                            )
+                            .clicked()
+                        {
+                            self.refresh_devices();
+                        }
+                        if ui.link(tr("Add unread zone")).clicked() {
+                            self.p.lights.insert(zone, Light::for_zone(zone));
+                        }
                     });
+                });
+                card(ui, |ui| {
+                    heading(ui, tr("EFFECTS"));
+                    caption(ui, tr("Unavailable"));
                 });
             });
             return;
@@ -46,172 +62,80 @@ impl App {
         let mut ambient = None;
         let mut copy = false;
         let shared = route(self.pid).paired().is_some() && self.has_profile_target(Target::Mouse);
-        let width = ui.available_width().min(1220.);
-        ui.vertical_centered(|ui| {
-            ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(width);
-                let left = |ui: &mut Ui, light: &mut Light, p: &mut crate::model::LightOptions| {
-                    card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("BRIGHTNESS")).size(15.).color(GREEN));
-                            let mut on = !light.disabled;
-                            field_switch(ui, &mut on, "");
-                            light.disabled = !on;
-                        });
-                        amount(
+        let width = device_width(ui, true);
+        ui.add_space(20.);
+        centered_card_grid(ui, width, |ui| {
+            let left = |ui: &mut Ui, light: &mut Light, p: &mut crate::model::LightOptions| {
+                shared_catalog_card(
+                    ui,
+                    None,
+                    tr("Adjust the lighting brightness for supported zones."),
+                    |ui| {
+                        profile_brightness(ui, light, None);
+                    },
+                );
+                profile_switch_off_card(ui, p, sleep_label);
+            };
+            // Render sequentially so both columns can edit the same Light.
+            let mut right = |app: &mut App, ui: &mut Ui, light: &mut Light| {
+                shared_catalog_card(ui, None, "", |ui| {
+                    ambient = effects_heading(ui, entry);
+                    let mut advanced = usize::from(app.desk.advanced);
+                    if let Some(next) = lighting_effect_mode(ui, advanced) {
+                        advanced = next;
+                    }
+                    app.desk.advanced = advanced == 1;
+                    if app.desk.advanced {
+                        caption(
                             ui,
-                            "dock-brightness",
-                            &mut light.level,
-                            0..=100,
-                            1,
-                            "%",
-                            !light.disabled,
+                            tr("Create custom lighting effects in UnSynapsed Studio."),
                         );
-                    });
-                    card(ui, |ui| {
-                        heading(ui, tr("SWITCH OFF LIGHTING"));
-                        check_option(ui, &mut p.display, tr("When display is turned off"));
-                        check_option(ui, &mut p.idle, tr("When idle for (minutes)"));
-                        let mut minutes = p.minutes.max(1);
-                        if amount(ui, "dock-idle", &mut minutes, 1..=15, 1, " min", p.idle)
-                            || (p.idle && p.minutes == 0)
-                        {
-                            p.minutes = minutes;
-                        }
-                        if let Some(label) = sleep_label {
-                            check_option(ui, &mut p.sleep_off, tr(label)).on_hover_text(tr(
-                                product_page::settings::power_description(label),
-                            ));
-                        }
-                        caption(ui, tr("Lighting rules run while UnSynapsed is open."));
-                    });
-                };
-                // Render sequentially so both columns can edit the same Light.
-                let mut right = |app: &mut App, ui: &mut Ui, light: &mut Light| {
-                    card(ui, |ui| {
-                        heading(ui, tr("EFFECTS"));
-                        let mut advanced = usize::from(app.desk.advanced);
-                        if let Some(next) = option_strip(
+                        app.device_scene_controls(
                             ui,
-                            &[tr("Quick Effects"), tr("Advanced Effects")],
-                            advanced,
-                        ) {
-                            advanced = next;
+                            crate::studio::Output::Dock,
+                            route(app.pid).pid,
+                        );
+                        studio = command(ui, tr("Open Studio")).clicked();
+                    } else {
+                        if light.brightness() == 0 {
+                            caption(ui, tr("Turn up brightness to see this effect."));
                         }
-                        ui.add_space(8.);
-                        app.desk.advanced = advanced == 1;
-                        ambient = entry.filter(|link| link.clicked(ui));
-                        if app.desk.advanced {
-                            caption(
-                                ui,
-                                tr("Create custom lighting effects in UnSynapsed Studio."),
-                            );
-                            app.device_scene_controls(
-                                ui,
-                                crate::studio::Output::Dock,
-                                route(app.pid).pid,
-                            );
-                            studio = command(ui, tr("Open Studio")).clicked();
-                        } else {
-                            if light.brightness() == 0 {
-                                caption(ui, tr("Turn up brightness to see this effect."));
+                        preset::profile_effect_choice(ui, light, |id| Light::available(id, true));
+                        // A direct swatch or hex commit must still switch
+                        // Spectrum (or any supported effect) to Static.
+                        let current = (light.effect == 1).then_some(light.rgb);
+                        if let Some(rgb) = preset::static_color(ui, current) {
+                            light.effect = 1;
+                            light.rgb = rgb;
+                            light.random = false;
+                        }
+                        if Light::available(light.effect, true) {
+                            preset::profile_effect_parameters(ui, light, false);
+                            if light.effect == 10 {
+                                caption(ui, tr("Local playback level · app must stay open"));
+                            } else if light.live() {
+                                caption(ui, tr("Live effect · app must stay open"));
                             }
-                            let selected = tr(if !Light::available(light.effect, true) {
-                                "Select…"
-                            } else if light.effect == 3 {
-                                "Spectrum Cycling"
-                            } else {
-                                FX.get(light.effect as usize).copied().unwrap_or("Select…")
-                            });
-                            preset::effect_combo(ui, "dock-effect", selected, |ui| {
-                                for (i, name) in FX.iter().enumerate() {
-                                    if Light::available(i as u8, true)
-                                        && ui
-                                            .selectable_value(
-                                                &mut light.effect,
-                                                i as u8,
-                                                tr(if i == 3 { "Spectrum Cycling" } else { name }),
-                                            )
-                                            .changed()
-                                    {
-                                        light.random = false;
-                                    }
-                                }
-                            });
-                            ui.add_space(6.);
-                            // A direct swatch or hex commit must still switch
-                            // Spectrum (or any supported effect) to Static.
-                            let current = (light.effect == 1).then_some(light.rgb);
-                            if let Some(rgb) = preset::static_color(ui, current) {
-                                light.effect = 1;
-                                light.rgb = rgb;
-                                light.random = false;
-                            }
-                            if Light::available(light.effect, true) {
-                                if light.effect == 2 {
-                                    check_option(ui, &mut light.random, tr("Random colors"));
-                                }
-                                if matches!(light.effect, 6 | 9 | 10)
-                                    || (light.effect == 2 && !light.random)
-                                {
-                                    preset::dock_color(ui, "Color", &mut light.rgb);
-                                }
-                                if matches!(light.effect, 6 | 9 | 10) {
-                                    preset::dock_color(ui, "Color 2", &mut light.alt);
-                                }
-                                if light.effect == 4 {
-                                    ui.label(tr("Direction"));
-                                    let mut direction = usize::from(light.reverse);
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(116., 36.), Sense::hover());
-                                    segments(
-                                        ui,
-                                        r,
-                                        "dock-wave-direction",
-                                        &["←", "→"],
-                                        &mut direction,
-                                    );
-                                    light.reverse = direction == 1;
-                                    expandable_subcard(
-                                        ui,
-                                        "Additional effect settings",
-                                        None,
-                                        |ui| {
-                                            ui.add(
-                                                Slider::new(&mut light.speed, 1..=3)
-                                                    .text(tr("Speed")),
-                                            );
-                                        },
-                                    );
-                                }
-                                if light.effect == 10 {
-                                    caption(ui, tr("Local playback level · app must stay open"));
-                                } else if light.live() {
-                                    caption(ui, tr("Live effect · app must stay open"));
-                                }
-                                if shared && Light::available(light.effect, false) {
-                                    copy = ui.link(tr("Copy to mouse and dock zones")).clicked();
-                                }
+                            if shared && Light::available(light.effect, false) {
+                                copy = ui.link(tr("Copy to mouse and dock zones")).clicked();
                             }
                         }
-                    });
-                };
-                if width >= 760. {
-                    ui.columns(2, |cols| {
-                        left(&mut cols[0], &mut light, &mut self.p.options);
-                        right(self, &mut cols[1], &mut light);
-                    });
-                } else {
+                    }
+                });
+            };
+            shared_card_columns(ui, 2, true, |ui, column| {
+                if column == 0 {
                     left(ui, &mut light, &mut self.p.options);
+                } else {
                     right(self, ui, &mut light);
                 }
-                if saved.is_none() {
-                    card(ui, |ui| {
-                        heading(ui, tr("Device controls"));
-                        add = command(ui, tr("Add zone to profile")).clicked();
-                    });
-                }
             });
+            if saved.is_none() {
+                card(ui, |ui| {
+                    heading(ui, tr("Device controls"));
+                    add = command(ui, tr("Add zone to profile")).clicked();
+                });
+            }
         });
         if add || light != before {
             self.p.lights.insert(zone, light);
@@ -267,70 +191,26 @@ impl App {
                 }
             });
             if let Some((_, before, mut light)) = self.dock_light {
-                card(ui, |ui| {
-                    let header = CardHeaderSwitch::reserve(ui, tr("BRIGHTNESS"), None);
-                    let mut on = light.brightness() != 0;
-                    if header.show(ui, &mut on, tr("BRIGHTNESS")).changed() {
-                        light.disabled = !on;
-                        if on && light.level == 0 {
-                            light.level = Light::for_zone(DOCK_ZONE).level;
-                        }
-                    }
-                    amount(
-                        ui,
-                        "standalone-dock-level",
-                        &mut light.level,
-                        0..=100,
-                        1,
-                        "%",
-                        on,
-                    );
-                });
-                card(ui, |ui| {
+                shared_catalog_card(
+                    ui,
+                    None,
+                    tr("Adjust the lighting brightness for supported zones."),
+                    |ui| {
+                        profile_brightness(
+                            ui,
+                            &mut light,
+                            Some(i32::from(Light::for_zone(DOCK_ZONE).level)),
+                        );
+                    },
+                );
+                shared_catalog_card(ui, None, "", |ui| {
                     heading(ui, tr("EFFECTS"));
                     if light.brightness() == 0 {
                         caption(ui, tr("Turn up brightness to see this effect."));
                     }
-                    let label = |effect| {
-                        tr(if effect == 3 {
-                            "Spectrum Cycling"
-                        } else {
-                            FX.get(effect as usize).copied().unwrap_or("Select…")
-                        })
-                    };
-                    preset::effect_combo(ui, "standalone-dock-effect", label(light.effect), |ui| {
-                        for effect in [1u8, 2, 3, 4, 6] {
-                            if ui
-                                .selectable_value(&mut light.effect, effect, label(effect))
-                                .changed()
-                            {
-                                light.random = false;
-                            }
-                        }
-                    });
-                    ui.add_space(6.);
-                    if light.effect == 2 {
-                        check_option(ui, &mut light.random, tr("Random colors"));
-                    }
-                    if matches!(light.effect, 1 | 6) || (light.effect == 2 && !light.random) {
-                        preset::dock_color(ui, "Color", &mut light.rgb);
-                    }
-                    if light.effect == 6 {
-                        preset::dock_color(ui, "Color 2", &mut light.alt);
-                    }
-                    if light.effect == 4 {
-                        ui.label(tr("Direction"));
-                        let mut direction = usize::from(light.reverse);
-                        let (r, _) = ui.allocate_exact_size(vec2(116., 36.), Sense::hover());
-                        segments(
-                            ui,
-                            r,
-                            "standalone-wave-direction",
-                            &["←", "→"],
-                            &mut direction,
-                        );
-                        light.reverse = direction == 1;
-                        ui.add(Slider::new(&mut light.speed, 1..=3).text(tr("Speed")));
+                    preset::profile_effect_choice(ui, &mut light, |id| matches!(id, 1..=4 | 6));
+                    if matches!(light.effect, 1..=4 | 6) {
+                        preset::profile_effect_parameters(ui, &mut light, true);
                     }
                     ui.add_space(8.);
                     if primary(

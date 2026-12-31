@@ -410,8 +410,8 @@ impl State {
                         let id = ui.id().with(("host-volume", pid, b.flow, &active.id));
                         if b.gain() {
                             use crate::catalog::levels::{gain_db, gain_percent};
+                            amount(ui, "host-gain", level, 0..=100, 1, "%", true);
                             ui.horizontal_wrapped(|ui| {
-                                ui.add(Slider::new(level, 0..=100).integer().show_value(false));
                                 let mut db = gain_db(*level);
                                 if ui.small_button("−").clicked() {
                                     db = db.saturating_sub(4).max(4);
@@ -433,7 +433,7 @@ impl State {
                                 }
                             });
                         } else {
-                            ui.add(Slider::new(level, 0..=100).integer().suffix("%"));
+                            amount(ui, "host-volume", level, 0..=100, 1, "%", true);
                         }
                         if hardware::completed_edit(ui, id, before, *level).is_some()
                             && current != *level

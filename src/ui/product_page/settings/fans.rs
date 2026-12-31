@@ -43,13 +43,18 @@ fn curve(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, fahrenhei
         .iter()
         .position(|sensor| *sensor == program.source)
         .unwrap_or(sources.len());
-    if let Some(i) = option_strip(ui, &labels, selected) {
+    if sources.len() == 1 && selected == 0 {
+        ui.label(labels[0]);
+    } else if let Some(i) = option_strip(ui, &labels, selected) {
         program.source = sources[i];
     }
     super::performance::graph::external(ui, pid, program, *rpm, fahrenheit);
 }
 
 fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, unit: Option<bool>) {
+    if pid == PWM {
+        ui.label(tr("Mode"));
+    }
     let modes = vent::modes(pid);
     let labels = modes
         .iter()
@@ -66,13 +71,24 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, unit: O
         Mode::Auto if pid == CORE => {
             caption(ui, tr("The enclosure manages its fan automatically."));
         }
-        Mode::Auto => presets(ui, pid, program),
+        Mode::Auto => {
+            if pid == PWM {
+                ui.label(tr("Preset"));
+            }
+            presets(ui, pid, program);
+        }
         Mode::Fixed => {
             let (lo, hi) = vent::limits(pid);
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 102.).max(100.);
-                ui.add(Slider::new(&mut program.levels[0], lo..=hi).suffix(tr("% duty")));
-            });
+            ui.label(tr("Speed"));
+            amount(
+                ui,
+                "fan-duty",
+                &mut program.levels[0],
+                lo..=hi,
+                1,
+                "%",
+                true,
+            );
         }
         Mode::Curve => curve(ui, pid, program, rpm, unit),
         Mode::Off => (),
@@ -142,22 +158,32 @@ impl App {
             .or(plans.selected)
             .unwrap_or_else(|| live.keys().next().copied().unwrap_or(1));
         if pid == PWM {
-            ui.horizontal_wrapped(|ui| {
-                for i in vent::ports(pid) {
-                    let mut label = plans
-                        .names
-                        .get(&i)
-                        .cloned()
-                        .unwrap_or_else(|| notice(vent::name(pid, i)));
-                    if let Some(n) = rpm.get(&i) {
-                        label.push_str(&format!(" · {n} RPM"))
+            let ports: Vec<_> = vent::ports(pid).collect();
+            super::controller_grid::channels(ui, &ports, 4, 125., 8., |ui, i| {
+                ui.push_id(("fan-channel", i), |ui| {
+                    let mut label = notice(vent::name(pid, i));
+                    if let Some(name) = plans.names.get(&i) {
+                        label.push_str(&format!(" · {name}"));
                     }
-                    if ui.selectable_label(i == port, label).clicked() {
-                        port = i
+                    // RPM is shown only when the current device supplied it.
+                    // Otherwise show the program selected by the local editor.
+                    let detail = rpm.get(&i).map_or_else(
+                        || {
+                            let program = plans.channels.get(&i).cloned().unwrap_or_else(|| {
+                                live.get(&i)
+                                    .map_or_else(|| Program::default_for(pid), |v| v.initial(pid))
+                            });
+                            tr(program.mode.label(pid)).to_owned()
+                        },
+                        |n| format!("{n} RPM"),
+                    );
+                    if super::controller_grid::tile(ui, &label, &detail, port == i).clicked() {
+                        port = i;
                     }
-                }
+                });
             });
             ui.data_mut(|d| d.insert_temp(id, port));
+            ui.separator();
         }
         let current = live.get(&port).copied();
         let channel_key = id.with(port);
@@ -173,6 +199,7 @@ impl App {
                 .or_else(|| plans.names.get(&port).cloned())
                 .unwrap_or_else(|| notice(vent::name(pid, port)));
             ui.horizontal_wrapped(|ui| {
+                overline(ui, &notice(vent::name(pid, port)));
                 ui.label(tr("Fan name"));
                 let response = ui.add(
                     TextEdit::singleline(&mut label)
@@ -259,6 +286,7 @@ impl App {
         }
         let mut saved_all = false;
         if pid == PWM {
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
                 let linked_now =
                     check_option(ui, &mut plans.linked, tr("Link ports")).changed() && plans.linked;

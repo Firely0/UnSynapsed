@@ -140,27 +140,275 @@ fn click(ctx: &Context, x: f32, y: f32, mut paint: impl FnMut(&mut Ui)) {
 }
 
 #[test]
+fn modern_profile_stage_header_keeps_the_same_dpi_on_toggle() {
+    let mut p = Profile {
+        active: 1,
+        stages: vec![[800; 2], [2600; 2]],
+        ..Default::default()
+    };
+    let ctx = Context::default();
+    let at = std::cell::Cell::new(Pos2::ZERO);
+    {
+        let mut draw = |ui: &mut Ui| {
+            let mut card = child(ui, rect(Pos2::ZERO, 0., 0., 520., 650.), "profile-stage");
+            let header = CardHeaderSwitch::reserve(
+                &mut card,
+                tr("Sensitivity"),
+                Some(tr("Sensitivity Stages")),
+            );
+            at.set(header.switch_center());
+            stages_header(&mut card, &mut p, header);
+            stage_table(
+                &mut card,
+                &mut p,
+                Ruler::new(WIRED, 50000),
+                (true, true, false, true),
+                false,
+                WIRED,
+            );
+        };
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 680., 850.)),
+                ..Default::default()
+            },
+            &mut draw,
+        );
+        let pos = at.get();
+        click(&ctx, pos.x, pos.y, &mut draw);
+    }
+    assert_eq!(p.stages, [[2600; 2]]);
+    assert_eq!(p.disabled_stages, [[800; 2], [2600; 2]]);
+}
+
+#[test]
 fn v3_stage_buttons_and_sliders_work_by_pointer() {
+    let ctx = Context::default();
+    let ruler = Ruler::new(WIRED, 50000);
     let mut p = Profile {
         active: 0,
         stages: vec![[2600; 2]],
         ..Default::default()
     };
-    let ctx = Context::default();
-    let mut tap = |x, y| {
-        click(&ctx, x, y, |ui| {
-            panel(ui, Pos2::ZERO, &mut p, Ruler::new(WIRED, 50000))
+    let area = rect(Pos2::ZERO, 20., 106., 560., 600.);
+    let (left, right) = catalog_track(area.width(), ruler, true);
+    let center = |row: f32, separate| {
+        area.min
+            + vec2(
+                left - 97.,
+                row + axis_top_offset(ruler, separate) + 10. + if separate { 18.5 } else { 0. },
+            )
+    };
+    let mut tap = |at: Pos2| {
+        click(&ctx, at.x, at.y, |ui| {
+            rows(
+                &mut child(ui, area, "shared-v3-stages"),
+                area,
+                &mut p,
+                ruler,
+                (true, true, false, true),
+                false,
+                Some(WIRED),
+            );
         });
         p.clone()
     };
-    assert_eq!(tap(506., 122.).stages.len(), 2);
-    assert_eq!(tap(55., 263.).active, 1);
-    assert!(split(&tap(478., 195.), 0));
-    let next = tap(446., 231.);
-    assert_eq!(next.stages, [[2600, 50000], [2600; 2]]);
-    assert_eq!(tap(478., 218.).stages[0], [2600; 2]);
-    assert_eq!(tap(287.6, 190.).stages[0], [10000; 2]);
-    assert_eq!(tap(518., 195.).stages, [[2600; 2]]);
+    assert_eq!(
+        tap(area.min + vec2(area.width() - 73., 16.)).stages.len(),
+        2
+    );
+    assert_eq!(tap(center(55. + DPI_ROW_HEIGHT, false)).active, 1);
+    let xy = |separate| pos2(area.left() + right + 26., center(55., separate).y);
+    assert!(split(&tap(xy(false)), 0));
+    let y = area.top() + 55. + axis_top_offset(ruler, true) + 37. + 10.;
+    assert_eq!(
+        tap(pos2(area.left() + right - 6., y)).stages[0][1],
+        ruler.max
+    );
+    assert_eq!(tap(xy(true)).stages[0], [2600; 2]);
+    assert_eq!(tap(xy(false) + vec2(40., 0.)).stages, [[2600; 2]]);
+}
+
+#[test]
+fn common_linear_ruler_preserves_legacy_limits_and_step_mapping() {
+    let r = Ruler::new(0x62, 7200);
+    assert_eq!((r.min, r.max, r.step, r.xy), (200, 7200, 100, false));
+    assert!(r.grid.is_none());
+    let ticks = r.display_ticks();
+    assert_eq!(ticks.first(), Some(&(200, 0.)));
+    assert_eq!(ticks.last(), Some(&(7200, 1.)));
+    for (n, f) in ticks {
+        assert_eq!(r.dpi_at(f), n);
+    }
+    for n in (200..=7200).step_by(100) {
+        assert_eq!(r.dpi_at(r.position(n)), n);
+    }
+}
+
+#[test]
+fn modern_reference_marks_use_real_dpi_on_each_sensor() {
+    let reference = Ruler::new(0xcc, 35000);
+    assert_eq!(
+        reference.display_ticks(),
+        vec![
+            (100, 0.),
+            (500, 0.15),
+            (1500, 0.30),
+            (10000, 0.45),
+            (15000, 0.70),
+            (35000, 1.),
+        ]
+    );
+    let marks: Vec<_> = Ruler::minor_ticks().collect();
+    assert_eq!(marks, (23..40).map(|n| n as f32 / 40.).collect::<Vec<_>>());
+    for pid in [
+        0xcc, 0xcd, 0xa7, 0xa8, 0x62, 0x46, 0xc7, WIRED, DONGLE, DOCK,
+    ] {
+        let ruler = Ruler::new(pid, u16::MAX);
+        for (dpi, fraction) in ruler.display_ticks() {
+            assert_eq!(ruler.dpi_at(fraction), dpi);
+        }
+    }
+}
+
+#[test]
+fn live_stage_uses_reference_rail_and_keeps_dpi_without_input() {
+    fn ticks(output: &eframe::egui::FullOutput) -> Vec<f32> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::LineSegment { points, stroke }
+                    if stroke.color == SELECTED
+                        && (points[0].x - points[1].x).abs() < 0.01
+                        && ((points[0].y - points[1].y).abs() - 16.).abs() < 0.01 =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn thumb(output: &eframe::egui::FullOutput) -> Option<(Pos2, Color32)> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Circle(c) if c.radius == 6. => Some((c.center, c.fill)),
+            _ => None,
+        })
+    }
+
+    fn labels(output: &eframe::egui::FullOutput) -> Vec<(String, f32)> {
+        // Compare label positions relative to each row's ticks, even when
+        // no live reading is available and therefore no thumb is painted.
+        let baseline = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::LineSegment { points, stroke }
+                    if stroke.color == SELECTED
+                        && (points[0].x - points[1].x).abs() < 0.01
+                        && ((points[0].y - points[1].y).abs() - 16.).abs() < 0.01 =>
+                {
+                    Some((points[0].y + points[1].y) * 0.5 + 22.)
+                }
+                _ => None,
+            })
+            .expect("DPI tick");
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(t) if (t.pos.y + t.galley.size().y * 0.5 - baseline).abs() < 1. => {
+                    Some((t.galley.text().to_owned(), t.pos.x))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    for pid in [0xcc, 0xa7, 0x62] {
+        let field = dpi_specs::field(pid).unwrap();
+        let ruler = Ruler::from_field(field, field.max as u16);
+        for width in [340., 520.] {
+            let frame = || RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., width, 240.)),
+                ..Default::default()
+            };
+            let mut profile = Profile {
+                active: 0,
+                stages: vec![[2400; 2]],
+                ..Default::default()
+            };
+            let main = crate::ui::offscreen_frame(&Context::default(), frame(), |ui| {
+                stage_table(
+                    ui,
+                    &mut profile,
+                    ruler,
+                    (true, false, false, false),
+                    false,
+                    pid,
+                );
+            });
+            let expected = ticks(&main);
+            assert_eq!(
+                expected.len(),
+                ruler.display_ticks().len() + Ruler::minor_ticks().count()
+            );
+            let expected_thumb = thumb(&main).unwrap();
+            assert_eq!(expected_thumb.1, GREEN);
+            let expected_labels = labels(&main);
+            assert!(expected_labels.len() >= 2);
+            for (editable, known) in [(true, true), (false, true), (false, false)] {
+                let mut dpi = 2400;
+                let output = crate::ui::offscreen_frame(&Context::default(), frame(), |ui| {
+                    live_stage(ui, field, &mut dpi, editable, known);
+                });
+                assert_eq!(dpi, 2400);
+                assert_eq!(
+                    ticks(&output),
+                    expected,
+                    "{pid:04X} {width} {editable} {known}"
+                );
+                if known {
+                    let actual = thumb(&output).unwrap();
+                    assert_eq!(actual.0.x, expected_thumb.0.x);
+                    assert_eq!(actual.1, GREEN);
+                } else {
+                    assert!(thumb(&output).is_none());
+                    assert!(
+                        output
+                            .shapes
+                            .iter()
+                            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "—"))
+                    );
+                    assert!(
+                        !output.shapes.iter().any(
+                            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "2400")
+                        )
+                    );
+                }
+                assert_eq!(labels(&output), expected_labels);
+            }
+        }
+    }
+}
+
+#[test]
+fn read_only_live_stage_cannot_change_dpi() {
+    for pid in [0xcc, 0xa7, 0x62] {
+        let field = dpi_specs::field(pid).unwrap();
+        let ctx = Context::default();
+        let mut dpi = 2400;
+        for (editable, known) in [(false, true), (true, false)] {
+            for (x, y) in [(200., 29.), (350., 34.), (65., 29.)] {
+                click(&ctx, x, y, |ui| {
+                    live_stage(ui, field, &mut dpi, editable, known);
+                });
+                assert_eq!(dpi, 2400);
+            }
+        }
+    }
 }
 
 #[test]
@@ -269,6 +517,7 @@ fn local_stage_edits_keep_inactive_rows_when_changing_pages() {
 fn basic_mode_clamps_visible_dpi_only_on_explicit_entry() {
     for pid in [0xc7, 0xc8, 0xd0, 0xd1] {
         let limits = basic_field(pid).unwrap();
+        assert_eq!((limits.min, limits.max), (400, 6400));
         let mut p = Profile {
             stages: vec![[100; 2], [400; 2], [2600; 2], [6400; 2], [30000; 2]],
             active: 2,

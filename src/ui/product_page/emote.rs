@@ -343,41 +343,29 @@ impl App {
         let ed = &mut self.product.emote;
         ed.load(&name, &original);
         let mut push = Push::None;
-        let width = ui.available_width();
-        let margin = ((width - 1200.) / 2.).max(14.);
+        let width = (ui.available_width() - 32.).clamp(1., 1060.);
         ui.add_space(16.);
-        ui.horizontal(|ui| {
-            ui.add_space(margin);
-            ui.vertical(|ui| {
-                ui.set_width(width - 2. * margin);
-                let status = if !connected {
-                    tr("Local preview. Connect the microphone to send a frame.")
-                } else if self.hardware.message.is_empty() {
-                    tr("Connected")
-                } else {
-                    &self.hardware.message
-                };
-                ui.add(Label::new(RichText::new(status).size(13.).color(SOFT)).truncate())
-                    .on_hover_text(notice(status));
-                if connected && let Some(stream) = &stream {
-                    crate::ui::wireless::link_switch(ui, stream, feed.as_ref());
-                }
-                if ui.available_width() >= 794. {
-                    ui.columns(2, |cols| {
-                        ed.editor(&mut cols[0], &mut push);
-                        ed.monitor(
-                            &mut cols[1],
-                            ready,
-                            stream.is_some(),
-                            self.pending.is_none(),
-                            &mut push,
-                        );
-                        ed.frames(&mut cols[1]);
-                        ed.image_files(&mut cols[1], &mut push);
-                    });
-                } else {
+        centered_card_grid(ui, width, |ui| {
+            let status = if !connected {
+                tr("Local preview. Connect the microphone to send a frame.")
+            } else if self.hardware.message.is_empty() {
+                tr("Connected")
+            } else {
+                &self.hardware.message
+            };
+            ui.add(Label::new(RichText::new(status).size(13.).color(SOFT)).truncate())
+                .on_hover_text(notice(status));
+            if connected && let Some(stream) = &stream {
+                crate::ui::wireless::link_switch(ui, stream, feed.as_ref());
+            }
+            let split = ui.available_width() >= CARD_GRID_BREAKPOINT;
+            shared_card_columns(ui, 2, split, |ui, column| {
+                if column == 0 {
                     ed.editor(ui, &mut push);
-                    ed.frames(ui);
+                    if !split {
+                        ed.frames(ui);
+                    }
+                } else {
                     ed.monitor(
                         ui,
                         ready,
@@ -385,6 +373,9 @@ impl App {
                         self.pending.is_none(),
                         &mut push,
                     );
+                    if split {
+                        ed.frames(ui);
+                    }
                     ed.image_files(ui, &mut push);
                 }
             });

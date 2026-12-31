@@ -19,21 +19,154 @@ pub(super) fn effect_combo(
 ) {
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 30.;
-        card_combo(ui, id, selected).show_ui(ui, options);
+        // The stock popup height cuts through the sixth enlarged row.
+        // Fit a whole number of rows and keep overflow scrollable.
+        let gap = ui.spacing().item_spacing.y;
+        let row = ui.spacing().interact_size.y + gap;
+        let room = (ui.ctx().content_rect().height() - 64.) * 0.5;
+        let rows = ((room + gap) / row).floor().clamp(1., 10.);
+        card_combo(ui, id, selected)
+            .height(rows * row - gap)
+            .show_ui(ui, options);
     });
 }
 
-// A compact inline toolbar reserves room for neighboring actions.
-pub(super) fn effect_combo_compact(
+/// Backend-neutral effect menu. Values are supplied by the caller, so a
+/// dedicated Light ID is never interpreted as a catalog effect ID.
+pub(super) fn effect_choice<T: Copy + PartialEq>(
     ui: &mut Ui,
-    id: impl std::hash::Hash + std::fmt::Debug,
+    id: &str,
+    current: T,
     selected: &str,
-    options: impl FnOnce(&mut Ui),
-) {
-    ui.scope(|ui| {
-        ui.set_max_width(ui.available_width().min(264.));
-        effect_combo(ui, id, selected, options);
+    choices: &[(T, &str)],
+) -> Option<T> {
+    let mut picked = None;
+    effect_combo(ui, id, tr(selected), |ui| {
+        for &(value, label) in choices {
+            if ui.selectable_label(current == value, tr(label)).clicked() {
+                picked = Some(value);
+            }
+        }
     });
+    ui.add_space(6.);
+    picked
+}
+
+/// Adapt dedicated effect IDs to the shared effect selector.
+pub(super) fn profile_effect_choice(
+    ui: &mut Ui,
+    light: &mut Light,
+    allowed: impl Fn(u8) -> bool,
+) -> bool {
+    let label = |effect: u8| {
+        if effect == 3 {
+            "Spectrum Cycling"
+        } else {
+            FX.get(usize::from(effect)).copied().unwrap_or("Select…")
+        }
+    };
+    let choices: Vec<_> = (0..FX.len() as u8)
+        .filter(|&id| allowed(id))
+        .map(|id| (id, label(id)))
+        .collect();
+    let selected = choices
+        .iter()
+        .find(|(id, _)| *id == light.effect)
+        .map_or("Select…", |(_, text)| *text);
+    let Some(next) = effect_choice(ui, "preset", light.effect, selected, &choices) else {
+        return false;
+    };
+    if next != light.effect {
+        light.effect = next;
+        light.random = false;
+    }
+    // Re-selecting the current zone's effect can update the other zones.
+    true
+}
+
+/// Preserve the dedicated effect parameter encoding; only the fields are shared.
+pub(super) fn profile_effect_parameters(ui: &mut Ui, light: &mut Light, show_static: bool) {
+    if light.effect == 2 {
+        field_switch(ui, &mut light.random, tr("Random colors"));
+    }
+    if (show_static && light.effect == 1)
+        || matches!(light.effect, 5 | 6 | 9 | 10)
+        || light.effect == 2 && !light.random
+    {
+        effect_color(ui, "Color", &mut light.rgb);
+    }
+    if matches!(light.effect, 6 | 9 | 10) {
+        dock_color(ui, "Color 2", &mut light.alt);
+    }
+    if matches!(light.effect, 4 | 5) {
+        expandable_subcard(ui, "Additional effect settings", None, |ui| {
+            if light.effect == 4
+                && let Some(direction) = effect_direction(
+                    ui,
+                    if light.reverse { 2 } else { 1 },
+                    &[(1, "Left"), (2, "Right")],
+                )
+            {
+                light.reverse = direction == 2;
+            }
+            ui.label(tr("Speed"));
+            preset_choices(ui, &mut light.speed, &[1, 2, 3], |n| n.to_string());
+        });
+    }
+}
+
+/// Shared palette row. Dedicated lights keep their original RGB values.
+pub(super) fn effect_color(ui: &mut Ui, label: &str, rgb: &mut [u8; 3]) -> bool {
+    ui.push_id(label, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if label != "Color 2" {
+                ui.label(tr(label));
+            }
+            palette_button(ui, label, rgb)
+        })
+        .inner
+    })
+    .inner
+}
+
+pub(super) fn effect_direction(ui: &mut Ui, current: i32, choices: &[(i32, &str)]) -> Option<i32> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr("Direction"));
+        for &(code, name) in choices {
+            let icon = match name {
+                "Left" => "←",
+                "Right" => "→",
+                "Up" => "↑",
+                "Down" => "↓",
+                "Outward" => "←→",
+                "Inward" => "→←",
+                "Clockwise" => "↻",
+                "Counterclockwise" => "↺",
+                _ => name,
+            };
+            let button = ui
+                .selectable_label(current == code, icon)
+                .on_hover_text(tr(name));
+            button.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::SelectableLabel,
+                    ui.is_enabled(),
+                    current == code,
+                    tr(name),
+                )
+            });
+            if button.clicked() {
+                picked = Some(code);
+            }
+        }
+        if let Some((_, title)) = choices.iter().find(|(v, _)| *v == current) {
+            caption(ui, tr(title));
+        } else {
+            caption(ui, trf!("Device · {0}", current));
+        }
+    });
+    picked
 }
 
 #[derive(Default, PartialEq, Clone)]
@@ -85,16 +218,10 @@ impl Editor {
                 label
             };
         ui.push_id(label, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if title != "Color 2" {
-                    ui.label(tr(title));
-                }
-                let changed = palette_button(ui, title, &mut rgb);
-                if changed || known.is_none() && (choose || command(ui, tr("Use color")).clicked())
-                {
-                    self.0.insert(label, Preference::Color(rgb));
-                }
-            });
+            let changed = effect_color(ui, title, &mut rgb);
+            if changed || known.is_none() && (choose || command(ui, tr("Use color")).clicked()) {
+                self.0.insert(label, Preference::Color(rgb));
+            }
         });
     }
 
@@ -157,41 +284,9 @@ impl Editor {
         });
     }
     fn direction(&mut self, ui: &mut Ui, key: &'static str, current: i32, choices: &[(i32, &str)]) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Direction"));
-            for &(code, name) in choices {
-                let icon = match name {
-                    "Left" => "←",
-                    "Right" => "→",
-                    "Up" => "↑",
-                    "Down" => "↓",
-                    "Outward" => "←→",
-                    "Inward" => "→←",
-                    "Clockwise" => "↻",
-                    "Counterclockwise" => "↺",
-                    _ => name,
-                };
-                let button = ui
-                    .selectable_label(current == code, icon)
-                    .on_hover_text(tr(name));
-                button.widget_info(|| {
-                    WidgetInfo::selected(
-                        WidgetType::SelectableLabel,
-                        ui.is_enabled(),
-                        current == code,
-                        tr(name),
-                    )
-                });
-                if button.clicked() {
-                    self.0.insert(key, Preference::Number(code));
-                }
-            }
-            if let Some((_, title)) = choices.iter().find(|(v, _)| *v == current) {
-                caption(ui, tr(title));
-            } else {
-                caption(ui, trf!("Device · {0}", current));
-            }
-        });
+        if let Some(code) = effect_direction(ui, current, choices) {
+            self.0.insert(key, Preference::Number(code));
+        }
     }
     pub fn show(
         &mut self,
@@ -340,15 +435,16 @@ impl Editor {
         } else {
             self.name()
         };
-        let mut picked = None;
-        effect_combo(ui, "preset", tr(text), |ui| {
-            for option in options {
-                if ui.selectable_label(text == option, tr(option)).clicked() {
-                    picked = Some(option);
-                }
-            }
-        });
-        ui.add_space(6.);
+        let choices: Vec<_> = options
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (i, name))
+            .collect();
+        let current = options
+            .iter()
+            .position(|&name| name == text)
+            .unwrap_or(usize::MAX);
+        let picked = effect_choice(ui, "preset", current, text, &choices).map(|i| options[i]);
         if let Some(mut name) = picked {
             if fast && matches!(name, "Fast Wave" | "Wave") {
                 self.0.insert(

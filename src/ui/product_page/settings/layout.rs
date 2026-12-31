@@ -40,7 +40,25 @@ fn page_measure(available: f32, two: bool, wide: bool) -> f32 {
 }
 
 pub(super) fn page_width(p: &Product, section: &str, groups: &[Group], available: f32) -> f32 {
-    let cols = Columns::new(plan(p.model, section), groups);
+    if p.pid == crate::catalog::levels::surround::broadcast::console::PID
+        && section == "Customize"
+        && groups
+            .iter()
+            .any(|g| g.name == crate::ui::mixer::console::MAPPING)
+    {
+        return (available - 32.).clamp(1., 760.);
+    }
+    if section == "Customize" && argb_port_editor(p) && groups.iter().any(|g| g.name == "ARGB Port")
+    {
+        return page_measure(available, true, false);
+    }
+    if p.pid == crate::catalog::vent::PWM
+        && section == "Performance"
+        && groups.iter().any(|g| g.name == "Fan Control")
+    {
+        return (available - 32.).clamp(1., 760.);
+    }
+    let cols = Columns::for_page(p, section, groups);
     let shared = shared_customize_grid(p, section)
         || (section == "Actuation"
             && (crate::catalog::onboard::actuation::supported(p.pid)
@@ -63,7 +81,7 @@ fn shared_customize_grid(p: &Product, section: &str) -> bool {
 // Keep standalone links inside existing two-column Customize pages too.
 fn inline_properties(p: &Product, section: &str, cols: &Columns<'_>) -> bool {
     shared_customize_grid(p, section)
-        || (matches!(section, "Customize" | "Performance")
+        || (matches!(section, "Customize" | "Performance" | "Sound")
             && !cols.left.is_empty()
             && !cols.right.is_empty())
 }
@@ -188,7 +206,8 @@ pub(super) fn has_pane(model: u16, section: &str, name: &str) -> bool {
 // Standalone system links belong after the editable settings. Mixed cards
 // (for example a volume control with a mixer link) keep their original place.
 fn property_only(p: &Product, section: &str, g: &Group) -> bool {
-    has_pane(p.model, section, g.name)
+    (has_pane(p.model, section, g.name)
+        || (p.dedicated() && section == "Performance" && g.name == "Mouse Properties"))
         && g.fields.is_empty()
         && g.model_fields.is_empty()
         && g.hardware.is_none()
@@ -201,8 +220,105 @@ fn title(name: &str) -> &str {
         _ => name,
     }
 }
+/// The catalog card renderer also accepts a profile-backed editor body.
+/// Only catalog controls register native profile actions; dedicated editors
+/// retain their existing page-level save and confirmation mechanisms.
+pub(in crate::ui) fn shared_catalog_card(
+    ui: &mut Ui,
+    profile_id: Option<Id>,
+    tip: &str,
+    body: impl FnOnce(&mut Ui),
+) {
+    if let Some(id) = profile_id {
+        hardware::begin_card_profiles(ui, id);
+    }
+    let rendered = card_frame(ui, CARD_PADDING, |ui| {
+        begin_card_header(ui);
+        body(ui);
+        finish_card_header(ui)
+    });
+    let at = pos2(
+        rendered.response.rect.right() - f32::from(CARD_PADDING) - 10.,
+        rendered.inner.unwrap_or(
+            rendered.response.rect.top() + f32::from(CARD_PADDING) + CARD_HEADER_HEIGHT / 2.,
+        ),
+    );
+    if let Some(id) = profile_id {
+        hardware::end_card_profiles(ui, id, at, tip);
+    } else if !tip.is_empty() {
+        help(ui, at, tip);
+    }
+    ui.add_space((CARD_GAP - ui.spacing().item_spacing.y).max(0.));
+}
+
+/// Select the edit adapter, not a second visual implementation.
+#[derive(Clone, Copy)]
+enum CardBackend {
+    Catalog { live: bool },
+    DedicatedPerformance,
+}
+
+impl CardBackend {
+    fn dedicated(self) -> bool {
+        matches!(self, Self::DedicatedPerformance)
+    }
+}
+
+/// Register only controls already implemented by the dedicated mouse editor.
+/// Its Route supplies the limits and transport, not catalog settings.
+fn dedicated_performance_groups(route: &Route) -> Vec<Group> {
+    let mut groups = Vec::new();
+    let mut add = |name, hardware| {
+        groups.push(Group {
+            name,
+            hardware,
+            fields: vec![],
+            model_fields: vec![],
+        });
+    };
+    if crate::catalog::sensitivity::Sensor::new(route.id).is_some() {
+        add("Sensitivity", Some("Sensitivity"));
+    }
+    if !route.rates.is_empty() {
+        add("Polling Rate", Some("Polling Rate"));
+    }
+    if App::dedicated_fly_available(route.id) {
+        add("On-the-fly Sensitivity", None);
+    }
+    add("Mouse Properties", None);
+    if crate::catalog::sensitivity::Sensor::new(route.id).is_some() {
+        add(MATCHER, None);
+    }
+    groups
+}
+
 impl App {
-    fn preferences_links(&mut self, ui: &mut Ui, pid: u16, name: &str) {
+    pub(in crate::ui) fn shared_property_body(&mut self, ui: &mut Ui, pid: u16, name: &str) {
+        heading(ui, tr(title(name)));
+        self.preferences_links(ui, pid, name);
+    }
+
+    pub(in crate::ui) fn shared_matcher_body(
+        &mut self,
+        ui: &mut Ui,
+        pid: Option<u16>,
+        unofficial: bool,
+    ) {
+        header_row(ui, |ui| {
+            ui.label(
+                RichText::new(crate::i18n::uppercase(tr("Sensitivity Matcher")))
+                    .size(15.)
+                    .color(GREEN),
+            );
+            if unofficial {
+                FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show(ui);
+            }
+        });
+        ui.add_space(4.);
+        self.matcher_controls(ui, pid);
+    }
+
+    pub(in crate::ui) fn preferences_links(&mut self, ui: &mut Ui, pid: u16, name: &str) {
         let panes = actions(name);
         ui.add_space(8.);
         ui.horizontal(|ui| {
@@ -241,7 +357,7 @@ impl App {
         section: &str,
         g: &Group,
         form: &mut Form,
-        live: bool,
+        backend: CardBackend,
     ) {
         if self.product.reveal_setting == Some((section, g.name)) {
             ui.scroll_to_cursor(Some(Align::Min));
@@ -255,6 +371,8 @@ impl App {
             return;
         }
         let has = has_pane(p.model, section, g.name);
+        // Dedicated routes already expose their native matching editor.
+        let matcher_unofficial = !backend.dedicated() && unofficial_matcher(p);
         let only_link =
             has && g.fields.is_empty() && g.hardware.is_none() && !screens::handles(p.pid, g.name);
         let tip = match (section, g.name) {
@@ -279,11 +397,14 @@ impl App {
             ("Performance", "Sensitivity") if p.family == "Mouse" => Some(tr(
                 "Select a DPI stage. Hover over a row for axis settings where available.",
             )),
+            ("Performance", "Polling Rate") if backend.dedicated() => Some(tr(
+                "Smart polling runs while UnSynapsed is open. Use Linked Games for the application filter and … for all rates.",
+            )),
             (_, _) if g.hardware == Some("Polling Rate") && p.switching() => Some(tr(
                 "Choose a rate supported by this connection. Confirm before starting Smart Polling.",
             )),
             ("Performance", "Mouse Properties") => Some(tr("Open system mouse settings.")),
-            ("Performance", "Sensitivity Matcher") if unofficial_matcher(p) => Some(tr(
+            ("Performance", "Sensitivity Matcher") if matcher_unofficial => Some(tr(
                 "Calibrate against another mouse or apply a saved calibration. Not officially supported by Razer on this device. UnSynapsed uses existing DPI controls.",
             )),
             ("Performance", "Sensitivity Matcher") => Some(tr(
@@ -346,66 +467,6 @@ impl App {
             }
             _ => None,
         };
-        let card_id = ui.id().with((p.pid, section, g.name, "profile-card"));
-        // A card-level menu is always available to native controls in the
-        // card, whether or not the card also has descriptive help.
-        hardware::begin_card_profiles(ui, card_id);
-        let rendered = card_frame(ui, CARD_PADDING, |ui| {
-            begin_card_header(ui);
-            if only_link {
-                heading(ui, tr(title(g.name)));
-            } else if section != "Customize" || !self.controller_card(ui, p, g.name) {
-                self.render_group(ui, p, section, g, form, live);
-            }
-            if g.name == "Volume"
-                && crate::catalog::levels::outputs::pages::volume_mixer(p.model, section)
-            {
-                ui.add_space(4.);
-                if command(
-                    ui,
-                    if p.model == 1442 {
-                        tr("System Volume Mixer")
-                    } else {
-                        tr("Volume Mixer")
-                    },
-                )
-                .clicked()
-                    && let Err(e) = Pane::Mixer.open()
-                {
-                    self.info(format!("Could not open the volume mixer. {e}"));
-                }
-            }
-            if has {
-                self.preferences_links(ui, p.pid, g.name);
-            }
-            if let Some((name, problem)) = &form.report
-                && *name == g.name
-            {
-                ui.add_space(6.);
-                caption(ui, problem);
-                ui.horizontal_wrapped(|ui| {
-                    let lighting = section == "Lighting"
-                        && p.controls
-                            .iter()
-                            .any(|c| matches!(c, crate::catalog::Control::Chroma(_)));
-                    let ready = !lighting
-                        || self.scene_ready()
-                            && self.inventory_available()
-                            && self.hardware.selected == Some(p.pid)
-                            && self.hardware.arrival(p.pid).is_some()
-                            && self.hardware.allows_lighting(p.pid)
-                            && !self.hardware.pending_read(p.pid)
-                            && !self.catalog_preview(p.pid);
-                    if self.hardware.connected.contains(&p.pid)
-                        && primary(ui, tr("Read controls"), ready && self.pending.is_none())
-                    {
-                        self.send(Job::Inspect(p.pid));
-                    }
-                    self.device_report_button(ui, Some(p.pid));
-                });
-            }
-            finish_card_header(ui)
-        });
         // One consistent help position, even for cards with specialized tips.
         let corner_tip = match g.name {
             name if name.eq_ignore_ascii_case("Gaming Mode") => {
@@ -442,20 +503,69 @@ impl App {
             .or(polling_tip.as_deref())
             .or(tip)
             .unwrap_or("");
-        hardware::end_card_profiles(
-            ui,
-            card_id,
-            pos2(
-                rendered.response.rect.right() - f32::from(CARD_PADDING) - 10.,
-                rendered.inner.unwrap_or(
-                    rendered.response.rect.top()
-                        + f32::from(CARD_PADDING)
-                        + CARD_HEADER_HEIGHT / 2.,
-                ),
-            ),
-            tip,
-        );
-        ui.add_space((CARD_GAP - ui.spacing().item_spacing.y).max(0.));
+        let card_id =
+            (!backend.dedicated()).then(|| ui.id().with((p.pid, section, g.name, "profile-card")));
+        shared_catalog_card(ui, card_id, tip, |ui| {
+            if backend.dedicated() {
+                self.dedicated_performance_body(ui, g.name, matcher_unofficial);
+                return;
+            }
+            if only_link {
+                self.shared_property_body(ui, p.pid, g.name);
+            } else if section != "Customize" || !self.controller_card(ui, p, g.name) {
+                let CardBackend::Catalog { live } = backend else {
+                    unreachable!("The dedicated adapter has its own edit path")
+                };
+                self.render_group(ui, p, section, g, form, live);
+            }
+            if g.name == "Volume"
+                && crate::catalog::levels::outputs::pages::volume_mixer(p.model, section)
+            {
+                ui.add_space(4.);
+                if command(
+                    ui,
+                    if p.model == 1442 {
+                        tr("System Volume Mixer")
+                    } else {
+                        tr("Volume Mixer")
+                    },
+                )
+                .clicked()
+                    && let Err(e) = Pane::Mixer.open()
+                {
+                    self.info(format!("Could not open the volume mixer. {e}"));
+                }
+            }
+            if has && !only_link {
+                self.preferences_links(ui, p.pid, g.name);
+            }
+            if let Some((name, problem)) = &form.report
+                && *name == g.name
+            {
+                ui.add_space(6.);
+                caption(ui, problem);
+                ui.horizontal_wrapped(|ui| {
+                    let lighting = section == "Lighting"
+                        && p.controls
+                            .iter()
+                            .any(|c| matches!(c, crate::catalog::Control::Chroma(_)));
+                    let ready = !lighting
+                        || self.scene_ready()
+                            && self.inventory_available()
+                            && self.hardware.selected == Some(p.pid)
+                            && self.hardware.arrival(p.pid).is_some()
+                            && self.hardware.allows_lighting(p.pid)
+                            && !self.hardware.pending_read(p.pid)
+                            && !self.catalog_preview(p.pid);
+                    if self.hardware.connected.contains(&p.pid)
+                        && primary(ui, tr("Read controls"), ready && self.pending.is_none())
+                    {
+                        self.send(Job::Inspect(p.pid));
+                    }
+                    self.device_report_button(ui, Some(p.pid));
+                });
+            }
+        });
     }
     #[cfg(windows)]
     pub(super) fn aligned_lighting_owner(
@@ -472,6 +582,27 @@ impl App {
         blocked
     }
 
+    pub(in crate::ui) fn dedicated_performance_page(&mut self, ui: &mut Ui) {
+        let route = route(self.pid);
+        let model = route.model.cable().unwrap_or(route).pid;
+        let Some(p) = PRODUCTS.get(&model) else {
+            return;
+        };
+        let groups = dedicated_performance_groups(route);
+        let width = page_width(p, "Performance", &groups, ui.available_width());
+        ui.add_space(20.);
+        centered_card_grid(ui, width, |ui| {
+            self.render_columns_for(
+                ui,
+                p,
+                "Performance",
+                &groups,
+                &mut Form::default(),
+                CardBackend::DedicatedPerformance,
+            );
+        });
+    }
+
     pub(super) fn render_columns(
         &mut self,
         ui: &mut Ui,
@@ -481,9 +612,21 @@ impl App {
         form: &mut Form,
         live: bool,
     ) {
-        let mut cols = Columns::new(plan(p.model, section), groups);
+        self.render_columns_for(ui, p, section, groups, form, CardBackend::Catalog { live });
+    }
+
+    fn render_columns_for(
+        &mut self,
+        ui: &mut Ui,
+        p: &Product,
+        section: &str,
+        groups: &[Group],
+        form: &mut Form,
+        backend: CardBackend,
+    ) {
+        let mut cols = Columns::for_page(p, section, groups);
         let paired = !cols.left.is_empty() && !cols.right.is_empty();
-        let inline = inline_properties(p, section, &cols);
+        let inline = backend.dedicated() || inline_properties(p, section, &cols);
         for col in [
             &mut cols.left,
             &mut cols.right,
@@ -507,11 +650,20 @@ impl App {
                 || paired
                 || (!cols.left.is_empty() && !cols.right.is_empty()));
         let column = card_column_width(full, two);
-        let scope = self.card_scope(p);
+        let scope = if backend.dedicated() {
+            Id::new((
+                "dedicated-performance",
+                self.pid,
+                self.profile_label(Target::Mouse),
+                self.snap.slot,
+            ))
+        } else {
+            self.card_scope(p)
+        };
         let mut render = |ui: &mut Ui, groups: &[&Group]| {
             for &g in groups {
                 ui.push_id((scope, section, g.name), |ui| {
-                    self.render_card(ui, p, section, g, form, live);
+                    self.render_card(ui, p, section, g, form, backend);
                 });
             }
         };
@@ -544,7 +696,7 @@ impl App {
         form: &mut Form,
         live: bool,
     ) {
-        if inline_properties(p, section, &Columns::new(plan(p.model, section), groups)) {
+        if inline_properties(p, section, &Columns::for_page(p, section, groups)) {
             return;
         }
         let properties: Vec<_> = groups
@@ -560,7 +712,7 @@ impl App {
         let scope = self.card_scope(p);
         let mut render = |ui: &mut Ui, g: &Group| {
             ui.push_id((scope, section, g.name), |ui| {
-                self.render_card(ui, p, section, g, form, live);
+                self.render_card(ui, p, section, g, form, CardBackend::Catalog { live });
             });
         };
         for row in properties.chunks(if two { 2 } else { 1 }) {
@@ -593,11 +745,15 @@ fn column_weight(groups: &[&Group]) -> usize {
     groups.iter().map(|g| match g.name {
         "Gaming Mode" | "Snap Tap" => 250,
         "On-the-fly Sensitivity" => 350,
-        "Sensitivity Matcher" => 100,
+        "Sensitivity Matcher" => 110,
         "Gamepad Tester" | "Thumbstick Mapping" | "Polling Rate" => 210,
         "Gamepad Input Customization" | "Quick Remapping" => 160,
         "Switch Dead-Zone" => 110,
-        "Keyboard Properties" | "Game Controller Properties" | "Input Settings" => 115,
+        "Keyboard Properties" | "Game Controller Properties" | "Input Settings" | "Sound Properties" | "Mouse Properties" => 115,
+        // Physical audio-controller instructions include an illustrated device.
+        "Volume Level" if g.hardware.is_none() && g.fields.is_empty() && g.model_fields.is_empty() => 350,
+        "Volume" => 210,
+        "Sensitivity" => 340,
         _ => 150,
     } + 18).sum()
 }
@@ -610,7 +766,11 @@ struct Columns<'a> {
 }
 impl<'a> Columns<'a> {
     fn append_property(&mut self, g: &'a Group) {
-        if column_weight(&self.left) < column_weight(&self.right) {
+        let left = column_weight(&self.left);
+        let right = column_weight(&self.right);
+        let prefer_left =
+            g.name == "Sound Properties" && self.left.iter().any(|g| g.name == "Game Profiles");
+        if left < right || (left == right && prefer_left) {
             self.left.push(g);
         } else {
             self.right.push(g);
@@ -710,6 +870,82 @@ impl<'a> Columns<'a> {
         }
     }
 
+    fn move_after(&mut self, name: &str, anchor: &str) {
+        let Some(card) = self
+            .left
+            .iter()
+            .chain(&self.right)
+            .copied()
+            .find(|g| g.name == name)
+        else {
+            return;
+        };
+        if !self
+            .left
+            .iter()
+            .chain(&self.right)
+            .any(|g| g.name == anchor)
+        {
+            return;
+        }
+        // Do not turn a two-column page into a single stack just to
+        // place a related card next to its anchor.
+        if (self.left.len() == 1 && self.left[0].name == name)
+            || (self.right.len() == 1 && self.right[0].name == name)
+        {
+            return;
+        }
+        self.left.retain(|g| g.name != name);
+        self.right.retain(|g| g.name != name);
+        for col in [&mut self.left, &mut self.right] {
+            if let Some(index) = col.iter().position(|g| g.name == anchor) {
+                col.insert(index + 1, card);
+                break;
+            }
+        }
+    }
+
+    // The modern mouse page uses the same primary card order regardless of
+    // connection or legacy layout metadata. Only move cards already present;
+    // capability checks and editor selection remain with the registry.
+    fn for_page(p: &Product, section: &str, groups: &'a [Group]) -> Self {
+        let mut cols = Self::new(plan(p.model, section), groups);
+        if p.family == "Mouse" && section == "Performance" {
+            let names = [
+                "Sensitivity",
+                "On-the-fly Sensitivity",
+                "Polling Rate",
+                MATCHER,
+                "Mouse Properties",
+            ];
+            let mut found = [None; 5];
+            for column in [
+                &mut cols.left,
+                &mut cols.right,
+                &mut cols.center,
+                &mut cols.wide,
+            ] {
+                column.retain(|g| {
+                    if let Some(i) = names.iter().position(|name| *name == group_name(g.name)) {
+                        found[i] = Some(*g);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            drop(
+                cols.left
+                    .splice(0..0, [found[0], found[1]].into_iter().flatten()),
+            );
+            drop(
+                cols.right
+                    .splice(0..0, [found[2], found[3], found[4]].into_iter().flatten()),
+            );
+        }
+        cols
+    }
+
     fn new(reference: Option<&Plan>, groups: &'a [Group]) -> Self {
         let mut result = Self::default();
         let mut ranked = groups
@@ -726,30 +962,11 @@ impl<'a> Columns<'a> {
                 Some(Column::Right) | None => result.right.push(g),
             }
         }
-        // Keep the optional live DPI card immediately before Mouse Properties,
-        // in the same column, for every device that exposes both cards.
-        if let Some(fly) = groups.iter().find(|g| g.name == "On-the-fly Sensitivity")
-            && groups.iter().any(|g| g.name == "Mouse Properties")
-        {
-            for column in [
-                &mut result.left,
-                &mut result.right,
-                &mut result.wide,
-                &mut result.center,
-            ] {
-                column.retain(|g| g.name != fly.name);
-            }
-            for column in [
-                &mut result.left,
-                &mut result.right,
-                &mut result.wide,
-                &mut result.center,
-            ] {
-                if let Some(index) = column.iter().position(|g| g.name == "Mouse Properties") {
-                    column.insert(index, fly);
-                    break;
-                }
-            }
+        if result.left.len() + result.right.len() >= 3 {
+            result.move_after("Automatic Gain Control", "De-Esser");
+            result.move_after("Exposure", "Focus");
+            result.move_after("Bleep Button", "Fader Base");
+            result.move_after("Microphone Mute", "Fader Foreground");
         }
         result
     }
@@ -758,6 +975,67 @@ impl<'a> Columns<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dedicated_performance_uses_shared_layout_without_catalog_profile_edits() {
+        Language::English.activate();
+        for route in ROUTES {
+            let p = &PRODUCTS[&route.model.cable().unwrap_or(route).pid];
+            let groups = dedicated_performance_groups(route);
+            assert_eq!(
+                groups.iter().map(|g| g.name).collect::<Vec<_>>(),
+                [
+                    "Sensitivity",
+                    "Polling Rate",
+                    "On-the-fly Sensitivity",
+                    "Mouse Properties",
+                    MATCHER
+                ],
+            );
+            assert_eq!(
+                groups
+                    .iter()
+                    .filter(|g| property_only(p, "Performance", g))
+                    .count(),
+                1,
+            );
+            let ctx = Context::default();
+            configure(&ctx);
+            let mut app = App::workspace(&ctx);
+            app.pid = route.id;
+            app.page = Screen::Performance;
+            app.online = false;
+            let before = app.p.clone();
+            for width in [1280., 700.] {
+                let frame = offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1800.))),
+                        ..Default::default()
+                    },
+                    |ui| app.dedicated_performance_page(ui),
+                );
+                for label in [
+                    "SENSITIVITY STAGES",
+                    "POLLING RATE",
+                    "SENSITIVITY MATCHER",
+                    "ON-THE-FLY SENSITIVITY",
+                    "MOUSE PROPERTIES",
+                ] {
+                    assert!(
+                        frame.shapes.iter().any(|s| {
+                            matches!(&s.shape, Shape::Text(t) if t.galley.text() == label
+                            || label == "SENSITIVITY STAGES" && t.galley.text() == "SENSITIVITY")
+                        }),
+                        "{:04X}: {label}",
+                        route.id
+                    );
+                }
+                assert_eq!(app.p, before);
+                assert!(app.pending.is_none() && app.confirmation.is_none());
+            }
+        }
+    }
+
     #[test]
     fn shared_grid_uses_equal_columns_and_aligned_wide_rows() {
         let grid = page_measure(1252., true, false);
@@ -768,6 +1046,33 @@ mod tests {
         assert_eq!(page_measure(352., false, false), 320.);
         assert_eq!(page_measure(872., false, true), 840.);
         assert_eq!(page_measure(1252., false, true), grid);
+    }
+
+    #[test]
+    fn controller_dashboards_use_responsive_page_widths() {
+        for pid in [
+            crate::catalog::strips::USB,
+            crate::catalog::strips::WIRELESS,
+        ] {
+            let p = &PRODUCTS[&pid];
+            let groups = [Group {
+                name: "ARGB Port",
+                hardware: Some("ARGB Port"),
+                fields: vec![],
+                model_fields: vec![],
+            }];
+            assert_eq!(page_width(p, "Customize", &groups, 1252.), 1060.);
+            assert_eq!(page_width(p, "Customize", &groups, 872.), 520.);
+        }
+        let p = &PRODUCTS[&crate::catalog::vent::PWM];
+        let groups = [Group {
+            name: "Fan Control",
+            hardware: Some("Fan Control"),
+            fields: vec![],
+            model_fields: vec![],
+        }];
+        assert_eq!(page_width(p, "Performance", &groups, 1252.), 760.);
+        assert_eq!(page_width(p, "Performance", &groups, 352.), 320.);
     }
 
     #[test]
@@ -783,6 +1088,24 @@ mod tests {
             assert_eq!(page_width(p, "Customize", &groups, 1252.), 1060.);
             assert_eq!(page_width(p, "Customize", &groups, 872.), 520.);
         }
+    }
+
+    #[test]
+    fn shared_catalog_card_keeps_dedicated_editors_out_of_catalog_profile_scope() {
+        let ctx = Context::default();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            let id = ui.id().with("shared-card-test");
+            shared_catalog_card(ui, Some(id), "", |ui| {
+                heading(ui, tr("Brightness"));
+                assert!(hardware::card_model_values(ui, Vec::new()));
+            });
+            assert!(!hardware::card_model_values(ui, Vec::new()));
+            shared_catalog_card(ui, None, "", |ui| {
+                heading(ui, tr("Brightness"));
+                assert!(!hardware::card_model_values(ui, Vec::new()));
+            });
+            assert!(!hardware::card_model_values(ui, Vec::new()));
+        });
     }
 
     #[test]
@@ -835,6 +1158,39 @@ mod tests {
         assert!(has_pane(719, "Customize", "Input Settings"));
         assert!(has_pane(563, "Customize", "Trackpad"));
         assert!(!has_pane(515, "Customize", "Trackpad"));
+    }
+
+    #[test]
+    fn mixer_lighting_balances_brightness_and_mute_cards() {
+        let groups = [
+            "Razer Wordmark",
+            "Channel Number",
+            "Fader Base",
+            "Fader Foreground",
+            "Channel Mute",
+            "Microphone Mute",
+            "Bleep Button",
+        ]
+        .map(|name| Group {
+            name,
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+        let columns = Columns::new(plan(0x53e, "Lighting"), &groups);
+        assert_eq!(
+            columns.left.iter().map(|g| g.name).collect::<Vec<_>>(),
+            [
+                "Razer Wordmark",
+                "Fader Base",
+                "Bleep Button",
+                "Channel Mute"
+            ]
+        );
+        assert_eq!(
+            columns.right.iter().map(|g| g.name).collect::<Vec<_>>(),
+            ["Channel Number", "Fader Foreground", "Microphone Mute"]
+        );
     }
 
     #[test]
@@ -900,6 +1256,60 @@ mod tests {
     }
 
     #[test]
+    fn sound_properties_fill_the_shorter_audio_column() {
+        let groups = ["Game Profiles", "Volume Level", "Sound Properties"].map(|name| Group {
+            name,
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+        let mut cols = Columns::default();
+        cols.left.push(&groups[0]);
+        cols.right.push(&groups[1]);
+        let p = &PRODUCTS[&0x520];
+        assert!(inline_properties(p, "Sound", &cols));
+        cols.append_property(&groups[2]);
+        assert_eq!(
+            cols.left.iter().map(|g| g.name).collect::<Vec<_>>(),
+            ["Game Profiles", "Sound Properties"]
+        );
+    }
+
+    #[test]
+    fn sound_properties_prefer_game_profiles_when_columns_tie() {
+        let groups = ["Game Profiles", "Other", "Sound Properties"].map(|name| Group {
+            name,
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+        let mut cols = Columns::default();
+        cols.left.push(&groups[0]);
+        cols.right.push(&groups[1]);
+        cols.append_property(&groups[2]);
+        assert_eq!(cols.left[1].name, "Sound Properties");
+    }
+
+    #[test]
+    fn related_cards_keep_both_columns_and_all_controls() {
+        let groups = ["Focus", "Exposure", "Pan & Tilt", "Other"].map(|name| Group {
+            name,
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+        let cols = Columns::new(None, &groups);
+        assert_eq!(
+            cols.left.iter().map(|g| g.name).collect::<Vec<_>>(),
+            ["Focus", "Exposure", "Pan & Tilt"]
+        );
+        assert_eq!(
+            cols.right.iter().map(|g| g.name).collect::<Vec<_>>(),
+            ["Other"]
+        );
+    }
+
+    #[test]
     fn standalone_properties_do_not_consume_functional_slots() {
         let p = &PRODUCTS[&555];
         let group = Group {
@@ -917,6 +1327,45 @@ mod tests {
     }
 
     #[test]
+    fn modern_mouse_performance_uses_shared_columns_without_inventing_cards() {
+        let names = [
+            "Sensitivity",
+            "Mouse Properties",
+            "On-the-fly Sensitivity",
+            "Polling Rate",
+            MATCHER,
+        ];
+        for pid in [0x62, 0x46, 0xa7, 0xcc, 0xcd] {
+            let p = &PRODUCTS[&pid];
+            for omit in [None, Some("On-the-fly Sensitivity"), Some("Polling Rate")] {
+                let groups = names
+                    .iter()
+                    .copied()
+                    .filter(|name| Some(*name) != omit)
+                    .map(|name| Group {
+                        name,
+                        hardware: None,
+                        fields: vec![],
+                        model_fields: vec![],
+                    })
+                    .collect::<Vec<_>>();
+                let cols = Columns::for_page(p, "Performance", &groups);
+                let left = ["Sensitivity", "On-the-fly Sensitivity"]
+                    .into_iter()
+                    .filter(|name| Some(*name) != omit)
+                    .collect::<Vec<_>>();
+                let right = ["Polling Rate", MATCHER, "Mouse Properties"]
+                    .into_iter()
+                    .filter(|name| Some(*name) != omit)
+                    .collect::<Vec<_>>();
+                assert_eq!(cols.left.iter().map(|g| g.name).collect::<Vec<_>>(), left);
+                assert_eq!(cols.right.iter().map(|g| g.name).collect::<Vec<_>>(), right);
+                assert!(cols.wide.is_empty() && cols.center.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn on_the_fly_precedes_mouse_properties() {
         let groups =
             ["Sensitivity", "Mouse Properties", "On-the-fly Sensitivity"].map(|name| Group {
@@ -925,10 +1374,14 @@ mod tests {
                 fields: vec![],
                 model_fields: vec![],
             });
-        let cols = Columns::new(plan(190, "Performance"), &groups);
+        let cols = Columns::for_page(&PRODUCTS[&190], "Performance", &groups);
         assert_eq!(
             cols.left.iter().map(|g| g.name).collect::<Vec<_>>(),
-            ["Sensitivity", "On-the-fly Sensitivity", "Mouse Properties"]
+            ["Sensitivity", "On-the-fly Sensitivity"]
+        );
+        assert_eq!(
+            cols.right.iter().map(|g| g.name).collect::<Vec<_>>(),
+            ["Mouse Properties"]
         );
     }
 

@@ -24,8 +24,14 @@ pub(super) enum Kind {
     Synapse3,
     Macros,
     Folder,
+    /// Resolve symlinks to match the observed executable path.
+    ApplicationFolder,
 }
 impl Kind {
+    fn is_folder(self) -> bool {
+        matches!(self, Self::Folder | Self::ApplicationFolder)
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Program | Self::Launch => tr("Choose an application"),
@@ -38,7 +44,7 @@ impl Kind {
             Self::Backup => tr("Preview restore"),
             Self::Synapse3 => tr("Open a Synapse 3 archive"),
             Self::Macros => tr("Open a macro file"),
-            Self::Folder => tr("Choose a folder"),
+            Self::Folder | Self::ApplicationFolder => tr("Choose a folder"),
             Self::Running => tr("Running programs"),
         }
     }
@@ -61,13 +67,13 @@ impl Kind {
             Self::Backup => &[crate::profile_file::backup::EXTENSION],
             Self::Synapse3 => &["synapse3"],
             Self::Macros => crate::synapse::sources::EXTENSIONS,
-            Self::Folder | Self::Running => &[],
+            Self::Folder | Self::ApplicationFolder | Self::Running => &[],
         }
     }
 
     pub fn accepts(self, path: &Path) -> bool {
         let types = self.extensions();
-        self != Self::Folder
+        !self.is_folder()
             && (types.is_empty()
                 || path
                     .extension()
@@ -110,7 +116,7 @@ fn pick(mode: Kind, start: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
     if let Some(dir) = start {
         dialog = dialog.set_directory(dir);
     }
-    Ok(if mode == Kind::Folder {
+    Ok(if mode.is_folder() {
         dialog.pick_folder()
     } else {
         if !mode.extensions().is_empty() {
@@ -131,8 +137,13 @@ fn validate(mode: Kind, selected: Option<PathBuf>) -> Selection {
         path.to_str().is_some(),
         "The selected path contains unsupported characters."
     );
-    if mode == Kind::Folder {
+    if mode.is_folder() {
         anyhow::ensure!(path.is_dir(), "Choose an existing folder.");
+        if mode == Kind::ApplicationFolder {
+            // This runs on the picker thread. Leave paths chosen for other
+            // purposes, including import and export, exactly as selected.
+            return Ok(Some(path.canonicalize()?));
+        }
     } else {
         anyhow::ensure!(mode.accepts(&path), "Unsupported file type.");
         let bundle = cfg!(target_os = "macos")
@@ -526,6 +537,11 @@ mod tests {
             Some(dir)
         );
         assert!(validate(Kind::Folder, Some("relative".into())).is_err());
+        let resolved = validate(Kind::ApplicationFolder, Some(dir.into()))?.unwrap();
+        assert_eq!(resolved, dir.canonicalize()?);
+        assert!(crate::foreground::gaming::folder_entry(&resolved).is_some());
+        assert!(validate(Kind::ApplicationFolder, Some("relative".into())).is_err());
+        assert!(!Kind::ApplicationFolder.accepts(dir));
         assert!(validate(Kind::Program, Some(dir.into())).is_err());
         for (kind, name) in [
             (Kind::Cover, "Cover.JPG"),

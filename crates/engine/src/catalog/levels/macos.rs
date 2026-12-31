@@ -302,12 +302,28 @@ fn current_endpoint(flow: Flow) -> Result<String> {
         .context("No default audio device")
 }
 pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
+    endpoints_with_receivers(flow, false).map(|(endpoints, _)| endpoints)
+}
+
+pub(super) fn automatic_endpoints(flow: Flow) -> Result<outputs::UnverifiedEndpoints> {
+    endpoints_with_receivers(flow, true)
+}
+
+fn endpoints_with_receivers(
+    flow: Flow,
+    check_receivers: bool,
+) -> Result<outputs::UnverifiedEndpoints> {
+    let mut receivers = std::collections::BTreeSet::new();
     let list = devices()?
         .into_iter()
         .filter_map(|id| {
             let uid = endpoint_id(id, flow)?;
             let pid = if number(id, &address(b"tran", None)) == Some(u32::from_be_bytes(*b"usb ")) {
                 text(id, b"muid").and_then(|s| {
+                    let model = s.to_ascii_uppercase();
+                    if check_receivers && model.ends_with(":1B1C:0A97") {
+                        receivers.insert(uid.clone());
+                    }
                     outputs::core_audio_pid(&s, &uid, crate::mac::ports::audio_parent)
                 })
             } else {
@@ -316,7 +332,7 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
             Some((uid, text(id, b"lnam").unwrap_or_default(), pid))
         })
         .collect();
-    Ok((current_endpoint(flow)?, list))
+    Ok(((current_endpoint(flow)?, list), receivers))
 }
 pub(super) fn cable_ports() -> Result<Vec<surround::cable::Port>> {
     use surround::cable::Port;
@@ -384,9 +400,13 @@ pub(super) fn clients(uid: &str, flow: Flow) -> Result<Vec<String>> {
         .collect())
 }
 
-pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
-    // A stopped session must still be able to restore its previous output.
-    request_endpoint(flow, current, target, || Ok(()))?;
+pub(super) fn switch_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    before_write: impl Fn() -> Result<()>,
+) -> Result<()> {
+    request_endpoint(flow, current, target, before_write)?;
     confirm_endpoint(flow, current, target)
 }
 

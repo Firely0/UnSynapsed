@@ -116,8 +116,7 @@ pub(super) fn meter(ui: &mut Ui, state: &State) {
 fn percentage(ui: &mut Ui, name: &str, value: &mut u8) {
     ui.label(tr(name));
     ui.push_id(name, |ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() - 75.).clamp(85., 360.);
-        ui.add(Slider::new(value, 0..=100).suffix("%"));
+        amount(ui, "percentage", value, 0..=100, 1, "%", true);
     });
 }
 
@@ -207,8 +206,15 @@ pub(super) fn sound(
             if settings.plan.enabled
                 && let Some(p) = positions.get(i)
             {
-                ui.spacing_mut().slider_width = (ui.available_width() - 80.).clamp(85., 360.);
-                ui.add(Slider::new(&mut settings.plan.angles[i], p.min..=p.max).suffix("°"));
+                amount(
+                    ui,
+                    "speaker-angle",
+                    &mut settings.plan.angles[i],
+                    p.min..=p.max,
+                    1,
+                    "°",
+                    true,
+                );
             }
             if let Some(level) = settings.plan.gain_mut(channel) {
                 percentage(ui, "Speaker volume", level);
@@ -221,6 +227,10 @@ pub(super) fn sound(
             }
         });
     });
+    requested
+}
+
+pub(super) fn enhancement(ui: &mut Ui, settings: &mut Settings) {
     compact_card(ui, |ui| {
         heading(ui, tr("Audio Enhancement"));
         percentage(ui, "Bass Boost", &mut settings.plan.bass);
@@ -247,8 +257,8 @@ pub(super) fn sound(
             .enumerate()
             {
                 ui.push_id(i, |ui| {
-                    ui.spacing_mut().slider_width = (ui.available_width() - 160.).clamp(85., 300.);
-                    ui.add(Slider::new(&mut eq[i], -12..=12).suffix(" dB").text(*label));
+                    ui.label(*label);
+                    amount(ui, "eq-band", &mut eq[i], -12..=12, 1, " dB", true);
                 });
             }
             if eq != before {
@@ -269,7 +279,6 @@ pub(super) fn sound(
             ),
         );
     });
-    requested
 }
 
 #[cfg(any(windows, target_os = "linux"))]

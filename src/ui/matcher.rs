@@ -3,18 +3,6 @@ use super::*;
 use crate::matching::Capture;
 use std::collections::BTreeMap;
 
-pub(super) fn prompts() -> [&'static str; 2] {
-    [
-        tr("Create a new sensitivity matcher calibration from a different mouse."),
-        tr("Match the sensitivity of your mouse to a previously calibrated mouse."),
-    ]
-}
-
-// Reserve space for the compact row and any connection/profile notice.
-pub(super) fn controls_height(_ui: &Ui, _width: f32) -> f32 {
-    72.
-}
-
 /// The calibration bank is shared. The selected name belongs to one mouse,
 /// profile and stage, so equal DPI values don't imply the same calibration.
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq, Debug)]

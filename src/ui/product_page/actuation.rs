@@ -203,53 +203,17 @@ fn distance(ui: &mut Ui, label: &str, n: u8, min: u8, limit: u8, mixed: bool) ->
         .data_mut(|d| d.remove_temp::<(u64, u8, u8)>(id))
         .filter(|&(frame, start, _)| frame + 1 >= ui.ctx().cumulative_frame_nr() && start == n);
     let mut preview = prior.map_or(n, |x| x.2);
-    let (bounds, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.), Sense::hover());
-    let r = bounds
-        .with_min_y(bounds.top() + 24.)
-        .with_max_y(bounds.top() + 48.);
-    let mut f = f32::from(preview.saturating_sub(min)) / f32::from(limit - min);
-    let enabled = ui.is_enabled();
-    let held = rail(
-        ui,
-        r,
-        ("actuation", label),
-        &mut f,
-        f32::from(limit - min),
-        enabled,
-    );
-    if held {
-        preview = min + (f * f32::from(limit - min)).round() as u8;
+    if min >= limit {
+        return None;
     }
-    let display = if mixed && !held && prior.is_none() {
-        tr("Mixed").into()
-    } else {
-        mm(preview)
-    };
-    text(ui, bounds.left_top(), Align2::LEFT_TOP, label, 14., INK);
-    text(
-        ui,
-        bounds.right_top(),
-        Align2::RIGHT_TOP,
-        display,
-        14.,
-        if enabled { GREEN } else { SOFT },
-    );
-    text(
-        ui,
-        bounds.left_bottom(),
-        Align2::LEFT_BOTTOM,
-        mm(min),
-        12.,
-        SOFT,
-    );
-    text(
-        ui,
-        bounds.right_bottom(),
-        Align2::RIGHT_BOTTOM,
-        mm(limit),
-        12.,
-        SOFT,
-    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        if mixed && prior.is_none() {
+            caption(ui, tr("Mixed"));
+        }
+    });
+    let enabled = ui.is_enabled();
+    let held = scaled_amount(ui, label, &mut preview, min..=limit, 1, (" mm", 1), enabled);
     if enabled && (held || prior.is_some()) && ui.input(|i| i.focused) {
         if ui.input(|i| i.pointer.primary_down()) {
             let frame = ui.ctx().cumulative_frame_nr();

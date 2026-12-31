@@ -129,7 +129,10 @@ pub(super) fn settings(
         });
     }
     for toggle in &fields {
-        if toggle.kind == "range" && toggle.label.ends_with(" Level") {
+        if toggle.kind == "range"
+            && let Some(name) = toggle.label.strip_suffix(" Level")
+            && fields.iter().any(|f| f.kind == "toggle" && f.label == name)
+        {
             continue;
         }
         let name = toggle.label.as_str();
@@ -143,21 +146,28 @@ pub(super) fn settings(
             }
             let mut on = enabled(form, g.name, name);
             let label = format!("{name} Level");
-            let level = g.fields.iter().find(|f| f.label == label);
-            if master_switch(
+            let level = g.fields.iter().copied().find(|f| f.label == label);
+            let mut value = level.map(|f| {
+                if name == GATE {
+                    gate_level(form, g.name, f)
+                } else {
+                    read(form, g.name, &label, 55).clamp(f.min, f.max)
+                }
+            });
+            let (switched, adjusted) = effect_control(
                 ui,
                 header
                     .filter(|(label, _)| *label == name)
                     .map(|(_, slot)| slot),
-                &mut on,
                 tr(match name {
                     LIMITER if seiren => LOCAL_LIMITER,
                     HIGH_PASS if seiren => LOCAL_HIGH_PASS,
                     _ => name,
                 }),
-            )
-            .changed()
-            {
+                &mut on,
+                level.zip(value.as_mut()),
+            );
+            if switched {
                 if name == GATE
                     && matches!(form.get(&k), Some(Preference::Choice(_)))
                     && let Some(field) = level
@@ -166,23 +176,8 @@ pub(super) fn settings(
                 }
                 form.set(k.clone(), Preference::Toggle(on));
             }
-            if let Some(f) = level {
-                let mut value = if name == GATE {
-                    gate_level(form, g.name, f)
-                } else {
-                    read(form, g.name, &label, 55).clamp(f.min, f.max)
-                };
-                if amount(
-                    ui,
-                    "mic-level",
-                    &mut value,
-                    f.min..=f.max,
-                    f.step,
-                    &unit(f),
-                    on,
-                ) {
-                    set_level(form, g.name, f, value);
-                }
+            if adjusted && let Some((field, value)) = level.zip(value) {
+                set_level(form, g.name, field, value);
             }
         });
     }

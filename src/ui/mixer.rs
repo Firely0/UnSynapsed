@@ -220,39 +220,61 @@ impl App {
             });
             card(ui, |ui| {
                 let p = bank.presets.get_mut(&bank.current).unwrap();
+                let wide = ui.available_width() >= 700.;
                 ui.horizontal_wrapped(|ui| {
                     heading(ui, tr("Stream Mixer"));
                     if let Some(s) = &state.session {
-                        ui.label(if s.started() { tr("Live") } else { tr("Opening…") });
-                        if command(ui, tr("Stop mixer")).clicked() {
-                            s.stop();
+                        header_status(
+                            ui,
+                            if s.started() { tr("Live") } else { tr("Opening…") },
+                            s.started(),
+                        );
+                    }
+                    let actions = |ui: &mut Ui| {
+                        if ui
+                            .add_enabled(
+                                state.scan.is_none(),
+                                Button::new(tr("Refresh devices")).corner_radius(4),
+                            )
+                            .clicked()
+                        {
+                            state.refresh();
                         }
-                    } else {
-                        let ready = connected
-                            && !self.routing_audio()
-                            && state.scan.is_none()
-                            && state.devices.as_ref().is_some_and(Result::is_ok);
-                        if primary(ui, tr("Start mixer"), ready) {
-                            let devices = state.devices.as_ref().unwrap().as_ref().unwrap();
-                            match p.check(pid, devices) {
-                                Ok(()) => state.dialog = Some(Dialog::Start),
-                                Err(e) => self.info(e.to_string()),
+                        if let Some(s) = &state.session {
+                            if command(ui, tr("Stop mixer")).clicked() {
+                                s.stop();
+                            }
+                        } else {
+                            let ready = connected
+                                && !self.routing_audio()
+                                && state.scan.is_none()
+                                && state.devices.as_ref().is_some_and(Result::is_ok);
+                            if primary(ui, tr("Start mixer"), ready) {
+                                let devices = state.devices.as_ref().unwrap().as_ref().unwrap();
+                                match p.check(pid, devices) {
+                                    Ok(()) => state.dialog = Some(Dialog::Start),
+                                    Err(e) => self.info(e.to_string()),
+                                }
                             }
                         }
-                    }
-                    if ui
-                        .add_enabled(
-                            state.scan.is_none(),
-                            Button::new(tr("Refresh devices")),
-                        )
-                        .clicked()
-                    {
-                        state.refresh();
+                    };
+                    if wide {
+                        trailing_card_actions(ui, actions);
+                    } else {
+                        ui.horizontal_wrapped(actions);
                     }
                 });
                 let pane = crate::launcher::properties::Pane::Mixer;
-                if ui.link(RichText::new(tr(pane.label())).size(14.).color(INK).underline()).clicked()
-                    && let Err(e)=pane.open(){
+                if ui
+                    .link(
+                        RichText::new(tr(pane.label()))
+                            .size(14.)
+                            .color(INK)
+                            .underline(),
+                    )
+                    .clicked()
+                    && let Err(e) = pane.open()
+                {
                     self.info(format!("Could not open sound settings. {e}"));
                 }
                 if !connected {

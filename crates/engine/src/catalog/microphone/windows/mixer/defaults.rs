@@ -1,6 +1,7 @@
 //! Assign the normal playback or capture roles. Never write the communications
 //! role. Some systems move Console with Multimedia and others keep it separate.
 use super::*;
+use crate::catalog::levels::outputs::routing::Roles;
 use windows_sys::Win32::Media::Audio::{eConsole, eMultimedia};
 
 const ROLES: [i32; 2] = [eMultimedia, eConsole];
@@ -45,6 +46,7 @@ pub(in crate::catalog) fn switch_roles(
     flow: Flow,
     current: &str,
     target: &str,
+    roles: Roles,
     before_write: impl Fn() -> Result<()>,
 ) -> Result<DefaultChange> {
     let (active, devices) = endpoints(flow)?;
@@ -58,7 +60,7 @@ pub(in crate::catalog) fn switch_roles(
         devices: &devices,
         policy: policy_client()?,
     };
-    change(&api, current, target, before_write)
+    change(&api, current, target, roles, before_write)
 }
 
 fn available(devices: &[(String, String, Option<u16>)], device: &str) -> bool {
@@ -103,13 +105,14 @@ fn change(
     api: &impl Defaults,
     current: &str,
     target: &str,
+    roles: Roles,
     before_write: impl Fn() -> Result<()>,
 ) -> Result<DefaultChange> {
     let mut changed = DefaultChange::default();
     if current == target {
         return Ok(changed);
     }
-    let together = api.read(eConsole)? == current;
+    let together = roles == Roles::FollowLinked && api.read(eConsole)? == current;
     ensure!(api.read(eMultimedia)? == current, CHANGED);
     let result = (|| {
         // A failed setter may have changed both roles. Only arm rollback
@@ -146,6 +149,14 @@ fn change(
 }
 
 impl DefaultChange {
+    pub(super) fn roles(&self) -> Roles {
+        if self.owned[1] {
+            Roles::FollowLinked
+        } else {
+            Roles::PrimaryOnly
+        }
+    }
+
     pub(in crate::catalog) fn active(&self) -> bool {
         self.owned.iter().any(|&v| v)
     }
@@ -264,7 +275,8 @@ mod tests {
                     ..Mock::default()
                 };
                 let before = api.outputs();
-                let mut moved = change(&api, "old", "source", || Ok(())).unwrap();
+                let mut moved =
+                    change(&api, "old", "source", Roles::FollowLinked, || Ok(())).unwrap();
                 assert!(moved.active());
                 assert_eq!(api.outputs().0, "source");
                 assert_eq!(moved.owned, [true, console == "old"]);
@@ -279,6 +291,28 @@ mod tests {
         }
     }
     #[test]
+    fn temporary_switch_to_the_existing_console_does_not_claim_it_on_return() {
+        for linked in [false, true] {
+            let api = Mock {
+                multimedia: RefCell::new("speakers".into()),
+                console: RefCell::new("headset".into()),
+                linked,
+                ..Mock::default()
+            };
+            let before = api.outputs();
+            let initial =
+                change(&api, "speakers", "headset", Roles::FollowLinked, || Ok(())).unwrap();
+            assert_eq!(initial.roles(), Roles::PrimaryOnly);
+            // Windows now reports both roles on the headset. Keep the
+            // independent one even on systems that move both together.
+            let next = change(&api, "headset", "third", initial.roles(), || Ok(())).unwrap();
+            assert_eq!(api.outputs(), ("third".into(), "headset".into()));
+            change(&api, "third", "speakers", next.roles(), || Ok(())).unwrap();
+            assert_eq!(api.outputs(), before);
+        }
+    }
+
+    #[test]
     fn failures_after_a_write_roll_back_both_roles() {
         for (linked, fail_after) in [(true, 1), (false, 1), (false, 2)] {
             let api = Mock {
@@ -289,9 +323,9 @@ mod tests {
                 ..Mock::default()
             };
             let before = api.outputs();
-            assert!(change(&api, "stale", "source", || Ok(())).is_err());
+            assert!(change(&api, "stale", "source", Roles::FollowLinked, || Ok(())).is_err());
             assert_eq!(api.writes.get(), 0);
-            assert!(change(&api, "old", "source", || Ok(())).is_err());
+            assert!(change(&api, "old", "source", Roles::FollowLinked, || Ok(())).is_err());
             assert_eq!(api.outputs(), before);
         }
     }
@@ -304,7 +338,7 @@ mod tests {
                 ..Mock::default()
             };
             let before = api.outputs();
-            let result = change(&api, "old", "source", || {
+            let result = change(&api, "old", "source", Roles::FollowLinked, || {
                 ensure!(api.writes.get() < stop_after, "cancelled");
                 Ok(())
             });
@@ -321,7 +355,7 @@ mod tests {
             fail_after: 2,
             ..Mock::default()
         };
-        let result = change(&api, "old", "source", || {
+        let result = change(&api, "old", "source", Roles::FollowLinked, || {
             ensure!(api.writes.get() == 0, "cancelled");
             Ok(())
         });
@@ -364,7 +398,7 @@ mod tests {
                 target_role,
                 reads: Cell::new(0),
             };
-            assert!(change(&concurrent, "old", "source", || Ok(())).is_err());
+            assert!(change(&concurrent, "old", "source", Roles::FollowLinked, || Ok(())).is_err());
             let api = concurrent.api;
             assert_eq!(api.read(target_role).unwrap(), "source");
             // Only Multimedia can have been attempted (then restored).
@@ -382,7 +416,7 @@ mod tests {
                 multimedia: RefCell::new("old".into()),
                 ..Mock::default()
             };
-            let mut moved = change(&api, "old", "source", || Ok(())).unwrap();
+            let mut moved = change(&api, "old", "source", Roles::FollowLinked, || Ok(())).unwrap();
             *api.value(manual).borrow_mut() = "new".into();
             moved.undo(&api, "source", "old").unwrap();
             assert_eq!(api.read(manual).unwrap(), "new");

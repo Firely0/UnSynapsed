@@ -119,7 +119,14 @@ impl Editor {
             ui.horizontal(|ui| {
                 let action = if i < 2 { tr("Press") } else { tr("Release") };
                 ui.label(format!("{action}   {}", names[i]));
-                slider(ui, &mut self.rule.levels[i], lo, hi, width - 340.);
+                // Each trigger has its own rail, focus and pending numeric edit.
+                let id = [
+                    "press-upper",
+                    "press-lower",
+                    "release-lower",
+                    "release-upper",
+                ][i];
+                slider(ui, id, &mut self.rule.levels[i], lo, hi, width - 340.);
                 if small(ui, tr("Done")).clicked() {
                     self.selected = None;
                 }
@@ -242,7 +249,14 @@ impl Editor {
         let mut level = (self.travel.position / TENTH) as u8;
         ui.horizontal(|ui| {
             ui.label(tr("Preview"));
-            slider(ui, &mut level, 0, max, ui.available_width() - 180.);
+            slider(
+                ui,
+                "stroke-preview",
+                &mut level,
+                0,
+                max,
+                ui.available_width() - 180.,
+            );
             if small(ui, tr("Release")).clicked() {
                 level = 0;
             }
@@ -299,15 +313,15 @@ impl Editor {
 fn distance(tenths: u8) -> String {
     format!("{:.1} mm", f32::from(tenths) / 10.)
 }
-pub(super) fn slider(ui: &mut Ui, level: &mut u8, lo: u8, hi: u8, w: f32) {
-    ui.scope(|ui| {
-        ui.spacing_mut().slider_width = w.max(96.);
-        ui.add(
-            Slider::new(level, lo..=hi)
-                .custom_formatter(|n, _| format!("{:.1}", n / 10.))
-                .custom_parser(|s| Some((s.parse::<f64>().ok()? * 10.).round()))
-                .suffix(" mm"),
-        );
+pub(super) fn slider(ui: &mut Ui, id: &str, level: &mut u8, lo: u8, hi: u8, w: f32) {
+    if lo >= hi {
+        ui.label(distance(*level));
+        return;
+    }
+    let width = w.max(96.).min(ui.available_width().max(96.));
+    ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
+        ui.set_width(width);
+        scaled_amount(ui, id, level, lo..=hi, 1, (" mm", 1), true);
     });
 }
 impl App {
@@ -383,4 +397,56 @@ impl App {
             self.product.depth = Some(ed);
         }
     }
+}
+
+#[test]
+fn moving_the_preview_does_not_move_the_selected_trigger() {
+    let ctx = Context::default();
+    let p = &crate::catalog::PRODUCTS[&0x02cf];
+    let b = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| depth::editable(p, b))
+        .unwrap();
+    let mut editor = Editor::new(p, b, None);
+    editor.selected = Some(1);
+    let original = editor.rule.levels;
+    let mut draw = |events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(780.);
+                editor.body(ui, p.model);
+            },
+        )
+    };
+    let frame = draw(vec![]);
+    // The preview is the last slider in the editor. Exercise its actual hit area.
+    let pos = frame
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|item| match &item.shape {
+            Shape::Rect(r) if r.rect.width() > 300. && r.rect.height() == 6. => {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .unwrap();
+    draw(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        draw(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    assert!(editor.travel.position > 0);
+    assert_eq!(editor.rule.levels, original);
 }

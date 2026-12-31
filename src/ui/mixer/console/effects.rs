@@ -67,50 +67,56 @@ impl App {
         let mut form = Adjust::default();
         let active = state.session.as_ref().is_some_and(|s| s.pid == PID);
         ui.add_space(14.);
-        ui.horizontal_wrapped(|ui| {
-            if active && command(ui, tr("Stop mixer")).clicked() {
-                state.close_desk();
-            }
-            if !active {
-                caption(ui, tr("Start the desktop mix on the Mixer tab. Device switches control the hardware separately."));
-            }
+        let available = (ui.available_width() - 32.).max(1.);
+        let split = available >= CARD_GRID_BREAKPOINT;
+        let width = available.min(if split {
+            2. * 520. + CARD_COLUMN_GAP
+        } else {
+            520.
         });
-        ui.add_space(8.);
-        ui.add_enabled_ui(!state.desk.waiting(), |ui| {
-            if tab == "Mic" {
-                let mut routes = Vec::new();
-                if let Some(session) = &state.session
-                    && let Some(Ok(devices)) = &state.devices
-                {
-                    for (bus, key) in BUSES.into_iter().zip(session.mic_destinations()) {
-                        if let Some(key) = key {
-                            let name = devices.outputs.label_or(key, tr("Unavailable"));
-                            routes.push(format!("{} · {} → {}", tr("Mixer live"), tr(bus), name));
-                        }
+        centered_card_grid(ui, width, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if active && command(ui, tr("Stop mixer")).clicked() {
+                    state.close_desk();
+                }
+                if !active {
+                    caption(
+                        ui,
+                        tr("Start the desktop mix on the Mixer tab. Device switches control the hardware separately."),
+                    );
+                }
+            });
+            ui.add_space(8.);
+            let mut routes = Vec::new();
+            if let Some(session) = &state.session
+                && let Some(Ok(devices)) = &state.devices
+            {
+                for (bus, key) in BUSES.into_iter().zip(session.mic_destinations()) {
+                    if let Some(key) = key {
+                        let name = devices.outputs.label_or(key, tr("Unavailable"));
+                        routes.push(format!("{} · {} → {}", tr("Mixer live"), tr(bus), name));
                     }
                 }
-                if ui.available_width() >= 975. {
-                    ui.columns(2, |cols| {
-                        form.mic(&mut cols[0], self, &mut state.desk, &mut c, &routes);
-                        form.speech(&mut cols[1], self, &mut c.effects);
-                    });
-                } else {
-                    form.mic(ui, self, &mut state.desk, &mut c, &routes);
-                    form.speech(ui, self, &mut c.effects);
-                }
-            } else if ui.available_width() >= 975. {
-                ui.columns(2, |cols| {
-                    form.voice(&mut cols[0], self, &mut c.effects);
-                    form.line(&mut cols[1], self, &mut c.effects);
-                });
-            } else {
-                form.voice(ui, self, &mut c.effects);
-                form.line(ui, self, &mut c.effects);
             }
+            ui.add_enabled_ui(!state.desk.waiting(), |ui| {
+                shared_card_columns(ui, 2, split, |ui, column| match (tab, column) {
+                    ("Mic", 0) => form.mic(ui, self, &mut state.desk, &mut c, &routes),
+                    ("Mic", _) => form.speech(ui, self, &mut c.effects),
+                    (_, 0) => form.voice(ui, self, &mut c.effects),
+                    (_, _) => form.line(ui, self, &mut c.effects),
+                });
+            });
         });
-        state.finish(self, name, original, c, form.dragging);
+        let dragging = form.dragging || c != original && ui.input(|i| i.pointer.primary_down());
+        state.finish(self, name, original, c, dragging);
         self.mixer = state;
     }
+}
+
+// The shared card frame does not itself assign a semantic ID. Two
+// cards in the same column can contain identically named controls.
+fn processing_card(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui)) {
+    ui.push_id(id, |ui| card(ui, body));
 }
 
 #[derive(Default)]
@@ -126,16 +132,118 @@ impl Adjust {
         range: std::ops::RangeInclusive<N>,
         unit: &str,
     ) {
-        let track = (ui.available_width() - 224.).clamp(80., 445.);
+        // A shared rail and a consistently sized numeric editor avoid the
+        // old slider's varying value-box widths. Preserve the decimal decay
+        // control and release-to-save behavior.
+        let min = range.start().to_f64();
+        let max = range.end().to_f64();
+        let step = if N::INTEGRAL { 1. } else { 0.1 };
         ui.push_id(label, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_sized([116., 25.], Label::new(label).wrap());
-                ui.spacing_mut().slider_width = track;
-                let r = ui.add(Slider::new(value, range).suffix(unit));
+            let label = tr(label);
+            let width = ui.available_width();
+            let gap = ui.spacing().item_spacing.x;
+            let number_width = 88.;
+            let label_width = (width * 0.27).clamp(84., 124.);
+            let inline = width >= label_width + number_width + gap * 2. + 80.;
+            if !inline {
+                ui.label(label);
+            }
+            ui.horizontal(|ui| {
+                if inline {
+                    ui.add_sized([label_width, 28.], Label::new(label).wrap());
+                }
+                let track = (ui.available_width() - number_width - gap).max(28.);
+                let (bounds, _) = ui.allocate_exact_size(vec2(track, 30.), Sense::hover());
+                let mut fraction = ((value.to_f64() - min) / (max - min)) as f32;
+                let enabled = ui.is_enabled();
+                let changed = rail(
+                    ui,
+                    bounds,
+                    "level",
+                    &mut fraction,
+                    ((max - min) / step) as f32,
+                    enabled,
+                );
+                if changed {
+                    let n = min + f64::from(fraction) * (max - min);
+                    *value = N::from_f64((n / step).round() * step);
+                    self.dragging |= ui.input(|i| i.pointer.primary_down());
+                }
+                let edit = ui.add_sized(
+                    [number_width, 30.],
+                    DragValue::new(value)
+                        .range(range)
+                        .speed(step)
+                        .fixed_decimals(if N::INTEGRAL { 0 } else { 1 })
+                        .suffix(unit)
+                        .update_while_editing(false),
+                );
                 self.dragging |=
-                    r.dragged() || r.has_focus() && ui.ctx().input(|i| i.pointer.any_down());
+                    edit.dragged() || edit.changed() && ui.input(|i| i.pointer.primary_down());
             });
         });
+    }
+    fn switch(ui: &mut Ui, title: &str, value: &mut bool, detail: &str) {
+        leading_header_switch(ui, value, &crate::i18n::uppercase(title)).on_hover_text(detail);
+        ui.add_space(6.);
+    }
+    fn mic_eq(&mut self, ui: &mut Ui, eq: &mut [i8; 10]) {
+        let labels = EQ.map(|(name, _)| tr(name));
+        let selected = EQ.iter().position(|(_, curve)| curve == eq);
+        if let Some(i) = numeric_strip_click(ui, &labels, selected) {
+            *eq = EQ[i].1;
+        }
+        if !EQ.iter().any(|(_, curve)| curve == eq) {
+            caption(ui, tr("Custom"));
+        }
+        if ui.available_width() < 260. {
+            for (value, hz) in eq.iter_mut().zip(HZ) {
+                self.slider(ui, &format!("{hz} Hz"), value, -12..=12, " dB");
+            }
+            return;
+        }
+        let names = HZ.map(|hz| {
+            if hz >= 1000 {
+                format!("{}k Hz", hz / 1000)
+            } else {
+                format!("{hz} Hz")
+            }
+        });
+        let bands = names.each_ref().map(|name| (name.as_str(), -12, 12));
+        let mut gains = eq.map(i32::from);
+        frequency_chart(ui, &bands, &mut gains);
+        if gains != eq.map(i32::from) {
+            *eq = gains.map(|n| n as i8);
+            self.dragging |= ui.input(|i| i.pointer.primary_down());
+        }
+        // Keep explicit numeric entry in addition to the shared graph.
+        let id = ui.id().with("mic-band-entry");
+        let mut index = ui.data_mut(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(9);
+        ui.horizontal_wrapped(|ui| {
+            ComboBox::from_id_salt(id)
+                .selected_text(names[index].as_str())
+                .width(100.)
+                .show_ui(ui, |ui| {
+                    for (i, name) in names.iter().enumerate() {
+                        ui.selectable_value(&mut index, i, name.as_str());
+                    }
+                });
+            ui.push_id(index, |ui| {
+                let edit = ui.add_sized(
+                    [88., 30.],
+                    DragValue::new(&mut eq[index])
+                        .range(-12..=12)
+                        .suffix(" dB")
+                        .update_while_editing(false),
+                );
+                self.dragging |=
+                    edit.dragged() || edit.changed() && ui.input(|i| i.pointer.primary_down());
+            });
+            if command(ui, tr("Reset bands")).clicked() {
+                eq.fill(0);
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(id, index));
     }
     fn device(ui: &mut Ui, app: &mut App, tab: &str, group: &str) {
         if app.hardware.connected.contains(&PID) && !app.catalog_preview(PID) {
@@ -152,7 +260,7 @@ impl Adjust {
         c: &mut Console,
         routes: &[String],
     ) {
-        card(ui, |ui| {
+        processing_card(ui, "mic-setup", |ui| {
             heading(ui, tr("Mic Setup"));
             if let Some(s) = desk.mic_status(ui, app) {
                 ui.label(if s.mic_jack {
@@ -180,16 +288,20 @@ impl Adjust {
             }
             self.slider(
                 ui,
-                tr("Mic level · local mix"),
+                "Mic level · local mix",
                 &mut c.inputs[0].value,
                 0..=100,
                 "%",
             );
         });
-        card(ui, |ui| {
-            heading(ui, tr("Mic Monitor"));
-            field_switch(ui, &mut c.monitor.enabled, tr("Monitor in Playback Mix"));
-            self.slider(ui, tr("Mic Monitor"), &mut c.monitor.value, 0..=100, "%");
+        processing_card(ui, "mic-monitor", |ui| {
+            Self::switch(
+                ui,
+                tr("Mic Monitor"),
+                &mut c.monitor.enabled,
+                tr("Monitor in Playback Mix"),
+            );
+            self.slider(ui, "Mic Monitor", &mut c.monitor.value, 0..=100, "%");
             caption(
                 ui,
                 tr(
@@ -197,7 +309,7 @@ impl Adjust {
                 ),
             );
         });
-        card(ui, |ui| {
+        processing_card(ui, "mic-equalizer", |ui| {
             heading(ui, tr("Mic Equalizer"));
             if !app.hardware.connected.contains(&PID) {
                 caption(ui, tr("Connect the Audio Mixer to start mixing."));
@@ -221,88 +333,89 @@ impl Adjust {
             {
                 app.open_section(index);
             }
-            let eq = &mut c.effects.eq;
-            ui.horizontal_wrapped(|ui| {
-                for (name, curve) in EQ {
-                    if ui.selectable_label(*eq == curve, tr(name)).clicked() {
-                        *eq = curve;
-                    }
-                }
-                if !EQ.iter().any(|(_, v)| v == eq) {
-                    ui.label(tr("Custom"));
-                }
-            });
-            for (value, hz) in eq.iter_mut().zip(HZ) {
-                self.slider(ui, &format!("{hz} Hz"), value, -12..=12, " dB");
-            }
+            self.mic_eq(ui, &mut c.effects.eq);
         });
     }
     fn speech(&mut self, ui: &mut Ui, app: &mut App, e: &mut Effects) {
-        card(ui, |ui| {
-            heading(ui, tr("Noise Gate"));
+        processing_card(ui, "noise-gate", |ui| {
             let g = &mut e.gate;
-            field_switch(ui, &mut g.enabled, tr("Local noise gate"));
-            self.slider(ui, tr("Threshold"), &mut g.threshold, -60..=0, " dB");
-            self.slider(ui, tr("Target gain"), &mut g.attenuation, -60..=0, " dB");
-            self.slider(ui, tr("Attack"), &mut g.attack, 1..=128, " ms");
-            self.slider(ui, tr("Release time"), &mut g.release, 1..=128, " ms");
+            Self::switch(ui, tr("Noise Gate"), &mut g.enabled, tr("Local noise gate"));
+            self.slider(ui, "Threshold", &mut g.threshold, -60..=0, " dB");
+            self.slider(ui, "Target gain", &mut g.attenuation, -60..=0, " dB");
+            self.slider(ui, "Attack", &mut g.attack, 1..=128, " ms");
+            self.slider(ui, "Release time", &mut g.release, 1..=128, " ms");
             Self::device(ui, app, "Mic", "Noise Gate");
         });
-        card(ui, |ui| {
-            heading(ui, tr("Compressor"));
+        processing_card(ui, "compressor", |ui| {
             let c = &mut e.compressor;
-            field_switch(ui, &mut c.enabled, tr("Local compressor"));
-            self.slider(ui, tr("Threshold"), &mut c.threshold, -38..=0, " dB");
-            self.slider(ui, tr("Soft knee"), &mut c.knee, 0..=76, " dB");
-            self.slider(ui, tr("Ratio"), &mut c.ratio, 1..=10, ":1");
-            self.slider(ui, tr("Makeup gain"), &mut c.makeup, 0..=22, " dB");
-            self.slider(ui, tr("Attack"), &mut c.attack, 1..=50, " ms");
-            self.slider(ui, tr("Release time"), &mut c.release, 1..=200, " ms");
+            Self::switch(ui, tr("Compressor"), &mut c.enabled, tr("Local compressor"));
+            self.slider(ui, "Threshold", &mut c.threshold, -38..=0, " dB");
+            self.slider(ui, "Soft knee", &mut c.knee, 0..=76, " dB");
+            self.slider(ui, "Ratio", &mut c.ratio, 1..=10, ":1");
+            self.slider(ui, "Makeup gain", &mut c.makeup, 0..=22, " dB");
+            self.slider(ui, "Attack", &mut c.attack, 1..=50, " ms");
+            self.slider(ui, "Release time", &mut c.release, 1..=200, " ms");
             Self::device(ui, app, "Mic", "Compressor");
         });
     }
     fn voice(&mut self, ui: &mut Ui, app: &mut App, e: &mut Effects) {
-        card(ui, |ui| {
-            heading(ui, tr("Voice Changer"));
-            field_switch(ui, &mut e.voice, tr("Local voice changer"));
-            ui.horizontal_wrapped(|ui| {
-                for (i, name) in VOICES.into_iter().enumerate() {
-                    ui.selectable_value(&mut e.preset, i as u8, tr(name));
-                }
-            });
+        processing_card(ui, "voice-changer", |ui| {
+            Self::switch(
+                ui,
+                tr("Voice Changer"),
+                &mut e.voice,
+                tr("Local voice changer"),
+            );
+            if let Some(index) = numeric_strip_click(ui, &VOICES.map(tr), Some(e.preset as usize)) {
+                e.preset = index as u8;
+            }
             Self::device(ui, app, "Effects", "Voice Changer");
         });
-        card(ui, |ui| {
-            heading(ui, tr("Echo & Reverb"));
-            field_switch(ui, &mut e.reverb, tr("Local echo and reverb"));
+        processing_card(ui, "echo-reverb", |ui| {
+            Self::switch(
+                ui,
+                tr("Echo & Reverb"),
+                &mut e.reverb,
+                tr("Local echo and reverb"),
+            );
             let room = &mut e.room;
-            ui.horizontal_wrapped(|ui| {
-                for (name, preset) in ROOMS {
-                    ui.selectable_value(room, preset, tr(name));
-                }
-                if !ROOMS.iter().any(|(_, v)| v == room) {
-                    ui.label(tr("Custom"));
-                }
-            });
-            self.slider(ui, tr("Room size"), &mut room.size, 0..=100, "%");
+            let labels = ROOMS.map(|(name, _)| tr(name));
+            let selected = ROOMS.iter().position(|(_, preset)| preset == room);
+            if let Some(index) = numeric_strip_click(ui, &labels, selected) {
+                *room = ROOMS[index].1;
+            }
+            if !ROOMS.iter().any(|(_, preset)| preset == room) {
+                caption(ui, tr("Custom"));
+            }
+            self.slider(ui, "Room size", &mut room.size, 0..=100, "%");
             let mut seconds = f32::from(room.decay) / 10.;
-            self.slider(ui, tr("Decay time"), &mut seconds, 0.1..=5., " s");
+            self.slider(ui, "Decay time", &mut seconds, 0.1..=5., " s");
             room.decay = (seconds * 10.).round() as u8;
-            self.slider(ui, tr("Gain"), &mut room.gain, 0..=100, "%");
-            self.slider(ui, tr("Delay"), &mut room.delay, 1..=500, " ms");
+            self.slider(ui, "Gain", &mut room.gain, 0..=100, "%");
+            self.slider(ui, "Delay", &mut room.delay, 1..=500, " ms");
             Self::device(ui, app, "Effects", "Echo & Reverb");
         });
     }
     fn line(&mut self, ui: &mut Ui, app: &mut App, e: &mut Effects) {
-        card(ui, |ui| {
-            heading(ui, tr("Key Shifter"));
-            field_switch(ui, &mut e.shift, tr("Shift pitch on Line In"));
-            self.slider(ui, tr("Semitones"), &mut e.semitones, -12..=12, "");
+        processing_card(ui, "key-shifter", |ui| {
+            Self::switch(
+                ui,
+                tr("Key Shifter"),
+                &mut e.shift,
+                tr("Shift pitch on Line In"),
+            );
+            caption(ui, tr("Shift pitch on Line In"));
+            self.slider(ui, "Semitones", &mut e.semitones, -12..=12, "");
         });
-        card(ui, |ui| {
-            heading(ui, tr("Vocal Fading"));
-            field_switch(ui, &mut e.fade, tr("Reduce centered vocals on Line In"));
-            self.slider(ui, tr("Reduction"), &mut e.reduction, 0..=100, "%");
+        processing_card(ui, "vocal-fading", |ui| {
+            Self::switch(
+                ui,
+                tr("Vocal Fading"),
+                &mut e.fade,
+                tr("Reduce centered vocals on Line In"),
+            );
+            caption(ui, tr("Reduce centered vocals on Line In"));
+            self.slider(ui, "Reduction", &mut e.reduction, 0..=100, "%");
             caption(
                 ui,
                 tr(
@@ -311,5 +424,85 @@ impl Adjust {
             );
             Self::device(ui, app, "Effects", "Vocal Fading");
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn processing_switch_uses_the_same_title_case_as_other_cards() {
+        let ctx = Context::default();
+        let mut enabled = false;
+        let output = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            Adjust::switch(ui, tr("Noise Gate"), &mut enabled, tr("Local noise gate"));
+        });
+        let title = crate::i18n::uppercase(tr("Noise Gate"));
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, Shape::Text(text) if text.galley.text() == title.as_str()
+        )));
+        assert!(!enabled);
+    }
+
+    #[test]
+    fn processing_cards_keep_repeated_slider_ids_separate_and_stable() {
+        let ctx = Context::default();
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut ids = Vec::new();
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ids.clear();
+                let mut form = Adjust::default();
+                let mut gate = -20i8;
+                let mut compressor = -10i8;
+                processing_card(ui, "noise-gate", |ui| {
+                    ids.push(ui.id().with("Threshold"));
+                    form.slider(ui, "Threshold", &mut gate, -60..=0, " dB");
+                });
+                processing_card(ui, "compressor", |ui| {
+                    ids.push(ui.id().with("Threshold"));
+                    form.slider(ui, "Threshold", &mut compressor, -38..=0, " dB");
+                });
+                assert_eq!((gate, compressor), (-20, -10));
+            });
+            assert_eq!(ids.len(), 2);
+            assert_ne!(ids[0], ids[1]);
+            if let Some(old) = &previous {
+                assert_eq!(old, &ids);
+            }
+            previous = Some(ids);
+        }
+    }
+
+    #[test]
+    fn console_processing_widgets_preserve_values_when_opened() {
+        for width in [300., 520.] {
+            let ctx = Context::default();
+            let mut eq = [0; 10];
+            eq[2] = -3;
+            let mut effects = Effects {
+                eq,
+                ..Effects::default()
+            };
+            let before = effects;
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1200.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut form = Adjust::default();
+                    form.mic_eq(ui, &mut effects.eq);
+                    form.slider(ui, "Threshold", &mut effects.gate.threshold, -60..=0, " dB");
+                    let mut seconds = f32::from(effects.room.decay) / 10.;
+                    form.slider(ui, "Decay time", &mut seconds, 0.1..=5., " s");
+                    assert_eq!((seconds * 10.).round() as u8, effects.room.decay);
+                    assert!(!form.dragging);
+                },
+            );
+            assert_eq!(effects, before);
+        }
     }
 }

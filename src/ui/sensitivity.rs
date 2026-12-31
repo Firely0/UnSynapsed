@@ -66,6 +66,29 @@ impl Ruler {
             .chain([(self.max as f32, 1.)])
     }
 
+    // Use the reference rail's major-mark spacing even on linear sensors.
+    // These are display marks only: the original sensor mapping is unchanged.
+    fn display_ticks(self) -> Vec<(u16, f32)> {
+        if self.grid.is_some() {
+            return self.ticks().map(|(n, f)| (n as u16, f)).collect();
+        }
+        let mut ticks = vec![(self.min, 0.)];
+        for fraction in [0.15, 0.30, 0.45, 0.70] {
+            let n = self.dpi_at(fraction);
+            if n > ticks.last().unwrap().0 && n < self.max {
+                ticks.push((n, self.position(n)));
+            }
+        }
+        ticks.push((self.max, 1.));
+        ticks
+    }
+
+    // Fine ticks are unlabelled visual marks. Keep the reference rail's
+    // exact spacing; the device-specific scale still controls actual DPI.
+    fn minor_ticks() -> impl Iterator<Item = f32> {
+        (23..40).map(|n| n as f32 / 40.)
+    }
+
     fn position(self, dpi: u16) -> f32 {
         let mut ticks = self.ticks();
         let (mut lo, mut left) = ticks.next().unwrap();
@@ -186,12 +209,42 @@ pub(super) fn options(ui: &mut Ui, p: &mut Profile) {
     }
 }
 
+const DPI_ROW_HEIGHT: f32 = 68.;
+
 fn row_height(p: &Profile, i: usize) -> f32 {
-    if split(p, i) { 114. } else { 68. }
+    if split(p, i) { 114. } else { DPI_ROW_HEIGHT }
 }
 
 pub(super) fn height(p: &Profile) -> f32 {
     191. + (0..p.stages.len()).map(|i| row_height(p, i)).sum::<f32>()
+}
+
+#[derive(Clone, Copy)]
+struct AxisOptions {
+    separate: bool,
+    hover: bool,
+    editable: bool,
+    known: bool,
+}
+
+impl AxisOptions {
+    fn normal(separate: bool, hover: bool) -> Self {
+        Self {
+            separate,
+            hover,
+            editable: true,
+            known: true,
+        }
+    }
+
+    fn live(editable: bool, known: bool) -> Self {
+        Self {
+            separate: false,
+            hover: true,
+            editable,
+            known,
+        }
+    }
 }
 
 fn axis(
@@ -200,9 +253,15 @@ fn axis(
     id: (usize, usize),
     value: &mut u16,
     ruler: Ruler,
-    separate: bool,
-    hover: bool,
+    options: AxisOptions,
 ) {
+    let AxisOptions {
+        separate,
+        hover,
+        editable,
+        known,
+    } = options;
+    let editable = editable && known && ui.is_enabled();
     let start = r.left_center();
     let field = rect(start, -72., -13., 62., 26.);
     let radius = if ruler.grid.is_some() || separate {
@@ -210,50 +269,69 @@ fn axis(
     } else {
         8.
     };
-    let response = ui
-        .interact(r, ui.id().with(("dpi-slider", id)), Sense::click_and_drag())
-        .on_hover_cursor(CursorIcon::PointingHand);
     let span = (r.left() + radius)..=(r.right() - radius);
-    if (response.is_pointer_button_down_on()
-        || response.clicked_by(PointerButton::Primary)
-        || response.dragged())
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        *value = ruler.dpi_at(remap_clamp(pos.x, span.clone(), 0.0..=1.0));
-    } else if let Some(n) = focus::adjust(
-        &response,
-        f32::from(*value),
-        f32::from(ruler.min),
-        f32::from(ruler.max),
-        f32::from(ruler.input_step),
-    ) {
-        *value = ruler.quantize(n, ruler.input_step);
+    if !known {
+        // The caller's fallback is for geometry only, never a measured DPI.
+        text(ui, field.center(), Align2::CENTER_CENTER, "—", 14., SOFT);
+        paint_ruler(ui, r, span, ruler, None);
+        return;
+    }
+    if editable {
+        let response = ui
+            .interact(r, ui.id().with(("dpi-slider", id)), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if (response.is_pointer_button_down_on()
+            || response.clicked_by(PointerButton::Primary)
+            || response.dragged())
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            *value = ruler.dpi_at(remap_clamp(pos.x, span.clone(), 0.0..=1.0));
+        } else if let Some(n) = focus::adjust(
+            &response,
+            f32::from(*value),
+            f32::from(ruler.min),
+            f32::from(ruler.max),
+            f32::from(ruler.input_step),
+        ) {
+            *value = ruler.quantize(n, ruler.input_step);
+        }
     }
     let mut input = child(ui, field, ("dpi", id));
+    if !editable {
+        input.disable();
+    }
     input.spacing_mut().interact_size = vec2(48., 24.);
     input.spacing_mut().button_padding = vec2(2., 1.);
     input.visuals_mut().widgets.inactive.weak_bg_fill = PANEL;
     input.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+    let mut read_only = *value;
+    let edit_value = if editable {
+        &mut *value
+    } else {
+        &mut read_only
+    };
     let edit = input.add_sized(
         vec2(48., 24.),
-        DragValue::new(value)
+        DragValue::new(edit_value)
             .range(ruler.min..=ruler.max)
             .clamp_existing_to_range(false)
             .update_while_editing(false)
             .speed(ruler.input_step),
     );
-    if edit.changed() {
+    if editable && edit.changed() {
         *value = ruler.quantize(*value as f32, ruler.input_step);
     }
     if hover || edit.has_focus() {
-        border(ui, field, 0, SOFT);
+        border(ui, field, 0, if editable { SOFT } else { EDGE });
         for (up, dy) in [(true, -6.), (false, 6.)] {
             let c = field.right_center() + vec2(-7., dy);
-            let button = hit(
-                ui,
-                Rect::from_center_size(c, vec2(14., 13.)),
-                ("step", id, up),
-            );
+            let button = editable.then(|| {
+                hit(
+                    ui,
+                    Rect::from_center_size(c, vec2(14., 13.)),
+                    ("step", id, up),
+                )
+            });
             let sign = if up { 1. } else { -1. };
             ui.painter().add(Shape::convex_polygon(
                 vec![
@@ -261,10 +339,16 @@ fn axis(
                     c + vec2(4., sign * 2.),
                     c - vec2(0., sign * 2.),
                 ],
-                if button.hovered() { GREEN } else { SOFT },
+                if !editable {
+                    EDGE
+                } else if button.as_ref().is_some_and(|button| button.hovered()) {
+                    GREEN
+                } else {
+                    SOFT
+                },
                 Stroke::NONE,
             ));
-            if button.clicked() {
+            if button.is_some_and(|button| button.clicked()) {
                 *value = ruler.quantize(
                     *value as f32 + sign * ruler.input_step as f32,
                     ruler.input_step,
@@ -272,38 +356,7 @@ fn axis(
             }
         }
     }
-    let thumb = pos2(lerp(span.clone(), ruler.position(*value)), start.y);
-    let track = r.shrink2(vec2(0., 7.));
-    ui.painter().rect_filled(track, 0, SELECTED);
-    ui.painter()
-        .rect_filled(track.with_max_x(thumb.x), 0, GREEN);
-    if let Some(grid) = ruler.grid {
-        let tick = |x| line(ui, pos2(x, start.y - 8.), pos2(x, start.y + 8.), SELECTED);
-        let first = match grid {
-            DpiGrid::Standard => 23,
-            DpiGrid::Compact => 25,
-            DpiGrid::Extended => 24,
-        };
-        for n in first..40 {
-            tick(lerp(span.clone(), n as f32 / 40.));
-        }
-        for (n, f) in ruler.ticks() {
-            let x = lerp(span.clone(), f);
-            tick(x);
-            if r.width() < 245. && f > 0. && f < 1. {
-                continue;
-            }
-            let align = if f == 0. {
-                Align2::LEFT_CENTER
-            } else if n == ruler.max as f32 {
-                Align2::RIGHT_CENTER
-            } else {
-                Align2::CENTER_CENTER
-            };
-            text(ui, pos2(x, start.y + 22.), align, n as u16, 11., INK);
-        }
-    }
-    ui.painter().circle_filled(thumb, radius, GREEN);
+    let thumb = paint_ruler(ui, r, span, ruler, Some(*value));
     if separate {
         text(
             ui,
@@ -316,30 +369,98 @@ fn axis(
     }
 }
 
+/// One paint path for stage, scalar and live DPI rails. The track thickness,
+/// thumb, major marks, fine ticks and labels use the modern reference style.
+/// Interaction and the device-specific conversion remain in axis()/Ruler.
+fn paint_ruler(
+    ui: &Ui,
+    r: Rect,
+    span: std::ops::RangeInclusive<f32>,
+    ruler: Ruler,
+    dpi: Option<u16>,
+) -> Pos2 {
+    let y = r.center().y;
+    let thumb = pos2(
+        lerp(span.clone(), ruler.position(dpi.unwrap_or(ruler.min))),
+        y,
+    );
+    let track = r.shrink2(vec2(0., 7.));
+    ui.painter().rect_filled(track, 0, SELECTED);
+    if dpi.is_some() {
+        ui.painter()
+            .rect_filled(track.with_max_x(thumb.x), 0, GREEN);
+    }
+    let tick = |f| {
+        let x = lerp(span.clone(), f);
+        line(ui, pos2(x, y - 8.), pos2(x, y + 8.), SELECTED);
+    };
+    for f in Ruler::minor_ticks() {
+        tick(f);
+    }
+
+    for (n, f) in ruler.display_ticks() {
+        tick(f);
+        let x = lerp(span.clone(), f);
+        if r.width() < 245. && f > 0. && f < 1. {
+            continue;
+        }
+        let align = if f == 0. {
+            Align2::LEFT_CENTER
+        } else if f == 1. {
+            Align2::RIGHT_CENTER
+        } else {
+            Align2::CENTER_CENTER
+        };
+        text(ui, pos2(x, y + 22.), align, n, 11., INK);
+    }
+    if dpi.is_some() {
+        ui.painter().circle_filled(thumb, 6., GREEN);
+    }
+    thumb
+}
+
 pub(super) fn preference(ui: &mut Ui, field: &Field, dpi: &mut u16) {
+    scalar_row(ui, field, dpi, AxisOptions::normal(false, false));
+}
+
+pub(super) fn live_preference(
+    ui: &mut Ui,
+    field: &Field,
+    dpi: &mut u16,
+    editable: bool,
+    known: bool,
+) {
+    scalar_row(ui, field, dpi, AxisOptions::live(editable, known));
+}
+
+fn scalar_row(ui: &mut Ui, field: &Field, dpi: &mut u16, mut options: AxisOptions) {
     let ruler = Ruler::from_field(field, field.max as u16);
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.), Sense::hover());
     let track = rect(row.min, 80., 13., (row.width() - 90.).max(70.), 20.);
-    let hover = ui.rect_contains_pointer(row);
-    axis(ui, track, (0, 0), dpi, ruler, false, hover);
-    if ruler.grid.is_none() {
-        text(
-            ui,
-            track.left_bottom() + vec2(0., 10.),
-            Align2::LEFT_CENTER,
-            ruler.min,
-            11.,
-            INK,
-        );
-        text(
-            ui,
-            track.right_bottom() + vec2(0., 10.),
-            Align2::RIGHT_CENTER,
-            ruler.max,
-            11.,
-            INK,
-        );
-    }
+    options.hover = ui.rect_contains_pointer(row);
+    axis(ui, track, (0, 0), dpi, ruler, options);
+}
+
+/// A model-only preference has no verified live stage table. Draw the same
+/// single DPI row without inventing hardware controls or additional stages.
+pub(super) fn model_sensitivity(ui: &mut Ui, field: &Field, dpi: &mut u16, pid: u16) {
+    let mut profile = Profile {
+        active: 0,
+        stages: vec![[*dpi; 2]],
+        ..Default::default()
+    };
+    let mut ruler = Ruler::from_field(field, field.max as u16);
+    // This preference stores a single number, not an X/Y pair.
+    ruler.xy = false;
+    stage_table(
+        ui,
+        &mut profile,
+        ruler,
+        (false, false, false, false),
+        false,
+        pid,
+    );
+    *dpi = profile.stages[0][0];
 }
 
 // Shared catalog geometry: reserve the same action column for live DPI 0.
@@ -356,40 +477,50 @@ fn catalog_track(width: f32, ruler: Ruler, stages: bool) -> (f32, f32) {
     (left, width - if stages { 84. } else { 48. })
 }
 
-pub(super) fn live_stage(ui: &mut Ui, field: &Field, dpi: &mut u16) {
-    let ruler = Ruler::from_field(field, field.max as u16);
-    let width = ui.available_width().max(160.);
-    let (row, _) = ui.allocate_exact_size(vec2(width, 58.), Sense::hover());
-    let left = 112.;
-    let right = (width - 8.).max(left + 24.);
-    let track = rect(
-        row.min,
-        left,
-        if ruler.grid.is_some() { 19. } else { 24. },
-        right - left,
-        20.,
-    );
-    let center = pos2(row.left() + left - 97., track.center().y);
-    ui.painter().circle_filled(center, 15., EDGE);
-    text(ui, center, Align2::CENTER_CENTER, 0, 14., INK);
-    axis(ui, track, (0, 0), dpi, ruler, false, true);
-    if ruler.grid.is_none() {
-        text(
-            ui,
-            track.left_bottom() + vec2(0., 10.),
-            Align2::LEFT_CENTER,
-            ruler.min,
-            11.,
-            INK,
+fn axis_top_offset(ruler: Ruler, separate: bool) -> f32 {
+    match (ruler.grid.is_some(), separate) {
+        (true, true) => 23.,
+        (true, false) => 19.,
+        (false, true) => 29.,
+        (false, false) => 24.,
+    }
+}
+
+pub(super) fn live_stage(ui: &mut Ui, field: &Field, dpi: &mut u16, editable: bool, known: bool) {
+    let draw = |ui: &mut Ui, dpi: &mut u16| {
+        let ruler = Ruler::from_field(field, field.max as u16);
+        let width = ui.available_width().max(330.);
+        let (row, _) = ui.allocate_exact_size(vec2(width, DPI_ROW_HEIGHT), Sense::hover());
+        // Exactly the same rail bounds and offsets as a catalog stage.
+        let (left, right) = catalog_track(width, ruler, true);
+        let track = rect(
+            row.min,
+            left,
+            axis_top_offset(ruler, false),
+            right - left,
+            20.,
         );
-        text(
+        let center = pos2(row.left() + left - 97., track.center().y);
+        ui.painter().circle_filled(center, 15., EDGE);
+        text(ui, center, Align2::CENTER_CENTER, 0, 14., INK);
+        axis(
             ui,
-            track.right_bottom() + vec2(0., 10.),
-            Align2::RIGHT_CENTER,
-            ruler.max,
-            11.,
-            INK,
+            track,
+            (0, 0),
+            dpi,
+            ruler,
+            AxisOptions::live(editable, known),
         );
+    };
+    if ui.available_width() < 330. {
+        ScrollArea::horizontal()
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_min_width(330.);
+                draw(ui, dpi);
+            });
+    } else {
+        draw(ui, dpi);
     }
 }
 
@@ -429,32 +560,65 @@ fn xy_button(ui: &mut Ui, center: Pos2, i: usize, enabled: bool) -> bool {
     .clicked()
 }
 
-pub(super) fn panel(ui: &mut Ui, o: Pos2, p: &mut Profile, ruler: Ruler) {
-    panel_at(
-        ui,
-        rect(o, 0., 0., 600., height(p)),
-        tr("SENSITIVITY"),
-        tr(
-            "Select a stage number to activate it. Hover a stage to adjust X and Y separately or remove it. Disabling X-Y copies X to Y.",
-        ),
-    );
-    label_at(
-        ui,
-        o,
-        40.,
-        80.,
-        tr("The number of dots-per-inch (DPI) of mouse movement."),
-    );
-    let area = rect(o, 20., 106., 560., height(p) - 106.);
-    rows(
-        &mut child(ui, area, ("sensitivity", p.target as u8)),
-        area,
-        p,
-        ruler,
-        (true, true, false, false),
-        false,
-        None,
-    );
+fn stages_header(ui: &mut Ui, p: &mut Profile, header: CardHeaderSwitch) {
+    let before = p.disabled_stages.is_empty();
+    let mut on = before;
+    header.dynamic(ui, &mut on, tr("Sensitivity"), tr("Sensitivity Stages"));
+    if on != before {
+        toggle_stages(p);
+    }
+}
+
+/// Adapt the dedicated profile directly to the shared stage editor.
+pub(super) fn profile_fields(ui: &mut Ui, p: &mut Profile, ruler: Ruler, pid: u16) {
+    let header = CardHeaderSwitch::reserve(ui, tr("Sensitivity"), Some(tr("Sensitivity Stages")));
+    stages_header(ui, p, header);
+    ui.label(tr("The number of dots-per-inch (DPI) of mouse movement."));
+    stage_table(ui, p, ruler, (true, true, false, true), false, pid);
+}
+
+/// Draw the same sensitivity table for native stages and dedicated profiles.
+/// Preserve their different storage and confirmation paths in the callers.
+fn stage_table(
+    ui: &mut Ui,
+    p: &mut Profile,
+    ruler: Ruler,
+    flags: (bool, bool, bool, bool),
+    local: bool,
+    pid: u16,
+) {
+    if ui.available_width() < 330. {
+        ScrollArea::horizontal()
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_min_width(330.);
+                stage_table_body(ui, p, ruler, flags, local, pid);
+            });
+    } else {
+        stage_table_body(ui, p, ruler, flags, local, pid);
+    }
+}
+
+fn stage_table_body(
+    ui: &mut Ui,
+    p: &mut Profile,
+    ruler: Ruler,
+    flags: (bool, bool, bool, bool),
+    local: bool,
+    pid: u16,
+) {
+    let (_, resizable, _, header_stages) = flags;
+    let width = ui.available_width().max(330.);
+    let h = height(p)
+        - if resizable { 126. } else { 156. }
+        - if resizable && width < 540. { 7. } else { 0. }
+        - if header_stages && !local && !p.disabled_stages.is_empty() {
+            if width < 540. { 23. } else { 30. }
+        } else {
+            0.
+        };
+    let (area, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    rows(ui, area, p, ruler, flags, local, Some(pid));
 }
 
 /// Leave room for the stage count and the full translated button label.
@@ -597,12 +761,7 @@ fn rows(
             ui.painter().rect_filled(row, 3, BG);
         }
         let separate = split(p, i);
-        let top_offset = match (ruler.grid.is_some(), separate) {
-            (true, true) => 23.,
-            (true, false) => 19.,
-            (false, true) => 29.,
-            (false, false) => 24.,
-        };
+        let top_offset = axis_top_offset(ruler, separate);
         let center = if local_pid.is_some() {
             pos2(
                 row.left() + left - 97.,
@@ -643,8 +802,7 @@ fn rows(
             (i, 0),
             &mut p.stages[i][0],
             ruler,
-            separate,
-            hover,
+            AxisOptions::normal(separate, hover),
         );
         if separate {
             axis(
@@ -653,8 +811,7 @@ fn rows(
                 (i, 1),
                 &mut p.stages[i][1],
                 ruler,
-                true,
-                hover,
+                AxisOptions::normal(true, hover),
             );
             if !split(p, i) {
                 set_split(p, i, true);
@@ -781,12 +938,7 @@ pub(super) fn catalog(
         });
     let stage_header = header.filter(|_| resizable && two_way.is_none());
     if let Some(header) = stage_header {
-        let before = p.disabled_stages.is_empty();
-        let mut on = before;
-        header.dynamic(ui, &mut on, tr("Sensitivity"), tr("Sensitivity Stages"));
-        if on != before {
-            toggle_stages(&mut p);
-        }
+        stages_header(ui, &mut p, header);
     }
     let mut show_table = true;
     if let Some(field) = two_way {
@@ -815,24 +967,13 @@ pub(super) fn catalog(
         }
     }
     if show_table {
-        let width = ui.available_width().max(330.);
-        let h = height(&p)
-            - if resizable { 126. } else { 156. }
-            - if resizable && width < 540. { 7. } else { 0. }
-            - if stage_header.is_some() && !local && !p.disabled_stages.is_empty() {
-                if width < 540. { 23. } else { 30. }
-            } else {
-                0.
-            };
-        let (area, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
-        rows(
+        stage_table(
             ui,
-            area,
             &mut p,
             Ruler::new(pid, limit),
             (stages, resizable, two_way.is_some(), stage_header.is_some()),
             local,
-            Some(pid),
+            pid,
         );
     }
     if stages {

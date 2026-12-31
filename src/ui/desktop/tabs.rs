@@ -723,6 +723,7 @@ mod tests {
             pid,
             number: 2,
             status: String::new(),
+            connection: String::new(),
             charge: None,
         });
         let tabs = app.window_items();

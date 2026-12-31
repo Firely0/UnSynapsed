@@ -84,7 +84,7 @@ fn quality(ui: &mut Ui, d: &mut Dial) {
     }
     if auto {
         let template = *d;
-        power_presets(ui, &mut d.value, &[5, 7], |v| {
+        preset_choices(ui, &mut d.value, &[5, 7], |v| {
             notice(Feature::Compression.display(Dial {
                 value: v,
                 ..template
@@ -108,24 +108,31 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial, header: Option<CardHe
         return;
     }
     if p == Property::Flicker {
-        ui.horizontal_wrapped(|ui| {
-            for v in d.min..=d.max {
-                let text = label(p, Dial { value: v, ..*d });
-                ui.selectable_value(&mut d.value, v, text);
-            }
+        let template = *d;
+        let choices: Vec<_> = (d.min..=d.max).collect();
+        preset_choices(ui, &mut d.value, &choices, |v| {
+            label(
+                p,
+                Dial {
+                    value: v,
+                    ..template
+                },
+            )
         });
         return;
     }
     if let Property::Isp(f @ crate::catalog::camera::Feature::Compensation) = p {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                Slider::new(&mut d.value, d.min..=d.max)
-                    .step_by(1.)
-                    .show_value(false),
-            );
+        if scaled_amount(
+            ui,
+            "exposure-compensation",
+            &mut d.value,
+            d.min..=d.max,
+            1,
+            (" EV", 1),
+            true,
+        ) {
             f.normalize(d);
-            ui.label(notice(f.display(*d)));
-        });
+        }
         return;
     }
     if let Property::Isp(f) = p
@@ -139,7 +146,7 @@ pub(super) fn dial(ui: &mut Ui, p: Property, d: &mut Dial, header: Option<CardHe
         }
         let values = f.options(*d);
         let template = *d;
-        power_presets(ui, &mut d.value, &values, |v| {
+        preset_choices(ui, &mut d.value, &values, |v| {
             notice(f.display(Dial {
                 value: v,
                 ..template
@@ -222,15 +229,16 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
     });
     let z = &mut v.axes[0];
     if z.min == 100 {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Zoom"));
-            ui.add(
-                Slider::new(&mut z.value, z.min..=z.max)
-                    .step_by(f64::from(z.step))
-                    .show_value(false),
-            );
-            ui.label(format!("{:.2}×", f64::from(z.value) / 100.));
-        });
+        ui.label(tr("Zoom"));
+        scaled_amount(
+            ui,
+            "camera-zoom",
+            &mut z.value,
+            z.min..=z.max,
+            z.step,
+            ("×", 2),
+            true,
+        );
     } else {
         dial(ui, Property::Zoom, z, None);
     }
@@ -346,6 +354,23 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, pic: &mut Picture) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compensation_slider_keeps_the_camera_specific_ranges() {
+        let property = Property::Isp(Feature::Compensation);
+        for pid in [0xe08, 0xe0a, 0xe0b] {
+            let Some(Value::Optics(mut control)) = property.draft(pid) else {
+                panic!("missing compensation for {pid:04x}");
+            };
+            let before = control;
+            let ctx = Context::default();
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(420.);
+                dial(ui, property, &mut control, None);
+            });
+            assert_eq!(before, control);
+        }
+    }
+
     #[test]
     fn camera_settings_share_the_individual_controls_and_honor_live_limits() {
         let pid = 0xe0c;

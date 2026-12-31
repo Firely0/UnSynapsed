@@ -254,13 +254,25 @@ impl Editor<'_> {
     }
     fn policy(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            heading(ui, tr("Switch off lighting"));
+            begin_card_header(ui);
+            software_heading(ui, tr("Switch off lighting"));
+            let tip = tr("These rules run while override is on and your system reports activity.");
+            crate::ui::device_pages::header_help(ui, tip);
             let mut opts = self.room.rules_preview.unwrap_or(*self.options);
             let old = opts;
-            check_option(ui, &mut opts.display, tr("When display is turned off"));
-            check_option(ui, &mut opts.idle, tr("When idle for (minutes)"));
             let mut n = opts.minutes.clamp(1, 15);
-            if amount(ui, "room-idle", &mut n, 1..=15, 1, " min", opts.idle) {
+            let mut changed = false;
+            crate::ui::product_page::settings::switch_off_rows(
+                ui,
+                None,
+                None,
+                Some(&mut opts.display),
+                Some(&mut opts.idle),
+                |ui, enabled| {
+                    changed = amount(ui, "room-idle", &mut n, 1..=15, 1, " min", enabled);
+                },
+            );
+            if changed {
                 opts.minutes = n;
             }
             #[cfg(windows)]

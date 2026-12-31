@@ -8,6 +8,92 @@ mod navigator;
 pub(super) use list::{List, Row};
 pub(super) use navigator::{Extra, Navigator, Pick, Tab};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SaveKind {
+    Device,
+    Local,
+    Draft,
+}
+
+/// The drawer reserves 221 × 39 points. Let the longer action use spare
+/// width, then wrap within its own button instead of growing past the rail.
+pub(super) fn save_actions(ui: &mut Ui, kind: SaveKind, enabled: bool) -> (bool, Response) {
+    let label = match kind {
+        SaveKind::Device => tr("SAVE"),
+        SaveKind::Local => tr("SAVE LOCALLY"),
+        SaveKind::Draft => tr("SAVE DRAFT"),
+    };
+    let cancel = tr("CANCEL");
+    ui.horizontal(|ui| {
+        let gap = 6.;
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.spacing_mut().button_padding = vec2(5., 2.);
+        let width = ui.available_width() - gap;
+        let cancel_width = (text_width(ui, cancel, 12.) + 14.).clamp(68., 88.);
+        let button = |text| Button::new(RichText::new(text).size(12.)).wrap();
+        let cancelled = ui.add_sized([cancel_width, 32.], button(cancel)).clicked();
+        let response = ui
+            .push_id(label, |ui| {
+                let button = if kind == SaveKind::Draft {
+                    button(label)
+                } else {
+                    Button::new(RichText::new(label).size(12.).color(if enabled {
+                        BLACK
+                    } else {
+                        SOFT
+                    }))
+                    .wrap()
+                    .fill(if enabled { GREEN } else { TILE })
+                };
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.add_sized([width - cancel_width, 32.], button)
+                })
+                .inner
+            })
+            .inner;
+        (cancelled, response)
+    })
+    .inner
+}
+
+#[cfg(test)]
+#[test]
+fn assignment_footer_displays_both_actions_in_every_language() {
+    let old = Language::current();
+    let ctx = Context::default();
+    for &lang in Language::ALL {
+        lang.activate();
+        configure_fonts(&ctx);
+        for kind in [SaveKind::Device, SaveKind::Local, SaveKind::Draft] {
+            let bounds = Rect::from_min_size(pos2(40., 40.), vec2(221., 39.));
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                let mut footer = child(ui, bounds, "binding-save");
+                let (cancelled, response) = save_actions(&mut footer, kind, false);
+                assert!(!cancelled && !response.enabled());
+                assert!(
+                    bounds.expand(1.).contains_rect(response.rect),
+                    "{lang:?} {:?}",
+                    response.rect
+                );
+            });
+            let mut labels = 0;
+            for s in frame.shapes {
+                if let Shape::Text(t) = s.shape {
+                    assert!(
+                        !t.galley.elided
+                            && bounds.expand(1.).contains_rect(t.visual_bounding_rect()),
+                        "{lang:?} {}",
+                        t.galley.text()
+                    );
+                    labels += 1;
+                }
+            }
+            assert_eq!(labels, 2);
+        }
+    }
+    old.activate();
+}
+
 pub(super) fn wheel_step(key: u16) -> bool {
     matches!(key as u8, 9 | 10)
 }

@@ -1,12 +1,9 @@
 //! The source tabs are a view, never a request to change power or hardware.
 use super::*;
-use crate::catalog::{
-    Control,
-    system::{
-        self, Field as Mode, Logo,
-        banks::{self, Banks, Brightness, Off, Sleep, Source, Supply},
-        follow::{self, Action, Request},
-    },
+use crate::catalog::system::{
+    self, Field as Mode, Logo,
+    banks::{self, Banks, Brightness, Off, Sleep, Source, Supply},
+    follow::{self, Action, Request},
 };
 use std::time::Instant;
 
@@ -47,11 +44,18 @@ pub(super) fn choose(ui: &mut Ui, id: Id, actual: Option<Source>) -> Source {
 }
 
 fn shutoff(ui: &mut Ui, source: Source, off: &mut Off) {
-    check_option(ui, &mut off.display, tr("When display is turned off"));
     let mut timed = off.idle.is_some();
     let mut minutes = off.idle.unwrap_or(15);
-    check_option(ui, &mut timed, tr("When idle for (minutes)"));
-    amount(ui, "minutes", &mut minutes, 1..=60, 1, " min", timed);
+    switch_off_rows(
+        ui,
+        None,
+        None,
+        Some(&mut off.display),
+        Some(&mut timed),
+        |ui, enabled| {
+            amount(ui, "minutes", &mut minutes, 1..=60, 1, " min", enabled);
+        },
+    );
     off.idle = timed.then_some(minutes);
     if source != Source::Plugged {
         let mut low = off.low.is_some();
@@ -94,15 +98,12 @@ fn illuminate(ui: &mut Ui, pid: u16, group: &str, source: Source, lights: &mut b
     if Mode::Lid.supported(pid) {
         ui.label(tr("Logo Effect"));
         let modes = [Logo::Static, Logo::Breathing, Logo::Off];
-        let mut selected = modes
+        let selected = modes
             .iter()
             .position(|mode| Some(*mode) == lights.lid)
             .unwrap_or(modes.len());
-        let (r, _) =
-            ui.allocate_exact_size(vec2(ui.available_width().min(340.), 36.), Sense::hover());
-        segments(ui, r, "lid", &modes.map(|m| tr(m.name())), &mut selected);
-        if let Some(&logo) = modes.get(selected) {
-            lights.lid = Some(logo);
+        if let Some(index) = option_strip(ui, &modes.map(|m| tr(m.name())), selected) {
+            lights.lid = Some(modes[index]);
         }
     }
     if Mode::Vapor.supported(pid) {
@@ -335,16 +336,8 @@ impl App {
             if active && form.get(&k).is_some() && command(ui, tr("Use saved lighting")).clicked() {
                 action = Some(Action::Follow)
             }
-            if g.hardware.is_some()
-                && self
-                    .hardware
-                    .readings
-                    .iter()
-                    .any(|(c, _, _)| matches!(c, Control::Zone { .. }))
-            {
-                expandable_subcard(ui, "Individual zone controls", None, |ui| {
-                    self.product_controls(ui, pid, Some(("Lighting", BRIGHT)));
-                });
+            if g.hardware.is_some() {
+                self.brightness_zone_controls(ui, p);
             }
         }
         if active && let Some(action) = action {

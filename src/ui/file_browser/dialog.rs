@@ -40,7 +40,7 @@ pub(super) fn pick(mode: Kind, start: Option<PathBuf>, owner: usize) -> Selectio
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         let mut options =
             dialog.GetOptions()? | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-        if mode == Kind::Folder {
+        if mode.is_folder() {
             options |= FOS_PICKFOLDERS;
         } else {
             options |= FOS_FILEMUSTEXIST;

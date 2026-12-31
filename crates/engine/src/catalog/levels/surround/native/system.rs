@@ -59,6 +59,7 @@ impl Lease {
                         Flow::Playback,
                         &guard.old,
                         &guard.source,
+                        outputs::routing::Roles::FollowLinked,
                         before_write,
                     )?;
                 }
@@ -109,7 +110,7 @@ impl Lease {
             let (active, _) = backend::endpoints(Flow::Playback).context(RESTORE)?;
             self.observe(&active)?;
             if self.owned {
-                backend::switch_endpoint(Flow::Playback, &self.source, &self.old)
+                backend::switch_endpoint(Flow::Playback, &self.source, &self.old, || Ok(()))
                     .context(RESTORE)?;
                 self.owned = false;
             }

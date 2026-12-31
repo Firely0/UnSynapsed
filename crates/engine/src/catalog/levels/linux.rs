@@ -368,9 +368,40 @@ fn default_endpoint(flow: Flow) -> Result<String> {
     .context("No default audio device")?
     .to_owned())
 }
+// Only identify the receiver here. Its physical headset state is unknown
+// until a platform-specific, verified presence probe exists.
+fn hs80_card(card: u32) -> bool {
+    let Ok(path) = Path::new("/sys/class/sound")
+        .join(format!("card{card}/device"))
+        .canonicalize()
+    else {
+        return false;
+    };
+    for parent in path.ancestors() {
+        let Ok(vid) = std::fs::read_to_string(parent.join("idVendor")) else {
+            continue;
+        };
+        return vid.trim().eq_ignore_ascii_case("1b1c")
+            && std::fs::read_to_string(parent.join("idProduct"))
+                .is_ok_and(|pid| pid.trim().eq_ignore_ascii_case("0a97"));
+    }
+    false
+}
+
 pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
+    endpoints_with_receivers(flow, false).map(|(endpoints, _)| endpoints)
+}
+
+pub(super) fn automatic_endpoints(flow: Flow) -> Result<outputs::UnverifiedEndpoints> {
+    endpoints_with_receivers(flow, true)
+}
+
+fn endpoints_with_receivers(
+    flow: Flow,
+    check_receivers: bool,
+) -> Result<outputs::UnverifiedEndpoints> {
     if pipewire::needed() {
-        return pipewire::endpoints(flow);
+        return pipewire::endpoints_with_receivers(flow, check_receivers);
     }
     let rows: Vec<Value> = serde_json::from_slice(&pactl(&[
         "list",
@@ -379,6 +410,7 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
             Flow::Capture => "sources",
         },
     ])?)?;
+    let mut receivers = std::collections::BTreeSet::new();
     let list = rows
         .into_iter()
         .filter_map(|row| {
@@ -392,28 +424,38 @@ pub(super) fn endpoints(flow: Flow) -> Result<outputs::Endpoints> {
             {
                 return None;
             }
-            let label = row["description"].as_str().unwrap_or(name);
-            let pid = name
+            let label = outputs::node_description(name, row["description"].as_str());
+            let card = name
                 .starts_with(match flow {
                     Flow::Playback => "alsa_output.",
                     Flow::Capture => "alsa_input.",
                 })
-                .then(|| card_id(&row).and_then(adapter).map(|a| a.0))
+                .then(|| card_id(&row))
                 .flatten();
-            Some((name.to_owned(), label.to_owned(), pid))
+            if check_receivers && card.is_some_and(hs80_card) {
+                receivers.insert(name.to_owned());
+            }
+            let pid = card.and_then(adapter).map(|a| a.0);
+            Some((name.to_owned(), label, pid))
         })
         .collect();
-    Ok((default_endpoint(flow)?, list))
+    Ok(((default_endpoint(flow)?, list), receivers))
 }
-pub(super) fn switch_endpoint(flow: Flow, current: &str, target: &str) -> Result<()> {
+pub(super) fn switch_endpoint(
+    flow: Flow,
+    current: &str,
+    target: &str,
+    before_write: impl Fn() -> Result<()>,
+) -> Result<()> {
     if pipewire::needed() {
-        return pipewire::switch_endpoint(flow, current, target);
+        return pipewire::switch_endpoint(flow, current, target, before_write);
     }
     let (active, devices) = endpoints(flow)?;
     ensure!(
         active == current && devices.iter().any(|(n, _, _)| n == target),
         "Audio devices changed."
     );
+    before_write()?;
     pactl(&[
         match flow {
             Flow::Playback => "set-default-sink",

@@ -315,11 +315,37 @@ impl App {
                 .and_then(|config| self.manual_input_config(product, config))
                 .is_ok_and(|c| c == session.config)
     }
+    /// The watch is keyed by logical keyboard, physical arrival and active slot.
+    /// A paired keyboard reports through the receiver, not its own USB interface.
+    pub(super) fn gaming_indicator_target(
+        &self,
+        pid: u16,
+    ) -> Option<(crate::catalog::units::Unit, Option<u8>)> {
+        let unique = |id| self.hardware.connected.iter().filter(|&&p| p == id).count() == 1;
+        if !self.inventory_available() || !self.hardware.inventory_current || !unique(pid) {
+            return None;
+        }
+        let receiver = self.hardware.radios.get(&pid).copied();
+        let unit = self.hardware.arrival(pid)?;
+        if unit.bluetooth
+            || unit.pid != receiver.unwrap_or(pid)
+            || receiver.is_some_and(|id| !unique(id) || !crate::pairing::carries(id, pid))
+        {
+            return None;
+        }
+        let slot = if crate::catalog::onboard::spec(pid).is_some_and(|s| s.slots > 1) {
+            Some(self.active_catalog_slot(pid)?)
+        } else {
+            None
+        };
+        Some((unit, slot))
+    }
+
     /// A software-only selector follows the same policy as Gaming Mode.
     /// Where there is a native indicator, require a fresh worker read for
     /// the current physical device and slot instead of trusting the draft.
     fn input_gaming_active(&self, config: &Config) -> bool {
-        use crate::catalog::{Value, gaming, onboard};
+        use crate::catalog::{Value, gaming};
         let Some(pid) = config.gaming_only else {
             return true;
         };
@@ -330,16 +356,8 @@ impl App {
             return false;
         }
         if gaming::control(p).is_some() {
-            let Some(unit) = self.hardware.arrival(pid) else {
+            let Some((unit, slot)) = self.gaming_indicator_target(pid) else {
                 return false;
-            };
-            let slot = if onboard::spec(pid).is_some_and(|s| s.slots > 1) {
-                let Some(slot) = self.active_catalog_slot(pid) else {
-                    return false;
-                };
-                Some(slot)
-            } else {
-                None
             };
             return self.worker.gaming_active(pid, unit, slot);
         }
@@ -347,9 +365,7 @@ impl App {
             return false;
         };
         let game = match mode {
-            Value::FullscreenOnly => {
-                crate::foreground::polling_active().is_some_and(|(full, _)| full)
-            }
+            Value::FullscreenOnly => crate::foreground::gaming::active() == Some(true),
             Value::GameOnly => self.games.game_open(),
             _ => false,
         };

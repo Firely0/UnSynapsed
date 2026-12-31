@@ -45,6 +45,7 @@ impl App {
     fn stop_for_exit(&mut self, ctx: &Context, progress: &mut Recovery) {
         // Drain the worker's answers without running profile activation,
         // polling or focus logic that could acquire a fresh lease.
+        self.automatic_audio.cancel();
         self.replies();
         progress.observe(self.audio_route.stop_for_exit(ctx));
         self.poll_game_library(ctx, false);

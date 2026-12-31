@@ -218,34 +218,21 @@ fn enhance(
         let amount_key = key(section, g.name, &f.label);
         let mut value = num(form, &amount_key, 55).clamp(f.min, f.max);
         ui.push_id(&k, |ui| {
-            if master_switch(
+            let (switched, adjusted) = effect_control(
                 ui,
                 header,
-                &mut enabled,
                 if g.name == COMBO {
                     tr(name)
                 } else {
                     tr("Enabled")
                 },
-            )
-            .changed()
-            {
+                &mut enabled,
+                Some((f, &mut value)),
+            );
+            if switched {
                 form.set(k.clone(), Preference::Toggle(enabled));
             }
-            if ui
-                .add_enabled_ui(enabled, |ui| {
-                    amount(
-                        ui,
-                        "strength",
-                        &mut value,
-                        f.min..=f.max,
-                        f.step,
-                        &unit(f),
-                        true,
-                    )
-                })
-                .inner
-            {
+            if adjusted {
                 form.set(amount_key, Preference::Number(value));
             }
         });

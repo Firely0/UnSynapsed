@@ -13,9 +13,10 @@ pub(super) fn fahrenheit(ui: &Ui) -> bool {
 }
 
 pub(super) fn choose_unit(ui: &mut Ui) -> bool {
-    let mut unit = fahrenheit(ui);
-    ui.selectable_value(&mut unit, false, "°C");
-    ui.selectable_value(&mut unit, true, "°F");
+    let mut selected = usize::from(fahrenheit(ui));
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(120.), 36.), Sense::hover());
+    segments(ui, r, "temperature-units", &["°C", "°F"], &mut selected);
+    let unit = selected == 1;
     ui.data_mut(|d| d.insert_temp(unit_id(), unit));
     unit
 }

@@ -1,19 +1,217 @@
 use super::*;
+use product_page::settings::{profile_brightness, profile_switch_off_card, shared_catalog_card};
 mod dock;
 
-fn rates(ui: &mut Ui, o: Pos2, selected: &mut u16, supported: &[u16], smart: bool) -> bool {
-    let mut row = child(ui, rect(o, 0., 0., 520., 36.), ("polling-rates", smart));
-    if let Some(hz) = hardware::rate_choices(&mut row, supported, u16::MAX, Some(*selected)) {
-        let same = *selected == hz;
-        *selected = hz;
-        return same;
+// Ambient opens (or stops) a Studio session. It is an action beside the
+// Effects heading, separate from the two local editing modes.
+fn effects_heading(
+    ui: &mut Ui,
+    entry: Option<studio::AmbientEntry>,
+) -> Option<studio::AmbientEntry> {
+    let mut clicked = None;
+    if let Some(entry) = entry {
+        heading_with_action(ui, tr("EFFECTS"), |ui| {
+            trailing_card_actions(ui, |ui| {
+                if entry.clicked(ui) {
+                    clicked = Some(entry);
+                }
+            });
+        });
+    } else {
+        heading(ui, tr("EFFECTS"));
     }
-    false
+    clicked
 }
-fn surface(ui: &mut Ui, height: f32) -> Pos2 {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    r.center_top() - vec2(610., -20.)
+
+fn device_width(ui: &Ui, two: bool) -> f32 {
+    let available = (ui.available_width() - 32.).max(1.);
+    available.min(if two && available >= CARD_GRID_BREAKPOINT {
+        1060.
+    } else {
+        520.
+    })
 }
+
+fn device_columns(ui: &mut Ui, show: impl FnMut(&mut Ui, usize)) {
+    let width = device_width(ui, true);
+    ui.add_space(20.);
+    centered_card_grid(ui, width, |ui| shared_card_columns(ui, 2, true, show));
+}
+
+// Missing draft entries are not proof that a hardware zone is unreadable.
+// Only the current device editor can borrow a verified read for display.
+fn zone_light(profile: &Profile, read: Option<&Profile>, id: u8) -> Option<Light> {
+    if let Some(read) = read {
+        let baseline = read.lights.get(&id)?;
+        Some(profile.lights.get(&id).copied().unwrap_or(*baseline))
+    } else {
+        // Offline drafts can edit supported zones without opening hardware.
+        // Do not insert defaults just because the page was drawn.
+        Some(
+            profile
+                .lights
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| Light::for_zone(id)),
+        )
+    }
+}
+
+// Quick Effects apply to this mouse's zones only. A live device may supply
+// a zone absent from a sparse profile. Never guess a missing hardware read.
+fn apply_quick_effect(
+    profile: &mut Profile,
+    read: Option<&Profile>,
+    zones: &[(u8, &str)],
+    effect: Light,
+) {
+    for &(id, _) in zones {
+        if id == DOCK_ZONE {
+            continue;
+        }
+        if let Some(mut light) = zone_light(profile, read, id) {
+            light.effect = effect.effect;
+            light.random = effect.random;
+            light.rgb = effect.rgb;
+            if effect.effect != 1 {
+                light.alt = effect.alt;
+                light.speed = effect.speed;
+                light.reverse = effect.reverse;
+            }
+            profile.lights.insert(id, light);
+        }
+    }
+}
+
+fn master_zone_brightness(
+    ui: &mut Ui,
+    zones: &[(u8, &str)],
+    profile: &mut Profile,
+    read: Option<&Profile>,
+) -> bool {
+    let known: Vec<_> = zones
+        .iter()
+        .filter_map(|&(id, _)| zone_light(profile, read, id).map(|light| (id, light)))
+        .collect();
+    let mut enabled = known.iter().any(|(_, light)| !light.disabled);
+    let mut level = if known.is_empty() {
+        0
+    } else {
+        (known
+            .iter()
+            .map(|(_, light)| i32::from(light.level))
+            .sum::<i32>()
+            + known.len() as i32 / 2)
+            / known.len() as i32
+    };
+    let prior_level = level;
+    let complete = !known.is_empty() && known.len() == zones.len();
+    let (toggled, changed) = ui
+        .add_enabled_ui(complete, |ui| {
+            brightness_fields(ui, &mut enabled, &mut level, Some(33))
+        })
+        .inner;
+    if !complete {
+        caption(ui, tr("Read the live brightness levels first"));
+    }
+    if complete && (toggled || changed) {
+        apply_master_zone_brightness(
+            profile,
+            known,
+            toggled.then_some(!enabled),
+            (changed || level != prior_level).then_some(level as u8),
+        );
+    }
+    enabled
+}
+
+fn apply_master_zone_brightness(
+    profile: &mut Profile,
+    known: Vec<(u8, Light)>,
+    disabled: Option<bool>,
+    level: Option<u8>,
+) {
+    for (id, baseline) in known {
+        ZoneBrightnessEdit {
+            id,
+            baseline,
+            disabled,
+            level,
+        }
+        .apply(profile);
+    }
+}
+
+struct ZoneBrightnessEdit {
+    id: u8,
+    baseline: Light,
+    disabled: Option<bool>,
+    level: Option<u8>,
+}
+
+impl ZoneBrightnessEdit {
+    fn apply(self, profile: &mut Profile) {
+        if self.disabled.is_none() && self.level.is_none() {
+            return;
+        }
+        let light = profile.lights.entry(self.id).or_insert(self.baseline);
+        if let Some(disabled) = self.disabled {
+            light.disabled = disabled;
+        }
+        if let Some(level) = self.level {
+            light.level = level;
+        }
+    }
+}
+
+fn individual_zone_controls(
+    ui: &mut Ui,
+    zones: &[(u8, &str)],
+    profile: &Profile,
+    read: Option<&Profile>,
+    edits: &mut Vec<ZoneBrightnessEdit>,
+) {
+    if zones.len() < 2 {
+        return;
+    }
+    expandable_subcard(ui, "Individual zone controls", None, |ui| {
+        for &(id, label) in zones {
+            ui.push_id(id, |ui| {
+                let Some(light) = zone_light(profile, read, id) else {
+                    ui.label(tr(label));
+                    caption(ui, tr("Unavailable"));
+                    return;
+                };
+                let mut enabled = !light.disabled;
+                let mut level = light.level;
+                let toggled = field_switch(ui, &mut enabled, tr(label)).changed();
+                let changed = amount(ui, "zone-level", &mut level, 0..=100, 1, "%", enabled);
+                if toggled || changed {
+                    edits.push(ZoneBrightnessEdit {
+                        id,
+                        baseline: light,
+                        disabled: toggled.then_some(!enabled),
+                        level: changed.then_some(level),
+                    });
+                }
+            });
+        }
+    });
+}
+
+pub(super) fn header_help(ui: &mut Ui, tip: &str) {
+    if let Some(y) = finish_card_header(ui) {
+        let at = pos2(ui.max_rect().right() - 8., y);
+        help(ui, at, tip);
+    }
+}
+
+fn device_heading(ui: &mut Ui, title: &str, tip: &str) {
+    begin_card_header(ui);
+    heading(ui, title);
+    header_help(ui, tip);
+}
+
 impl App {
     pub(super) fn mouse_rates(&self) -> &'static [u16] {
         if self.pid == DOCK
@@ -64,146 +262,95 @@ impl App {
         status
     }
 
-    fn shared_rate_panel(&self, ui: &mut Ui, a: Pos2, title: &str) {
+    fn shared_rate_panel(&self, ui: &mut Ui, title: &str) {
         let info = tr("Two devices share this dock. The limit is 1,000 Hz.");
-        panel_at(ui, rect(a, 0., 0., 600., 158.), title, info);
-        fit_label(
-            ui,
-            rect(a, 40., 60., 520., 40.),
-            Align::LEFT,
-            info,
-            14.,
-            INK,
-        );
-        fit_label(
-            ui,
-            rect(a, 40., 100., 520., 40.),
-            Align::LEFT,
-            &self.reported_rate(),
-            14.,
-            INK,
-        );
+        shared_catalog_card(ui, None, info, |ui| {
+            heading(ui, title);
+            ui.label(info);
+            caption(ui, self.reported_rate());
+        });
     }
-    fn polling_panel(&mut self, ui: &mut Ui, a: Pos2) -> f32 {
+
+    fn polling_body(&mut self, ui: &mut Ui) {
+        heading(ui, tr("Polling Rate"));
         if self.shared_polling_read_only() {
-            self.shared_rate_panel(ui, a, tr("POLLING RATE"));
-            return 158.;
+            ui.label(tr("Two devices share this dock. The limit is 1,000 Hz."));
+            caption(ui, self.reported_rate());
+            return;
         }
         let supported = self.mouse_rates();
-        panel_at(
-            ui,
-            rect(a, 0., 0., 600., 301.),
-            tr("POLLING RATE"),
-            tr(
-                "Smart polling runs while UnSynapsed is open. Use Linked Games for the application filter and … for all rates.",
-            ),
-        );
-        label_at(
-            ui,
-            a,
-            40.,
-            80.,
-            if supported.last() == Some(&2000) {
-                tr("Two devices share this dock. The limit is 2,000 Hz.")
-            } else if self.hardware.rate_limit(self.pid) == 1000 {
-                tr("Two devices share this dock. The limit is 1,000 Hz.")
-            } else {
-                tr("The frequency (Hz) of data updates in a second.")
-            },
-        );
-        if rates(
-            ui,
-            a + vec2(40., 99.),
-            self.p.edit_rate(self.pid, false),
-            supported,
-            false,
-        ) {
+        ui.label(if supported.last() == Some(&2000) {
+            tr("Two devices share this dock. The limit is 2,000 Hz.")
+        } else if self.hardware.rate_limit(self.pid) == 1000 {
+            tr("Two devices share this dock. The limit is 1,000 Hz.")
+        } else {
+            tr("The frequency (Hz) of data updates in a second.")
+        });
+        let [desktop, fullscreen] = self.p.rates(self.pid);
+        let mut desktop_rate = desktop;
+        if hardware::profile_rate_choices(ui, &mut desktop_rate, supported, false) {
             self.reselect_rate();
+        } else if desktop_rate != desktop {
+            *self.p.edit_rate(self.pid, false) = desktop_rate;
         }
         if self.online {
-            fit_label(
-                ui,
-                rect(a, 40., 134., 520., 32.),
-                Align::LEFT,
-                &self.reported_rate(),
-                14.,
-                INK,
-            );
+            caption(ui, self.reported_rate());
         }
-        let a = a + vec2(0., 36.);
-        text(
-            ui,
-            a + vec2(40. + 32. + HEADER_SWITCH_GAP, 159.),
-            Align2::LEFT_CENTER,
-            tr("SMART POLLING RATE SWITCHER"),
-            13.,
-            INK,
-        );
-        toggle(ui, a + vec2(40., 150.), "smart", &mut self.p.smart);
-        fit_label(
-            ui,
-            rect(a, 40., 169., 520., 39.),
-            Align::LEFT,
-            tr("Change the polling rate when running games in full screen mode."),
-            14.,
-            INK,
-        );
-        if self.p.smart {
-            rates(
+        // The shared software row retains the dedicated profile's own
+        // toggle and rate storage, without invoking catalog polling jobs.
+        if supported.len() >= 2 || self.p.smart {
+            let disclosure = FeatureDisclosure::software_with_origin(true, false);
+            let mut requested = self.p.smart;
+            let rate = product_page::settings::smart_polling_fields(
                 ui,
-                a + vec2(40., 208.),
-                self.p.edit_rate(self.pid, true),
-                supported,
-                true,
+                product_page::settings::SmartPollingFields {
+                    requested: &mut requested,
+                    switch_enabled: true,
+                    disclosure,
+                    rates: supported,
+                    limit: u16::MAX,
+                    selected: Some(fullscreen),
+                    rates_enabled: self.p.smart && !supported.is_empty(),
+                },
+                |_| {},
             );
+            self.p.smart = requested;
+            if let Some(hz) = rate {
+                *self.p.edit_rate(self.pid, true) = hz;
+            }
         }
-        301.
     }
-    pub(super) fn sensor(&mut self, ui: &mut Ui) {
+
+    pub(in crate::ui) fn dedicated_performance_body(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        unofficial_matcher: bool,
+    ) {
         let route = route(self.pid);
-        let h = sensitivity::height(&self.p);
-        let matcher_height = matcher::controls_height(ui, 520.);
-        let status_rows = self.system_mouse_settings(ui, route.pid);
-        let extra = if status_rows.is_empty() {
-            0.
-        } else {
-            44. + 24. * status_rows.len() as f32
-        };
-        let o = surface(ui, (615. + matcher_height + extra).max(h + 40.));
-        let ruler = sensitivity::Ruler::for_route(route);
-        sensitivity::panel(ui, o, &mut self.p, ruler);
-        let a = o + vec2(620., 0.);
-        let a = a + vec2(0., self.polling_panel(ui, a) + 20.);
-        panel_at(
-            ui,
-            rect(a, 0., 0., 600., 80. + matcher_height),
-            tr("SENSITIVITY MATCHER"),
-            &matcher::prompts().join("\n"),
-        );
-        let mut sub = child(ui, rect(a, 40., 68., 520., matcher_height), "matcher-card");
-        self.matcher_controls(&mut sub, None);
-        let a = a + vec2(0., 100. + matcher_height);
-        panel_at(
-            ui,
-            rect(a, 0., 0., 600., 146. + extra),
-            tr("MOUSE PROPERTIES"),
-            tr("Open the operating system’s mouse preferences."),
-        );
-        self.properties_icon(ui, a + vec2(62., 94.));
-        let pane = crate::launcher::properties::Pane::Mouse;
-        if link_at(ui, a + vec2(104., 94.), tr(pane.label()))
-            && let Err(e) = pane.open()
-        {
-            self.info(format!("Could not open mouse settings. {e}"))
-        }
-        if !status_rows.is_empty() {
-            let mut sub = child(
+        match name {
+            "Sensitivity" => sensitivity::profile_fields(
                 ui,
-                rect(a, 40., 130., 520., 60. + 24. * status_rows.len() as f32),
-                "mouse-os-status",
-            );
-            draw_mouse_status(&mut sub, status_rows);
+                &mut self.p,
+                sensitivity::Ruler::for_route(route),
+                route.id,
+            ),
+            "Polling Rate" => self.polling_body(ui),
+            "On-the-fly Sensitivity" => {
+                if let Some(sensor) = crate::catalog::sensitivity::Sensor::new(route.id)
+                    && let Some(product) = crate::catalog::PRODUCTS.get(&sensor.model)
+                {
+                    self.software_fly_card(ui, product);
+                }
+            }
+            "Sensitivity Matcher" => self.shared_matcher_body(ui, None, unofficial_matcher),
+            "Mouse Properties" => self.shared_property_body(ui, route.pid, name),
+            _ => {}
         }
+    }
+
+    pub(super) fn sensor(&mut self, ui: &mut Ui) {
+        self.dedicated_performance_page(ui);
     }
     fn system_mouse_settings(&self, ui: &Ui, pid: u16) -> Vec<(&'static str, String, bool)> {
         let unit = self
@@ -228,95 +375,68 @@ impl App {
         }
     }
     pub(super) fn power(&mut self, ui: &mut Ui) {
-        let o = surface(ui, 418.);
-        panel_at(
-            ui,
-            rect(o, 0., 0., 600., 193.),
-            tr("WIRELESS POWER SAVING"),
-            tr("The sleep delay is stored on the mouse in seconds."),
-        );
-        label_at(
-            ui,
-            o,
-            40.,
-            80.,
-            tr("Enter sleep mode if idle for (minutes)"),
-        );
-        let mut minutes = (self.p.sleep / 60) as u8;
-        slider(
-            ui,
-            o + vec2(40., 99.),
-            520.,
-            "sleep",
-            &mut minutes,
-            1..=15,
-            true,
-        );
-        if minutes != (self.p.sleep / 60) as u8 {
-            self.p.sleep = u16::from(minutes) * 60;
-        }
-        let a = o + vec2(620., 0.);
-        panel_at(
-            ui,
-            rect(a, 0., 0., 600., 193.),
-            tr("LOW POWER MODE"),
-            tr("Set the stored battery threshold in 5% increments."),
-        );
-        fit_label(
-            ui,
-            rect(a, 40., 59., 520., 40.),
-            Align::LEFT,
-            tr("When wireless, enter Low Power Mode if the battery level is below (%)"),
-            14.,
-            INK,
-        );
-        slider(
-            ui,
-            a + vec2(40., 99.),
-            520.,
-            "threshold",
-            &mut self.p.low,
-            5..=100,
-            true,
-        );
-        let cap = a + vec2(0., 213.);
-        if self.shared_polling_read_only() {
-            self.shared_rate_panel(ui, cap, tr("POLLING CAP"));
-            return;
-        }
-        let title = panel_at_switch(
-            ui,
-            rect(cap, 0., 0., 600., 158.),
-            tr("POLLING CAP"),
-            tr("Reduce polling on battery while UnSynapsed is running. Charging suspends the cap."),
-        );
-        toggle(ui, cap + vec2(40., 33.), "eco", &mut self.p.eco);
-        let at = pos2(title.right() + 10., title.center().y);
-        crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show_compact(
-            ui,
-            at,
-            cap.x + 560. - at.x,
-            "polling-cap-backend",
-        );
-        let info = tr("Reduce polling at the low battery threshold while on battery.");
-        fit_label(
-            ui,
-            rect(cap, 40., 58., 520., 44.),
-            Align::LEFT,
-            info,
-            14.,
-            INK,
-        );
-        if self.p.eco {
-            let supported = self.mouse_rates();
-            rates(
-                ui,
-                cap + vec2(40., 103.),
-                &mut self.p.eco_hz,
-                supported,
-                false,
-            );
-        }
+        device_columns(ui, |ui, column| {
+            if column == 0 {
+                shared_catalog_card(
+                    ui,
+                    None,
+                    tr("The sleep delay is stored on the mouse in seconds."),
+                    |ui| {
+                        heading(ui, tr("WIRELESS POWER SAVING"));
+                        ui.label(tr("Enter sleep mode if idle for (minutes)"));
+                        hardware::sleep_minutes_fields(ui, &mut self.p.sleep, false);
+                    },
+                );
+            } else {
+                shared_catalog_card(
+                    ui,
+                    None,
+                    tr("Set the stored battery threshold in 5% increments."),
+                    |ui| {
+                        heading(ui, tr("LOW POWER MODE"));
+                        ui.label(tr(
+                            "When wireless, enter Low Power Mode if the battery level is below (%)",
+                        ));
+                        hardware::threshold_percent_fields(ui, &mut self.p.low, 5, 100, 5);
+                    },
+                );
+                if self.shared_polling_read_only() {
+                    self.shared_rate_panel(ui, tr("POLLING CAP"));
+                    return;
+                }
+                shared_catalog_card(
+                    ui,
+                    None,
+                    tr(
+                        "Reduce polling on battery while UnSynapsed is running. Charging suspends the cap.",
+                    ),
+                    |ui| {
+                        polling_rule_header(
+                            ui,
+                            &mut self.p.eco,
+                            true,
+                            FeatureDisclosure::software_with_origin(true, false),
+                            tr("POLLING CAP"),
+                            tr(
+                                "Reduce polling on battery while UnSynapsed is running. Charging suspends the cap.",
+                            ),
+                        );
+                        ui.label(tr(
+                            "Reduce polling at the low battery threshold while on battery.",
+                        ));
+                        if self.p.eco {
+                            let supported = self.mouse_rates();
+                            hardware::profile_rate_choices(
+                                ui,
+                                &mut self.p.eco_hz,
+                                supported,
+                                false,
+                            );
+                        }
+                    },
+                );
+            }
+        });
     }
     pub(super) fn lighting_paused(&mut self, ui: &mut Ui) {
         ui.add_space(18.);
@@ -343,347 +463,266 @@ impl App {
             return;
         }
         let ambient = self.ambient_entry(crate::studio::Output::Mouse, route(self.pid).pid);
-        let o = surface(ui, 616.);
+        let mut clicked_ambient = None;
         let zone = self.zone;
         let connected = self.online;
+        let read_zones = connected && (!self.mouse_preview() || self.live_mouse());
+        let zones = route(self.pid).model.zones;
+        let mut zone_levels = Vec::new();
         // An offline editor can have a default dock route without any paired
         // hardware or saved profile on the other end.
         let shared = route(self.pid).paired().is_some() && self.has_profile_target(Target::Dock);
         let mut l = self.p.lights.get(&zone).copied();
-        if connected && l.is_none() {
+        if read_zones && l.is_none() {
             l = self.snap.profile.lights.get(&zone).copied();
             if l.is_none() {
-                panel_at(
-                    ui,
-                    rect(o, 0., 0., 600., 167.),
-                    tr("BRIGHTNESS"),
-                    tr("This zone could not be read. Refresh to retry or create a replacement."),
-                );
-                let mut sub = child(ui, rect(o, 40., 67., 526., 90.), "unread-zone");
-                sub.horizontal_wrapped(|ui| {
-                    for &(k, name) in route(self.pid).model.zones {
-                        ui.selectable_value(&mut self.zone, k, tr(name));
-                    }
+                let width = device_width(ui, false);
+                ui.add_space(20.);
+                centered_card_grid(ui, width, |ui| {
+                    card(ui, |ui| {
+                        master_zone_brightness(
+                            ui,
+                            zones,
+                            &mut self.p,
+                            read_zones.then_some(&self.snap.profile),
+                        );
+                        caption(
+                            ui,
+                            tr(
+                                "This zone could not be read. Refresh to retry or create a replacement.",
+                            ),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for &(k, name) in route(self.pid).model.zones {
+                                ui.selectable_value(&mut self.zone, k, tr(name));
+                            }
+                        });
+                        if command(ui, tr("Add unread zone")).clicked() {
+                            self.p.lights.insert(zone, Light::for_zone(zone));
+                        }
+                        ui.separator();
+                        individual_zone_controls(
+                            ui,
+                            zones,
+                            &self.p,
+                            read_zones.then_some(&self.snap.profile),
+                            &mut zone_levels,
+                        );
+                    });
                 });
-                if command(&mut sub, tr("Add unread zone")).clicked() {
-                    self.p.lights.insert(zone, Light::for_zone(zone));
+                for edit in zone_levels {
+                    edit.apply(&mut self.p);
                 }
                 return;
             }
         }
         let mut l = l.unwrap_or_else(|| Light::for_zone(zone));
-        let before = l;
+        let mut before = l;
         let mut on = !l.disabled;
-        panel_at_switch(
-            ui,
-            rect(o, 0., 0., 600., 167.),
-            tr("BRIGHTNESS"),
-            tr("Choose a mouse zone under … or Advanced Effects."),
-        );
-        toggle(ui, o + vec2(40., 33.), "brightness", &mut on);
-        l.disabled = !on;
-        slider(
-            ui,
-            o + vec2(40., 73.),
-            520.,
-            "brightness-level",
-            &mut l.level,
-            0..=100,
-            on,
-        );
-        let a = o + vec2(0., 187.);
-        let sleep_label = self.session_power_label();
-        // Leave the full idle slider scale above the final checkbox.
-        let off_height = if sleep_label.is_some() { 258. } else { 224. };
-        let title = panel_at(
-            ui,
-            rect(a, 0., 0., 600., off_height),
-            tr("SWITCH OFF LIGHTING"),
-            tr("Lighting rules run while UnSynapsed is open."),
-        );
-        let at = pos2(title.right() + 8., title.center().y);
-        crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show_compact(
-            ui,
-            at,
-            a.x + 560. - at.x,
-            "lighting-rule-backend",
-        );
-        let p = &mut self.p.options;
-        check(
-            ui,
-            a + vec2(40., 72.),
-            tr("When display is turned Off"),
-            &mut p.display,
-        );
-        check(
-            ui,
-            a + vec2(40., 102.),
-            tr("When idle for (minutes)"),
-            &mut p.idle,
-        );
-        let mut minutes = p.minutes.max(1);
-        slider(
-            ui,
-            a + vec2(70., 130.),
-            490.,
-            "idle",
-            &mut minutes,
-            1..=15,
-            p.idle,
-        );
-        if minutes != p.minutes.max(1) || (p.idle && p.minutes == 0) {
-            p.minutes = minutes;
-        }
-        if let Some(label) = sleep_label {
-            check(ui, a + vec2(40., 210.), tr(label), &mut p.sleep_off);
-        }
-        let a = o + vec2(620., 0.);
-        panel_at(
-            ui,
-            rect(a, 0., 0., 600., 350.),
-            tr("EFFECTS"),
-            tr("Effects are stored per zone. Use Advanced Effects to choose a zone."),
-        );
-        let mut advanced = usize::from(self.desk.advanced);
-        segments(
-            ui,
-            rect(a, 40., 72., 272., 36.),
-            "fx-mode",
-            &[tr("Quick Effects"), tr("Advanced Effects")],
-            &mut advanced,
-        );
-        self.desk.advanced = advanced == 1;
-        let ambient = ambient.filter(|entry| {
-            let mut sub = child(ui, rect(a, 324., 74., 236., 34.), "ambient-button");
-            entry.clicked(&mut sub)
-        });
         let mut open_studio = false;
-        if self.desk.advanced {
-            let mut sub = child(ui, rect(a, 40., 118., 516., 68.), "zones");
-            sub.horizontal_wrapped(|ui| {
-                open_studio = command(ui, tr("Open Studio")).clicked();
-                for &(k, name) in route(self.pid).model.zones {
-                    ui.selectable_value(&mut self.zone, k, tr(name));
-                }
-            });
-        } else {
-            fit_label(
+        let sleep_label = self.session_power_label();
+        device_columns(ui, |ui, column| {
+            if column == 0 {
+                shared_catalog_card(
+                    ui,
+                    None,
+                    tr("Choose a mouse zone under … or Advanced Effects."),
+                    |ui| {
+                        on = master_zone_brightness(
+                            ui,
+                            zones,
+                            &mut self.p,
+                            read_zones.then_some(&self.snap.profile),
+                        );
+                        // Effect editing starts from the updated selected zone.
+                        l = zone_light(&self.p, read_zones.then_some(&self.snap.profile), zone)
+                            .unwrap_or(l);
+                        before = l;
+                        ui.separator();
+                        individual_zone_controls(
+                            ui,
+                            zones,
+                            &self.p,
+                            read_zones.then_some(&self.snap.profile),
+                            &mut zone_levels,
+                        );
+                    },
+                );
+                profile_switch_off_card(ui, &mut self.p.options, sleep_label);
+                return;
+            }
+            shared_catalog_card(
                 ui,
-                rect(a, 40., 112., 520., 48.),
-                Align::LEFT,
-                tr("Quick Effects update all mouse zones. Use Advanced for one zone."),
-                14.,
-                INK,
-            );
-        }
-        // Keep the selector, copy action and effect-specific controls in flow.
-        // Quick mode does not reserve the taller advanced zone-picker area.
-        let top = if self.desk.advanced { 188. } else { 164. };
-        let mut sub = child(ui, rect(a, 40., top, 520., 348. - top), "effects");
-        let (copy, both) = sub
-            .horizontal_wrapped(|ui| {
-                preset::effect_combo_compact(ui, "effect", tr(FX[l.effect as usize]), |ui| {
-                    for (i, s) in FX.iter().enumerate() {
-                        if !Light::available(i as u8, false) {
-                            continue;
+                None,
+                tr("Effects are stored per zone. Use Advanced Effects to choose a zone."),
+                |ui| {
+                    clicked_ambient = effects_heading(ui, ambient);
+                    if let Some(i) = lighting_effect_mode(ui, usize::from(self.desk.advanced)) {
+                        self.desk.advanced = i == 1;
+                    }
+                    if self.desk.advanced {
+                        ui.horizontal_wrapped(|ui| {
+                            open_studio = command(ui, tr("Open Studio")).clicked();
+                            for &(k, name) in route(self.pid).model.zones {
+                                ui.selectable_value(&mut self.zone, k, tr(name));
+                            }
+                        });
+                    } else {
+                        ui.label(tr(
+                            "Quick Effects update all mouse zones. Use Advanced for one zone.",
+                        ));
+                    }
+                    ui.separator();
+                    let picked =
+                        preset::profile_effect_choice(ui, &mut l, |id| Light::available(id, false));
+                    let both = shared && Light::available(l.effect, true);
+                    let copy = Light::available(l.effect, false)
+                        && ui
+                            .link(tr(if both {
+                                "Copy to mouse and dock zones"
+                            } else {
+                                "Copy to mouse zones"
+                            }))
+                            .clicked();
+                    if copy {
+                        for &(id, _) in route(self.pid).model.zones {
+                            self.p.lights.insert(id, l);
                         }
-                        if ui.selectable_value(&mut l.effect, i as u8, tr(s)).changed() {
-                            l.random = false;
+                        if both {
+                            self.desk.dock.lights.insert(DOCK_ZONE, l);
                         }
+                        self.msg = if both {
+                            "Effect copied to mouse and dock zones."
+                        } else {
+                            "Effect copied to mouse zones."
+                        }
+                        .into();
                     }
-                });
-                let both = shared && Light::available(l.effect, true);
-                let label = if both {
-                    tr("Copy to mouse and dock zones")
-                } else {
-                    tr("Copy to mouse zones")
-                };
-                (ui.link(label).clicked(), both)
-            })
-            .inner;
-        if copy {
-            for &(id, _) in route(self.pid).model.zones {
-                self.p.lights.insert(id, l);
-            }
-            if both {
-                self.desk.dock.lights.insert(DOCK_ZONE, l);
-            }
-            self.msg = if both {
-                "Effect copied to mouse and dock zones."
-            } else {
-                "Effect copied to mouse zones."
-            }
-            .into();
-        }
-        let quick_mouse = !self.desk.advanced;
-        // The last advanced zone can already have the requested color,
-        // while other zones still need it. Only mark a shared color active
-        // when all the target zones agree.
-        let uniform = !quick_mouse
-            || self
-                .p
-                .lights
-                .iter()
-                .all(|(&id, light)| id == DOCK_ZONE || light.matches_effect(&l));
-        let solid = sub
-            .push_id(
-                (
-                    "solid",
-                    self.pid,
-                    self.snap.slot,
-                    zone,
-                    &self.p.name,
-                    self.desk.advanced,
-                ),
-                |ui| preset::static_color(ui, (uniform && l.effect == 1).then_some(l.rgb)),
-            )
-            .inner;
-        if let Some(rgb) = solid {
-            l.effect = 1;
-            l.rgb = rgb;
-            l.random = false;
-        }
-        if matches!(l.effect, 2 | 5 | 6 | 9 | 10) {
-            sub.label(tr("Color"));
-        } else if l.disabled || l.level == 0 {
-            sub.label(tr("Turn up brightness to see this color."));
-        }
-        sub.horizontal_wrapped(|ui| {
-            if matches!(l.effect, 2 | 5 | 6 | 9 | 10) {
-                if l.effect == 2 {
-                    ui.checkbox(&mut l.random, tr("Random colors"));
-                }
-                if l.effect != 2 || !l.random {
-                    ui.color_edit_button_srgb(&mut l.rgb);
-                }
-            }
-            if matches!(l.effect, 6 | 9 | 10) {
-                ui.label(tr("Second color"));
-                ui.color_edit_button_srgb(&mut l.alt);
-            }
-            if matches!(l.effect, 4 | 5) {
-                ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
-                if l.effect == 4 {
-                    ui.checkbox(&mut l.reverse, tr("Reverse"));
-                }
-            }
-            if !self.p.lights.contains_key(&zone) && ui.button(tr("Add zone to profile")).clicked()
-            {
-                self.p.lights.insert(zone, l);
-            }
-        });
-        if l.live() {
-            sub.label(if l.effect == 10 {
-                tr("Local playback level · app must stay open")
-            } else {
-                tr("Live effect · app must stay open")
-            });
-        }
-        if l != before || solid.is_some() {
-            if quick_mouse {
-                for (&id, light) in &mut self.p.lights {
-                    if id == DOCK_ZONE {
-                        continue;
-                    }
-                    if l.disabled != before.disabled {
-                        light.disabled = l.disabled;
-                    }
-                    if l.level != before.level {
-                        light.level = l.level;
-                    }
-                    if let Some(rgb) = solid {
-                        light.effect = 1;
-                        light.rgb = rgb;
-                        light.random = false;
-                    } else if (l.effect, l.rgb, l.alt, l.speed, l.reverse, l.random)
-                        != (
-                            before.effect,
-                            before.rgb,
-                            before.alt,
-                            before.speed,
-                            before.reverse,
-                            before.random,
+                    let quick_mouse = !self.desk.advanced;
+                    // The last advanced zone can already have the requested color,
+                    // while other zones still need it. Only mark a shared color active
+                    // when all the target zones agree.
+                    let uniform = !quick_mouse
+                        || zones.iter().all(|&(id, _)| {
+                            id == DOCK_ZONE
+                                || zone_light(&self.p, read_zones.then_some(&self.snap.profile), id)
+                                    .is_some_and(|light| light.matches_effect(&l))
+                        });
+                    let solid = ui
+                        .push_id(
+                            (
+                                "solid",
+                                self.pid,
+                                self.snap.slot,
+                                zone,
+                                &self.p.name,
+                                self.desk.advanced,
+                            ),
+                            |ui| {
+                                preset::static_color(
+                                    ui,
+                                    (uniform && l.effect == 1).then_some(l.rgb),
+                                )
+                            },
                         )
-                    {
-                        *light = Light {
-                            level: light.level,
-                            disabled: light.disabled,
-                            ..l
-                        };
+                        .inner;
+                    if let Some(rgb) = solid {
+                        l.effect = 1;
+                        l.rgb = rgb;
+                        l.random = false;
                     }
-                }
-            }
-            self.p.lights.insert(zone, l);
-        }
-        {
-            let a = a + vec2(0., 370.);
-            let title = panel_at_switch(
+                    if l.disabled || l.level == 0 {
+                        caption(ui, tr("Turn up brightness to see this color."));
+                    }
+                    if !Light::available(l.effect, false) {
+                        return;
+                    }
+                    preset::profile_effect_parameters(ui, &mut l, false);
+                    if !self.p.lights.contains_key(&zone)
+                        && command(ui, tr("Add zone to profile")).clicked()
+                    {
+                        self.p.lights.insert(zone, l);
+                    }
+                    if l.live() {
+                        ui.label(if l.effect == 10 {
+                            tr("Local playback level · app must stay open")
+                        } else {
+                            tr("Live effect · app must stay open")
+                        });
+                    }
+                    if l != before || solid.is_some() || (picked && !uniform) {
+                        if quick_mouse {
+                            apply_quick_effect(
+                                &mut self.p,
+                                read_zones.then_some(&self.snap.profile),
+                                zones,
+                                l,
+                            );
+                        }
+                        self.p.lights.insert(zone, l);
+                    }
+                },
+            );
+            shared_catalog_card(
                 ui,
-                rect(a, 0., 0., 600., 207.),
-                tr("SMART DIMMING"),
+                None,
                 tr(
                     "Applies a temporary brightness reduction on wireless connections during pointer movement.",
                 ),
-            );
-            if on {
-                toggle(ui, a + vec2(40., 33.), "dimming", &mut p.dim);
-            } else {
-                let at = a + vec2(40., 33.);
-                ui.painter()
-                    .rect_filled(Rect::from_min_size(at, vec2(32., 18.)), 9, EDGE);
-                ui.painter().circle_filled(at + vec2(9., 9.), 7., PANEL);
-                label_at(ui, a, title.right() + 14. - a.x, 42., tr("Brightness off"));
-            }
-            fit_label(
-                ui,
-                rect(a, 40., 55., 520., 51.),
-                Align::LEFT,
-                if self.snap.native_dim.is_some() {
-                    tr("Dim the mouse during wireless use with its onboard sensor.")
-                } else {
-                    tr("Local fallback uses pointer movement while UnSynapsed is running.")
+                |ui| {
+                    let native = self.snap.native_dim.is_some();
+                    let p = &mut self.p.options;
+                    dimming_fields(
+                        ui,
+                        &mut p.dim,
+                        &mut p.percent,
+                        (!native).then_some(FeatureDisclosure::software_with_origin(true, false)),
+                        on,
+                        |ui| {
+                            if !on {
+                                caption(ui, tr("Brightness off"));
+                            }
+                            ui.label(if native {
+                                tr("Dim the mouse during wireless use with its onboard sensor.")
+                            } else {
+                                tr("Local fallback uses pointer movement while UnSynapsed is running.")
+                            });
+                        },
+                    );
+                    caption(
+                        ui,
+                        if p.dim {
+                            tr(
+                                "Normal brightness returns after 3 seconds without pointer movement.",
+                            )
+                        } else {
+                            tr(
+                                "The lighting will revert to normal brightness after 3 seconds of inactivity.",
+                            )
+                        },
+                    );
                 },
-                14.,
-                INK,
             );
-            selectable_segments(
-                ui,
-                rect(a, 40., 109., 166., 36.),
-                "percent",
-                &["0%", "25%", "50%"],
-                &mut p.percent,
-                |_| on && p.dim,
-            );
-            fit_label(
-                ui,
-                rect(a, 40., 148., 520., 52.),
-                Align::LEFT,
-                if p.dim {
-                    tr("Normal brightness returns after 3 seconds without pointer movement.")
-                } else {
-                    tr(
-                        "The lighting will revert to normal brightness after 3 seconds of inactivity.",
-                    )
-                },
-                14.,
-                SOFT,
-            );
+        });
+        // A missing draft entry is inserted only after an explicit edit of
+        // a known zone. Preserve effects and any other changes in this frame.
+        for edit in zone_levels {
+            edit.apply(&mut self.p);
         }
         if self.desk.advanced {
-            // Grow the left column for translated labels and active scenes.
-            // Its bounds must also contribute to the page's scroll extent.
-            ui.scope_builder(
-                UiBuilder::new().max_rect(rect(o, 0., 431., 600., 165.)),
-                |ui| {
+            let width = device_width(ui, true);
+            centered_card_grid(ui, width, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(card_column_width(width, width >= CARD_GRID_BREAKPOINT));
                     self.device_scene_controls(
                         ui,
                         crate::studio::Output::Mouse,
                         route(self.pid).pid,
                     );
-                },
-            );
+                });
+            });
         }
-        if let Some(entry) = ambient {
+        if let Some(entry) = clicked_ambient {
             self.follow_ambient_entry(entry);
         } else if open_studio {
             self.open_studio(crate::studio::Output::Mouse);
@@ -691,148 +730,110 @@ impl App {
     }
 
     pub(super) fn calibration(&mut self, ui: &mut Ui) {
-        let o = surface(ui, 545.);
-        if !self.desk.banner_closed {
-            let r = rect(o, -10., -10., 1240., 114.);
-            ui.painter().rect_filled(r, 5, Color32::from_gray(45));
-            text(
-                ui,
-                r.center_top() + vec2(0., 36.),
-                Align2::CENTER_CENTER,
-                tr("MOUSE MAT SURFACE CALIBRATION"),
-                25.,
-                GREEN,
-            );
-            fit_label(
-                ui,
-                r.shrink2(vec2(26., 0.))
-                    .with_min_y(r.top() + 52.)
-                    .with_max_y(r.bottom() - 8.),
-                Align::Center,
-                tr(
-                    "Your Razer gaming mouse delivers immensely accurate tracking straight out of the box. To experience another level of precision, set a tracking distance and use Asymmetric Cut-Off to dynamically adjust its lift-off and landing distance across every surface.",
-                ),
-                14.,
-                INK,
-            );
-            let c = r.right_top() + vec2(-19., 19.);
-            text(ui, c, Align2::CENTER_CENTER, "×", 26., INK);
-            if hit(ui, Rect::from_center_size(c, Vec2::splat(30.)), "dismiss").clicked() {
-                self.desk.banner_closed = true;
-            }
-        }
-        let a = o + vec2(310., if self.desk.banner_closed { 0. } else { 134. });
-        panel_at(
-            ui,
-            rect(a, 0., 0., 600., 361.),
-            tr("SMART TRACKING"),
-            tr(
-                "Choose a tracking distance and save the calibration. The sensor is checked again after writing.",
-            ),
-        );
-        fit_label(
-            ui,
-            rect(a, 40., 63., 520., 51.),
-            Align::LEFT,
-            tr(
-                "Set a single cut off point to your preferred distance regardless of the surface it is placed on.",
-            ),
-            14.,
-            INK,
-        );
-        let mut asymmetric = self.p.tracking.asymmetric;
-        check(
-            ui,
-            a + vec2(40., 125.),
-            tr("Enable Asymmetric Cut-off"),
-            &mut asymmetric,
-        );
-        self.p.switch_tracking(asymmetric);
-        let v = &mut self.p.tracking;
-        let initial = v.clone();
-        *v = v.canonical();
-        if v.asymmetric {
-            let [mut lift, mut land] = v.rails();
-            label_at(ui, a, 40., 160., tr("LIFT-OFF DISTANCE"));
-            slider(
-                ui,
-                a + vec2(40., 172.),
-                520.,
-                "lift",
-                &mut lift,
-                2..=26,
-                true,
-            );
-            v.set_rails(lift, land);
-            land = v.rails()[1];
-            label_at(ui, a, 40., 246., tr("LANDING DISTANCE"));
-            slider(
-                ui,
-                a + vec2(40., 257.),
-                520.,
-                "land",
-                &mut land,
-                1..=25,
-                true,
-            );
-            v.set_rails(lift, land);
-        } else {
-            let mut lift = f32::from(v.lift) / 100.;
-            label_at(ui, a, 40., 186., tr("TRACKING DISTANCE"));
-            if rail(
-                ui,
-                rect(a, 40., 203., 520., 20.),
-                "lift",
-                &mut lift,
-                2.,
-                true,
-            ) {
-                v.lift = (lift * 2.).round() as u8 * 50;
-            }
-            for (x, t) in [(54., tr("LOW")), (300., tr("MEDIUM")), (543., tr("HIGH"))] {
-                text(ui, a + vec2(x, 235.), Align2::CENTER_CENTER, t, 14., INK);
-            }
-            if link_at(ui, a + vec2(40., 271.), tr("RESET")) {
-                *v = Tracking::default();
-            }
-        }
-        *v = v.canonical();
-        self.p.has_tracking |= *v != initial;
-        let staged = v.canonical();
-        let old = self.snap.tracking.as_ref();
-        let message = match old {
-            Some(now) if self.online => trf!(
-                "On mouse  ·  {0}     /     Selected  ·  {1}",
-                notice(now.label()),
-                notice(staged.label())
-            ),
-            _ => trf!(
-                "{0}  ·  Read the sensor to save calibration",
-                notice(staged.label())
-            ),
-        };
-        label_at(ui, a, 40., 339., &message);
-        if let Some(before) = old.filter(|_| self.online) {
-            if self.ready() && link_at(ui, a + vec2(393., 42.), tr("Read sensor")) {
-                self.send(Job::ReadTracking);
-                return;
-            }
-            if *before != staged && self.ready() && link_at(ui, a + vec2(493., 42.), tr("SAVE")) {
-                if self.mouse_preview() && !self.live_mouse() {
-                    if self.save_profile_tracking() {
-                        self.msg = "Saved calibration to the local preview.".into();
+        let width = device_width(ui, false);
+        ui.add_space(20.);
+        centered_card_grid(ui, width, |ui| {
+            if !self.desk.banner_closed {
+                compact_card(ui, |ui| {
+                    heading(ui, tr("MOUSE MAT SURFACE CALIBRATION"));
+                    caption(
+                        ui,
+                        tr(
+                            "Your Razer gaming mouse delivers immensely accurate tracking straight out of the box. To experience another level of precision, set a tracking distance and use Asymmetric Cut-Off to dynamically adjust its lift-off and landing distance across every surface.",
+                        ),
+                    );
+                    if command(ui, tr("Close")).clicked() {
+                        self.desk.banner_closed = true;
                     }
-                } else {
-                    self.confirmation = Some(Job::Tracking(self.pid, before.clone(), staged));
-                }
+                });
             }
-        } else if self.pending.is_none() && link_at(ui, a + vec2(423., 42.), tr("Read sensor")) {
-            self.send(if self.online {
-                Job::ReadTracking
-            } else {
-                Job::Open(0)
-            });
-        }
+            shared_catalog_card(
+                ui,
+                None,
+                tr(
+                    "Choose a tracking distance and save the calibration. The sensor is checked again after writing.",
+                ),
+                |ui| {
+                    let mut asymmetric = self.p.tracking.asymmetric;
+                    let header = CardHeaderSwitch::reserve(
+                        ui,
+                        tr("Smart Tracking"),
+                        Some(tr("Asymmetric Cut-Off")),
+                    );
+                    hardware::tracking_mode_header(ui, header, &mut asymmetric);
+                    self.p.switch_tracking(asymmetric);
+                    let v = &mut self.p.tracking;
+                    let initial = v.clone();
+                    *v = v.canonical();
+                    // This profile-backed page is the dedicated Naga V3 Pro
+                    // route, whose sensor uses the Orca 5 Plus distance scale.
+                    let family = crate::catalog::calibration::Family::Orca;
+                    let mut distances = if v.asymmetric {
+                        let [lift, land] = v.rails();
+                        crate::catalog::calibration::Distances::Asymmetric { lift, land }
+                    } else {
+                        crate::catalog::calibration::Distances::Standard(v.lift / 50 + 1)
+                    };
+                    hardware::tracking_editor_body(ui, family, &mut distances);
+                    match distances {
+                        crate::catalog::calibration::Distances::Surface(_) => {}
+                        crate::catalog::calibration::Distances::Standard(distance) => {
+                            v.lift = (distance.saturating_sub(1)) * 50;
+                            v.land = 0;
+                        }
+                        crate::catalog::calibration::Distances::Asymmetric { lift, land } => {
+                            v.set_rails(lift, land);
+                        }
+                    }
+                    *v = v.canonical();
+                    self.p.has_tracking |= *v != initial;
+                    let staged = v.canonical();
+                    let readback = self.snap.tracking.clone();
+                    let old = readback.as_ref();
+                    let message = match old {
+                        Some(now) if self.online => trf!(
+                            "On mouse  ·  {0}     /     Selected  ·  {1}",
+                            notice(now.label()),
+                            notice(staged.label())
+                        ),
+                        _ => trf!(
+                            "{0}  ·  Read the sensor to save calibration",
+                            notice(staged.label())
+                        ),
+                    };
+                    ui.separator();
+                    caption(ui, message);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(before) = old.filter(|_| self.online) {
+                            if self.ready() && command(ui, tr("Read sensor")).clicked() {
+                                self.send(Job::ReadTracking);
+                                return;
+                            }
+                            if *before != staged
+                                && self.ready()
+                                && command(ui, tr("SAVE")).clicked()
+                            {
+                                if self.mouse_preview() && !self.live_mouse() {
+                                    if self.save_profile_tracking() {
+                                        self.msg = "Saved calibration to the local preview.".into();
+                                    }
+                                } else {
+                                    self.confirmation =
+                                        Some(Job::Tracking(self.pid, before.clone(), staged));
+                                }
+                            }
+                        } else if self.pending.is_none() && command(ui, tr("Read sensor")).clicked()
+                        {
+                            self.send(if self.online {
+                                Job::ReadTracking
+                            } else {
+                                Job::Open(0)
+                            });
+                        }
+                    });
+                },
+            );
+        });
     }
     pub(super) fn options(&mut self, ctx: &Context) {
         self.match_dpi(ctx);
@@ -859,7 +860,7 @@ impl App {
                     }
                 }
                 if self.page == Screen::Power && !shared {
-                    ui.checkbox(&mut self.p.eco, tr("Cap polling at the low battery threshold"));
+                    check_option(ui, &mut self.p.eco, tr("Cap polling at the low battery threshold"));
                     let supported = self.mouse_rates();
                     hz_menu(ui, "cap", &mut self.p.eco_hz, supported);
                 }
@@ -1041,11 +1042,76 @@ fn shared_dock_polling_distinguishes_live_reads_from_local_edits() {
 }
 
 #[test]
+fn shared_dedicated_lighting_fields_do_not_change_a_profile_on_open() {
+    let ctx = Context::default();
+    for (dock, effect) in [
+        (false, 1),
+        (false, 2),
+        (false, 5),
+        (false, 6),
+        (true, 4),
+        (true, 6),
+    ] {
+        for disabled in [false, true] {
+            for level in [0, 47, 100] {
+                let mut light = Light {
+                    disabled,
+                    level,
+                    effect,
+                    ..Light::default()
+                };
+                let before = light;
+                for width in [360., 520.] {
+                    offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 960.))),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            shared_catalog_card(ui, None, "", |ui| {
+                                profile_brightness(ui, &mut light, None)
+                            });
+                            card(ui, |ui| {
+                                preset::profile_effect_choice(ui, &mut light, |id| {
+                                    Light::available(id, dock)
+                                });
+                                preset::profile_effect_parameters(ui, &mut light, false);
+                            });
+                        },
+                    );
+                    assert_eq!(light, before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_dimming_fields_preserve_native_and_profile_drafts() {
+    let ctx = Context::default();
+    for enabled in [true, false] {
+        for mut on in [true, false] {
+            for mut selected in 0..=2 {
+                let before = (on, selected);
+                offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    shared_catalog_card(ui, None, "", |ui| {
+                        dimming_fields(ui, &mut on, &mut selected, None, enabled, |_| {});
+                    });
+                });
+                assert_eq!((on, selected), before);
+            }
+        }
+    }
+}
+
+#[test]
 fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
     let ctx = Context::default();
     let mut app = App::workspace(&ctx);
     app.pid = DOCK;
     app.page = Screen::Lighting;
+    app.p.options.minutes = 7;
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         app.hardware.desktop_power_capabilities = unsynapsed_base::power_events::Capabilities {
@@ -1103,10 +1169,7 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
                     }
                 }
             }
-            if !app.online
-                && let Some(label) = app.session_power_label()
-            {
-                assert!(labels.contains(&tr(label)), "{} {label}", language.code());
+            if !app.online {
                 let bounds_for = |value: &str| {
                     frame
                         .shapes
@@ -1117,12 +1180,20 @@ fn localized_mouse_lighting_keeps_zone_names_and_effect_controls_visible() {
                             }
                             _ => None,
                         })
-                        .unwrap()
+                        .unwrap_or_else(|| panic!("{} missing {value:?}", language.code()))
                 };
-                assert!(
-                    bounds_for("15").bottom() + 4. <= bounds_for(tr(label)).top(),
-                    "{language:?}"
-                );
+                let display = bounds_for(tr("When display is turned off"));
+                let idle = bounds_for(tr("When idle for (minutes)"));
+                if let Some(label) = app.session_power_label() {
+                    let sleep = bounds_for(tr(label));
+                    assert!(sleep.bottom() <= display.top(), "{language:?}");
+                }
+                assert!(display.bottom() <= idle.top(), "{language:?}");
+                // The shared slider localizes its endpoints and value badge.
+                for minutes in [1, 7, 15] {
+                    let label = trf!("{0} min", minutes);
+                    assert!(idle.bottom() <= bounds_for(&label).top(), "{language:?}");
+                }
             }
             if app.online || app.desk.advanced {
                 for &(_, name) in route(DOCK).model.zones {
@@ -1287,4 +1358,121 @@ fn mouse_settings_refresh_on_entry_or_return_without_polling_or_overlapping_read
     );
     assert!(state.visit(502, true).is_some());
     assert!(status_rows(&MouseStatus::default()).is_empty());
+}
+
+#[test]
+fn quick_effects_reach_verified_mouse_zones_without_changing_unrelated_lights() {
+    let chosen = Light {
+        effect: 1,
+        rgb: [3, 14, 15],
+        ..Light::default()
+    };
+    let other = Light {
+        level: 54,
+        disabled: true,
+        speed: 3,
+        ..Light::default()
+    };
+    let read = Profile {
+        lights: [(1, chosen), (4, other)].into(),
+        ..Profile::default()
+    };
+    let mut profile = Profile {
+        lights: [(1, chosen), (98, other), (DOCK_ZONE, other)].into(),
+        ..Profile::default()
+    };
+    let zones = [
+        (1, "Logo"),
+        (4, "Wheel"),
+        (3, "Unavailable"),
+        (DOCK_ZONE, "Dock"),
+    ];
+    apply_quick_effect(&mut profile, Some(&read), &zones, chosen);
+    assert_eq!(
+        profile.lights[&4],
+        Light {
+            effect: 1,
+            rgb: chosen.rgb,
+            ..other
+        }
+    );
+    assert_eq!(profile.lights[&1], chosen);
+    assert_eq!(profile.lights[&DOCK_ZONE], other);
+    assert_eq!(profile.lights[&98], other);
+    assert!(!profile.lights.contains_key(&3));
+    // An explicit offline edit can populate the supported zones of an empty draft.
+    let mut offline = Profile::default();
+    offline.lights.clear();
+    apply_quick_effect(&mut offline, None, &zones, chosen);
+    assert_eq!(offline.lights.len(), 3);
+    assert!(
+        offline
+            .lights
+            .values()
+            .all(|light| light.matches_effect(&chosen))
+    );
+}
+
+#[test]
+fn dedicated_zone_brightness_uses_verified_reads_without_creating_unread_zones() {
+    let light = Light {
+        level: 42,
+        rgb: [10, 20, 30],
+        ..Default::default()
+    };
+    let mut profile = Profile::default();
+    profile.lights.clear();
+    let mut read = profile.clone();
+    read.lights.insert(4, light);
+    assert_eq!(zone_light(&profile, Some(&read), 4), Some(light));
+    assert_eq!(zone_light(&profile, None, 4), Some(Light::for_zone(4)));
+    assert_eq!(zone_light(&profile, Some(&read), 1), None);
+    assert!(profile.lights.is_empty());
+    ZoneBrightnessEdit {
+        id: 4,
+        baseline: light,
+        disabled: None,
+        level: None,
+    }
+    .apply(&mut profile);
+    assert!(profile.lights.is_empty());
+    ZoneBrightnessEdit {
+        id: 4,
+        baseline: light,
+        disabled: None,
+        level: Some(65),
+    }
+    .apply(&mut profile);
+    let edited = Light { level: 65, ..light };
+    assert_eq!(zone_light(&profile, Some(&read), 4), Some(edited));
+    assert_eq!(profile.lights.len(), 1);
+}
+
+#[test]
+fn dedicated_zone_brightness_master_keeps_colors_and_dock_separate() {
+    let mut profile = Profile::default();
+    profile.lights.clear();
+    let first = Light {
+        level: 20,
+        rgb: [10, 20, 30],
+        ..Light::for_zone(1)
+    };
+    let second = Light {
+        level: 80,
+        rgb: [40, 50, 60],
+        ..Light::for_zone(4)
+    };
+    let dock = Light::for_zone(DOCK_ZONE);
+    profile.lights.insert(DOCK_ZONE, dock);
+    apply_master_zone_brightness(&mut profile, vec![(1, first), (4, second)], None, Some(65));
+    assert_eq!(profile.lights[&1], Light { level: 65, ..first });
+    assert_eq!(
+        profile.lights[&4],
+        Light {
+            level: 65,
+            ..second
+        }
+    );
+    assert_eq!(profile.lights[&DOCK_ZONE], dock);
+    assert_eq!(profile.lights.len(), 3);
 }

@@ -475,8 +475,7 @@ impl App {
         self.mouse_list(ui.ctx());
         let drawer = self.desk.assignment || self.desk.buttons.open(self.pid);
         let w = ui.available_width();
-        let height = if drawer { 1318. } else { 1150. };
-        let (area, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+        let (area, _) = ui.allocate_exact_size(vec2(w, 480.), Sense::hover());
         let origin = area.center_top();
         let inset = self.desk.buttons.content_inset(
             self.pid,
@@ -511,181 +510,93 @@ impl App {
                 "Open the button list to see all or customized assignments. Select a label to edit it.",
             ),
         );
-        // Leave the entire drawer column clear while scrolling the page.
-        let wheel = if drawer {
-            o + vec2(-300., 496.)
+        // Keep the diagram fixed; cards below it flow independently and
+        // never reserve an obsolete two-column height under the drawer.
+        ui.add_space(CARD_GAP);
+        let available = (ui.available_width() - inset - 32.).max(1.);
+        let width = available.min(if !drawer && available >= CARD_GRID_BREAKPOINT {
+            1060.
         } else {
-            origin + vec2(-610., 496.)
-        };
-        self.scroll_panel(ui, wheel);
-        let b = if drawer {
-            rect(wheel, 0., 646., 600., 146.)
-        } else {
-            rect(origin, 10., 496., 600., 146.)
-        };
-        panel_at(
-            ui,
-            b,
-            tr("HYPERSPEED MULTI-DEVICE PAIRING"),
-            tr("Pair the mouse with a compatible receiver."),
-        );
-        self.artwork.symbol(ui, "pair", b.min + vec2(62., 93.), 43.);
-        if link_at(ui, b.min + vec2(104., 89.), tr("Open Pairing Utility")) {
-            self.pair.open_for_connected(&self.hardware, self.pid);
-        }
+            520.
+        });
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            ui.add_space(inset);
+            centered_card_grid(ui, width, |ui| {
+                shared_card_columns(ui, 2, !drawer, |ui, column| {
+                    if column == 0 {
+                        self.scroll_panel(ui);
+                    } else {
+                        card(ui, |ui| {
+                            begin_card_header(ui);
+                            heading(ui, tr("HYPERSPEED MULTI-DEVICE PAIRING"));
+                            super::device_pages::header_help(
+                                ui,
+                                tr("Pair the mouse with a compatible receiver."),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
+                                self.artwork.symbol(ui, "pair", r.center(), 43.);
+                                if ui.link(tr("Open Pairing Utility")).clicked() {
+                                    self.pair.open_for_connected(&self.hardware, self.pid);
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+        });
     }
-    pub(super) fn scroll_panel(&mut self, ui: &mut Ui, o: Pos2) {
-        panel_at(
+
+    pub(super) fn scroll_panel(&mut self, ui: &mut Ui) {
+        product_page::settings::shared_catalog_card(
             ui,
-            rect(o, 0., 0., 600., 626.),
-            tr("SCROLL WHEEL"),
+            None,
             tr(
                 "Lift the mouse off its dock before changing modes. The wheel button cycles through enabled modes.",
             ),
-        );
-        label_at(ui, o, 40., 80., tr("SCROLLING MODE"));
-        text(
-            ui,
-            o + vec2(40., 104.),
-            Align2::LEFT_CENTER,
-            tr("Choose 24 tactile steps for precision or Free-Spin for speed."),
-            13.,
-            INK,
-        );
-        let mut mode = self.p.mode as usize;
-        let names = crate::catalog::scroll::MODES.map(tr);
-        selectable_segments(
-            ui,
-            rect(o, 40., 125., 348., 36.),
-            "wheel-mode",
-            &names,
-            &mut mode,
-            |i| self.p.enabled & (1 << i) != 0,
-        );
-        self.p.mode = mode as u8;
-        text(
-            ui,
-            o + vec2(40., 185.),
-            Align2::LEFT_CENTER,
-            tr("Disable up to 2 scrolling modes to suit your preference."),
-            13.,
-            SOFT,
-        );
-        for (i, label) in crate::catalog::scroll::DISABLE.into_iter().enumerate() {
-            let mut disabled = self.p.enabled & (1 << i) == 0;
-            check(
-                ui,
-                o + vec2(40., 203. + i as f32 * 37.),
-                tr(label),
-                &mut disabled,
-            );
-            if disabled {
-                let mask = self.p.enabled & !(1 << i);
-                if mask != 0 {
-                    self.p.enabled = mask;
-                    if i == mode {
-                        self.p.mode = mask.trailing_zeros() as u8;
-                    }
+            |ui| {
+                heading(ui, tr("SCROLL WHEEL"));
+                let mut cycle = crate::catalog::scroll::Cycle {
+                    active: self.p.mode,
+                    enabled: self.p.enabled,
+                };
+                hardware::wheel_cycle_fields(
+                    ui,
+                    &mut cycle,
+                    false,
+                    tr("Choose 24 tactile steps for precision or Free-Spin for speed."),
+                    tr("Disable up to 2 scrolling modes to suit your preference."),
+                );
+                self.p.mode = cycle.active;
+                self.p.enabled = cycle.enabled;
+                let free_spin = self.p.enabled & 2 != 0;
+                for (reel, switch, level) in [
+                    (true, &mut self.p.reel, &mut self.p.sensitivity),
+                    (false, &mut self.p.accel, &mut self.p.speed),
+                ] {
+                    ui.separator();
+                    ui.push_id(reel, |ui| {
+                        ui.add_enabled_ui(free_spin, |ui| {
+                            hardware::wheel_switch_fields(ui, reel, switch);
+                        })
+                        .response
+                        .on_disabled_hover_text(tr("Enable Free-Spin to use this setting."));
+                        ui.add_enabled_ui(*switch && free_spin, |ui| {
+                            hardware::wheel_strength_fields(ui, reel, level);
+                        });
+                    });
                 }
-            } else {
-                self.p.enabled |= 1 << i;
-            }
-        }
-        let free_spin = self.p.enabled & 2 != 0;
-        for (y, label, switch, level) in [
-            (
-                335.,
-                "SCROLL ACCELERATION",
-                &mut self.p.accel,
-                &mut self.p.speed,
-            ),
-            (
-                443.,
-                "SMART-REEL",
-                &mut self.p.reel,
-                &mut self.p.sensitivity,
-            ),
-        ] {
-            let foreground = if free_spin { INK } else { EDGE };
-            text(
-                ui,
-                o + vec2(40. + 32. + HEADER_SWITCH_GAP, y),
-                Align2::LEFT_CENTER,
-                tr(label),
-                14.,
-                foreground,
-            );
-            let at = o + vec2(40., y - 9.);
-            if free_spin {
-                toggle(ui, at, label, switch);
-            } else {
-                let r = Rect::from_min_size(at, vec2(32., 18.));
-                ui.painter().rect_filled(r, 9, EDGE);
-                ui.painter().circle_filled(at + vec2(9., 9.), 7., PANEL);
-                ui.interact(r, ui.id().with(label), Sense::hover())
-                    .on_hover_text(tr("Enable Free-Spin to use this setting."));
-            }
-            let first = y < 400.;
-            let lines = if first {
-                &[tr(
-                    "Amplifies your scrolling speed when in Free-Spinning mode.",
-                )][..]
-            } else {
-                &[
-                    tr("Flick the wheel to switch to Free-Spin automatically."),
-                    tr("When the wheel stops, it returns to Tactile mode."),
-                    tr("Choose how fast to spin the wheel to trigger Smart-Reel."),
-                ][..]
-            };
-            for (i, t) in lines.iter().enumerate() {
-                text(
-                    ui,
-                    o + vec2(40., y + 24. + i as f32 * 18.),
-                    Align2::LEFT_CENTER,
-                    t,
-                    13.,
-                    foreground,
-                );
-            }
-            let top = y + if first { 50. } else { 86. };
-            let mut f = *level as f32 / 4.;
-            if rail(
-                ui,
-                rect(o, 40., top - 10., 520., 20.),
-                ("wheel", label),
-                &mut f,
-                4.,
-                *switch && free_spin,
-            ) {
-                *level = (4. * f).round() as u8;
-            }
-            for (x, t) in [(54., tr("LOW")), (300., tr("MEDIUM")), (544., tr("HIGH"))] {
-                text(
-                    ui,
-                    o + vec2(x, top + 23.),
-                    Align2::CENTER_CENTER,
-                    t,
-                    13.,
-                    if *switch && free_spin { INK } else { EDGE },
-                );
-            }
-        }
-        if !self.needs_apply(Section::Wheel) {
-            return;
-        }
-        if self.snap.charging.active() == Some(true)
-            && route(self.pid).paired().is_some()
-            && self.p.mode != self.snap.profile.mode
-        {
-            text(
-                ui,
-                o + vec2(40., 590.),
-                Align2::LEFT_CENTER,
-                tr("Lift the mouse off the pad and move it to wake it."),
-                13.,
-                SOFT,
-            );
-        }
+                if self.needs_apply(Section::Wheel)
+                    && self.snap.charging.active() == Some(true)
+                    && route(self.pid).paired().is_some()
+                    && self.p.mode != self.snap.profile.mode
+                {
+                    caption(ui, tr("Lift the mouse off the pad and move it to wake it."));
+                }
+            },
+        );
     }
     pub(super) fn pairing(&mut self, ui: &mut Ui) {
         self.dock_wireless_card(ui, DOCK);
@@ -694,6 +605,42 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_scroll_card_keeps_profile_values_on_passive_render() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for enabled in [1, 2, 7] {
+            app.p.enabled = enabled;
+            app.p.mode = enabled.trailing_zeros() as u8;
+            app.p.accel = true;
+            app.p.reel = true;
+            app.p.speed = 0;
+            app.p.sensitivity = 4;
+            let expected = (app.p.mode, enabled, true, true, 0, 4);
+            for width in [360., 520.] {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 940.))),
+                        ..Default::default()
+                    },
+                    |ui| app.scroll_panel(ui),
+                );
+                assert_eq!(
+                    (
+                        app.p.mode,
+                        app.p.enabled,
+                        app.p.accel,
+                        app.p.reel,
+                        app.p.speed,
+                        app.p.sensitivity
+                    ),
+                    expected
+                );
+            }
+        }
+    }
 
     fn navigate(ctx: &Context, app: &mut App, click: Option<Pos2>) -> Vec<String> {
         let mut frame = |events| {
