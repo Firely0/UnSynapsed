@@ -2527,6 +2527,30 @@ impl App {
             }
         }
         let mut groups = groups(self, p, section);
+        // On some receivers charge is the whole Power page. A partial read
+        // can omit that row, and we normally move it into the page header.
+        if section == "Power" && groups.is_empty() && p.battery_control().is_some() {
+            ui.add_space(20.);
+            centered_card_grid(ui, (ui.available_width() - 32.).clamp(1., 520.), |ui| {
+                card(ui, |ui| {
+                    heading(ui, tr("Battery level"));
+                    if self.stopped || !self.hardware.connected.contains(&p.pid) {
+                        caption(ui, tr("Connect the device to read the charge level."));
+                    } else if let Some(power) = self.hardware.catalog_charge(p.pid) {
+                        ui.horizontal_wrapped(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(70., 30.), Sense::hover());
+                            Self::draw_charge(ui, r.right_center() - vec2(8., 0.), Some(power));
+                            if let Some(status) = power.1.label() {
+                                caption(ui, tr(status));
+                            }
+                        });
+                    } else {
+                        caption(ui, tr("Battery temporarily unavailable"));
+                    }
+                });
+            });
+            return;
+        }
         let has_zones = self.live_lighting_zones(p.pid)
             || p.controls.iter().any(|c| {
                 matches!(
@@ -3664,6 +3688,55 @@ mod tests {
             )]),
         );
         assert!(!card(&app));
+    }
+
+    #[test]
+    fn a_battery_only_power_tab_stays_useful_after_partial_reads_and_header_updates() {
+        use crate::catalog::{Charge, Value};
+        let ctx = Context::default();
+        for pid in [0xc9, 0xd2, 0xa59, 0xa78, 0xa79, 0x1027, 0x1032] {
+            let p = &PRODUCTS[&pid];
+            let mut app = App::workspace(&ctx);
+            app.hardware.connected.push(pid);
+            app.hardware.select(pid);
+            app.stopped = false;
+            let (&other, other_value) = p
+                .controls
+                .iter()
+                .find_map(|c| {
+                    (c.tab_for(pid) != "Power")
+                        .then(|| crate::catalog::saved::starting_value(pid, *c).map(|v| (c, v)))?
+                })
+                .unwrap();
+            for available in [false, true] {
+                let mut reads = vec![(other, Ok(other_value))];
+                if available {
+                    reads.push((
+                        *p.battery_control().unwrap(),
+                        Ok(Value::Battery(73, Charge::Known(true))),
+                    ));
+                }
+                app.hardware.received(pid, Ok(reads));
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    app.setting_cards(ui, p, "Power", false);
+                });
+                let expected = if available {
+                    "73%"
+                } else {
+                    tr("Battery temporarily unavailable")
+                };
+                assert!(
+                    frame
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text().contains(expected))),
+                    "{pid:04X} {expected}"
+                );
+                assert!(app.pending.is_none());
+                assert!(app.confirmation.is_none());
+            }
+        }
     }
 
     #[test]
