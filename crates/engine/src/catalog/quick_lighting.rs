@@ -464,9 +464,12 @@ impl Plan {
             return false;
         }
         let controls = fixed_brightness_controls(self.pid);
-        self.edits.iter().all(|edit| {
-            controls.contains(&edit.control) && matches!(edit.next, Value::Brightness(_))
-        })
+        controls.len() == self.edits.len()
+            && controls.iter().zip(&self.edits).all(|(control, edit)| {
+                *control == edit.control
+                    && edit.pid == self.pid
+                    && matches!(edit.next, Value::Brightness(_))
+            })
     }
     pub(super) fn argb_native(ports: super::strips::Ports, mask: u16, effect: Value) -> Self {
         Self {
@@ -772,8 +775,14 @@ impl Plan {
         attempted: impl FnOnce(),
     ) -> Result<()> {
         if self.fixed_brightness_only() {
-            attempted();
-            return control.change_from(l, old, new, baseline, None, &mut None);
+            // change_from checks the selected bank and the old level again
+            // before SET. A conflicting GET is not our change to undo.
+            let mut evidence = Some(super::WriteEvidence::NotSent);
+            let result = control.change_from(l, old, new, baseline, None, &mut evidence);
+            if !matches!(evidence, Some(super::WriteEvidence::NotSent)) {
+                attempted();
+            }
+            return result;
         }
         if matches!(control, Control::Brightness { .. }) {
             // Pin the reviewed bank even if the user cycles profiles during
