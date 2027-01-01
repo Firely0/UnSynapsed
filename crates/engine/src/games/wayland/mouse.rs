@@ -156,7 +156,7 @@ async fn plasma(display: &Path, unit: Unit) -> Result<MouseStatus> {
     let bus = Connection::session().await?;
     let dbus = DBusProxy::new(&bus).await?;
     let shell = shell::Desktop::Plasma;
-    let owner = shell.owner(&dbus, peer).await?;
+    let (owner, _) = shell.owner(&dbus, peer).await?;
     let mut found = None;
     for name in events.keys() {
         let path = format!("/org/kde/KWin/InputDevice/{name}");
@@ -183,7 +183,8 @@ async fn plasma(display: &Path, unit: Unit) -> Result<MouseStatus> {
             found = Some(value);
         }
     }
-    ensure!(shell.owner(&dbus, peer).await? == owner && events == units::sysfs::events(unit)?);
+    let (current, _) = shell.owner(&dbus, peer).await?;
+    ensure!(current == owner && events == units::sysfs::events(unit)?);
     Ok(found.unwrap_or_default())
 }
 

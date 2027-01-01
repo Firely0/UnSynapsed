@@ -860,7 +860,7 @@ For a Bluetooth mouse or keyboard, scan the paired devices first. Open **Linked 
 
 In **Settings > Devices > Wayland**, optionally select your USB device or receiver, then choose **Check Wayland**. This checks the focused application, desktop portal versions, write permission for `/dev/uinput` and read permission for each input interface on the selected device. It never opens an input node, records keys or starts a sharing session. Each row shows a Linux event node, the USB interface number if known, the input type and its current access. A single receiver can have separate keyboard, mouse and media inputs. **Other** can include media controls. The type is a hint. A readable keyboard interface alone doesn’t prove that a particular button will work.
 
-- **Access denied** means Linux blocked the permission check. Check access for your current user and the intended device only.
+- **Access denied** on an input interface or `/dev/uinput` affects local input. Switching existing onboard slots, audio or lighting does not need those permissions. For a **While focused** link, check **Focused application** and the [focus helper](../integrations/wayland/README.md#check-a-link) first.
 - **Unavailable** means UnSynapsed couldn’t verify the node. For a disconnected device, reconnect it and run the check again. If `/dev/uinput` is missing, check that your distribution provides the uinput module.
 - Event numbers can change after reconnecting. Run the check again before relying on a device path. Never grant access to every input device.
 
