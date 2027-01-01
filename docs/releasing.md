@@ -10,7 +10,7 @@ Write the GitHub body in Markdown using the [example](release-notes-template.md)
 
 1. Match the version in `Cargo.toml` to the intended release tag. Run the native checks and collect artifacts from the same commit on all platforms.
 2. Review the test results and the [hardware testing limits](guide.md#validation-and-limits). Record which devices and connections you actually tested.
-3. Package each binary with the documentation, embedded artwork notices, license, third-party notices and verification files. Include all five optional Linux access rules from `devices/`. Keep `docs/hyperboost.md` and `integrations/wayland/README.md` at their source paths so the guide links work offline. The Linux executable can export the matching focus helpers. Check that the extracted executable matches the standalone binary byte for byte and runs with its original permissions.
+3. Package each binary with the documentation, embedded artwork notices, license, third-party notices and verification files. Include all five optional Linux access rules from `devices/`. Preserve the source paths of the user guides and notices. Check the links to `docs/hyperboost.md`, `integrations/wayland/README.md` and `docs/automatic-audio-switching.md`, including its `docs/hs80-protocol-notice.txt`, in both the portable archives and the AppImage. The Linux executable can export the matching focus helpers. Check that the extracted executable matches the standalone binary byte for byte and runs with its original permissions.
 4. **Keep every binary and archive at or below 128 MiB (134,217,728 bytes) for direct updates from 0.1.0.** That version checks every size in the signed manifest before offering an update on any platform. The updater and release tools accept up to 256 MiB per file starting with 0.2.0. If any file exceeds the old limit, tell users on 0.1.0 to update manually or install 0.2.0 first.
 
 ### Optional Chroma client kit
@@ -60,7 +60,7 @@ The updater expects `UnSynapsed-release.json` (up to 16 KiB) and `UnSynapsed-rel
 | Linux | `UnSynapsed-Linux-x64` or `UnSynapsed-Linux-x64.AppImage` | `UnSynapsed-Linux-arm64` |
 | macOS | `UnSynapsed-macOS-x64` | `UnSynapsed-macOS-arm64` |
 
-These names specify the updater's accepted targets. The 0.8.0 release provides Windows x64, Linux x64 and both macOS architectures. Sign the Linux x64 AppImage as a separate asset alongside the portable executable and archive.
+These names specify the updater's accepted targets. This release provides Windows x64, Linux x64 and both macOS architectures. Sign the Linux x64 AppImage as a separate asset alongside the portable executable and archive.
 
 ## Check the release
 

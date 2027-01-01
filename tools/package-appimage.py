@@ -141,13 +141,20 @@ X-AppImage-Version={version}
     metainfo = "io.github.remesis.UnSynapsed.metainfo.xml"
     copy(ROOT / metainfo, root / "usr/share/metainfo" / metainfo)
     doc = root / "usr/share/doc/UnSynapsed"
-    for path in ["LICENSE", "README.md", "CONTRIBUTING.md", "docs/guide.md",
-                 "docs/blade.md", "docs/cooling.md", "docs/firmware-listings.md",
-                 "docs/hyperboost.md", "docs/system-audio.md", "docs/game-lighting.md",
-                 "docs/controls.md", "integrations/wayland/README.md",
-                 "assets/devices/README.md", "assets/audio/README.md", "assets/unicode-license.txt",
-                 "assets/languages/flags/LICENSE.md", "assets/languages/fonts/OFL.txt",
-                 "release/public-key.hex", "tools/verify-release.py"]:
+    for path in [
+        "LICENSE", "README.md", "CONTRIBUTING.md", "docs/guide.md",
+        "docs/automatic-audio-switching.md", "docs/hs80-protocol-notice.txt",
+        "docs/system-audio.md", "docs/usb-audio.md", "docs/controller-input.md",
+        "docs/blade.md", "docs/hyperboost.md", "docs/cooling.md",
+        "docs/switchblade.md", "docs/legacy-usb.md", "docs/firmware-listings.md",
+        "docs/case-lighting.md", "docs/game-lighting.md", "docs/keyboard-lighting.md",
+        "docs/basilisk-v3-pro-smart-dimming.md", "docs/catalog-audit.md",
+        "docs/local-api.md", "docs/local-api.openapi.json", "docs/controls.md",
+        "integrations/wayland/README.md", "assets/sidewinder.png",
+        "assets/devices/README.md", "assets/audio/README.md", "assets/unicode-license.txt",
+        "assets/languages/flags/LICENSE.md", "assets/languages/fonts/OFL.txt",
+        "release/public-key.hex", "tools/verify-release.py",
+    ]:
         copy(ROOT / path, doc / path)
     # Keep the optional library and its example out of the single-file app.
     landing = doc / "integrations/chroma/README.md"
