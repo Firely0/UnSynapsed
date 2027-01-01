@@ -1,0 +1,504 @@
+{
+  "schema_version": 1,
+  "version": "0.9.0",
+  "published_at": "2027-01-01",
+  "contributors": [
+    "Firely0",
+    "Phenomite",
+    "Lordzed"
+  ],
+  "sections": [
+    {
+      "id": "audio",
+      "title": "Headsets, speakers and microphones",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "Under Settings > Audio > Audio devices, put your headset above your speakers to use it when connected and fall back to your speakers when it disconnects. Automatic switching is off by default. Keep UnSynapsed running in the tray to use it.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Playback and microphone priorities are independent. Save up to 16 devices in each list, shared across profiles. You can switch your headphones automatically and keep the same desk microphone.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Choose a separate list for Gaming Mode. Keep the last choice or restore the previous default when a supported device leaves Gaming Mode. You can use this list on its own.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Changing your default in system settings pauses automatic switching for that input or output. Choose Check again to resume, or let the highest available choice change. A pending switch rechecks your choice before changing anything.",
+          "type": "improvement"
+        },
+        {
+          "text": "The app checks supported wireless receivers before choosing a headset. If a higher priority device has an uncertain connection, the switch waits. Restoration runs once after a confirmed switch.",
+          "type": "improvement"
+        },
+        {
+          "text": "Windows keeps separate communications defaults. An experimental read-only check can tell whether a Corsair HS80 MAX Wireless is on when its receiver is still plugged in. Only the selected receiver in an active rule is checked.",
+          "type": "compatibility",
+          "targets": {
+            "platforms": [
+              "windows"
+            ]
+          }
+        },
+        {
+          "text": "The lists use CoreAudio on macOS and PulseAudio, PipeWire-Pulse or PipeWire with WirePlumber on Linux. Programs pinned to an output can keep using it. Active mixing, routing and microphone tests can pause automatic switching.",
+          "type": "compatibility"
+        },
+        {
+          "text": "Audio selectors keep custom names and distinguish Game and Chat outputs. The mixer shows which destinations are live and separates desktop mixer effects from hardware switches.",
+          "type": "improvement"
+        },
+        {
+          "text": "Muting a mixer input now drops queued microphone audio so it cannot play later. Monitoring and input meters keep their own settings.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "switching",
+      "title": "Gaming Mode, Linked Games and the tray",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Use Settings > Devices > Gaming Mode > Fullscreen exceptions to keep a browser, video player or whole folder of apps from triggering automatic Gaming Mode and Smart Polling. The list applies to all devices.",
+          "type": "new-feature"
+        },
+        {
+          "text": "Enter one name or folder per line, use * in a name or choose Add folder. Folder rules include subfolders. Manual Gaming Mode and Linked Games still work independently.",
+          "type": "improvement"
+        },
+        {
+          "text": "On KDE Plasma, Linked Games can follow the focused app even when Linux hides the path to KWin. Keep your installed UnSynapsed Focus script. The app rechecks the compositor if its session changes.",
+          "type": "bug-fix",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "Linked Games rechecks the device and slot before switching. A brief scan failure can preserve the return profile, while a manual switch or replacement device cancels the old return.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Focus rules distinguish windows owned by the same process. A stale shortcut cannot use the last known window while focus is changing. Background app matching handles name collisions consistently.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "A tray menu that was open during a profile refresh can no longer select a different assignment just because it moved into the same position.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Desktop requests have time limits when a Linux service disappears or the macOS Accessibility service stops responding. Cancel and exit requests keep priority during device work.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "profiles",
+      "title": "Profiles, onboard memory and imports",
+      "icon": "download",
+      "changes": [
+        {
+          "text": "On restart or reconnect, only confirmed edits are restored. Saving a second change no longer marks a failed first edit as successful. Delayed replies keep the profile and setting that started them.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "A reused slot number or matching profile name is no longer enough to identify a stored profile. Switching, editing and restoring settings recheck the active slot and its contents.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "linked-onboard-slots"
+            ]
+          }
+        },
+        {
+          "text": "Queued edits stop if another device takes the original connection. Failed switches leave a visible error and do not mark the wrong profile active.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Before reusing or removing an onboard macro, the app checks the stored actions and both button layers again. If a free macro number is in use by the time the scan finishes, the upload leaves it alone.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "On supported mice, identifying an onboard profile takes fewer reads. Long names and complete profile uploads still get checked.",
+          "type": "improvement"
+        },
+        {
+          "text": "Reviewing the same import twice keeps matching macros together. Deliberately different copies keep separate names. References between imported macros follow the name you chose.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Imports reserve the names of missing shortcut targets, even for disabled shortcuts. A newly imported macro cannot quietly reactivate an old assignment with the same name.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Macros added from the command line sort by their import date. Repeating an unchanged import keeps the original date. Converting pointer coordinates needs only the relevant screen dimensions.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "mouse",
+      "title": "Mouse buttons, DPI and scrolling",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Basilisk V4 Pro receivers that label both button layers Standard can now use stable, distinct replies from the same onboard slot to verify the two layers. Ambiguous replies still stop the edit.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00E3"
+            ]
+          }
+        },
+        {
+          "text": "Basilisk V4 Pro onboard profiles now accept DPI stages with the same sensitivity repeated in all three fields over USB or the included receiver. Unknown formats still stop the write.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00E2",
+              "00E3"
+            ]
+          }
+        },
+        {
+          "text": "On supported Basilisk V4 Pro and V4 HyperSpeed layouts, switching local profiles can restore the original Hypershift button after a temporary assignment. The app preserves the original button data.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "00E2",
+              "00E3",
+              "00EA",
+              "00EB"
+            ]
+          }
+        },
+        {
+          "text": "Lancehead TE now verifies button assignments, sensitivity stages and lighting in the selected onboard slot. Device-specific delays between storage operations are preserved.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0060"
+            ]
+          }
+        },
+        {
+          "text": "The Naga Epic Chroma scroll wheel can warn you at 5, 10, 15, 20 or 25 percent battery on the cable or original dock. Existing valid thresholds stay in place when you switch profiles.",
+          "type": "improvement",
+          "targets": {
+            "pids": [
+              "003E",
+              "003F"
+            ]
+          }
+        },
+        {
+          "text": "On a Naga Epic Chroma dock or supported Mamba receiver, disable Scroll up or Scroll down for a linked program. Choose Standard in Customize, select the direction, then choose Disable > Save locally and start Local button playback. This requires UnSynapsed running.",
+          "type": "new-feature",
+          "targets": {
+            "pids": [
+              "003F",
+              "0025",
+              "0045"
+            ]
+          }
+        },
+        {
+          "text": "While the program has focus, the selected directions are disabled for every mouse on Windows, macOS and X11. Wayland uses the selected USB input. Games using raw input may still scroll. Stop the session to end the rule.",
+          "type": "information",
+          "targets": {
+            "pids": [
+              "003F",
+              "0025",
+              "0045",
+              "003E"
+            ]
+          }
+        },
+        {
+          "text": "The sensitivity editor shows stage controls that match the mouse. Opening the page or toggling the stage display keeps the existing DPI, including on Pro Click models.",
+          "type": "improvement",
+          "targets": {
+            "capabilities": [
+              "sensitivity-stages"
+            ]
+          }
+        },
+        {
+          "text": "DPI and polling changes recheck both the live setting and the stored slot. A late result cannot cancel a newer choice. A sensitivity curve upload stops if the profile changes between pages.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "Haptic wheel edits stay in one profile. If a wheel change fails, recovery preserves newer changes to monitoring, acceleration and settings the app never sent.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "scroll-wheel"
+            ]
+          }
+        },
+        {
+          "text": "Tracking adjustments check the lift and landing distances together after changing modes. A failed or canceled calibration leaves a different active measurement alone.",
+          "type": "bug-fix",
+          "targets": {
+            "capabilities": [
+              "calibration"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "assignments",
+      "title": "Keypads, controllers and shortcuts",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "When linking Hypershift to a keypad, choose Try a direct read if UnSynapsed receives no special button reports from your mouse. The experimental check needs a fresh press and release before it offers Link Hypershift.",
+          "type": "new-feature",
+          "targets": {
+            "categories": [
+              "keypads"
+            ]
+          }
+        },
+        {
+          "text": "Direct reads can run up to 40 times per second during the check and while linked. This can reduce battery life. A late or invalid reply stops the link. Existing notification links keep using notifications.",
+          "type": "information",
+          "targets": {
+            "categories": [
+              "keypads"
+            ]
+          }
+        },
+        {
+          "text": "Grouped controls in Customize now show which choices work for that assignment. Supported media mute keys can still take macros. Choosing an unavailable dial or joystick control no longer closes the picker without a selection.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Nested macro repeats track which buttons remain held on each pass, including conflicts between mouse and media actions.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Partial high-resolution wheel turns pass through during normal scrolling. A leftover fraction from one shortcut can no longer trigger a different shortcut when the layer changes.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Shortcuts check the original press time, held state and target again after sleep or a slow receiver scan. A delayed action expires even if the PC slept while the action was waiting.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "After a failed remap, UnSynapsed checks what the device accepted before restoring any settings. A rejected assignment cannot take ownership of another input mode.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Changing trigger previews keeps your custom range. Recovery checks the selected settings and restores each affected motor separately, preserving later edits to unrelated controls.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "gamepads"
+            ]
+          }
+        },
+        {
+          "text": "Previewing actuation leaves the saved setting alone. Stroke previews use the sensor’s actual units, and switching away while editing an analog point preserves its earlier position.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "keyboards",
+              "keypads"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lighting-studio",
+      "title": "Lighting and charging",
+      "icon": "lighting",
+      "changes": [
+        {
+          "text": "Cynosa Chroma now recognizes the short backlight replies on its USB connection.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "022A"
+            ]
+          }
+        },
+        {
+          "text": "When a charging mouse dims before sleep, the app rechecks contact and tries the last working status request first. A partial scan on wake keeps the verified result for that connection.",
+          "type": "bug-fix",
+          "targets": {
+            "categories": [
+              "mouse-docks"
+            ]
+          }
+        },
+        {
+          "text": "Copy device report distinguishes the sleep rules active now from the last confirmed mouse brightness before suspend. The report flags missing readings. The dock firmware can still light its charge indicator after sleep.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice",
+              "mouse-docks"
+            ]
+          }
+        },
+        {
+          "text": "If one brightness or color change fails, recovery checks the affected zones before restoring an effect. This also covers charging lights and shared addressable RGB controls.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "A rejected lighting mode or zone stops a streaming session from starting. Rapidly toggling a lighting source keeps completion messages tied to the right device.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "A Hue light must report the new color or the expected mode change to confirm a small adjustment. If the bridge loses the reply when starting Entertainment, the app checks who owns the session before cleanup.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Ambient stops setting up an Aether connection if the handshake breaks. Leaving a Wi-Fi or Hue panel cancels any unfinished brightness drag.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "cooling",
+      "title": "Cooling, displays and cameras",
+      "icon": "polling",
+      "changes": [
+        {
+          "text": "Blade fan controls check each fan independently when a command times out. If only part of a mode change can be confirmed, the app reports the uncertainty and leaves unrelated speeds alone.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Switching between AC and battery preserves a later fan adjustment made outside UnSynapsed. Power rules wait for the same built-in screen to return before restoring its refresh rate.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "The Laptop Cooling Pad checks the selected fan mode and profile during a change. A refused command no longer causes a second change to undo it.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0F43"
+            ]
+          }
+        },
+        {
+          "text": "On Hanbo, a background temperature sample taken before a preset switch can no longer overwrite the new fan curve.",
+          "type": "bug-fix",
+          "targets": {
+            "pids": [
+              "0F35"
+            ]
+          }
+        },
+        {
+          "text": "The Performance page clears outdated speed and mode readings if a background curve stops. The warning identifies the affected device even when routine notices are muted.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Monitor adjustments recheck the current preset and its limits between steps. A failed calibration reload clears old measurements.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Camera presets verify the final picture settings together. On Linux, a lost mode reading can be retried without resending the setting.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "controls",
+      "title": "Editors, dialogs and notifications",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "The Connected filter shows a verified mouse alongside its dock. Via dock identifies the receiver. Overview lists the controls for that connection and distinguishes local settings.",
+          "type": "improvement"
+        },
+        {
+          "text": "A drag belongs to the device, profile and control where it started. Escape, losing focus or switching pages cancels the edit. A new control cannot inherit an unfinished slider or number.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Sliders, curves, timeline clips and controller assignments use the position where you release the pointer. Moving over another control afterward cannot change the result.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Right and middle clicks no longer start unintended live edits. Intentional actions such as right-clicking a fan point to remove it still work.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Number fields check limits and units before saving. Clicking a moving header no longer activates a neighboring control. Keyboard, touch and accessibility edits still use the same save checks.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Confirmation dialogs keep underlying controls, shortcuts and file drops from changing the reviewed action. A delayed save result cannot dismiss a newer warning.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "DPI and battery notices expire when their profile or warning condition changes. Failed keypad and controller edits explain what was refused, what could be verified and what still needs checking.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Translated assignment headings have more room for long names. Audio, device and control feedback is available in all 16 interface languages.",
+          "type": "improvement"
+        }
+      ]
+    },
+    {
+      "id": "delivery",
+      "title": "Diagnostics, downloads and development",
+      "icon": "code",
+      "changes": [
+        {
+          "text": "On supported mice, --read-controls reports the format of the DPI stages and button layers. Basilisk V4 Pro owners can check the original receiver and the Hypershift button without uploading a profile.",
+          "type": "improvement",
+          "targets": {
+            "categories": [
+              "mice"
+            ]
+          }
+        },
+        {
+          "text": "Command-line errors return a failure status to scripts. The polling test requires a USB connection ID. Use --help to see the available commands.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "If an update fails during startup, recovery checks the installed app and the staged file before replacing anything. A conflicting copy stays available for inspection.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "Linux software centers now have a direct link to the app icon. The AppImage includes more offline device guides, the audio switching guide and its protocol notice.",
+          "type": "compatibility",
+          "targets": {
+            "platforms": [
+              "linux"
+            ]
+          }
+        },
+        {
+          "text": "The device worker, settings editors and catalog tables are split into smaller modules. Devices that use the same protocol still share their implementation. The production build excludes test workers.",
+          "type": "improvement"
+        },
+        {
+          "text": "Catalog checks cover malformed layout coordinates. Linux checks now include the catalog website and packaging tools. Contributor guidance explains how to show full-window comparisons and check longer translations.",
+          "type": "improvement"
+        },
+        {
+          "text": "Thanks to Firely0, Phenomite and Lordzed for contributing, and to everyone who tested builds or sent device reports. The checks include simulated device replies and virtual desktops. Some fixes still need confirmation on physical hardware.",
+          "type": "information"
+        }
+      ]
+    }
+  ]
+}

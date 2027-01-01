@@ -65,6 +65,12 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.9.0" date="2027-01-01">
+      <url type="details">https://github.com/remesis/UnSynapsed/releases/tag/v0.9.0</url>
+      <description>
+        <p>Switch speakers, headsets and microphones automatically. Exclude fullscreen apps from Gaming Mode and Smart Polling. This release also improves profile switching on KDE Plasma and protects onboard profiles, macros and fan settings during reconnects.</p>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-12-31">
       <url type="details">https://github.com/remesis/UnSynapsed/releases/tag/v0.8.0</url>
       <description>
