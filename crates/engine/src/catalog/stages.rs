@@ -138,15 +138,51 @@ pub(super) fn check_pair(pid: u16, xy: [u16; 2]) -> Result<()> {
 // Fresh Lancehead TE slots repeat the stage DPI in the Z field until
 // 04/06 rewrites it. Only accept an exact X/Y/Z match. The full table
 // (including size, selector and IDs) still has to pass decode_slot.
+fn mirrors_dpi(row: &[u8]) -> bool {
+    row[1..3] == row[3..5] && row[5..7] == row[1..3]
+}
+
 fn normalize_mirrored_dpi(data: &mut [u8]) {
     let [_, _, count @ 1..=5, records @ ..] = data else {
         return;
     };
     for row in records.chunks_exact_mut(7).take(usize::from(*count)) {
-        if row[1..3] == row[3..5] && row[5..7] == row[1..3] {
+        if mirrors_dpi(row) {
             row[5..7].copy_from_slice(&[0, 0]);
         }
     }
+}
+
+// Describe why a table might fail review without printing the DPI values,
+// unknown fields or padding. Observe only the GET already made by the CLI.
+pub(super) fn diagnostic(data: &[u8]) -> Option<String> {
+    let &[_, _, count @ 1..=5, ref records @ ..] = data else {
+        return None;
+    };
+    let rows = records.get(..7 * usize::from(count))?.chunks_exact(7);
+    let first = records[0];
+    let ids = if first <= 1
+        && rows
+            .clone()
+            .enumerate()
+            .all(|(i, row)| row[0] == first + i as u8)
+    {
+        "consecutive"
+    } else {
+        "irregular"
+    };
+    let mut z = "zero";
+    for row in rows {
+        if row[5..7] == [0, 0] {
+            continue;
+        }
+        if !mirrors_dpi(row) {
+            z = "unexpected";
+            break;
+        }
+        z = "mirrors X/Y";
+    }
+    Some(format!("IDs {ids}, Z {z}"))
 }
 
 pub(super) fn fetch_slot(link: &mut Link, tx: u8, slot: u8) -> Result<Vec<u8>> {

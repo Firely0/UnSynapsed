@@ -38,6 +38,30 @@ fn lancehead_te_only_repairs_stages_on_the_matching_direct_route() -> Result<()>
 const MIRRORED_STAGES: [u8; 17] = [4, 2, 2, 1, 3, 32, 3, 32, 3, 32, 2, 6, 64, 6, 64, 6, 64];
 
 #[test]
+fn stage_diagnostic_distinguishes_bad_ids_from_unknown_axis_data() {
+    let mut table = MIRRORED_STAGES;
+    for len in 0..table.len() {
+        assert_eq!(stages::diagnostic(&table[..len]), None);
+    }
+    for (id, z, expected) in [
+        (2, 1600, "IDs consecutive, Z mirrors X/Y"),
+        (1, 1600, "IDs irregular, Z mirrors X/Y"),
+        (2, 1601, "IDs consecutive, Z unexpected"),
+        (1, 1601, "IDs irregular, Z unexpected"),
+    ] {
+        table[10] = id;
+        table[15..17].copy_from_slice(&u16::to_be_bytes(z));
+        assert_eq!(stages::diagnostic(&table).as_deref(), Some(expected));
+    }
+    table[8..10].fill(0);
+    table[15..17].fill(0);
+    assert_eq!(
+        stages::diagnostic(&table).as_deref(),
+        Some("IDs irregular, Z zero")
+    );
+}
+
+#[test]
 fn basilisk_v4_pro_saves_mirrored_dpi_stages_only_after_a_current_review() -> Result<()> {
     let target = Value::Stages {
         active: 1,

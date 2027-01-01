@@ -27,6 +27,7 @@ pub fn direct(pid: u16) -> Option<&'static Product> {
 #[derive(Default)]
 struct Trace {
     current: Option<(u8, u8)>,
+    stages: Option<u8>,
     rows: Vec<String>,
 }
 struct Monitor {
@@ -40,6 +41,8 @@ impl Transport for Monitor {
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         let mut log = self.trace.borrow_mut();
         log.current = (b[1] == MOUSE && b[6..8] == [0, 0xc0]).then_some((b[5], b[8]));
+        log.stages =
+            (b[1] == MOUSE && b[6..8] == [4, 0x86] && (1..=5).contains(&b[8])).then_some(b[8]);
         if let Some((len, slot)) = log.current {
             log.rows.push(format!(
                 "Polling GET 1F 00/C0 len={len} selector={slot}  no matching reply"
@@ -50,6 +53,17 @@ impl Transport for Monitor {
     fn recv(&mut self) -> Result<[u8; 90]> {
         let b = self.inner.recv()?;
         let mut log = self.trace.borrow_mut();
+        if let Some(slot) = log.stages
+            && b[0] == 2
+            && b[1] == MOUSE
+            && b[6..8] == [4, 0x86]
+            && b[8] == slot
+            && valid_checksum(&b)
+            && let Some(body) = b[8..88].get(..usize::from(b[5]))
+            && let Some(summary) = super::super::stages::diagnostic(body)
+        {
+            log.rows.push(format!("DPI stages {slot}: {summary}"));
+        }
         if b[1] == MOUSE
             && b[6..8] == [0, 0xc0]
             && let Some((len, slot)) = log.current
@@ -114,11 +128,10 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
         link.io.paired_receiver() == receiver,
         "Receiver pairing changed during read."
     );
-    // A V2 reached through a dock bypasses the direct CLI session.
-    // Report the same redacted checks on the existing read-only link.
-    if matches!(p.pid, 0x00a7 | 0x00a8)
-        && let Some(report) =
-            crate::catalog::Session::from_controls(link, vec![], before).button_layer_diagnostic()
+    // Fast polling bypasses the direct CLI session. Let the layer
+    // diagnostic decide which connections support its read-only checks.
+    if let Some(report) =
+        crate::catalog::Session::from_controls(link, vec![], before).button_layer_diagnostic()
     {
         lines.push(report);
     }
