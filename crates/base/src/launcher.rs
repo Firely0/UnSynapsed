@@ -125,6 +125,13 @@ pub fn binary(path: &Path) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+/// Inspect a direct local Start menu shortcut without resolving it through
+/// the shell, launching it, or granting any shortcut permissions.
+#[cfg(windows)]
+pub fn inspect_shortcut(path: &Path) -> Result<PathBuf> {
+    shortcut::application_path(path)
+}
+
 pub fn resolve(path: &Path) -> Result<PathBuf> {
     resolve_local(path, executable_path)
 }

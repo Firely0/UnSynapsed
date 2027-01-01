@@ -1,6 +1,7 @@
 //! Opt-in automatic system defaults. Never opens an audio stream. Razer link
 //! status comes from the device worker. Selected HS80 rules can issue read
 //! requests to that one Windows receiver, never change its settings.
+//! Explicit refresh also checks saved receivers without enabling routing.
 mod panel;
 #[cfg(test)]
 mod tests;
@@ -34,7 +35,7 @@ const FRESH: Duration = Duration::from_secs(8);
 const COOLDOWN: Duration = Duration::from_secs(4);
 
 enum Observation {
-    Scan(Headsets),
+    Scan(Headsets, BTreeSet<Key>),
     Switched(routing::Change),
 }
 
@@ -55,12 +56,13 @@ impl LinkSample {
 }
 
 enum Request {
-    Scan(BTreeSet<Key>),
+    Scan(BTreeSet<Key>, bool),
     Select(AutomaticChange, Vec<LinkSample>),
 }
 
 struct Pending {
     write: bool,
+    manual: bool,
     guarded: bool,
     links: Vec<LinkSample>,
     mode: Option<bool>,
@@ -92,13 +94,18 @@ fn combine_modes(states: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     result
 }
 
-fn selected_receivers(rules: &ModeRules<'_>) -> BTreeSet<Key> {
-    rules
-        .effective_order()
+fn receiver_keys(entries: &[Entry]) -> BTreeSet<Key> {
+    // The backend verifies the receiver identity. Include older saved
+    // endpoints that were added before their adapter could be identified.
+    entries
         .iter()
-        .filter(|entry| entry.hs80)
-        .map(|entry| entry.key)
+        .filter(|e| e.pid.is_none())
+        .map(|e| e.key)
         .collect()
+}
+
+fn selected_receivers(rules: &ModeRules<'_>) -> BTreeSet<Key> {
+    receiver_keys(rules.effective_order())
 }
 
 #[derive(Default)]
@@ -110,19 +117,53 @@ struct Direction {
     next: Option<Instant>,
     selected: Option<Key>,
     headsets: Headsets,
+    display_headsets: BTreeMap<Key, (Instant, Availability)>,
     last_observation: Option<Instant>,
+    mode: Option<bool>,
+    refresh_requested: bool,
+    refresh_at: Option<Instant>,
 }
 impl Direction {
+    fn refresh(&mut self, now: Instant) {
+        self.refresh_requested = true;
+        self.display_headsets.clear();
+        self.policy.interrupted();
+        self.last_observation = None;
+        self.refresh_at = Some(now);
+        self.next = None;
+        if let Some(pending) = &self.pending
+            && !pending.write
+        {
+            pending.cancel();
+        }
+    }
+
+    fn refresh_mode(&mut self, mode: Option<bool>) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.display_headsets.clear();
+            self.next = None;
+            self.last_observation = None;
+            self.policy.interrupted();
+        }
+    }
+
+    fn manual_since(&self, now: Instant) -> Option<Instant> {
+        self.refresh_at
+            .filter(|at| now.saturating_duration_since(*at) < FRESH)
+    }
+
     fn start(&mut self, ctx: &Context, flow: Flow, request: Request, mode: Option<bool>) {
         if self.pending.is_some() || unsynapsed_engine::TEST_SUPPORT {
             return;
         }
         let write = matches!(request, Request::Select(..));
+        let manual = matches!(&request, Request::Scan(_, true));
         let links = match &request {
-            Request::Scan(_) => Vec::new(),
+            Request::Scan(..) => Vec::new(),
             Request::Select(_, links) => links.clone(),
         };
-        let guarded = !matches!(&request, Request::Scan(keys) if keys.is_empty());
+        let guarded = !matches!(&request, Request::Scan(keys, _) if keys.is_empty());
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
         // A slow OS rescan must not give a receiver observation another
@@ -140,8 +181,10 @@ impl Direction {
             .spawn(move || {
                 let current = || !stop.load(Ordering::Acquire) && started.elapsed() < FRESH;
                 let result = match request {
-                    Request::Scan(requested) => routing::automatic_scan(flow, &requested, &current)
-                        .map(|(list, statuses)| (list, Observation::Scan(statuses))),
+                    Request::Scan(requested, _) => {
+                        routing::automatic_scan(flow, &requested, &current)
+                            .map(|(list, statuses)| (list, Observation::Scan(statuses, requested)))
+                    }
                     Request::Select(change, _) => change
                         .apply(flow, &current)
                         .map(|(list, change)| (list, Observation::Switched(change))),
@@ -157,6 +200,7 @@ impl Direction {
             Ok(_) => {
                 self.pending = Some(Pending {
                     write,
+                    manual,
                     guarded,
                     links,
                     mode,
@@ -179,6 +223,7 @@ impl Direction {
             return false;
         };
         let write = pending.write;
+        let manual = pending.manual;
         let result = match pending.reply.try_recv() {
             Ok(value) => value,
             Err(TryRecvError::Empty) => {
@@ -202,7 +247,19 @@ impl Direction {
             Ok((list, observation)) => {
                 match observation {
                     Observation::Switched(change) => self.policy.confirmed(change),
-                    Observation::Scan(mut statuses) => {
+                    Observation::Scan(mut statuses, requested) => {
+                        // A passive scan must not erase a recent explicit
+                        // read from the UI, or reuse it for a routing decision.
+                        // A requested but inconclusive read replaces the old result.
+                        let now = Instant::now();
+                        self.display_headsets.retain(|key, (at, _)| {
+                            statuses.contains_key(key) && now.duration_since(*at) < FRESH
+                        });
+                        for (&key, &status) in &statuses {
+                            if requested.contains(&key) {
+                                self.display_headsets.insert(key, (now, status));
+                            }
+                        }
                         // Once recognized, an active endpoint whose hardware
                         // identity temporarily disappears remains unknown.
                         for &key in self.headsets.keys() {
@@ -215,10 +272,11 @@ impl Direction {
                 }
                 self.list = Some(list);
                 self.error = None;
-                !write
+                !write && !manual
             }
             Err(e) => {
                 self.list = None;
+                self.display_headsets.clear();
                 self.error = Some(e);
                 self.policy.interrupted();
                 if write {
@@ -241,12 +299,13 @@ impl Direction {
         presence: impl Fn(u16) -> Option<LinkSample>,
     ) {
         let mode = rules.gaming.active().then_some(rules.active).flatten();
+        self.refresh_mode(mode);
         let active =
             !rules.effective_order().is_empty() || self.policy.in_session() && mode == Some(false);
         let enabled = allowed && active;
         if let Some(pending) = &self.pending
-            && (pending.mode != mode
-                || (pending.guarded && !enabled)
+            && ((!pending.manual && pending.mode != mode)
+                || (pending.guarded && (!allowed || !pending.manual && !enabled))
                 || pending
                     .links
                     .iter()
@@ -254,17 +313,38 @@ impl Direction {
         {
             pending.cancel();
         }
+        let manual = self.pending.as_ref().is_some_and(|p| p.manual);
         let scanned = self.poll(ctx);
         let now = Instant::now();
+        if self.manual_since(now).is_none() {
+            self.refresh_requested = false;
+        }
+        if manual && self.pending.is_none() && !enabled && !self.refresh_requested {
+            self.next = Some(now + FRESH);
+        }
         if scanned && !enabled {
             self.next = Some(now + Duration::from_secs(10));
         }
         if !enabled {
             self.policy.interrupted();
-        } else if scanned && let Some(request) = self.decision(&rules, now, presence) {
+        } else if scanned
+            && !self.refresh_requested
+            && let Some(request) = self.decision(&rules, now, presence)
+        {
             self.start(ctx, flow, request, mode);
         }
-        if (visible || enabled) && self.pending.is_none() {
+        // An explicitly requested scan is read-only. Automatic decisions
+        // use their own subsequent scan of only the effective priority list.
+        if self.refresh_requested && allowed && self.pending.is_none() {
+            self.refresh_requested = false;
+            self.start(
+                ctx,
+                flow,
+                Request::Scan(receiver_keys(&rules.normal.order), true),
+                mode,
+            );
+        }
+        if (visible || enabled || self.refresh_requested) && self.pending.is_none() {
             let wait = self
                 .next
                 .map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
@@ -274,7 +354,7 @@ impl Direction {
                 } else {
                     BTreeSet::new()
                 };
-                self.start(ctx, flow, Request::Scan(requested), mode);
+                self.start(ctx, flow, Request::Scan(requested, false), mode);
             } else {
                 ctx.request_repaint_after(wait);
             }
@@ -317,6 +397,9 @@ impl Direction {
     }
 
     fn cancel(&mut self) {
+        self.refresh_requested = false;
+        self.refresh_at = None;
+        self.display_headsets.clear();
         if let Some(pending) = &self.pending {
             pending.cancel();
         }
@@ -331,6 +414,8 @@ pub(super) struct State {
     samples: BTreeMap<Unit, (Instant, Option<bool>)>,
     probe: Option<(RequestId, Unit, Instant)>,
     save_failed: bool,
+    mode: Option<bool>,
+    mode_since: Option<Instant>,
     visible: Option<Instant>,
     // On a numbered device's Audio page the window lends this editor the
     // primary instance's settings for the draw. Never save to a unit's file.
@@ -567,28 +652,57 @@ impl App {
             keep: settings.keep_after_gaming,
             active: mode,
         };
-        let targets = [&playback, &capture]
+        let state = &mut self.automatic_audio;
+        if state.mode != mode {
+            state.mode = mode;
+            state.mode_since = Some(now);
+        }
+        let active_pids = [&playback, &capture]
             .into_iter()
             .flat_map(ModeRules::effective_order)
             .filter_map(|entry| entry.pid)
-            .chain(self.automatic_audio.playback.policy.restore_pid(&playback))
-            .chain(self.automatic_audio.capture.policy.restore_pid(&capture))
+            .chain(state.playback.policy.restore_pid(&playback))
+            .chain(state.capture.policy.restore_pid(&capture))
+            .collect::<BTreeSet<_>>();
+        let mut manual_pids = BTreeMap::new();
+        for (direction, rules) in [(&state.playback, &playback), (&state.capture, &capture)] {
+            if let Some(at) = direction.manual_since(now) {
+                for pid in rules.normal.order.iter().filter_map(|entry| entry.pid) {
+                    manual_pids
+                        .entry(pid)
+                        .and_modify(|old: &mut Instant| *old = (*old).max(at))
+                        .or_insert(at);
+                }
+            }
+        }
+        let mode_since = state.mode_since;
+        let required_since = |pid| {
+            let mode_since = active_pids.contains(&pid).then_some(mode_since).flatten();
+            mode_since
+                .into_iter()
+                .chain(manual_pids.get(&pid).copied())
+                .max()
+        };
+        let targets = active_pids
+            .iter()
+            .copied()
+            .chain(manual_pids.keys().copied())
             .filter(|&pid| allowed && audio_presence::supported(pid))
             .filter_map(|pid| self.audio_unit(pid).map(|unit| (pid, unit)))
             .collect::<BTreeMap<_, _>>();
         let state = &mut self.automatic_audio;
-        state
-            .samples
-            .retain(|unit, _| targets.get(&unit.pid) == Some(unit));
+        state.samples.retain(|unit, (at, _)| {
+            targets.get(&unit.pid) == Some(unit)
+                && required_since(unit.pid).is_none_or(|since| *at >= since)
+        });
         if state.probe.is_none()
             && let Some(unit) = targets
                 .values()
                 .copied()
                 .filter(|u| {
-                    state
-                        .samples
-                        .get(u)
-                        .is_none_or(|(t, _)| t.elapsed() >= PROBE_INTERVAL)
+                    state.samples.get(u).is_none_or(|(t, _)| {
+                        active_pids.contains(&u.pid) && t.elapsed() >= PROBE_INTERVAL
+                    })
                 })
                 .min_by_key(|u| state.samples.get(u).map(|(t, _)| *t))
         {

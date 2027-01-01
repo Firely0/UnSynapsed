@@ -11,6 +11,8 @@ use crate::{
     studio::Output,
 };
 
+mod cards;
+pub(super) use cards::BrowserState;
 mod rows;
 
 #[cfg(test)]
@@ -39,6 +41,13 @@ impl Source {
     }
     pub(in crate::ui) fn confirmed_usb(self) -> bool {
         self.confirmed() && self.unit.is_some_and(|u| !u.bluetooth)
+    }
+
+    fn for_card(app: &App, model: u16, pid: u16) -> Self {
+        // The dock contributes both its own endpoint and a logical mouse
+        // for artwork. Only the mouse should follow the paired slot.
+        let endpoint = app.hardware.dock_route(pid).map_or(pid, |r| r.id);
+        Self::capture(app, model, endpoint)
     }
 
     pub(in crate::ui) fn capture(app: &App, model: u16, endpoint: u16) -> Self {
@@ -246,6 +255,191 @@ impl Part {
     }
 }
 
+/// One profile selector per device. The input/bank association takes
+/// precedence over independent lighting, audio and Studio associations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProfileLink {
+    None,
+    Selected,
+    Other(String),
+}
+
+fn profile_status(status: &str, state: &ProfileLink, selected: Option<&str>) -> String {
+    let name = match state {
+        ProfileLink::Selected => selected,
+        ProfileLink::Other(name) => Some(name.as_str()),
+        ProfileLink::None => None,
+    };
+    match name {
+        Some(name) => format!("{status} · {name}"),
+        None => status.to_owned(),
+    }
+}
+
+/// Fit a cover and two independently measured text rows, including padding
+/// and the actual UI item spacing. Never reserve space for a hidden third line.
+fn profile_tile_height(
+    cover_height: f32,
+    title_height: f32,
+    status_height: f32,
+    spacing: f32,
+) -> f32 {
+    cover_height + title_height + status_height + spacing + 20.
+}
+
+fn profile_state(game: &Game, library: &Library, model: u16, name: &str) -> ProfileLink {
+    let current = game
+        .local_inputs()
+        .find(|k| k.device_model() == model)
+        .map(|k| k.profile.as_str())
+        .or_else(|| bank_name(game, library, model))
+        .or_else(|| game.devices.get(&model).map(|slot| slot.label.as_str()))
+        .or_else(|| {
+            game.profile_lighting
+                .get(&Output::model(model))
+                .map(String::as_str)
+        });
+    match current {
+        None => ProfileLink::None,
+        Some(current)
+            if current == name
+                && (game.uses_local_device(model)
+                    || !game.devices.contains_key(&model)
+                    || bank_name(game, library, model).is_some()) =>
+        {
+            ProfileLink::Selected
+        }
+        Some(current) => ProfileLink::Other(current.into()),
+    }
+}
+
+fn linked_model(game: &Game, model: u16) -> bool {
+    let target = Output::model(model);
+    !game.removed
+        && (game.uses_local_device(model)
+            || game.devices.contains_key(&model)
+            || game.audio.contains_key(&model)
+            || game.profile_lighting.contains_key(&target)
+            || game.scenes.contains_key(&target))
+}
+
+// Update only the selected device's primary association. Independent lighting
+// is never implicitly changed by a Local/Onboard edit.
+fn toggle_profile(game: &mut Game, library: &Library, filter: &Filter, options: &[Part]) -> bool {
+    if game.removed {
+        return false;
+    }
+    let model = filter.model;
+    let target = Output::model(model);
+    let local = game
+        .local_inputs()
+        .find(|k| k.device_model() == model)
+        .cloned();
+    let bank = game.devices.get(&model).cloned();
+    let light = game.profile_lighting.get(&target).cloned();
+    let state = profile_state(game, library, model, &filter.name);
+    let old = if let Some(key) = local {
+        Some(Part::Input(key.clone(), game.mouse.as_ref() == Some(&key)))
+    } else if let Some(slot) = bank {
+        Some(Part::Slot(model, slot))
+    } else {
+        light.map(|name| Part::Lighting(target, name))
+    };
+    if state == ProfileLink::Selected {
+        return old.is_some_and(|part| part.remove(game));
+    }
+    // Prefer the existing association type; otherwise choose a supported
+    // local profile, named bank, or lighting-only profile, in that order.
+    let same_kind = |part: &&Part| match (&old, *part) {
+        (Some(Part::Input(_, a)), Part::Input(_, b)) => a == b,
+        (Some(Part::Slot(..)), Part::Slot(..)) => true,
+        (Some(Part::Lighting(..)), Part::Lighting(..)) => true,
+        _ => false,
+    };
+    let Some(next) = options.iter().find(same_kind).or_else(|| options.first()) else {
+        return false;
+    };
+    let mut draft = game.clone();
+    if let (Some(Part::Input(previous, mouse)), Part::Input(next, next_mouse)) = (&old, next)
+        && mouse == next_mouse
+    {
+        if *mouse {
+            draft.mouse = Some(next.clone());
+        } else {
+            let rows = draft
+                .keyboard_inputs()
+                .map(|key| {
+                    if key == previous {
+                        next.clone()
+                    } else {
+                        key.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            draft.set_keyboards(rows);
+        }
+        *game = draft;
+        return true;
+    }
+    if let Some(old) = old {
+        // If lighting was independently selected, adding an input/bank must
+        // not remove it. A lighting-only change must not replace an input.
+        let old_is_light = matches!(&old, Part::Lighting(..));
+        let new_is_light = matches!(next, Part::Lighting(..));
+        if (!old_is_light && new_is_light)
+            || ((new_is_light || !old_is_light) && !old.remove(&mut draft))
+        {
+            return false;
+        }
+    }
+    if !next.add(&mut draft) {
+        return false;
+    }
+    *game = draft;
+    true
+}
+
+pub(super) struct ProfilePick {
+    filter: Filter,
+    part: Part,
+    install: crate::games::installed::Install,
+    path: String,
+    files: Browser,
+    cover: covers::Draft,
+    error: String,
+}
+impl ProfilePick {
+    fn new(
+        ctx: &Context,
+        filter: Filter,
+        part: Part,
+        install: crate::games::installed::Install,
+    ) -> Self {
+        let path = install
+            .executable
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let mut files = Browser::default();
+        if path.is_empty() {
+            files.programs_in(install.folder.clone());
+        }
+        let mut cover = covers::Draft::default();
+        if let Some(path) = &install.cover {
+            cover.choose(ctx, path.clone());
+        }
+        Self {
+            filter,
+            part,
+            install,
+            path,
+            files,
+            cover,
+            error: String::new(),
+        }
+    }
+}
+
 impl App {
     pub(in crate::ui) fn game_location(&self) -> Option<Browse> {
         matches!(self.page, Screen::Games | Screen::LinkedDevices).then(|| Browse {
@@ -258,6 +452,7 @@ impl App {
     pub(in crate::ui) fn restore_game_location(&mut self, location: Option<Browse>) {
         self.leave_profile_games();
         if let Some(browse) = location {
+            self.games.gallery_loaded = true;
             self.desk.game_filter = browse.query;
             self.games.profile = browse.profile;
             self.games.view = browse.view;
@@ -266,11 +461,13 @@ impl App {
     }
     pub(in crate::ui) fn leave_profile_games(&mut self) {
         self.games.profile = None;
+        self.games.device_browser = None;
     }
     pub(in crate::ui) fn open_profile_games(&mut self, model: u16, source: Source, name: String) {
         self.go(Screen::LinkedDevices);
         if self.page == Screen::LinkedDevices {
             self.desk.game_filter.clear();
+            self.games.device_browser = None;
             self.games.profile = Some(Filter {
                 model,
                 source,
@@ -310,10 +507,12 @@ impl App {
     fn additions(&self, filter: &Filter) -> Vec<Part> {
         let mut result = Vec::new();
         for mouse in [false, true] {
-            if let Some(key) = self
-                .linkable_keys(mouse)
+            let keys = self.linkable_keys(mouse);
+            let mut matching = keys
                 .into_iter()
-                .find(|k| k.model == filter.model && k.profile == filter.name)
+                .filter(|k| k.model == filter.model && k.profile == filter.name);
+            if let Some(key) = matching.next()
+                && matching.next().is_none()
             {
                 result.push(Part::Input(key, mouse));
             }
@@ -396,9 +595,198 @@ impl App {
         edit
     }
 
+    fn source_current(&self, filter: &Filter) -> bool {
+        filter.source.confirmed()
+            && !self.hardware.inventory_failed()
+            && self.hardware.connected.contains(&filter.source.endpoint)
+            && (filter.source.child.is_none()
+                || self.hardware.radios.contains_key(&filter.source.endpoint)
+                || self
+                    .hardware
+                    .dock_route(filter.model)
+                    .is_some_and(|r| r.id == filter.source.endpoint))
+            && filter.source.unit.is_some_and(|unit| {
+                self.hardware
+                    .connected
+                    .iter()
+                    .filter(|&&pid| pid == unit.pid)
+                    .count()
+                    == 1
+            })
+            && Source::capture(self, filter.model, filter.source.endpoint) == filter.source
+    }
+
+    fn save_profile_toggle(&mut self, filter: &Filter, id: &str) -> bool {
+        if !self.source_current(filter) || self.closing || self.stopped {
+            return false;
+        }
+        let mut games = self.game_links().clone();
+        let Some(game) = games.get_mut(id) else {
+            return false;
+        };
+        let options = self.additions(filter);
+        if !toggle_profile(game, &self.library, filter, &options) {
+            return false;
+        }
+        if game.local_inputs().next().is_some() && game.program.is_none() {
+            self.info("Choose the program file before linking a local input profile.");
+            return false;
+        }
+        if !game.valid(id)
+            || (game.uses_local_device(filter.model) && game.devices.contains_key(&filter.model))
+        {
+            return false;
+        }
+        self.save_game_links(games)
+    }
+
+    fn save_discovered_profile(&mut self, pick: &ProfilePick) -> Result<(), String> {
+        if !self.source_current(&pick.filter) {
+            return Err("The selected device changed. Refresh the device list.".into());
+        }
+        if !self.additions(&pick.filter).contains(&pick.part) {
+            return Err("This suggestion changed. Open it again.".into());
+        }
+        let install = &pick.install;
+        let discovery_id = install.discovery_id();
+        if !self
+            .games
+            .discovery
+            .visible(self.game_links(), self.hidden_discoveries(), "", None)
+            .into_iter()
+            .any(|index| &self.games.discovery.games[index] == install)
+        {
+            return Err("This installation changed. Scan again or choose a program file.".into());
+        }
+        let mut game = Game::new_link();
+        game.title = install.title.clone();
+        game.discovery_id = Some(discovery_id);
+        game.category = Some(gallery::discovery_category(install));
+        let mut games = self.game_links().clone();
+        let id = game
+            .target(&pick.path)
+            .and_then(|name| game.unique_key(&name, &games))
+            .map_err(|err| err.to_string())?;
+        let Some(program) = game.program.as_ref() else {
+            return Err("Choose a game executable.".into());
+        };
+        if let crate::games::installed::Identity::Windows(package) = &install.identity {
+            if !package.identifies(program) {
+                return Err(
+                    "This installation changed. Scan again or choose a program file.".into(),
+                );
+            }
+            game.package = Some(package.clone());
+        }
+        if games.len() >= 512 || !pick.part.add(&mut game) || !game.valid(&id) {
+            return Err("Choose a unique program name, including removed games. The library holds 512 programs.".into());
+        }
+        pick.cover.save(&mut game).map_err(|err| err.to_string())?;
+        games.insert(id, game);
+        if !self.save_game_links(games) {
+            return Err("This suggestion changed. Open it again.".into());
+        }
+        Ok(())
+    }
+
+    fn device_gallery(&mut self, ui: &mut Ui) -> f32 {
+        ui.add_space(12.);
+        let mut devices: Vec<(u16, &crate::catalog::Product, Source)> = Vec::new();
+        for pid in self.hardware.connected_models() {
+            let Some(product) = PRODUCTS.get(&pid) else {
+                continue;
+            };
+            let model = if product.dedicated() && product.model != DOCK {
+                WIRED
+            } else {
+                product.model
+            };
+            let source = Source::for_card(self, model, pid);
+            let endpoint = source.endpoint;
+            if let Some(card) = devices.iter_mut().find(|(m, _, _)| *m == model) {
+                let preferred = if product.dedicated() {
+                    self.pid == endpoint
+                } else {
+                    self.hardware.profile_connection(model) == Some(endpoint)
+                };
+                if preferred && source.confirmed() {
+                    *card = (model, product, source);
+                }
+            } else {
+                devices.push((model, product, source));
+            }
+        }
+        devices.sort_by_key(|(_, product, _)| product.name);
+        if devices.is_empty() {
+            caption(
+                ui,
+                tr("Connect a supported device with multiple onboard profiles to see its slots."),
+            );
+        }
+        let gap = 12.;
+        let (columns, tile, extent) = device_grid_geometry(ui.available_width(), devices.len());
+        for row in devices.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_space(12.);
+                for &(model, product, source) in row {
+                    let (rect, _) = ui.allocate_exact_size(vec2(tile, 174.), Sense::hover());
+                    let response = hit(ui, rect, ("linked-device-tile", model, source));
+                    ui.painter().rect_filled(rect, 4, PANEL);
+                    let count = self
+                        .game_links()
+                        .values()
+                        .filter(|game| linked_model(game, model))
+                        .count();
+                    if count != 0 && source.confirmed() && !self.hardware.inventory_failed() {
+                        border(ui, rect, 4, GREEN);
+                    } else if response.hovered() {
+                        border(ui, rect, 4, SOFT);
+                    }
+                    let image =
+                        Rect::from_min_max(rect.min + vec2(12., 8.), rect.max - vec2(12., 58.));
+                    if !self.photos.draw(ui, product.model, image) {
+                        self.artwork
+                            .device_symbol(ui, product.family, image.center(), 64.);
+                    }
+                    let mut content = child(
+                        ui,
+                        Rect::from_min_max(rect.min + vec2(8., 118.), rect.max - vec2(8., 4.)),
+                        ("linked-device-card", model),
+                    );
+                    content.vertical_centered(|ui| {
+                        ui.add(Label::new(product.name).truncate());
+                        if count != 0 {
+                            caption(ui, format!("{} · {count}", tr("Linked Games")));
+                        }
+                    });
+                    if response.on_hover_text(product.name).clicked()
+                        && self.profile_games_current()
+                    {
+                        self.games.device_browser = Some(BrowserState::open(self, model, source));
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+        if let Some(mut browser) = self.games.device_browser.take()
+            && self.profile_games_current()
+            && !self.hardware.inventory_failed()
+            && devices
+                .iter()
+                .any(|(model, _, source)| browser.matches(*model, *source))
+            && browser.show(self, ui.ctx())
+        {
+            self.games.device_browser = Some(browser);
+        }
+        extent
+    }
+
     pub(in crate::ui) fn linked_devices(&mut self, ui: &mut Ui) {
-        let mut action = None;
         let current = self.profile_games_current();
+        ui.add_enabled_ui(current, |ui| self.game_gallery_menus(ui));
+        let extent = self.device_gallery(ui);
+        let mut action = None;
         if let Some(filter) = self.games.profile.clone() {
             let mut clear = false;
             card(ui, |ui| {
@@ -425,7 +813,13 @@ impl App {
                 return;
             }
         }
-        self.linked_key_panel(ui);
+        self.linked_key_panel_at(ui, 12., (ui.available_width() - 24.).max(1.));
+        if !self.profile_games_active() {
+            self.linked_device_polling(
+                ui,
+                extent.max(480.).min((ui.available_width() - 24.).max(1.)),
+            );
+        }
         let rows = rows::Rows::new(self, current);
         card(ui, |ui| {
             heading(ui, tr("Linked profiles"));
@@ -464,4 +858,19 @@ impl App {
             self.edit_part(action);
         }
     }
+}
+
+fn device_grid_geometry(available: f32, count: usize) -> (usize, f32, f32) {
+    let gap = 12.;
+    let width = (available - 24.).max(1.);
+    let columns = ((width + gap) / (200. + gap)).floor().max(1.) as usize;
+    let tile = ((width - gap * (columns - 1) as f32) / columns as f32).clamp(1., 240.);
+    let occupied = count.clamp(1, columns);
+    let extent = tile * occupied as f32 + gap * (occupied - 1) as f32;
+    // With no cards, retain a useful but bounded width for the polling panel.
+    (
+        columns,
+        tile,
+        if count == 0 { width.min(720.) } else { extent },
+    )
 }

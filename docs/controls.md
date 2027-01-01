@@ -76,6 +76,16 @@ blocking, choose **Start on all keyboards**. Blocking affects every keyboard
 on the computer. Otherwise, choose **Start**. The app changes the selected
 keyboard’s device mode while Gaming Mode is active.
 
+For automatic startup, choose **Start now and on future launches** or
+**Start on all keyboards now and on future launches**. UnSynapsed remembers
+one connection, profile, hardware slot and set of shortcuts on this computer.
+It verifies those choices and checks that Gaming Mode is active before
+blocking shortcuts. Exported profiles exclude this permission.
+
+The regular **Start** buttons apply to this session only. Stopping the
+remembered control, editing its shortcut choices, or renaming or deleting
+its profile clears the permission. A normal exit keeps it.
+
 Keep UnSynapsed running. During activation or a profile transition, wait for
 **Loading…** to finish before changing Gaming Mode or shortcut choices. If
 activation fails, review the reported error and use **Retry** when offered.

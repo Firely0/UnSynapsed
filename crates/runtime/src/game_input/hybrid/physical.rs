@@ -14,8 +14,9 @@ mod handoff;
 mod runner;
 pub use handoff::AfterHybrid;
 
-/// A single local Start gesture. No profile, file or reconnect can create
-/// one. The live indicator must have been sampled after that gesture.
+/// Live authorization from a local Start gesture or a separately reviewed,
+/// computer-local startup grant revalidated by the caller. The live indicator
+/// must have been sampled after this authorization.
 #[derive(Clone, Debug)]
 pub struct Approval {
     scope: Scope,

@@ -300,6 +300,14 @@ fn profile_group(pid: u16) -> Group {
 impl Preferences {
     fn follow_profile(&mut self, before: &Contents, group: Group, old: &str, new: Option<&str>) {
         let model = group.model();
+        // A renamed or recreated profile needs a fresh shortcut authorization.
+        if self
+            .hybrid_startup
+            .as_ref()
+            .is_some_and(|grant| grant.references(group, old))
+        {
+            self.hybrid_startup = None;
+        }
         self.active_profiles
             .retain(|unit, choice| choice.follow(unit, group, old, new));
         if let Group::Dedicated(target) = group {

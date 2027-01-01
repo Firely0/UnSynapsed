@@ -31,6 +31,35 @@ fn seed(files: &Files, before: &Contents) {
     persist_checked(&files.desktop, None, &before.desktop).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn shortcut_permission_cannot_follow_a_rename_or_a_recreated_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pid = 0x02b4;
+    let mut app = crate::ui::game_keys::hybrid_transition_tests::keyboard(pid);
+    app.test_desktop(&dir);
+    app.arm_hybrid_choice(
+        pid,
+        "Default",
+        crate::game_input::blocking::hybrid::keys(true, false),
+        true,
+    )?;
+    let before = Contents {
+        desktop: app.desk.prefs.data.clone(),
+        library: app.library.clone(),
+    };
+    let group = Group::Catalog(crate::catalog::PRODUCTS[&pid].model);
+    for new in [Some("Office"), None] {
+        let mut prefs = before.desktop.clone();
+        prefs.follow_profile(&before, Group::Catalog(NAGA_V2), "Default", new);
+        prefs.follow_profile(&before, group, "Other", new);
+        assert!(prefs.hybrid_startup.is_some());
+        prefs.follow_profile(&before, group, "Default", new);
+        assert!(prefs.hybrid_startup.is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn a_reviewed_rename_preserves_exact_macro_slots_and_requires_new_playback_approval() -> Result<()>
 {

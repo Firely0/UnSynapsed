@@ -61,6 +61,55 @@ fn executable_name(bytes: &[u8]) -> Option<String> {
     Some(value.downcast::<NSString>().ok()?.to_string())
 }
 
+/// Only the declared local bundle icon, not arbitrary resources or a URL.
+#[cfg(target_os = "macos")]
+pub(super) fn icon(bundle: &Path) -> Option<PathBuf> {
+    use objc2_foundation::{
+        NSData, NSDictionary, NSPropertyListReadOptions, NSPropertyListSerialization, NSString,
+        ns_string,
+    };
+    let contents = bundle.join("Contents");
+    let plist = contents.join("Info.plist");
+    let resources = contents.join("Resources");
+    if !folder(&resources) || !ordinary(&plist) || !plist.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(plist)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    // SAFETY: immutable NSData owns the copied bytes; no bundle is loaded.
+    let root = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(
+            &NSData::with_bytes(&bytes),
+            NSPropertyListReadOptions::Immutable,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()?;
+    let dict = root.downcast::<NSDictionary>().ok()?;
+    let value = dict.objectForKey(ns_string!("CFBundleIconFile"))?;
+    let name = value.downcast::<NSString>().ok()?.to_string();
+    if name.is_empty()
+        || name.len() > 255
+        || name.contains(['/', '\\', ':'])
+        || matches!(name.as_str(), "." | "..")
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut file = resources.join(name);
+    if file.extension().is_none() {
+        file.set_extension("icns");
+    }
+    (clean(&file) && ordinary(&file) && file.is_file()).then_some(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

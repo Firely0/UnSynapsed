@@ -116,6 +116,7 @@ fn installation(store: &'static str, label: Option<&str>, path: PathBuf) -> Opti
         folder: parent.to_owned(),
         executable: Some(executable),
         cover: None,
+        icon: None,
     })
 }
 

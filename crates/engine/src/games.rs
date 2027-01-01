@@ -35,9 +35,20 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Gallery classification is independent of process matching and profile grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    Game,
+    Program,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Game {
+    /// Older libraries have no category. The UI can infer it from local discoveries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<Category>,
     // Absent in existing libraries. Keep the original process-lifetime behavior.
     pub while_focused: bool,
     pub local_dpi: bool,
@@ -49,6 +60,9 @@ pub struct Game {
     pub program: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package: Option<installed::PackageApp>,
+    /// Storefront provenance for the gallery only, never a launch target or grant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<[u8; 32]>,
     pub removed: bool,
@@ -228,6 +242,10 @@ impl Game {
             |s: &str| !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
         self.title.len() <= 256
             && !self.title.chars().any(char::is_control)
+            && self
+                .discovery_id
+                .as_deref()
+                .is_none_or(installed::valid_discovery_id)
             && self.audio.iter().all(|(&model, item)| item.valid(model))
             && self.devices.values().all(|s| (1..=8).contains(&s.id))
             && self.direct_slots.iter().all(|model| {

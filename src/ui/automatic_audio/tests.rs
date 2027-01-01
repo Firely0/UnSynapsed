@@ -3,7 +3,7 @@ use super::*;
 use crate::i18n::uppercase;
 
 #[test]
-fn only_explicit_receivers_in_the_enabled_direction_and_mode_are_polled() {
+fn only_saved_endpoint_keys_in_the_enabled_direction_and_mode_are_requested() {
     let entry = |id, hs80| Entry {
         key: [id; 32],
         label: "Headset".into(),
@@ -37,7 +37,7 @@ fn only_explicit_receivers_in_the_enabled_direction_and_mode_are_polled() {
     normal.enabled = true;
     assert_eq!(
         requested(&normal, &gaming, Some(false)),
-        BTreeSet::from([[1; 32], [2; 32]])
+        BTreeSet::from([[1; 32], [2; 32], [3; 32]])
     );
     assert!(requested(&normal, &gaming, None).is_empty());
 }
@@ -51,6 +51,7 @@ fn closing_or_changing_settings_revokes_work_and_discards_late_replies() {
         let cancelled = Arc::new(AtomicBool::new(false));
         app.automatic_audio.playback.pending = Some(Pending {
             write: true,
+            manual: false,
             guarded: true,
             links: Vec::new(),
             mode: None,
@@ -243,6 +244,7 @@ fn pending_audio_switch_tracks_presence_even_when_os_endpoints_are_unchanged() {
         let mut state = Direction {
             pending: Some(Pending {
                 write: true,
+                manual: false,
                 guarded: true,
                 links: vec![first, second],
                 mode: None,
@@ -616,4 +618,120 @@ fn automatic_audio_presence_requires_a_single_primary_arrival() {
     app.hardware.units.clear();
     app.hardware.inventory_current = false;
     assert_eq!(app.audio_unit(pid), None);
+}
+
+#[test]
+fn explicit_refresh_cancels_old_scan_and_checks_saved_disabled_priorities() {
+    let ctx = Context::default();
+    let now = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let entry = Entry {
+        key: [2; 32],
+        label: "Headset".into(),
+        pid: None,
+        hs80: true,
+    };
+    let normal = Rules {
+        enabled: false,
+        order: vec![entry],
+    };
+    let mut state = Direction {
+        next: Some(now + COOLDOWN),
+        pending: Some(Pending {
+            write: false,
+            manual: false,
+            guarded: false,
+            links: Vec::new(),
+            mode: None,
+            cancelled: Arc::clone(&cancelled),
+            reply: rx,
+        }),
+        ..Direction::default()
+    };
+    state.refresh(now);
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(state.refresh_requested && state.next.is_none());
+    assert_eq!(state.manual_since(now), Some(now));
+    assert_eq!(state.manual_since(now + FRESH), None);
+    assert_eq!(receiver_keys(&normal.order), BTreeSet::from([[2; 32]]));
+    assert!(
+        selected_receivers(&ModeRules {
+            normal: &normal,
+            gaming: &Rules::default(),
+            keep: false,
+            active: None,
+        })
+        .is_empty()
+    );
+    tx.send(Err("late response".into())).unwrap();
+    assert!(!state.poll(&ctx));
+    assert!(state.refresh_requested && state.error.is_none());
+}
+
+#[test]
+fn manual_receiver_read_updates_display_but_never_returns_a_routing_scan() {
+    use crate::catalog::levels::outputs::Output;
+    let ctx = Context::default();
+    let output = Output {
+        key: [2; 32],
+        label: "Headset".into(),
+        pid: None,
+        blade: None,
+    };
+    let mut entry = Entry::from(&output);
+    entry.hs80 = true;
+    let mut state = Direction::default();
+    for (manual, requested, status, expected) in [
+        (true, true, Availability::Offline, "Disconnected"),
+        (false, false, Availability::Unknown, "Disconnected"),
+        (true, true, Availability::Ready, "Connected"),
+        (false, true, Availability::Unknown, "Unknown"),
+    ] {
+        let keys = if requested {
+            BTreeSet::from([entry.key])
+        } else {
+            BTreeSet::new()
+        };
+        let (tx, rx) = mpsc::channel();
+        state.pending = Some(Pending {
+            write: false,
+            manual,
+            guarded: requested,
+            links: Vec::new(),
+            mode: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            reply: rx,
+        });
+        tx.send(Ok((
+            List {
+                active: output.key,
+                available: vec![output.clone()],
+            },
+            Observation::Scan(Headsets::from([(entry.key, status)]), keys),
+        )))
+        .unwrap();
+        assert_eq!(state.poll(&ctx), !manual);
+        assert_eq!(state.headsets.get(&entry.key), Some(&status));
+        assert_eq!(entry_status(&entry, &state, |_| None), Some(tr(expected)));
+    }
+}
+
+#[test]
+fn gaming_mode_transition_invalidates_scan_delay_and_observation_cutoff() {
+    let now = Instant::now();
+    let mut state = Direction {
+        mode: Some(false),
+        next: Some(now + COOLDOWN),
+        last_observation: Some(now),
+        ..Direction::default()
+    };
+    state.refresh_mode(Some(false));
+    assert!(state.next.is_some());
+    for mode in [Some(true), None, Some(false)] {
+        state.refresh_mode(mode);
+        assert!(state.next.is_none() && state.last_observation.is_none());
+        state.next = Some(now + COOLDOWN);
+        state.last_observation = Some(now);
+    }
 }

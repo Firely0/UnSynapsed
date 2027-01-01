@@ -95,7 +95,24 @@ impl<'a> Rows<'a> {
                         } else if !self.available(game, &part) {
                             ui.colored_label(SOFT, tr("Unavailable"));
                         }
-                        if self.current && !game.removed && small(ui, tr("Remove link")).clicked() {
+                        if self.current
+                            && !game.removed
+                            && self
+                                .app
+                                .games
+                                .profile
+                                .as_ref()
+                                .is_none_or(|filter| match &part {
+                                    Part::Input(key, _) => key.device_model() == filter.model,
+                                    Part::Slot(model, _) | Part::Audio(model, ..) => {
+                                        *model == filter.model
+                                    }
+                                    Part::Lighting(target, _) | Part::Scene(target, _) => {
+                                        *target == Output::model(filter.model)
+                                    }
+                                })
+                            && small(ui, tr("Remove link")).clicked()
+                        {
                             edit = Some(Edit::Remove(id.to_owned(), part));
                         }
                     });

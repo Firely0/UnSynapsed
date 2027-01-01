@@ -38,6 +38,10 @@ in place. Use your system sound settings to change it.
   not open a playback or recording stream. Active mixer, surround, microphone
   test and audio routing sessions can pause switching. If the operating
   system has no current default, set one in its sound settings first.
+- **Refresh audio devices** checks saved receiver connections in that direction
+  once, including when Automatic is off. Entering or leaving confirmed Gaming
+  Mode starts a fresh scan for the new active rules. A failed link check remains
+  unknown; it never authorizes switching to a receiver.
 - If a device shows as unavailable after a driver change, check its name in
   system sound settings. Remove the old entry and add the current one.
 
@@ -106,7 +110,8 @@ and analog devices follow the OS availability report.
 ### Corsair HS80 MAX Wireless
 
 On Windows, a selected HS80 MAX receiver in an enabled, active list can receive
-read requests for its identity, headset presence and battery status. The check
+read requests for its identity, headset presence and battery status. An explicit
+refresh of its saved priority list also requests those reads. The check
 requires USB `1B1C:0A97` and a single matching HID control interface in the
 same physical device container. Simply opening Audio does not start this
 check. It changes no headset settings and requires no Corsair application.

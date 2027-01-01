@@ -296,6 +296,20 @@ fn hybrid_toggle(ui: &mut Ui, form: &mut Form, pid: u16, loading: bool) -> bool 
     enabled
 }
 #[cfg(windows)]
+fn hybrid_choices(form: &Form, pid: u16) -> (bool, [bool; 2]) {
+    let enabled = |label: &str| {
+        matches!(
+            form.get(&key("Customize", TITLE, label)),
+            Some(Preference::Toggle(true))
+        )
+    };
+    (
+        gaming::hybrid::opt_in_key(pid).is_some_and(enabled),
+        [gaming::hybrid::ALT_TAB, gaming::hybrid::ALT_F4].map(enabled),
+    )
+}
+
+#[cfg(windows)]
 fn hybrid_saved(form: &Form, pid: u16) -> bool {
     gaming::hybrid::enabled_for(pid, &form.saved)
         && ![
@@ -624,9 +638,14 @@ impl App {
                 }),
             );
             if command(ui, tr("Stop Advanced Shortcut Control")).clicked() {
-                self.stop_keyboard_blocks();
+                self.user_stop_keyboard_blocks();
             }
             return;
+        }
+        if self.hybrid_startup_remembered(pid)
+            && command(ui, tr("Stop Advanced Shortcut Control")).clicked()
+        {
+            self.revoke_hybrid_startup(pid);
         }
         if !ready
             || !self.shortcut_session_allowed()
@@ -674,18 +693,33 @@ impl App {
         } else {
             "Start"
         };
-        if ui
-            .push_id(self.hybrid_start_id(pid, profile, keys), |ui| {
-                command(ui, tr(action))
+        let id = self.hybrid_start_id(pid, profile, keys);
+        let start = ui.push_id(id, |ui| command(ui, tr(action))).inner.clicked();
+        let remember = ui
+            .push_id((id, "remember"), |ui| {
+                ui.add(
+                    Button::new(tr(if blocking {
+                        "Start on all keyboards now and on future launches"
+                    } else {
+                        "Start now and on future launches"
+                    }))
+                    .wrap()
+                    .corner_radius(4),
+                )
             })
             .inner
-            .clicked()
-        {
-            if let Err(e) = self.arm_hybrid(pid, profile, keys) {
-                self.info(format!("{e:#}"));
-            }
-            ui.ctx().request_repaint();
+            .clicked();
+        let result = if start {
+            self.arm_hybrid(pid, profile, keys)
+        } else if remember {
+            self.arm_hybrid_choice(pid, profile, keys, true)
+        } else {
+            return;
+        };
+        if let Err(e) = result {
+            self.info(format!("{e:#}"));
         }
+        ui.ctx().request_repaint();
     }
     pub(in crate::ui) fn verify_keyboard_blocks(
         &mut self,
@@ -796,6 +830,8 @@ impl App {
                 .arrival(pid)
                 .is_some_and(|unit| unit.pid == pid && !unit.bluetooth);
         let mut hybrid = false;
+        #[cfg(windows)]
+        let before = hybrid_supported.then(|| hybrid_choices(form, pid));
         self.local_gesture(ui, p, form, |ui, f| {
             if g.hardware.is_none() && control.is_none() {
                 local_picker(
@@ -844,8 +880,13 @@ impl App {
                 .inner;
         });
         #[cfg(windows)]
-        if hybrid_supported {
-            // An unsaved opt-out or mask change still revokes the live session.
+        if let Some(previous) = before {
+            // Compare the gesture itself. An immediate save can have cleared
+            // the draft, and an unsuccessful save must not retry every frame.
+            let current = hybrid_choices(form, pid);
+            if previous != current {
+                self.hybrid_choices_changed(pid, &profile, previous.1 != current.1);
+            }
             if self.hybrid_opted_in(pid) && (!hybrid || !hybrid_saved(form, pid)) {
                 self.stop_keyboard_blocks();
             }
@@ -1139,6 +1180,18 @@ mod hybrid_ui_tests {
                     blocking
                 );
                 assert_eq!(before.iter().any(|s| s == tr("Start")), !blocking);
+                assert_eq!(
+                    before
+                        .iter()
+                        .any(|s| s == tr("Start on all keyboards now and on future launches")),
+                    blocking
+                );
+                assert_eq!(
+                    before
+                        .iter()
+                        .any(|s| s == tr("Start now and on future launches")),
+                    !blocking
+                );
                 let warning = trf!(
                     "Optional shortcut blocking affects all keyboards until you stop it, change profiles or exit. Selected shortcuts include {0}.",
                     crate::ui::game_keys::labels::blocked(keys)

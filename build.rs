@@ -127,7 +127,12 @@ fn main() {
     resource(&mut res, 0, 0, &[]);
     // RT_GROUP_ICON uses the ICO directory with resource IDs in place of offsets.
     let mut group = ico[..6].to_vec();
-    for (n, entry) in ico[6..6 + count * 16].chunks_exact(16).enumerate() {
+    for (n, entry) in ico[6..6 + count * 16]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let id = (n + 1) as u16;
         let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
         let start = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;

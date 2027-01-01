@@ -16,7 +16,7 @@ fn pick(
     let title = |k: &LocalKeys| format!("{} · {}", device_name(k.model), k.profile);
     ui.label(label);
     ComboBox::from_id_salt(("game-local", id))
-        .width(320.0f32.min(ui.available_width()))
+        .width(ui.available_width().max(1.))
         .truncate()
         .selected_text(current.as_ref().map_or_else(|| tr("None").into(), title))
         .show_ui(ui, |ui| {
@@ -35,58 +35,87 @@ fn available<'a>(
     profiles
         .iter()
         .filter(|key| {
-            !assigned.contains(&key.model) || current.is_some_and(|k| k.model == key.model)
+            !assigned.contains(&key.device_model())
+                || current.is_some_and(|k| k.device_model() == key.device_model())
         })
         .collect()
 }
 
-pub(super) fn show(
+/// A card edits only one model. Never remove another mouse or keyboard
+/// to make room for a new choice. Slot conflicts must be removed explicitly.
+pub(super) fn show_model(
     ui: &mut Ui,
+    model: u16,
     rule: &mut Game,
     keyboards: &[LocalKeys],
     mice: &[LocalKeys],
     lights: &[lighting::Choices],
 ) -> bool {
-    let mut changed = false;
-    let mut assigned = rule
-        .local_inputs()
-        .map(|k| k.model)
-        .collect::<BTreeSet<_>>();
-    let mut rows = rule
+    let old_keyboard = rule
         .keyboard_inputs()
-        .cloned()
-        .map(Some)
-        .collect::<Vec<_>>();
-    rows.push(None);
-    for (index, row) in rows.iter_mut().enumerate() {
-        let old = row.clone();
-        let options = available(keyboards, &assigned, old.as_ref());
-        let label = if index != 0 && old.is_none() {
-            tr("Add keyboard or keypad")
-        } else {
-            tr("Keyboard or keypad")
-        };
-        pick(ui, ("keyboard", index), label, row, &options);
-        if *row != old {
-            if let Some(key) = &old {
-                assigned.remove(&key.model);
+        .find(|k| k.device_model() == model)
+        .cloned();
+    let old_mouse = rule
+        .mouse
+        .as_ref()
+        .filter(|k| k.device_model() == model)
+        .cloned();
+    let assigned = rule
+        .local_inputs()
+        .map(LocalKeys::device_model)
+        .collect::<BTreeSet<_>>();
+    let keys: Vec<_> = available(keyboards, &assigned, old_keyboard.as_ref())
+        .into_iter()
+        .filter(|k| k.device_model() == model)
+        .collect();
+    let mouse_keys: Vec<_> = mice.iter().filter(|k| k.device_model() == model).collect();
+    let mut changed = false;
+    let blocked = rule.devices.contains_key(&model);
+    let mut keyboard = old_keyboard.clone();
+    ui.add_enabled_ui(
+        (!blocked && old_mouse.is_none()) || old_keyboard.is_some(),
+        |ui| {
+            pick(
+                ui,
+                ("keyboard", model as usize),
+                tr("Keyboard or keypad"),
+                &mut keyboard,
+                &keys,
+            );
+        },
+    );
+    if keyboard != old_keyboard && (!blocked || keyboard.is_none()) {
+        lighting::follow_selection(lights, rule, old_keyboard.as_ref(), keyboard.as_ref());
+        let mut rows = rule.keyboard_inputs().cloned().collect::<Vec<_>>();
+        if let Some(index) = rows.iter().position(|k| k.device_model() == model) {
+            if let Some(key) = keyboard {
+                rows[index] = key;
+            } else {
+                rows.remove(index);
             }
-            if let Some(key) = row.as_ref() {
-                assigned.insert(key.model);
-            }
-            lighting::follow_selection(lights, rule, old.as_ref(), row.as_ref());
-            changed = true;
+        } else if let Some(key) = keyboard {
+            rows.push(key);
         }
+        rule.set_keyboards(rows);
+        changed = true;
     }
-    if changed {
-        rule.set_keyboards(rows.into_iter().flatten());
-    }
-    let mut mouse = rule.mouse.clone();
-    let options = available(mice, &assigned, mouse.as_ref());
-    pick(ui, ("mouse", 0), tr("Mouse"), &mut mouse, &options);
-    if mouse != rule.mouse {
-        let old = rule.mouse.take();
-        lighting::follow_selection(lights, rule, old.as_ref(), mouse.as_ref());
+    let mut mouse = old_mouse.clone();
+    let other_mouse = rule.mouse.is_some() && old_mouse.is_none();
+    ui.add_enabled_ui(
+        (!blocked && !other_mouse && !rule.keyboard_inputs().any(|k| k.device_model() == model))
+            || old_mouse.is_some(),
+        |ui| {
+            pick(
+                ui,
+                ("mouse", model as usize),
+                tr("Mouse"),
+                &mut mouse,
+                &mouse_keys,
+            );
+        },
+    );
+    if mouse != old_mouse && !other_mouse && (!blocked || mouse.is_none()) {
+        lighting::follow_selection(lights, rule, old_mouse.as_ref(), mouse.as_ref());
         rule.mouse = mouse;
         rule.local_dpi = false;
         changed = true;

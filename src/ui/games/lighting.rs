@@ -10,22 +10,6 @@ pub(super) struct Choices {
     pub(super) scenes: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum Source {
-    None,
-    Profile(String),
-    Scene(String),
-}
-impl Source {
-    fn label(&self) -> String {
-        match self {
-            Self::None => tr("None").into(),
-            Self::Profile(name) => trf!("Profile · {0}", name),
-            Self::Scene(name) => trf!("Scene · {0}", name),
-        }
-    }
-}
-
 pub(super) fn choices(app: &App, rule: &Game) -> Vec<Choices> {
     let scenes = app.room_scenes();
     let mut outputs = app.scene_outputs();
@@ -117,56 +101,62 @@ pub(super) fn follow_selection(
     }
 }
 
-pub(super) fn show(ui: &mut Ui, choices: &[Choices], rule: &mut Game) {
-    if choices.is_empty() {
-        return;
+/// Separate selectors share the existing mutually exclusive storage. Merely
+/// opening a card (including a missing scene) never changes either field.
+fn select_light(rule: &mut Game, target: Output, scene: bool, selected: Option<String>) {
+    if scene {
+        rule.scenes.remove(&target);
+        if let Some(name) = selected {
+            rule.profile_lighting.remove(&target);
+            rule.scenes.insert(target, name);
+        }
+    } else {
+        rule.profile_lighting.remove(&target);
+        if let Some(name) = selected {
+            rule.scenes.remove(&target);
+            rule.profile_lighting.insert(target, name);
+        }
     }
-    ui.separator();
-    overline(ui, tr("LIGHTING"));
-    caption(
-        ui,
-        tr(
-            "Choose device profile lighting or a Studio scene. None leaves that device alone. Previous lighting returns when the link ends.",
-        ),
-    );
-    for c in choices {
-        let t = c.target;
-        let mut selected = if let Some(name) = rule.profile_lighting.get(&t) {
-            Source::Profile(name.clone())
-        } else if let Some(name) = rule.scenes.get(&t) {
-            Source::Scene(name.clone())
+}
+
+pub(super) fn show_model(ui: &mut Ui, c: &Choices, rule: &mut Game) {
+    for (scene, label, names) in [
+        (false, "Lighting", &c.profiles),
+        (true, "Studio", &c.scenes),
+    ] {
+        let old = if scene {
+            rule.scenes.get(&c.target)
         } else {
-            Source::None
-        };
-        let mut items = vec![Source::None];
-        items.extend(c.profiles.iter().cloned().map(Source::Profile));
-        items.extend(c.scenes.iter().cloned().map(Source::Scene));
-        let label = if items.contains(&selected) {
-            selected.label()
-        } else {
-            trf!("{0} · Unavailable", selected.label())
-        };
-        ui.label(c.label);
-        ComboBox::from_id_salt(("scene", t))
-            .width(ui.available_width())
+            rule.profile_lighting.get(&c.target)
+        }
+        .cloned();
+        if old.is_none() && names.is_empty() {
+            continue;
+        }
+        let mut selected = old.clone();
+        let title = old.as_ref().map_or_else(
+            || tr("None").to_owned(),
+            |name| {
+                if names.contains(name) {
+                    name.clone()
+                } else {
+                    trf!("{0} · Unavailable", name)
+                }
+            },
+        );
+        ui.label(tr(label));
+        ComboBox::from_id_salt(("game-lighting", c.target, scene))
+            .width(ui.available_width().max(1.))
             .truncate()
-            .selected_text(label)
+            .selected_text(title)
             .show_ui(ui, |ui| {
-                for item in items {
-                    let label = item.label();
-                    ui.selectable_value(&mut selected, item, label);
+                ui.selectable_value(&mut selected, None, tr("None"));
+                for name in names {
+                    ui.selectable_value(&mut selected, Some(name.clone()), name);
                 }
             });
-        rule.scenes.remove(&t);
-        rule.profile_lighting.remove(&t);
-        match selected {
-            Source::Profile(name) => {
-                rule.profile_lighting.insert(t, name);
-            }
-            Source::Scene(name) => {
-                rule.scenes.insert(t, name);
-            }
-            Source::None => {}
+        if selected != old {
+            select_light(rule, c.target, scene, selected);
         }
     }
 }
@@ -174,6 +164,22 @@ pub(super) fn show(ui: &mut Ui, choices: &[Choices], rule: &mut Game) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_lighting_and_studio_remain_exclusive_without_touching_siblings() {
+        let mut game = Game::new_link();
+        let target = Output::Product(0xa7);
+        let other = Output::Mouse;
+        game.profile_lighting.insert(other, "Other".into());
+        select_light(&mut game, target, false, Some("Profile".into()));
+        select_light(&mut game, target, true, Some("Scene".into()));
+        assert!(!game.profile_lighting.contains_key(&target));
+        assert_eq!(game.scenes[&target], "Scene");
+        select_light(&mut game, target, false, None);
+        assert_eq!(game.scenes[&target], "Scene");
+        select_light(&mut game, target, false, Some("Profile".into()));
+        assert!(!game.scenes.contains_key(&target));
+        assert_eq!(game.profile_lighting[&other], "Other");
+    }
     #[test]
     fn lighting_follows_new_profiles_but_keeps_previous_none_and_scene_choices() {
         let model = 0xa7;

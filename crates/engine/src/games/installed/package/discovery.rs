@@ -209,6 +209,7 @@ impl Registration {
                 folder: self.folder.clone(),
                 executable: (!review).then_some(file),
                 cover: None,
+                icon: None,
             });
         }
     }
