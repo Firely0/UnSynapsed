@@ -10056,6 +10056,7 @@
   "Tilt": "Нахил",
   "Tilt  {0}": "Нахил  {0}",
   "Tilt left": "Нахил ліворуч",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "Для нахилу коліщатка потрібен окремий сигнал кнопки або горизонтального прокручування. Саме лише вертикальне прокручування не запускає дію.",
   "Tilt right": "Нахил праворуч",
   "Time": "Час",
   "Time Alignment": "Вирівнювання в часі",

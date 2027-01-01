@@ -34,7 +34,8 @@ const SIZE: usize = 8 + 2 + 24 + 8 + 4 + 4;
 const READY: u8 = 0;
 const VERIFIED: u8 = 0x7f;
 const DOWN: u8 = 0x80;
-const COUNT: usize = NUMBERS.len() + 6;
+const FIRST_TILT: usize = NUMBERS.len() + 6;
+const COUNT: usize = FIRST_TILT + 2;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 fn packet(change: u8, sent: u32) -> [u8; 5] {
@@ -341,7 +342,7 @@ fn listen() -> Result<()> {
             WM_CLOSE => break,
             WM_TIMER => edges.refresh()?,
             WM_INPUT => {
-                let event = sources.read(&request, &msg);
+                let event = sources.read(&request, &msg, &edges);
                 // SAFETY: normal cleanup of this WM_INPUT. No legacy
                 // messages are suppressed or synthesized by this helper.
                 unsafe { DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam) };

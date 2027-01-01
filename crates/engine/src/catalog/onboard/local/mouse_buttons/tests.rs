@@ -153,7 +153,7 @@ fn mouse_button_sessions_match_the_exact_factory_keyboard_collection() {
                 );
                 assert_eq!(
                     Port::Mouse.matches(pid, &path),
-                    pid == DOCK && mi == 0 && col.is_empty()
+                    matches!(pid, 0x003e..=0x0040) && mi == 0 && col.is_empty()
                 );
             }
         }
@@ -168,14 +168,18 @@ fn mouse_button_sessions_match_the_exact_factory_keyboard_collection() {
             assert!(Request::decode(&r.encode()).is_none());
         }
     }
-    for pid in [0x25, 0x45] {
+    for pid in [0x25, 0x44, 0x45] {
         let mouse = format!(r"\\?\HID#VID_1532&PID_{pid:04X}&MI_00#sender#{{mouse}}");
         assert!(Port::Mouse.matches(pid, &mouse));
         assert!(!Port::Mouse.matches(pid, &mouse.replace("MI_00", "MI_01")));
         assert!(!Port::Keys.matches(pid, &mouse.replace("MI_00", "MI_01")));
         let mut r = Request {
             pid,
-            selection: 63 << 12,
+            selection: match pid {
+                0x25 => 63 << 12,
+                0x44 => 3 << FIRST_TILT,
+                _ => 255 << 12,
+            },
             ..request()
         };
         assert_eq!(Request::decode(&r.encode()), Some(r.clone()));
@@ -351,7 +355,7 @@ fn thumb_edges_ignore_typing_inherited_repeats_and_unselected_keys() -> Result<(
 #[test]
 fn secondary_mouse_edges_and_wheel_pulses_leave_primary_and_tilt_alone() -> Result<()> {
     let mut edges = Edges {
-        selection: request().selection,
+        selection: (1 << FIRST_TILT) - 1,
         ..Default::default()
     };
     let mut sent = Vec::new();
@@ -369,7 +373,7 @@ fn secondary_mouse_edges_and_wheel_pulses_leave_primary_and_tilt_alone() -> Resu
         (RI_MOUSE_WHEEL, 90),
         (RI_MOUSE_WHEEL, -120),
     ] {
-        edges.accept(Event::Mouse(flags as u16, delta), &mut send)?;
+        edges.accept(edges.pointer(flags as u16, delta, 0x60).unwrap(), &mut send)?;
     }
     assert_eq!(
         sent,
@@ -378,8 +382,64 @@ fn secondary_mouse_edges_and_wheel_pulses_leave_primary_and_tilt_alone() -> Resu
     assert_eq!(edges.down, 0);
     assert!(
         edges
-            .accept(Event::Mouse(RI_MOUSE_WHEEL as u16, i16::MIN), |_| panic!())
+            .accept(
+                edges.pointer(RI_MOUSE_WHEEL as u16, i16::MIN, 0).unwrap(),
+                |_| panic!()
+            )
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn tilt_needs_a_selected_switch_and_never_infers_it_from_vertical_scrolling() -> Result<()> {
+    for pid in [WIRED, DOCK, 0x40, 0x15, 0x25, 0x36, 0x44, 0x45, 0x46] {
+        let r = Request {
+            pid,
+            selection: 3 << FIRST_TILT,
+            ..request()
+        };
+        assert_eq!(
+            Request::decode(&r.encode()).is_some(),
+            matches!(pid, 0x3e..=0x40 | 0x44 | 0x45)
+        );
+    }
+    let mut edges = Edges {
+        selection: 3 << FIRST_TILT,
+        ..Default::default()
+    };
+    let mut emitted = Vec::new();
+    for (flags, delta, raw) in [
+        (RI_MOUSE_WHEEL, 120, 0),
+        (RI_MOUSE_HWHEEL, 40, 0),
+        (RI_MOUSE_WHEEL, -120, 0),
+        (RI_MOUSE_HWHEEL, 80, 0),
+        (RI_MOUSE_HWHEEL, -120, 0),
+        (RI_MOUSE_HWHEEL | RI_MOUSE_WHEEL, 120, 0),
+        (RI_MOUSE_HWHEEL, 120, 0x40),
+        (RI_MOUSE_WHEEL, 120, 0x40),
+        (0, 0, 0x40),
+        (RI_MOUSE_HWHEEL, 120, 0),
+        (0, 0, 0x20),
+        (0, 0, 0),
+    ] {
+        if let Some(event) = edges.pointer(flags as u16, delta, raw) {
+            edges.accept(event, |n| {
+                emitted.push(request().event(packet(n, 1), 1).unwrap());
+                Ok(())
+            })?;
+        }
+    }
+    let right = Button::RightTilt as u8;
+    let left = Button::LeftTilt as u8;
+    assert_eq!(
+        emitted,
+        [right, left, right, left]
+            .into_iter()
+            .flat_map(|k| [(k, true), (k, false)])
+            .collect::<Vec<_>>()
+    );
+    assert!(edges.pointer(0, 0, 0x1f).is_none());
+    assert_eq!(edges.down, 0);
     Ok(())
 }

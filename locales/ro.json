@@ -10056,6 +10056,7 @@
   "Tilt": "Înclinare",
   "Tilt  {0}": "Înclinați {0}",
   "Tilt left": "Înclinați spre stânga",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "Înclinarea rotiței necesită un semnal distinct de buton sau de derulare orizontală. Derularea verticală singură nu declanșează acțiunea.",
   "Tilt right": "Înclinați la dreapta",
   "Time": "Timp",
   "Time Alignment": "Alinierea timpului",

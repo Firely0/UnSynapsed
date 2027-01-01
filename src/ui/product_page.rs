@@ -1797,9 +1797,10 @@ impl App {
         let view = *views.get(view_index)?;
         let profile = pick.as_ref().and_then(|v| v.profile);
         let shift = pick.as_ref().map_or(self.product.layer == 1, |v| v.shift);
-        let side_key = plates::side_id(p.model, view);
+        let (art_model, side_key) = plates::mouse_art(p.model, view);
+        let image_id = side_key.unwrap_or(art_model);
         let diagram = plates::DIAGRAMS
-            .get(&side_key.unwrap_or(p.model))
+            .get(&image_id)
             .filter(|_| side_key.is_some() || view == "Top view");
         let visible = p
             .layout()
@@ -1808,8 +1809,9 @@ impl App {
             .enumerate()
             .filter(|(_, b)| b.view == view)
             .collect::<Vec<_>>();
-        let fixed_thumb =
-            crate::game_keys::mouse_ports::model(p) && view == crate::game_keys::mouse_ports::SIDE;
+        let fixed_thumb = diagram.is_none()
+            && crate::game_keys::mouse_ports::model(p)
+            && view == crate::game_keys::mouse_ports::SIDE;
         let grid = fixed_thumb
             || visible.len() > 20
             || (p.family != "Mouse" && visible.iter().filter(|(_, b)| b.x.is_some()).count() >= 10);
@@ -1869,7 +1871,7 @@ impl App {
                     ui,
                     &self.artwork,
                     &mut self.tops,
-                    p.model,
+                    art_model,
                     top_origin,
                     self.hardware.plates.get(&p.pid).copied(),
                 )
@@ -1894,7 +1896,6 @@ impl App {
             .filter(|_| pick.is_none())
             .map(|b| self.controller_drop(ui, p, b))
             .unwrap_or_default();
-        let image_id = side_key.unwrap_or(p.model);
         let images = if side_key.is_some() {
             &self.sides
         } else {
@@ -1932,7 +1933,10 @@ impl App {
             let highlight = changed && !inactive;
             let physical = hand::physical(left_handed, &p.layout().buttons, key);
             let group = diagram.and_then(|d| d.groups.get(&physical.id));
-            let callout = diagram.and_then(|d| d.labels.get(group.unwrap_or(&physical.id)));
+            let callout = diagram.and_then(|d| {
+                let id = group.map_or(physical.id.as_str(), String::as_str);
+                d.labels.get(plates::callout_id(art_model, id))
+            });
             let side = usize::from(group.map_or_else(
                 || callout.map_or(physical.side != "left", |c| c.right()),
                 |g| g != "left",
@@ -2162,7 +2166,8 @@ impl App {
                             border(ui, rect(top_origin, -43.5, 245., 87., 43.), 8, ink);
                         }
                     }
-                } else {
+                }
+                if callout.is_none() || art_model == 0x0053 && p.model != art_model {
                     let (fill, outline) = customize::keycap_overlay(highlight, hover);
                     ui.painter()
                         .circle(point, 15., PANEL, Stroke::new(1., EDGE));
@@ -2314,30 +2319,35 @@ impl App {
         }
         self.local_activation(ui, p);
         if mouse_ports::model(p)
+            && self.product.editing.is_none()
             && (mouse_ports::dock(p.pid)
                 || input_views(p).get(self.product.view) == Some(&mouse_ports::SIDE))
         {
-            let top = self.product.view == 0
+            let layers = self
+                .library
+                .products
+                .get(&p.model)
+                .and_then(|set| set.entries.get(&set.selected));
+            let desktop_wheel = self.product.view == 0
                 && self.product.layer == 0
-                && !crate::game_input::device_scoped();
-            let editing = self.product.editing.and_then(|i| p.layout().buttons.get(i));
-            if top
-                && editing.is_none()
-                && self
-                    .library
-                    .products
-                    .get(&p.model)
-                    .and_then(|set| set.entries.get(&set.selected))
-                    .is_some_and(|layers| {
-                        layers[0]
-                            .iter()
-                            .any(|(id, a)| mouse_ports::disabled_wheel(p.pid, id, a))
-                    })
-            {
+                && !crate::game_input::device_scoped()
+                && layers.is_some_and(|layers| {
+                    layers[0]
+                        .iter()
+                        .any(|(id, a)| mouse_ports::disabled_wheel(p.pid, id, a))
+                });
+            if desktop_wheel {
                 ui.vertical_centered(|ui| caption(ui, tr(game_keys::WHEEL_SCOPE)));
-            } else if !top || !editing.is_some_and(|b| mouse_ports::dock_wheel(p.pid, &b.id)) {
-                // For a wheel step the drawer describes the selected action.
-                Self::physical_button_notice(ui, p.pid);
+            } else if !layers.is_some_and(|layers| {
+                p.layout().buttons.iter().any(|b| {
+                    mouse_ports::physical_only(p, b)
+                        && layers.iter().any(|layer| layer.contains_key(&b.id))
+                })
+            }) {
+                // The drawer and the session card explain the scope after selection.
+                ui.vertical_centered(|ui| {
+                    Self::physical_button_notice(ui, p.pid);
+                });
             }
         }
         let (s, _) = ui.allocate_exact_size(vec2(width, 46.), Sense::hover());
@@ -3575,6 +3585,80 @@ mod tests {
     }
 
     #[test]
+    fn illustrated_legacy_buttons_open_the_original_assignment_editor() {
+        use crate::ui::test_input::{drag, frame};
+        let ctx = Context::default();
+        configure(&ctx);
+        for pid in [0x003e, 0x003f, 0x0040, 0x0044, 0x0045] {
+            let p = &PRODUCTS[&pid];
+            let (mut app, _worker) = App::scripted(&ctx);
+            app.page = Screen::Product;
+            app.product.select(p);
+            app.hardware.select(pid);
+            for (i, b) in p
+                .layout()
+                .buttons
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.editable(p))
+            {
+                let side = b.view == crate::game_keys::mouse_ports::SIDE;
+                app.product.view = usize::from(side);
+                app.product.editing = None;
+                let mut origin = Pos2::ZERO;
+                frame(&ctx, 1280., vec![], |ui| {
+                    origin = ui.available_rect_before_wrap().center_top() + vec2(0., 20.);
+                    app.product_map(ui, p, None);
+                });
+                let (art, plate) = plates::mouse_art(pid, &b.view);
+                let pos = if let Some(id) = plate {
+                    let bounds = plates::DIAGRAMS[&id].bounds(origin);
+                    let outline = app.sides.hotspot(id, &b.id, bounds).unwrap();
+                    Rect::from_points(&outline).center()
+                } else {
+                    origin + plates::DIAGRAMS[&art].labels[plates::callout_id(art, &b.id)].end()
+                };
+                frame(
+                    &ctx,
+                    1280.,
+                    drag(pos, pos, PointerButton::Primary).into(),
+                    |ui| {
+                        app.product_map(ui, p, None);
+                    },
+                );
+                assert_eq!(app.product.editing, Some(i), "{pid:04X} {}", b.id);
+                if crate::game_keys::mouse_ports::tilt_input(pid, &b.id) {
+                    let wheel = p
+                        .layout()
+                        .buttons
+                        .iter()
+                        .find(|b| b.id == "ScrollUp")
+                        .unwrap();
+                    for shift in [false, true] {
+                        let kinds = App::layer_kinds(p, b, None, shift);
+                        assert_eq!(
+                            kinds,
+                            App::layer_kinds(p, wheel, None, shift)
+                                .into_iter()
+                                .filter(|kind| *kind != ActionKind::Disabled)
+                                .collect::<Vec<_>>()
+                        );
+                        for kind in [
+                            ActionKind::Shortcut,
+                            ActionKind::MacroRepeat,
+                            ActionKind::Media,
+                            ActionKind::DoubleClick,
+                            ActionKind::Mouse,
+                        ] {
+                            assert!(kinds.contains(&kind));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mouse_button_sessions_show_each_fixed_thumb_switch_without_a_firmware_route() {
         use crate::game_keys::mouse_ports::{self, SIDE};
         let ctx = Context::default();
@@ -3608,7 +3692,11 @@ mod tests {
                 assert!(text.contains(&i.to_string()), "{pid:04X} {text:?}");
             }
             let mut edited = 0;
+            let tilts = matches!(pid, 0x003e..=0x0040);
             for (index, b) in p.layout().buttons.iter().enumerate() {
+                let ordinary = !mouse_ports::dock(pid)
+                    && b.view != SIDE
+                    && !matches!(b.input.as_str(), "ScrollLeft" | "ScrollRight");
                 if !b.editable(p) {
                     continue;
                 }
@@ -3620,21 +3708,20 @@ mod tests {
                 );
                 assert_eq!(
                     kinds.contains(&ActionKind::Disabled),
-                    (!mouse_ports::dock(pid) && b.view != SIDE)
-                        || matches!(b.input.as_str(), "ScrollUp" | "ScrollDown"),
+                    ordinary || matches!(b.input.as_str(), "ScrollUp" | "ScrollDown"),
                     "{pid:04X} {}",
                     b.id
                 );
                 assert_eq!(
                     App::layer_kinds(p, b, None, true).contains(&ActionKind::Disabled),
-                    !mouse_ports::dock(pid) && b.view != SIDE
+                    ordinary
                 );
                 assert!(buttons::physical(p, &b.input, &b.view).is_none());
                 app.edit_product_button(index);
                 assert_eq!(app.product.editing, Some(index));
                 edited += 1;
             }
-            assert_eq!(edited, buttons + 6);
+            assert_eq!(edited, buttons + if tilts { 8 } else { 6 });
             assert!(
                 app.pending.is_none() && app.playback.is_empty() && !app.foreground_inputs(pid)
             );
@@ -4011,6 +4098,34 @@ mod tests {
             assert!(gaming_map_blocked(id, close), "{id}");
         }
         assert!(!gaming_map_blocked("KEY_TAB", close));
+    }
+
+    #[test]
+    fn mouse_tilts_keep_keyboard_mouse_media_and_macro_choices_on_both_sides() {
+        use ActionKind::*;
+        let mut checked = 0;
+        for p in PRODUCTS.values().filter(|p| p.family == "Mouse") {
+            let mut sides = [0, 0];
+            for input in &p.layout().buttons {
+                let side = match input.label.as_str() {
+                    "Tilt left" => 0,
+                    "Tilt right" => 1,
+                    _ => continue,
+                };
+                sides[side] += 1;
+                let route = inputs::route(p, input);
+                let kinds = App::assignment_kinds(p, input, route);
+                assert!(input.editable(p), "{:04X} {}", p.pid, input.id);
+                for kind in [Shortcut, Mouse, Media, MacroRepeat] {
+                    assert!(kinds.contains(&kind), "{:04X} {} {kind:?}", p.pid, input.id);
+                }
+            }
+            if sides != [0, 0] {
+                assert_eq!(sides, [1, 1], "{:04X}", p.pid);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 59);
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn capabilities(fd: RawFd, ty: u16) -> Result<Vec<u16>> {
 
 struct Caps {
     interface: Option<u16>,
+    tilt_buttons: bool,
     key: Vec<u16>,
     rel: Vec<u16>,
     abs: Vec<u16>,
@@ -58,6 +59,7 @@ impl Caps {
     fn read(fd: RawFd) -> Result<Self> {
         Ok(Self {
             interface: None,
+            tilt_buttons: false,
             key: capabilities(fd, KEY)?,
             rel: capabilities(fd, REL)?,
             abs: capabilities(fd, ABS)?,
@@ -421,6 +423,7 @@ mod tests {
     fn consumer() -> Caps {
         Caps {
             interface: None,
+            tilt_buttons: false,
             key: vec![103, 105, 106, 108, 113, 114, 115],
             rel: vec![6, 12],
             abs: vec![ABS_VOLUME],
@@ -479,6 +482,7 @@ mod tests {
     fn keypad_wheel_is_isolated_from_typing_and_mouse_side_pads() -> Result<()> {
         let mut wheel = Caps {
             interface: None,
+            tilt_buttons: false,
             key: (0x110..=0x114).collect(),
             rel: vec![0, 1, WHEEL, WHEEL_HI],
             abs: vec![],
@@ -501,6 +505,7 @@ mod tests {
     fn reject_combined_typing_and_sibling_mouse_collections() {
         let mut c = Caps {
             interface: None,
+            tilt_buttons: false,
             key: vec![113, 114, 115],
             rel: vec![],
             abs: vec![],

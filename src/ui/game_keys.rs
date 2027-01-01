@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 pub(super) use workspaces::DesktopAccess;
 
 pub(super) const LEGACY_MACRO_HINT: &str = "M1–M5 normally send F13–F17 during playback. Those keys on other keyboards may trigger the same actions. Some Fn shortcuts may change while the program has focus.";
+pub(super) const TILT_SIGNAL: &str = "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.";
 pub(super) const WHEEL_SCOPE: &str = "Local button playback disables the selected scroll directions on all mice while the chosen program has focus.";
 const WHEEL_STOP: &str = "Switch away to scroll normally. Stop or unplug the receiver to end the session. Your other assignments stay saved.";
 const WHEEL_ENABLE: &str = "Disable for all mice this session";
@@ -1984,6 +1985,10 @@ impl App {
             if physical {
                 if !Self::physical_button_notice(ui, p.pid) {
                     return;
+                }
+                use crate::game_keys::pointer::Button;
+                if config.uses(Button::LeftTilt as u8) || config.uses(Button::RightTilt as u8) {
+                    caption(ui, tr(TILT_SIGNAL));
                 }
             } else if !wheel {
                 caption(ui, notice(config.warning(mouse)));

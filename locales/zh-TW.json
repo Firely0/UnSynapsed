@@ -10056,6 +10056,7 @@
   "Tilt": "俯仰",
   "Tilt  {0}": "垂直傾斜  {0}",
   "Tilt left": "向左傾斜",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "滾輪傾斜需要獨立的按鈕訊號或水平捲動訊號。僅垂直捲動不會觸發此動作。",
   "Tilt right": "向右傾斜",
   "Time": "時間",
   "Time Alignment": "時間校正",

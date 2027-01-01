@@ -193,12 +193,14 @@ mod tests {
     #[test]
     fn scoped_buttons_count_as_local_only_where_they_can_run() {
         for (pid, ordinary, scoped, wayland) in [
-            (0x003e, 6, 12, true),
-            (0x003f, 0, 18, true),
+            (0x003e, 6, 14, true),
+            (0x003f, 0, 20, true),
+            (0x0040, 6, 14, true),
             (0x0025, 0, 6, true),
             (0x002e, 6, 12, false),
             (0x0036, 6, 6, false),
-            (0x0045, 0, 6, true),
+            (0x0044, 6, 2, true),
+            (0x0045, 0, 8, true),
         ] {
             let a = PRODUCTS[&pid].assignment_support();
             for active in [false, true] {

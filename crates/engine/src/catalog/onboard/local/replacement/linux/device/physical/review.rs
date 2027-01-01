@@ -36,8 +36,10 @@ impl Review {
     }
 
     pub(crate) fn include(&mut self, path: &Path, dir: &Path, keys: &str, rel: &str) -> bool {
+        let interface = selection::interface(self.unit, dir);
         let caps = Caps {
-            interface: selection::interface(self.unit, dir),
+            interface,
+            tilt_buttons: interface == Some(0) && selection::tilt_buttons(self.unit, dir),
             key: codes(keys).unwrap_or_default(),
             rel: codes(rel).unwrap_or_default(),
             abs: Vec::new(),

@@ -10056,6 +10056,7 @@
   "Tilt": "ก้มเงย",
   "Tilt  {0}": "ก้มเงย  {0}",
   "Tilt left": "เอียงซ้าย",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "การเอียงล้อเมาส์ต้องใช้สัญญาณปุ่มแยกหรือสัญญาณการเลื่อนแนวนอน การเลื่อนแนวตั้งเพียงอย่างเดียวจะไม่เรียกใช้คำสั่ง",
   "Tilt right": "เอียงขวา",
   "Time": "เวลา",
   "Time Alignment": "ปรับเวลาเสียงให้ตรงกัน",

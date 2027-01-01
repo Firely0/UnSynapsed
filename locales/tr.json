@@ -10056,6 +10056,7 @@
   "Tilt": "Eğim",
   "Tilt  {0}": "Eğim  {0}",
   "Tilt left": "Sola eğ",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "Tekerleği yana yatırmak için ayrı bir düğme sinyali veya yatay kaydırma sinyali gerekir. Tek başına dikey kaydırma eylemi tetiklemez.",
   "Tilt right": "Sağa eğ",
   "Time": "Saat",
   "Time Alignment": "Zaman hizalama",

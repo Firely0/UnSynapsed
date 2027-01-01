@@ -10056,6 +10056,7 @@
   "Tilt": "Pochylenie",
   "Tilt  {0}": "Nachylenie  {0}",
   "Tilt left": "Przechyl w lewo",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "Przechylenie kółka wymaga osobnego sygnału przycisku lub przewijania w poziomie. Samo przewijanie w pionie nie uruchomi akcji.",
   "Tilt right": "Przechyl w prawo",
   "Time": "Czas",
   "Time Alignment": "Wyrównanie czasowe",

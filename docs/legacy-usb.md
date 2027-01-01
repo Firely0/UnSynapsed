@@ -38,7 +38,7 @@ Some editions share an ID. The [CrossFire DeathAdder 3500](https://input.yesky.c
 
 ## Naga Epic Chroma
 
-**Customize → 12 buttons** includes the thumb grid on the cable `003E` and dock `003F`. In their factory configuration the buttons send the top row from **1** through **0**, then **−** and **=**. The wireless mouse also has the base inputs plus Back and Forward. The [Naga Epic Chroma guide](https://dl.razerzone.com/master-guides/NagaEpicChroma/NagaEpicChromaOMG-ENG.pdf#page=6) identifies the two top buttons as 5 and 4, wheel tilt as repeated scrolling and the thumb keys on page 10. Tilt and ordinary vertical scrolling can therefore trigger the same action.
+**Customize → 12 buttons** includes the thumb grid on the cable `003E` and dock `003F`. In their factory configuration the buttons send the top row from **1** through **0**, then **−** and **=**. The wireless mouse also has the base inputs plus Back and Forward. The [Naga Epic Chroma guide](https://dl.razerzone.com/master-guides/NagaEpicChroma/NagaEpicChromaOMG-ENG.pdf#page=6) identifies the two top buttons as 5 and 4, wheel tilt as repeated scrolling and the thumb keys on page 10. If the driver reports only repeated vertical scrolling, the app cannot tell tilt and ordinary scrolling apart.
 
 Use [Buttons on this mouse](guide.md#naga-epic-chroma-buttons) for the thumb grid on either connection and for the wireless pointer buttons. A connected dock alone cannot confirm that its mouse is awake. The session requires the selected USB unit and its original connection, with the mouse interface `00` for pointer events and keyboard interface `01` for thumb presses. Interface `02` can also identify as a keyboard and stays out. The public [wired](https://us.forums.blizzard.com/en/wow/t/game-freeze-and-memory-leak/590123?page=2) and [dock](https://us.forums.blizzard.com/en/wow/t/patch-butchering-fps/124106) device listings show these USB interfaces. RazerHid's USB entries in Mac Synapse 2 version 1.87 distinguish the keyboard on `01` from the separate interface on `02` for both products.
 
@@ -56,6 +56,12 @@ These connections also use [Buttons on this mouse](guide.md#naga-epic-chroma-but
 | `002E` [Naga 2012](https://dl.razerzone.com/master-guides/Naga2012/Naga2012OMG-ENG.pdf#page=7), `0036` [Naga Hex](https://dl.razerzone.com/master-guides/NagaHex/NagaHexOMG-ENG.pdf#page=7) | Keyboard `01`, collection `01`, **123** | Windows only |
 | `0040` [Naga 2014](https://dl.razerzone.com/master-guides/Naga2014/Naga2014OMG-ENG.pdf#page=6) | Keyboard `02` | Windows or Wayland |
 | `0025` [Mamba 2012 receiver](https://dl.razerzone.com/master-guides/Mamba2012/Mamba2012OMG-ENG.pdf#page=6), `0045` [Mamba RGB receiver](https://dl.razerzone.com/master-guides/Mamba/MambaOMG-ENG.pdf#page=6) | Mouse `00`, base plus Back and Forward | Windows or Wayland |
+
+### Wheel tilt
+
+**Tilt left** and **Tilt right** use USB mouse interface `00` on the [Naga 2014](https://dl.razerzone.com/master-guides/Naga2014/Naga2014OMG-ENG.pdf#page=6) (`0040`), Naga Epic Chroma (`003E`, `003F`) and [Mamba RGB](https://dl.razerzone.com/master-guides/Mamba/MambaOMG-ENG.pdf#page=6) (`0044`, `0045`). In the Naga top view, these are **8** and **9**. The thumb grid has its own **8** and **9**.
+
+Mac Synapse 2 version 1.87 lists these mouse interfaces in RazerHid. Its mouse report handler separates tilt switches in bits 5 and 6 from vertical wheel steps. Windows can deliver these bits in [Raw Input](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawmouse) on some drivers. Otherwise the app needs horizontal scroll events from that mouse. On Wayland the app uses the horizontal axis or, when the [razermouse driver](https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c#L6011-L6048) explicitly reports button mode, the corresponding tilt buttons. UnSynapsed leaves the driver mode alone.
 
 The two Mamba receivers also offer the same separate [scroll direction controls](guide.md#naga-epic-chroma-buttons) as the Naga Epic Chroma dock.
 

@@ -48,6 +48,35 @@ pub(super) static DIAGRAMS: LazyLock<BTreeMap<u16, Diagram>> = LazyLock::new(|| 
         .expect("embedded device diagrams")
 });
 
+/// Share only the illustration between switches with matching geometry.
+/// Actions, button IDs, profiles and capabilities keep their real model.
+pub(super) fn mouse_art(model: u16, view: &str) -> (u16, Option<u16>) {
+    use crate::game_keys::mouse_ports;
+    let (art, view) = match model {
+        mouse_ports::EPIC_WIRED | mouse_ports::EPIC_DOCK | 0x0040 => (
+            0x0053,
+            if view == mouse_ports::SIDE {
+                "Side view 1"
+            } else {
+                view
+            },
+        ),
+        0x0044 | 0x0045 => (0x0046, view),
+        _ => (model, view),
+    };
+    (art, side_id(art, view))
+}
+
+pub(super) fn callout_id(art: u16, id: &str) -> &str {
+    match (art, id) {
+        (0x0053, "ScrollLeft") => "RepeatScrollLeft",
+        (0x0053, "ScrollRight") => "RepeatScrollRight",
+        (0x0046, "ScrollLeft") => "DKM_M_04",
+        (0x0046, "ScrollRight") => "DKM_M_03",
+        _ => id,
+    }
+}
+
 pub(super) fn draw_top(
     ui: &Ui,
     art: &art::Artwork,
@@ -201,6 +230,33 @@ pub(super) fn position(model: u16, n: u8, i: u8) -> (bool, f32, Vec2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_thumb_views_share_the_image_but_not_the_model_or_assignment_ids() {
+        use crate::{catalog::PRODUCTS, game_keys::mouse_ports};
+        let sides = photos::Photos::sides();
+        for pid in [0x003e, 0x003f, 0x0040, 0x0044, 0x0045] {
+            let p = &PRODUCTS[&pid];
+            let mut points = Vec::new();
+            for key in &p.layout().buttons {
+                let (model, side) = mouse_art(p.model, &key.view);
+                if key.view == mouse_ports::SIDE {
+                    let id = side.unwrap();
+                    assert!(DIAGRAMS.contains_key(&id));
+                    assert!(sides.has_outline(id, &key.id));
+                } else {
+                    assert!(side.is_none());
+                    let at = DIAGRAMS[&model].labels[callout_id(model, &key.id)].end();
+                    assert!(points.iter().all(|pt: &Vec2| (*pt - at).length() >= 15.));
+                    points.push(at);
+                }
+            }
+            assert_eq!(points.len(), 9);
+            assert_eq!(p.pid, p.model);
+        }
+        for pid in [0x0015, 0x001f, 0x002e, 0x0036] {
+            assert_eq!(mouse_art(pid, mouse_ports::SIDE), (pid, None));
+        }
+    }
     #[test]
     fn v2_top_has_a_distinct_target_for_each_control() {
         let mut targets = Vec::new();

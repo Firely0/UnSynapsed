@@ -903,8 +903,11 @@ mod tests {
                 );
             }
         }
-        assert_eq!(scoped[&0x003e], (18, 12, true, false));
-        assert_eq!(scoped[&0x003f], (18, 18, true, false));
+        assert_eq!(scoped[&0x003e], (20, 14, true, false));
+        assert_eq!(scoped[&0x003f], (20, 20, true, false));
+        assert_eq!(scoped[&0x0040], (20, 14, true, false));
+        assert_eq!(scoped[&0x0044], (8, 2, true, false));
+        assert_eq!(scoped[&0x0045], (8, 8, true, false));
         assert_eq!(scoped[&0x0025], (6, 6, true, false));
         assert_eq!(scoped[&0x002e], (18, 12, false, true));
         assert_eq!(scoped[&0x0036], (12, 6, false, true));

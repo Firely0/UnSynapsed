@@ -4,7 +4,7 @@ use super::{Input, LAYOUTS, Layout, LazyLock};
 
 // Keep the primary click visible and protected. Never infer a physical
 // switch address, a tilt direction or a side button from the product name.
-const BUTTONS: [(&str, &str, u16); 7] = [
+const BUTTONS: [(&str, &str, u16); 9] = [
     ("LeftClick", "Left click", 1),
     ("RightClick", "Right click", 2),
     ("ScrollButton", "Scroll click", 3),
@@ -14,21 +14,27 @@ const BUTTONS: [(&str, &str, u16); 7] = [
     ("Button5", "Mouse button 5", 5),
     ("ScrollUp", "Scroll up", 9),
     ("ScrollDown", "Scroll down", 10),
+    ("ScrollLeft", "Tilt left", 104),
+    ("ScrollRight", "Tilt right", 105),
 ];
 
 #[derive(Clone, Copy)]
 enum Mouse {
     Wheel,
     Navigation,
+    Tilt,
     Thumb,
+    TiltThumb,
     Hex,
 }
 
 impl Mouse {
     fn inputs(self) -> impl Iterator<Item = (&'static str, &'static str, u16)> {
-        BUTTONS
-            .into_iter()
-            .filter(move |&(_, _, code)| !matches!(self, Self::Wheel) || !matches!(code, 4 | 5))
+        BUTTONS.into_iter().filter(move |&(_, _, code)| match code {
+            4 | 5 => !matches!(self, Self::Wheel),
+            104 | 105 => matches!(self, Self::TiltThumb | Self::Tilt),
+            _ => true,
+        })
     }
 }
 
@@ -36,6 +42,7 @@ fn pointer(model: u16) -> Option<Mouse> {
     if let Some(pad) = crate::game_keys::mouse_ports::thumb(model) {
         return match pad.buttons {
             6 => Some(Mouse::Hex),
+            12 if crate::game_keys::mouse_ports::tilt(model) => Some(Mouse::TiltThumb),
             12 => Some(Mouse::Thumb),
             _ => None,
         };
@@ -47,7 +54,8 @@ fn pointer(model: u16) -> Option<Mouse> {
         }
         0x0005 | 0x0007 | 0x000a | 0x000c | 0x000d | 0x0013 | 0x0016 | 0x0017 | 0x001a | 0x001e
         | 0x0022 | 0x0024 | 0x0029 | 0x002a | 0x002f | 0x0034 | 0x0037 | 0x0039 | 0x0043
-        | 0x0044 | 0x0048 | 0x004c | 0x004d | 0x005f | 0x0101 => Some(Mouse::Navigation),
+        | 0x0048 | 0x004c | 0x004d | 0x005f | 0x0101 => Some(Mouse::Navigation),
+        pid if crate::game_keys::mouse_ports::tilt(pid) => Some(Mouse::Tilt),
         pid if crate::game_keys::mouse_ports::dock(pid) => Some(Mouse::Navigation),
         _ => None,
     }
@@ -70,7 +78,7 @@ fn pointer_layout(mouse: Mouse) -> Layout {
             id: id.into(),
             input: id.into(),
             label: label.into(),
-            side: if matches!(code, 1 | 3 | 4 | 5) {
+            side: if matches!(code, 1 | 3 | 4 | 5 | 104) {
                 "left"
             } else {
                 "right"
@@ -84,7 +92,7 @@ fn pointer_layout(mouse: Mouse) -> Layout {
             h: None,
         })
         .collect();
-    if matches!(mouse, Mouse::Thumb | Mouse::Hex) {
+    if matches!(mouse, Mouse::Thumb | Mouse::TiltThumb | Mouse::Hex) {
         // Reuse only the ordinary number-row legends, never a later
         // Naga's switch addresses or a different thumb layout.
         let count = if matches!(mouse, Mouse::Hex) { 6 } else { 12 };
@@ -96,7 +104,14 @@ fn pointer_layout(mouse: Mouse) -> Layout {
                 id: id.into(),
                 input: id.into(),
                 label: format!("Side button {}", i + 1),
-                side: if i % 3 == 2 { "right" } else { "left" }.into(),
+                side: match mouse {
+                    // The illustrated plate has six callouts per side.
+                    Mouse::TiltThumb if i >= 6 => "right",
+                    Mouse::TiltThumb => "left",
+                    _ if i % 3 == 2 => "right",
+                    _ => "left",
+                }
+                .into(),
                 enabled: true,
                 view: crate::game_keys::mouse_ports::SIDE.into(),
                 x: None,
@@ -198,7 +213,9 @@ pub(super) fn layout(model: u16) -> Option<&'static Layout> {
     }
     static WHEEL: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Wheel));
     static NAVIGATION: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Navigation));
+    static TILT: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Tilt));
     static THUMB: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Thumb));
+    static TILT_THUMB: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::TiltThumb));
     static HEX: LazyLock<Layout> = LazyLock::new(|| pointer_layout(Mouse::Hex));
     static CLASSIC: LazyLock<Layout> = LazyLock::new(|| {
         let mut buttons = LAYOUTS[&0x0216].buttons.clone();
@@ -236,7 +253,9 @@ pub(super) fn layout(model: u16) -> Option<&'static Layout> {
         _ => Some(match pointer(model)? {
             Mouse::Wheel => &WHEEL,
             Mouse::Navigation => &NAVIGATION,
+            Mouse::Tilt => &TILT,
             Mouse::Thumb => &THUMB,
+            Mouse::TiltThumb => &TILT_THUMB,
             Mouse::Hex => &HEX,
         }),
     }

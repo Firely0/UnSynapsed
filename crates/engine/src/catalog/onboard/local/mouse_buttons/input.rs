@@ -1,11 +1,11 @@
 //! Decode only the factory number-row switches, secondary pointer
-//! buttons and vertical wheel. The primary click has no action slot.
+//! buttons, wheel steps and tilt switches. The primary click has no action slot.
 use super::*;
 use windows_sys::Win32::UI::Input::{KeyboardAndMouse::GetAsyncKeyState, RAWKEYBOARD};
 
 pub(super) enum Event {
     Number(usize, bool),
-    Mouse(u16, i16),
+    Mouse { flags: u16, delta: i16, tilt: u8 },
 }
 
 pub(super) fn keyboard(key: RAWKEYBOARD) -> Result<Option<Event>> {
@@ -27,6 +27,9 @@ pub(super) struct Edges {
     pub ignore: u32,
     pub down: u32,
     pub wheel: i32,
+    pub horizontal: i32,
+    pub tilt: u8,
+    pub raw_tilt: bool,
 }
 
 impl Edges {
@@ -66,6 +69,18 @@ impl Edges {
         Ok(())
     }
 
+    /// Only drivers that supply a raw button state expose the two extra
+    /// bits. Ignore ordinary motion without asking Windows to
+    /// revalidate the USB identity on every mouse packet.
+    pub(super) fn pointer(&self, flags: u16, delta: i16, raw: u32) -> Option<Event> {
+        let tilt = if self.selection >> FIRST_TILT != 0 {
+            (raw as u8 >> 5) & 3
+        } else {
+            0
+        };
+        (flags != 0 || tilt != self.tilt).then_some(Event::Mouse { flags, delta, tilt })
+    }
+
     pub(super) fn accept(
         &mut self,
         event: Event,
@@ -90,7 +105,7 @@ impl Edges {
         };
         match event {
             Event::Number(i, down) => edge(i, down)?,
-            Event::Mouse(flags, delta) => {
+            Event::Mouse { flags, delta, tilt } => {
                 let flags = u32::from(flags);
                 for (i, pair) in [
                     (RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP),
@@ -108,16 +123,39 @@ impl Edges {
                         edge(i + 12, false)?
                     }
                 }
-                if flags & RI_MOUSE_WHEEL != 0 && flags & RI_MOUSE_HWHEEL == 0 {
-                    self.wheel += i32::from(delta);
-                    let direction = if self.wheel > 0 { 16 } else { 17 };
-                    let count = (self.wheel / 120).unsigned_abs();
-                    ensure!(count <= 32, ERROR);
-                    self.wheel %= 120;
-                    for _ in 0..count {
-                        edge(direction, true)?;
-                        edge(direction, false)?;
+                // A held tilt can repeat scroll reports. Use the switch
+                // edge when present, otherwise accept only a *horizontal*
+                // wheel step from this mouse. Never guess from vertical.
+                if tilt != self.tilt {
+                    self.raw_tilt = true;
+                    for i in 0..2 {
+                        if (tilt & !self.tilt) & (1 << i) != 0 {
+                            edge(FIRST_TILT + i, true)?;
+                            edge(FIRST_TILT + i, false)?;
+                        }
                     }
+                    self.tilt = tilt;
+                }
+                let (remainder, positive, negative) =
+                    match flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) {
+                        RI_MOUSE_WHEEL => (&mut self.wheel, 16, 17),
+                        RI_MOUSE_HWHEEL if !self.raw_tilt && self.selection >> FIRST_TILT != 0 => {
+                            (&mut self.horizontal, FIRST_TILT + 1, FIRST_TILT)
+                        }
+                        _ => return Ok(()),
+                    };
+                let delta = i32::from(delta);
+                if flags & RI_MOUSE_HWHEEL != 0 && remainder.signum() != delta.signum() {
+                    *remainder = 0;
+                }
+                *remainder += delta;
+                let direction = if *remainder > 0 { positive } else { negative };
+                let count = (*remainder / 120).unsigned_abs();
+                ensure!(count <= 32, ERROR);
+                *remainder %= 120;
+                for _ in 0..count {
+                    edge(direction, true)?;
+                    edge(direction, false)?;
                 }
             }
         }

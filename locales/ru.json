@@ -10056,6 +10056,7 @@
   "Tilt": "Наклон",
   "Tilt  {0}": "Наклон  {0}",
   "Tilt left": "Наклон влево",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "Для наклона колеса нужен отдельный сигнал кнопки или горизонтальной прокрутки. Одна лишь вертикальная прокрутка не запускает действие.",
   "Tilt right": "Наклон вправо",
   "Time": "Время",
   "Time Alignment": "Временная коррекция",

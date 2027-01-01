@@ -203,6 +203,7 @@ pub fn menu(model: u16, id: &str) -> Option<Menu> {
         return None;
     }
     if crate::game_keys::mouse_ports::number(model, id).is_some()
+        || crate::game_keys::mouse_ports::tilt_input(model, id)
         || (crate::game_keys::mouse_ports::dock(model)
             && !crate::game_keys::mouse_ports::dock_wheel(model, id)
             && super::legacy::mouse_button(model, id).is_some())

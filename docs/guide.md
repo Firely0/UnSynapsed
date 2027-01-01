@@ -482,6 +482,8 @@ Shortcuts, mouse actions, media controls, disabled buttons and compatible macros
 
 On the [Naga Epic Chroma](legacy-usb.md#naga-epic-chroma), open **Customize** on the dock or wired mouse. Choose **12 buttons** for the thumb grid. The dock also has right and middle click, Back, Forward and vertical scrolling. Save the assignments locally. Keep the mouse on its factory button settings.
 
+**To assign wheel tilt**, open the top view and choose **Tilt left** (8) or **Tilt right** (9). Choose a shortcut, mouse action, media key or macro, save it locally and follow the extra action steps below. Each tilt signal counts as a tap. Holding the wheel may repeat it. If the driver sends only ordinary vertical scroll steps, tilting cannot trigger a separate action. The same [tilt controls](legacy-usb.md#wheel-tilt) are available on the Naga 2014 and Mamba RGB.
+
 **To disable scrolling**, select **Standard** in the top view. Choose **Scroll up → Disable → Save locally**. Repeat for **Scroll down** if you want both directions off. Add the program in **Linked Games**, then return to **Customize → Local button playback**. Review the directions and choose the program.
 
 - On Windows, macOS and X11, the selected directions stop working on **all mice** while that program has focus. On the dock, choose **Disable for all mice this session**. The wired mouse uses **Enable for this session** for its ordinary button and wheel assignments.
@@ -493,7 +495,7 @@ Switch away to scroll normally. Returning to the program resumes the effect. Cho
 
 These actions require an explicit start and work only while the chosen program has focus. Your ordinary keyboard stays separate. Reconnecting the USB device requires a new session. Only one manual session runs at a time.
 
-The same option is available on [specific older Naga and Mamba connections](legacy-usb.md#fixed-thumb-buttons-and-wireless-mice). For a Naga with a **123 / Num** switch underneath, select **123** before using the thumb buttons. The Naga 2012 and six-button Naga Hex need Windows for the thumb grid. The Mamba receivers support the listed pointer buttons only.
+The same option is available on [specific older Naga and Mamba connections](legacy-usb.md#fixed-thumb-buttons-and-wireless-mice). For a Naga with a **123 / Num** switch underneath, select **123** before using the thumb buttons. The Naga 2012 and six-button Naga Hex need Windows for the thumb grid. The Mamba 2012 receiver supports the listed pointer buttons. The Mamba RGB receiver also supports wheel tilt.
 
 #### Macros in games
 

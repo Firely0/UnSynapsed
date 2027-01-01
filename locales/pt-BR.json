@@ -10056,6 +10056,7 @@
   "Tilt": "Inclinação",
   "Tilt  {0}": "Inclinação  {0}",
   "Tilt left": "Inclinar para a esquerda",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "A inclinação da roda exige um sinal de botão separado ou de rolagem horizontal. A rolagem vertical sozinha não aciona a ação.",
   "Tilt right": "Inclinar para a direita",
   "Time": "Hora",
   "Time Alignment": "Alinhamento de tempo",

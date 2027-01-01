@@ -10056,6 +10056,7 @@
   "Tilt": "Inclinazione",
   "Tilt  {0}": "Inclinazione  {0}",
   "Tilt left": "Inclina a sinistra",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "L’inclinazione della rotellina richiede un segnale di pulsante distinto o di scorrimento orizzontale. Il solo scorrimento verticale non attiva l’azione.",
   "Tilt right": "Inclina a destra",
   "Time": "Ora",
   "Time Alignment": "Allineamento temporale",

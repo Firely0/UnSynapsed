@@ -742,7 +742,7 @@ fn switchblade_profile_keeps_icons_and_bindings_together_only_on_matching_models
 fn mouse_button_sessions_are_inactive_and_connection_specific_after_sharing() -> Result<()> {
     use crate::product::Assignment;
     use unsynapsed_engine::game_keys::{assignments, mouse_ports};
-    for pid in [0x15, 0x1f, 0x25, 0x2e, 0x36, 0x3e, 0x3f, 0x40, 0x45] {
+    for pid in [0x15, 0x1f, 0x25, 0x2e, 0x36, 0x3e, 0x3f, 0x40, 0x44, 0x45] {
         let other = if pid == mouse_ports::EPIC_DOCK {
             mouse_ports::EPIC_WIRED
         } else {
@@ -771,8 +771,11 @@ fn mouse_button_sessions_are_inactive_and_connection_specific_after_sharing() ->
         assert_eq!(
             layer.len(),
             match pid {
-                0x25 | 0x36 | 0x45 => 6,
-                0x3f => 18,
+                0x25 | 0x36 => 6,
+                0x44 => 2,
+                0x45 => 8,
+                0x3e | 0x40 => 14,
+                0x3f => 20,
                 _ => 12,
             }
         );

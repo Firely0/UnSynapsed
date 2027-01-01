@@ -231,8 +231,12 @@ impl App {
                 );
             }
         } else if !disabled_wheel && crate::game_keys::mouse_ports::physical_only(p, input) {
-            Self::physical_button_notice(ui, p.pid);
-            caption(ui, tr("Open Buttons on this mouse in Customize."));
+            if Self::physical_button_notice(ui, p.pid) {
+                if crate::game_keys::mouse_ports::tilt_input(p.pid, &input.id) {
+                    caption(ui, tr(game_keys::TILT_SIGNAL));
+                }
+                caption(ui, tr("Open Buttons on this mouse in Customize."));
+            }
         } else if crate::game_keys::assignments::available(p, input) {
             if disabled_wheel && !crate::game_input::device_scoped() {
                 caption(ui, tr(game_keys::WHEEL_SCOPE));
@@ -582,9 +586,16 @@ impl App {
             }
             if route.is_none()
                 && let Some(original) = row.factory(p, input, layer == 1)
-                && small(ui, trf!("Default · {0}", assignment_text(&original, p)))
+                && {
+                    let label = if crate::game_keys::mouse_ports::tilt_input(p.pid, &input.id) {
+                        hand::caption(p, input)
+                    } else {
+                        assignment_text(&original, p)
+                    };
+                    small(ui, trf!("Default · {0}", label))
                     .on_hover_text(tr("Restore the factory action on Save"))
                     .clicked()
+                }
             {
                 app.reset_assignment_link();
                 app.product.initial_read = false;

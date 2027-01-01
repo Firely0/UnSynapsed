@@ -10056,6 +10056,7 @@
   "Tilt": "チルト",
   "Tilt  {0}": "チルト  {0}",
   "Tilt left": "左チルト",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "チルトには独立したボタン信号か横スクロール信号が必要です。縦スクロールだけでは動作しません。",
   "Tilt right": "右チルト",
   "Time": "時刻",
   "Time Alignment": "タイムアライメント",

@@ -10056,6 +10056,7 @@
   "Tilt": "Inclinaison",
   "Tilt  {0}": "Inclinaison  {0}",
   "Tilt left": "Inclinaison à gauche",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "L’inclinaison de la molette nécessite un signal de bouton distinct ou un défilement horizontal. Le défilement vertical seul ne déclenche pas l’action.",
   "Tilt right": "Inclinaison à droite",
   "Time": "Heure",
   "Time Alignment": "Alignement temporel",

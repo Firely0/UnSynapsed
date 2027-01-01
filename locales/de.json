@@ -10056,6 +10056,7 @@
   "Tilt": "Neigung",
   "Tilt  {0}": "Neigung  {0}",
   "Tilt left": "Nach links neigen",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "Zum Kippen ist ein eigenes Tastensignal oder horizontales Scrollen erforderlich. Vertikales Scrollen allein löst die Aktion nicht aus.",
   "Tilt right": "Nach rechts neigen",
   "Time": "Uhrzeit",
   "Time Alignment": "Laufzeitkorrektur",

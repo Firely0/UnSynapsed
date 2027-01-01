@@ -58,6 +58,80 @@ mod tests {
         product::{Assignment, Profiles},
     };
     #[test]
+    fn right_tilt_can_send_num_lock_without_a_global_pointer_rule() -> anyhow::Result<()> {
+        for pid in [0x003e, 0x003f, 0x0040, 0x0044, 0x0045] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            set.entries.get_mut("Default").unwrap()[0].insert(
+                "ScrollRight".into(),
+                Assignment {
+                    binding: Binding {
+                        value: 0x53,
+                        ..Binding::new(ActionKind::Shortcut)
+                    },
+                    name: None,
+                },
+            );
+            let config = Config::physical_buttons(p, Some(&set), &[])?;
+            assert_eq!(config.assigned().len(), 1);
+            assert!(config.uses(Button::RightTilt as u8));
+            assert!(config.presses(0x53));
+            for source in [Button::LeftTilt, Button::Forward, Button::Up, Button::Down] {
+                assert!(!config.uses(source as u8));
+            }
+            assert!(Config::reviewed(p, Some(&set), &[])?.empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_tilt_uses_the_same_actions_as_other_wheel_steps() -> anyhow::Result<()> {
+        use crate::bindings::{Sequence, Step};
+        let macros = [Sequence {
+            name: "Example".into(),
+            steps: vec![Step::Down(27), Step::Delay(20), Step::Up(27)],
+        }];
+        for p in PRODUCTS
+            .values()
+            .filter(|p| crate::game_keys::mouse_ports::tilt(p.pid))
+        {
+            for (kind, value) in [
+                (ActionKind::Shortcut, 6),
+                (ActionKind::Mouse, 4),
+                (ActionKind::Media, 0xe2),
+                (ActionKind::MacroRepeat, 1),
+            ] {
+                let mut set = Profiles::default();
+                let layer = &mut set.entries.get_mut("Default").unwrap()[0];
+                let action = Assignment {
+                    binding: Binding {
+                        value,
+                        mods: u8::from(kind == ActionKind::Shortcut),
+                        ..Binding::new(kind)
+                    },
+                    name: (kind == ActionKind::MacroRepeat).then(|| macros[0].name.clone()),
+                };
+                for id in ["ScrollLeft", "ScrollRight"] {
+                    layer.insert(id.into(), action.clone());
+                }
+                let config = Config::physical_buttons(p, Some(&set), &macros)?;
+                assert_eq!(
+                    config.assigned().len(),
+                    2,
+                    "{} {kind:?} {:?}",
+                    p.name,
+                    config.skipped()
+                );
+                assert!(
+                    config.uses(Button::LeftTilt as u8) && config.uses(Button::RightTilt as u8)
+                );
+                assert_eq!(config.presses(27), kind == ActionKind::MacroRepeat);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn epic_chroma_new_buttons_never_become_a_desktop_or_linked_number_row() {
         use crate::{
             catalog::units::Unit,

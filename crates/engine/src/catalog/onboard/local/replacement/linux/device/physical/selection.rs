@@ -63,9 +63,35 @@ fn matches_port(pid: u16, u: u8, port: Option<u16>) -> bool {
         .is_none_or(|required| mouse_ports::wayland(pid) && port == Some(required.into()))
 }
 
+// The razermouse driver advertises both event types at once. Only use
+// the two button codes when the driver explicitly reports button mode.
+// Other drivers may map 6 and 7 in the opposite order.
+pub(super) fn tilt_buttons(unit: units::Unit, path: &Path) -> bool {
+    if !mouse_ports::tilt(unit.pid) {
+        return false;
+    }
+    let Some(hid) = units::sysfs::hid(unit, path) else {
+        return false;
+    };
+    hid.join("driver")
+        .canonicalize()
+        .is_ok_and(|d| d.file_name().is_some_and(|n| n == "razermouse"))
+        && fs::read_to_string(hid.join("tilt_hwheel")).is_ok_and(|v| v.trim() == "0")
+}
+
 pub(super) fn candidate(caps: &Caps, pid: u16, u: u8) -> Option<Source> {
     if !matches_port(pid, u, caps.interface) {
         return None;
+    }
+    if caps.tilt_buttons && mouse_ports::tilt(pid) {
+        let k = match u {
+            k if k == Button::LeftTilt as u8 => Some(0x116), // BTN_BACK
+            k if k == Button::RightTilt as u8 => Some(0x115), // BTN_FORWARD
+            _ => None,
+        };
+        if let Some(code) = k {
+            return caps.key.contains(&code).then_some(Source::Key(code));
+        }
     }
     source(pid, u, |v| caps.key.contains(&v), |v| caps.rel.contains(&v))
 }
@@ -175,6 +201,7 @@ fn matching_source(
         }
         let (file, mut c) = open_input(device.evdev_id(), name.as_ref(), &path)?;
         c.interface = port;
+        c.tilt_buttons = port == Some(0) && tilt_buttons(device.unit(), &path);
         let hid = device.hid(&path).context("Input device changed")?;
         let kernel = hid
             .join("driver")
@@ -240,6 +267,7 @@ mod tests {
     fn keys(k: &[u16]) -> Caps {
         Caps {
             interface: None,
+            tilt_buttons: false,
             key: k.into(),
             abs: vec![],
             rel: vec![],
@@ -272,6 +300,36 @@ mod tests {
             assert_eq!(pick(1, mouse_ports::EPIC_WIRED, u).unwrap(), 0);
         }
         assert_eq!(pick(1, 0x0228, 30).unwrap(), 0);
+    }
+
+    #[test]
+    fn legacy_tilt_needs_a_distinct_signal_on_the_mouse_interface() {
+        for pid in [0x3e, 0x3f, 0x40, 0x44, 0x45] {
+            for (tilt, code) in [(Button::LeftTilt, 0x116), (Button::RightTilt, 0x115)] {
+                let u = tilt as u8;
+                let mut c = Caps {
+                    interface: Some(0),
+                    rel: vec![WHEEL],
+                    ..keys(&[0x115, 0x116])
+                };
+                assert_eq!(candidate(&c, pid, u), None);
+                c.rel.extend([HWHEEL, HWHEEL_HI]);
+                assert_eq!(
+                    candidate(&c, pid, u),
+                    Some(Source::Wheel {
+                        horizontal: true,
+                        precise: true
+                    })
+                );
+                c.tilt_buttons = true;
+                assert_eq!(candidate(&c, pid, u), Some(Source::Key(code)));
+                c.interface = Some(1);
+                assert_eq!(candidate(&c, pid, u), None);
+                c.interface = Some(0);
+                c.key.retain(|&k| k != code);
+                assert_eq!(candidate(&c, pid, u), None);
+            }
+        }
     }
 
     #[test]

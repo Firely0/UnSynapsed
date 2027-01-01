@@ -16,7 +16,7 @@ pub(super) enum Port {
 impl Port {
     fn hardware(self, pid: u16, hid: bool) -> Option<String> {
         let (interface, collection) = match self {
-            Self::Mouse if mouse_ports::dock(pid) => (0, None),
+            Self::Mouse if mouse_ports::dock(pid) || mouse_ports::tilt(pid) => (0, None),
             Self::Mouse => return None,
             Self::Keys => {
                 let pad = mouse_ports::thumb(pid)?;
@@ -196,7 +196,12 @@ impl Sources {
         );
         Ok(Some(source))
     }
-    pub(super) fn read(&self, r: &Request, msg: &MSG) -> Result<Option<input::Event>> {
+    pub(super) fn read(
+        &self,
+        r: &Request,
+        msg: &MSG,
+        edges: &input::Edges,
+    ) -> Result<Option<input::Event>> {
         let mut header = RAWINPUTHEADER::default();
         let mut len = HEADER;
         // SAFETY: read just the fixed-size header first. Other keyboards
@@ -240,15 +245,13 @@ impl Sources {
             match source.port {
                 Port::Keys => input::keyboard(packet.data.keyboard)?,
                 Port::Mouse => {
-                    let flags = packet.data.mouse.Anonymous.Anonymous.usButtonFlags;
-                    if flags == 0 {
-                        None
-                    } else {
-                        Some(input::Event::Mouse(
-                            flags,
-                            packet.data.mouse.Anonymous.Anonymous.usButtonData as i16,
-                        ))
-                    }
+                    let mouse = packet.data.mouse;
+                    let buttons = mouse.Anonymous.Anonymous;
+                    edges.pointer(
+                        buttons.usButtonFlags,
+                        buttons.usButtonData as i16,
+                        mouse.ulRawButtons,
+                    )
                 }
             }
         };

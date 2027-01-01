@@ -10056,6 +10056,7 @@
   "Tilt": "기울기",
   "Tilt  {0}": "상하 기울기  {0}",
   "Tilt left": "왼쪽으로 기울이기",
+  "Tilt needs a separate button or horizontal scroll signal. Vertical scrolling alone won't trigger it.": "휠 기울이기에는 별도의 버튼 신호나 가로 스크롤 신호가 필요합니다. 세로 스크롤만으로는 동작이 실행되지 않습니다.",
   "Tilt right": "오른쪽으로 기울이기",
   "Time": "시간",
   "Time Alignment": "시간 정렬",
