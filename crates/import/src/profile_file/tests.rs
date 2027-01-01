@@ -776,6 +776,11 @@ fn mouse_button_sessions_are_inactive_and_connection_specific_after_sharing() ->
                 _ => 12,
             }
         );
+        if mouse_ports::dock(pid) {
+            // One direction uses a separate, explicitly started session.
+            // Preserve the opposite direction's original extra action.
+            layer.get_mut("ScrollUp").unwrap().binding = Binding::new(ActionKind::Disabled);
+        }
         let path = File::library(&source, pid)?.export(temp.path())?;
         assert!(File::open(&path, Some(other)).is_err());
         let import = |lib: &Library| File::open(&path, Some(pid))?.merge(lib, route(DOCK).model);

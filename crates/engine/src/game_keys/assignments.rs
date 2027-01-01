@@ -39,8 +39,8 @@ pub fn linkable(p: &Product, pointer: bool) -> bool {
 }
 
 pub(crate) fn linkable_input(p: &Product, b: &Input) -> bool {
-    // A dock can remain present with the mouse switched off. Only a
-    // manually reviewed physical session may use these desktop events.
+    // A dock can remain present with the mouse switched off. Its actions
+    // require a manual review each session, including wheel suppression.
     if super::mouse_ports::physical_only(p, b) {
         return false;
     }
@@ -246,7 +246,9 @@ pub fn validate(
     let pulse = momentary(p, b);
     check_source(pulse, a.binding.kind)?;
     ensure!(
-        a.binding.kind != ActionKind::Disabled || !super::mouse_ports::physical_only(p, b),
+        a.binding.kind != ActionKind::Disabled
+            || !super::mouse_ports::physical_only(p, b)
+            || (!shift && super::mouse_ports::dock_wheel(p.pid, &b.id)),
         "Choose a valid action for this input."
     );
     if a.binding.kind == ActionKind::HyperShift {

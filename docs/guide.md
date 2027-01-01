@@ -482,9 +482,16 @@ Shortcuts, mouse actions, media controls, disabled buttons and compatible macros
 
 On the [Naga Epic Chroma](legacy-usb.md#naga-epic-chroma), open **Customize** on the dock or wired mouse. Choose **12 buttons** for the thumb grid. The dock also has right and middle click, Back, Forward and vertical scrolling. Save the assignments locally. Keep the mouse on its factory button settings.
 
-Add the program in **Linked Games**. Return to **Customize → Buttons on this mouse**, review your assignments and choose the program. On Windows, **Enable extra actions for this session** keeps the original input. If you assign F to thumb button 1, the program can receive both **1** and **F**. On [Wayland](#wayland-input-setup), **Enable for this session** replaces the selected inputs. macOS and X11 support editing only for these buttons.
+**To disable scrolling**, select **Standard** in the top view. Choose **Scroll up → Disable → Save locally**. Repeat for **Scroll down** if you want both directions off. Add the program in **Linked Games**, then return to **Customize → Local button playback**. Review the directions and choose the program.
 
-These actions require an explicit start and work only while the chosen program has focus. Your ordinary keyboard stays separate. Reconnecting the USB device requires a new session. For the wired mouse's ordinary clicks and wheel, use the separate **Local button playback** option. Only one manual session runs at a time.
+- On Windows, macOS and X11, the selected directions stop working on **all mice** while that program has focus. On the dock, choose **Disable for all mice this session**. The wired mouse uses **Enable for this session** for its ordinary button and wheel assignments.
+- On [Wayland](#wayland-input-setup), choose **Enable for this session**. Only the selected USB device is affected.
+
+Switch away to scroll normally. Returning to the program resumes the effect. Choose **Stop** or unplug the receiver to end the dock session. Your other assignments stay saved. Wheel tilt can send the same vertical events. Games reading raw input may ignore these changes.
+
+**For thumb buttons and extra actions**, add the program in **Linked Games**. Return to **Customize → Buttons on this mouse**, review your assignments and choose the program. On Windows, **Enable extra actions for this session** keeps the original input. If you assign F to thumb button 1, the program can receive both **1** and **F**. On [Wayland](#wayland-input-setup), **Enable for this session** replaces the selected inputs. macOS and X11 support editing only for these extra actions.
+
+These actions require an explicit start and work only while the chosen program has focus. Your ordinary keyboard stays separate. Reconnecting the USB device requires a new session. Only one manual session runs at a time.
 
 The same option is available on [specific older Naga and Mamba connections](legacy-usb.md#fixed-thumb-buttons-and-wireless-mice). For a Naga with a **123 / Num** switch underneath, select **123** before using the thumb buttons. The Naga 2012 and six-button Naga Hex need Windows for the thumb grid. The Mamba receivers support the listed pointer buttons only.
 

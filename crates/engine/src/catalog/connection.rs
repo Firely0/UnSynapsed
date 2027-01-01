@@ -13,8 +13,8 @@ pub struct AssignmentSupport {
     pub local: usize,
     pub linked: usize,
     pub offline: usize,
-    // Included in local for a platform inventory. X11 cannot open these
-    // sessions even on Linux builds that also support Wayland.
+    // Inputs requiring a per-mouse session. A dock wheel can also be
+    // disabled in the focused program on X11.
     mouse_session: usize,
 }
 
@@ -109,10 +109,13 @@ impl AssignmentSupport {
                 || dial.is_some_and(|m| m.inputs.contains(&b.id.as_str()))
                 || (route.is_none() && buttons::physical(p, &b.input, &b.view).is_some());
             let linked = can_link && assignments::linkable_input(p, b);
-            let scoped = mouse_ports::physical_only(p, b)
+            let wheel = mouse_ports::dock_wheel(p.pid, &b.id) && assignments::available(p, b);
+            let scoped = !wheel
+                && mouse_ports::physical_only(p, b)
                 && (cfg!(windows) || (cfg!(target_os = "linux") && mouse_ports::wayland(p.pid)))
                 && assignments::available(p, b);
             let local = scoped
+                || wheel
                 || (playback && route.is_some_and(|r| r.local()))
                 || (linked && assignments::supported(p))
                 || depth::editable(p, b)
@@ -192,6 +195,7 @@ mod tests {
         for (pid, ordinary, scoped, wayland) in [
             (0x003e, 6, 12, true),
             (0x003f, 0, 18, true),
+            (0x0025, 0, 6, true),
             (0x002e, 6, 12, false),
             (0x0036, 6, 6, false),
             (0x0045, 0, 6, true),
@@ -199,19 +203,18 @@ mod tests {
             let a = PRODUCTS[&pid].assignment_support();
             for active in [false, true] {
                 let can_run = cfg!(windows) || cfg!(target_os = "linux") && active && wayland;
+                let available = if can_run {
+                    scoped
+                } else if matches!(pid, 0x0025 | 0x003f | 0x0045) {
+                    2 // Scroll up and down can still be disabled in one program.
+                } else {
+                    0
+                };
                 let session = a.for_desktop(active);
                 assert_eq!(session.linked, ordinary, "{pid:04X}");
                 assert_eq!(session.device, 0, "{pid:04X}");
-                assert_eq!(
-                    session.local,
-                    ordinary + if can_run { scoped } else { 0 },
-                    "{pid:04X}"
-                );
-                assert_eq!(
-                    session.offline,
-                    if can_run { 0 } else { scoped },
-                    "{pid:04X}"
-                );
+                assert_eq!(session.local, ordinary + available, "{pid:04X}");
+                assert_eq!(session.offline, scoped - available, "{pid:04X}");
             }
         }
     }

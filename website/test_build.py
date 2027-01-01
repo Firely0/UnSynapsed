@@ -255,12 +255,41 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(path["mouseInputs"], 2)
             self.assertNotIn("desktop", path)
             self.assertNotIn("gameInput", path)
+            self.assertNotIn("disableScroll", path)
         for bad in [[], ["1", "1"], ["2"]]:
             with self.assertRaises(ValueError):
                 build.game_input(build.extra_route("003F", False, desc, dock), "windows",
                                  dock | dict(mouse_session=dock["mouse_session"] | dict(inputs=bad)), False)
         with self.assertRaises(ValueError):
             build.game_input(build.extra_route("003F", False, desc, dock), "linux", dock, False)
+
+    def test_dock_scroll_disable_is_separate_from_extra_actions_and_links(self):
+        desc = "Polling · Local button playback · Local macros"
+        wheel = ["ScrollUp", "ScrollDown"]
+        inputs = ["RightClick"] + wheel
+        scope = dict(inputs=inputs, wayland=True, switch_123=False, disable_scroll=wheel)
+        dock = dict(connection="USB 1532:003F", reports=desc, transport="Other",
+                    desktop_inputs=inputs, has_controls=True, input_test=False,
+                    mouse_session=scope, wayland_usb_game_input=True)
+        for platform in build.SYSTEMS:
+            path = build.extra_route("003F", False, desc, dock)
+            build.game_input(path, platform, dock, False)
+            self.assertTrue(path["disableScroll"])
+            self.assertIn("Disable scroll up or down in one app", path["features"])
+            self.assertNotIn("Local button playback", path["features"])
+            self.assertNotIn("desktop", path)
+            self.assertNotIn("gameInput", path)
+            if platform == "macos":
+                self.assertIn("Extra button actions, editing only (3)", path["features"])
+        for bad in [None, [], ["ScrollUp"], ["ScrollUp", "ScrollUp"], ["ScrollDown", "RightClick"],
+                    ["ScrollUp", {}]]:
+            with self.assertRaises(ValueError):
+                build.game_input(build.extra_route("003F", False, desc, dock), "windows",
+                                 dock | dict(mouse_session=scope | dict(disable_scroll=bad)), False)
+        for invalid in [dict(inputs=["RightClick", "ScrollUp"]), dict(wayland=False)]:
+            with self.assertRaises(ValueError):
+                build.game_input(build.extra_route("003F", False, desc, dock), "windows",
+                                 dock | dict(mouse_session=scope | invalid), False)
 
     def test_wired_pointer_and_windows_only_thumb_bindings_remain_separate(self):
         desc = "Polling · Local button playback · Local macros"

@@ -229,6 +229,7 @@ function notes(model,p) {
     entries.push("Only this mouse triggers these actions. Windows keeps the original input and adds your action. "+(p.variants.some(v=>v.mouseWayland)
       ? "Wayland can replace it with access to the matching USB inputs and uinput. On macOS and X11 you can only edit these mappings."
       : "On macOS and Linux you can only edit these mappings."));
+    if(p.variants.some(v=>v.disableScroll)) entries.push("To disable scroll up or down, start a separate “Local button playback” session. This affects all mice on Windows, macOS and X11 and only the selected USB input on Wayland. Switch away from the chosen app to scroll normally.");
   }
   if(p.desktop) {
     const scope=p.mouseInputs ? "The other "+p.desktop+" inputs use ordinary desktop mappings." :

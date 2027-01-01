@@ -29,7 +29,9 @@ fn batch(
 }
 
 pub(super) fn start(target: &Target, config: &Config) -> Result<Guard> {
-    let pid = config.physical_buttons.context(CHANGED)?;
+    let Some((pid, MouseSession::Buttons)) = config.manual_mouse else {
+        bail!(CHANGED);
+    };
     let source = config.connections.get(&pid).context(CHANGED)?;
     let unit = source.arrival;
     ensure!(

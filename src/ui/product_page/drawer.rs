@@ -187,6 +187,10 @@ impl App {
         route: Option<inputs::Route>,
         preview: bool,
     ) {
+        let disabled_wheel = layer == 0
+            && crate::game_keys::mouse_ports::model(p)
+            && matches!(input.id.as_str(), "ScrollUp" | "ScrollDown")
+            && self.product.draft.binding.kind == ActionKind::Disabled;
         if let Some(route) = route {
             let native = route.native_volume(&self.product.draft.binding);
             caption(ui, tr(route.description()));
@@ -226,10 +230,13 @@ impl App {
                     ),
                 );
             }
-        } else if crate::game_keys::mouse_ports::physical_only(p, input) {
+        } else if !disabled_wheel && crate::game_keys::mouse_ports::physical_only(p, input) {
             Self::physical_button_notice(ui, p.pid);
             caption(ui, tr("Open Buttons on this mouse in Customize."));
         } else if crate::game_keys::assignments::available(p, input) {
+            if disabled_wheel && !crate::game_input::device_scoped() {
+                caption(ui, tr(game_keys::WHEEL_SCOPE));
+            }
             if crate::game_keys::assignments::legacy_macro_key(p.model, &input.id).is_some() {
                 caption(ui, tr(game_keys::LEGACY_MACRO_HINT));
             }
