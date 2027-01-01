@@ -96,6 +96,12 @@ impl Receipt {
         };
         let result = match self.outcome {
             Outcome::Local => return tr("Saved on this computer").into(),
+            Outcome::LocalInput(panel) => {
+                return trf!(
+                    "Saved on this computer. Review playback under {0}.",
+                    format!("{} → {}", tr("Customize"), tr(panel))
+                );
+            }
             Outcome::Playback => {
                 return tr("Saved on this PC. Keep UnSynapsed running for playback.").into();
             }

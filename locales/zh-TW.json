@@ -8118,6 +8118,7 @@
   "Saved model preferences": "已儲存的型號偏好設定",
   "Saved on this PC. Keep UnSynapsed running for playback.": "已儲存至這台電腦。播放時請保持 UnSynapsed 執行中。",
   "Saved on this computer": "已儲存至這部電腦",
+  "Saved on this computer. Review playback under {0}.": "已儲存至此電腦。請在「{0}」中查看播放設定。",
   "Saved polling (profile 1)": "已儲存的輪詢率（設定檔 1）",
   "Saved polling changed. Refresh the mouse": "已儲存的輪詢率已變更。請重新整理滑鼠資訊",
   "Saved polling rate": "已儲存的輪詢率",

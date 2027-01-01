@@ -8118,6 +8118,7 @@
   "Saved model preferences": "このモデルの保存済み設定",
   "Saved on this PC. Keep UnSynapsed running for playback.": "この PC に保存しました。再生には UnSynapsed の起動が必要です。",
   "Saved on this computer": "このコンピューターに保存済み",
+  "Saved on this computer. Review playback under {0}.": "このコンピューターに保存しました。{0} で再生設定を確認してください。",
   "Saved polling (profile 1)": "保存済みのポーリングレート（プロファイル 1）",
   "Saved polling changed. Refresh the mouse": "保存されたポーリングレートが変更されました。マウスの情報を更新してください",
   "Saved polling rate": "保存済みのポーリングレート",

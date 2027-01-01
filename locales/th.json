@@ -8118,6 +8118,7 @@
   "Saved model preferences": "ค่าที่บันทึกไว้สำหรับรุ่นนี้",
   "Saved on this PC. Keep UnSynapsed running for playback.": "บันทึกในพีซีเครื่องนี้แล้ว โปรดเปิด UnSynapsed ไว้เพื่อเล่น",
   "Saved on this computer": "บันทึกในคอมพิวเตอร์นี้แล้ว",
+  "Saved on this computer. Review playback under {0}.": "บันทึกในคอมพิวเตอร์เครื่องนี้แล้ว ตรวจสอบการเล่นใน {0}",
   "Saved polling (profile 1)": "อัตราการโพลลิงที่บันทึกไว้ (โปรไฟล์ 1)",
   "Saved polling changed. Refresh the mouse": "อัตราการโพลลิงที่บันทึกไว้เปลี่ยนไป รีเฟรชข้อมูลเมาส์",
   "Saved polling rate": "อัตราการรายงานที่บันทึกไว้",

@@ -182,6 +182,7 @@ impl Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Local,
+    LocalInput(&'static str),
     Playback,
     AppRule,
     ActiveSlot(u8),
@@ -233,7 +234,9 @@ impl Outcome {
 
     fn disposition(self) -> Disposition {
         match self {
-            Self::Local | Self::Playback | Self::ActiveSlot(_) => Disposition::Ordinary,
+            Self::Local | Self::LocalInput(_) | Self::Playback | Self::ActiveSlot(_) => {
+                Disposition::Ordinary
+            }
             Self::Confirmed(_) | Self::Live => Disposition::Matched,
             Self::Stored(_) => Disposition::Stored,
             Self::AppRule => Disposition::AppRule,
@@ -973,6 +976,20 @@ impl App {
         } else {
             message
         }
+    }
+
+    pub(super) fn saved_input_draft(&mut self, pid: u16, panel: &'static str) {
+        // This is guidance only. Never dismiss a device discrepancy to show it.
+        if self
+            .saves
+            .last
+            .as_ref()
+            .is_some_and(|r| r.outcome.needs_review())
+        {
+            return;
+        }
+        self.saves
+            .record(Scope::catalog(self, pid), Outcome::LocalInput(panel), true);
     }
 
     pub(super) fn saved_locally(&mut self, pid: u16, playback: bool) {

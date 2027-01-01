@@ -8118,6 +8118,7 @@
   "Saved model preferences": "Préférences enregistrées pour ce modèle",
   "Saved on this PC. Keep UnSynapsed running for playback.": "Enregistré sur ce PC. Laissez UnSynapsed ouvert pour la lecture.",
   "Saved on this computer": "Enregistré sur cet ordinateur",
+  "Saved on this computer. Review playback under {0}.": "Enregistré sur cet ordinateur. Vérifiez la lecture dans {0}.",
   "Saved polling (profile 1)": "Fréquence enregistrée (profil 1)",
   "Saved polling changed. Refresh the mouse": "La fréquence d’interrogation enregistrée a changé. Actualisez les données de la souris",
   "Saved polling rate": "Fréquence d’interrogation enregistrée",

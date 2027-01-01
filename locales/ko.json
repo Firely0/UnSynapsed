@@ -8118,6 +8118,7 @@
   "Saved model preferences": "저장된 모델 환경 설정",
   "Saved on this PC. Keep UnSynapsed running for playback.": "이 PC에 저장했습니다. 재생하려면 UnSynapsed를 실행한 상태로 두세요.",
   "Saved on this computer": "이 컴퓨터에 저장됨",
+  "Saved on this computer. Review playback under {0}.": "이 컴퓨터에 저장했습니다. {0}에서 재생 설정을 확인하세요.",
   "Saved polling (profile 1)": "저장된 폴링 레이트(프로필 1)",
   "Saved polling changed. Refresh the mouse": "저장된 폴링 레이트가 변경되었습니다. 마우스 정보를 새로 고치세요",
   "Saved polling rate": "저장된 폴링 레이트",

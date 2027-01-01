@@ -398,6 +398,21 @@ impl App {
                 self.saved_input_layer(p, &[&input.id], layer == 1);
             } else {
                 self.hardware.message = "Local profile saved. Device unchanged.".into();
+                if set && route.is_none() && crate::game_keys::assignments::available(p, input) {
+                    let panel = if crate::game_keys::mouse_ports::physical_only(p, input)
+                        && !crate::game_keys::mouse_ports::disabled_wheel(
+                            p.pid,
+                            &input.id,
+                            &self.product.draft,
+                        ) {
+                        "Buttons on this mouse"
+                    } else if p.family == "Mouse" {
+                        "Local button playback"
+                    } else {
+                        "Local key playback"
+                    };
+                    self.saved_input_draft(p.pid, panel);
+                }
             }
         }
     }
@@ -820,5 +835,70 @@ impl App {
             self.product.close_assignment();
             self.reset_assignment_link();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Language;
+
+    #[test]
+    fn local_saves_identify_the_correct_playback_panel_without_starting_it() -> anyhow::Result<()> {
+        for (pid, id, kind, panel) in [
+            (
+                0x011a,
+                "DKM_M_01",
+                ActionKind::Shortcut,
+                "Local key playback",
+            ),
+            (0x011b, "KEY_A", ActionKind::Shortcut, "Local key playback"),
+            (
+                0x003f,
+                "ScrollRight",
+                ActionKind::Shortcut,
+                "Buttons on this mouse",
+            ),
+            (
+                0x003f,
+                "ScrollUp",
+                ActionKind::Disabled,
+                "Local button playback",
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.test_desktop(&dir);
+            let p = &PRODUCTS[&pid];
+            app.hardware.select(pid);
+            app.page = Screen::Product;
+            app.product.select(p);
+            let input = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
+            let mut binding = Binding::new(kind);
+            if kind == ActionKind::Shortcut {
+                binding.value = 4;
+            }
+            app.product.draft = Assignment {
+                binding,
+                name: None,
+            };
+            unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+                app.commit_input(p, input, 0, None, false, Save::Local);
+            });
+            assert!(app.library.products[&p.model].entries["Default"][0].contains_key(id));
+            for &lang in Language::ALL {
+                lang.activate();
+                let text = app.last_save_summary(pid, None).unwrap();
+                assert!(
+                    text.contains(tr(panel)) && text.contains(tr("Customize")),
+                    "{pid:04X} {id} {text}"
+                );
+            }
+            assert!(app.pending.is_none() && app.confirmation.is_none());
+            app.library.products.get_mut(&p.model).unwrap().selected = "Other".into();
+            assert!(app.last_save_summary(pid, None).is_none());
+        }
+        Ok(())
     }
 }
