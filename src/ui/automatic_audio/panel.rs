@@ -217,7 +217,18 @@ pub(super) fn entry_status(
     presence: impl Fn(u16) -> Option<bool>,
 ) -> Option<&'static str> {
     let list = state.list.as_ref()?;
-    let status = availability(entry, list, &presence, &state.headsets);
+    let mut status = availability(entry, list, &presence, &state.headsets);
+    if status == Availability::Unknown
+        && state.headsets.contains_key(&entry.key)
+        && list
+            .available
+            .iter()
+            .any(|o| o.key == entry.key && o.pid == entry.pid)
+        && let Some((at, checked)) = state.display_headsets.get(&entry.key)
+        && at.elapsed() < FRESH
+    {
+        status = *checked;
+    }
     // A disconnected ordinary endpoint can have the very same saved label
     // as another live one. Mark its absence without claiming hardware state.
     if !verified_headset(entry, &state.headsets) {
@@ -363,7 +374,8 @@ pub(super) fn direction(
             return;
         }
         if card_action_row(ui, Some(tr("Priority")), &[tr("Refresh audio devices")]).is_some() {
-            state.next = None;
+            state.refresh(Instant::now());
+            ui.ctx().request_repaint();
         }
         let mut move_row = None;
         let mut remove = None;
