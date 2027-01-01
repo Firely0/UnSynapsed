@@ -380,6 +380,31 @@ pub struct Request {
     pub plan: Plan,
     pub focus: Option<Focus>,
 }
+
+impl Target {
+    // Synapse's mouse tasks (226/235, 7846) retain the ModeButtonkey
+    // fields byId + D1..D4 and also define RazerKey.HyperShiftButton
+    // (89). A live undo can replay that exact report on its own switch.
+    // These are not portable bindings or new choices in the editor.
+    pub(super) fn can_restore(self, raw: &[u8; 7]) -> bool {
+        if Binding::from_report(raw).is_some() {
+            return raw[0] != 22; // Perfect 180 uses its separate stored route.
+        }
+        matches!(
+            raw,
+            [12, 5, ..] | [12, 1, 0, 0, 0, 0, 0] | [17, 1, 89, 0, 0, 0, 0]
+        ) && onboard::spec(self.pid)
+            .is_some_and(|s| s.tx == MOUSE && s.protocol == "rz25" && s.feature("hyperShiftGroup"))
+            && PRODUCTS.get(&self.pid).is_some_and(|p| {
+                p.layout().buttons.iter().any(|b| {
+                    b.input == "DKM_HYPERSHIFT"
+                        && physical(p, &b.input, &b.view) == Some(self.id)
+                        && b.layer_editable(p, self.shift)
+                })
+            })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Change {
     target: Target,
@@ -597,7 +622,7 @@ impl Active {
                 .filter(|c| key_action(c.new) == key_action(old))
                 .copied();
             if key_action(old) != key_action(new) {
-                if Binding::from_report(&old).is_none() || old[0] == 22 {
+                if !target.can_restore(&old) {
                     return Err(anyhow::anyhow!("Cannot safely restore {}", key.label))
                         .context(Step::Original);
                 }

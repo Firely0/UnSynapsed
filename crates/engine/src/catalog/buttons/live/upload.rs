@@ -52,7 +52,7 @@ impl Before {
             };
             let reading = target.read_layers(link)?;
             ensure!(
-                Binding::from_report(&reading.action).is_some() && reading.action[0] != 22,
+                target.can_restore(&reading.action),
                 "Cannot safely restore {}",
                 key.label
             );
