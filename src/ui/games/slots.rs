@@ -286,6 +286,7 @@ impl Directory {
         self.results.retain(|_, (r, _)| r.pid != pid);
     }
 
+    #[cfg(test)]
     pub(super) fn show(
         &self,
         ui: &mut Ui,
@@ -315,66 +316,86 @@ impl Directory {
         );
         let mut read = None;
         for model in models {
-            let reader = readers.get(&model).copied();
-            let result = self
-                .results
-                .get(&model)
-                .filter(|(r, _)| Some(*r) == reader)
-                .map(|(_, result)| result);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(device_name(model));
-                if let Some(r) = reader {
-                    let title = if self.pending == Some(r) {
-                        tr("Reading…")
-                    } else {
-                        tr("Read onboard slots")
-                    };
-                    if ui.add_enabled(!busy, Button::new(title)).clicked() {
-                        read = Some(r);
+            if let Some(reader) = self.show_model(ui, rule, choices, readers, busy, model) {
+                read = Some(reader);
+            }
+        }
+        read
+    }
+
+    pub(super) fn show_model(
+        &self,
+        ui: &mut Ui,
+        rule: &mut Game,
+        choices: &[Selection],
+        readers: &BTreeMap<u16, Reader>,
+        busy: bool,
+        model: u16,
+    ) -> Option<Reader> {
+        let mut read = None;
+
+        let reader = readers.get(&model).copied();
+        let result = self
+            .results
+            .get(&model)
+            .filter(|(r, _)| Some(*r) == reader)
+            .map(|(_, result)| result);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Onboard profiles"));
+            if let Some(r) = reader {
+                let title = if self.pending == Some(r) {
+                    tr("Reading…")
+                } else {
+                    tr("Read onboard slots")
+                };
+                if ui.add_enabled(!busy, Button::new(title)).clicked() {
+                    read = Some(r);
+                }
+            }
+        });
+        if let Some(Err(reason)) = result {
+            ui.colored_label(Color32::LIGHT_RED, notice(reason));
+        }
+        let listed = result.and_then(|r| r.as_ref().ok());
+        let local: Vec<_> = choices.iter().filter(|s| s.model == model).collect();
+        let entries = options(rule, model, &local, reader, listed.map(Vec::as_slice));
+        if listed.is_some_and(|items| items.len() > entries.len()) {
+            caption(ui, tr("Slots without a stable profile ID can’t be linked."));
+        }
+        if entries.is_empty() && !rule.devices.contains_key(&model) {
+            return read;
+        }
+        let mut pick = rule
+            .devices
+            .get(&model)
+            .map(|s| (s.clone(), rule.direct_slots.contains(&model)));
+        let selected = pick.as_ref().map_or_else(
+            || tr("None").into(),
+            |(key, direct)| {
+                entries
+                    .iter()
+                    .find(|s| s.name.is_empty() == *direct && key == &s.slot)
+                    .map_or_else(|| trf!("Slot {0} · Unavailable", key.id), label)
+            },
+        );
+        ComboBox::from_id_salt(("game-profile", model))
+            .width(ui.available_width().max(1.))
+            .truncate()
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut pick, None, tr("None"));
+                for c in &entries {
+                    if rule.uses_local_device(model) {
+                        continue;
                     }
+                    ui.selectable_value(
+                        &mut pick,
+                        Some((c.slot.clone(), c.name.is_empty())),
+                        label(c),
+                    );
                 }
             });
-            if let Some(Err(reason)) = result {
-                ui.colored_label(Color32::LIGHT_RED, notice(reason));
-            }
-            let listed = result.and_then(|r| r.as_ref().ok());
-            let local: Vec<_> = choices.iter().filter(|s| s.model == model).collect();
-            let entries = options(rule, model, &local, reader, listed.map(Vec::as_slice));
-            if listed.is_some_and(|items| items.len() > entries.len()) {
-                caption(ui, tr("Slots without a stable profile ID can’t be linked."));
-            }
-            if entries.is_empty() && !rule.devices.contains_key(&model) {
-                continue;
-            }
-            let mut pick = rule
-                .devices
-                .get(&model)
-                .map(|s| (s.clone(), rule.direct_slots.contains(&model)));
-            let selected = pick.as_ref().map_or_else(
-                || tr("None").into(),
-                |(key, direct)| {
-                    entries
-                        .iter()
-                        .find(|s| s.name.is_empty() == *direct && key == &s.slot)
-                        .map_or_else(|| trf!("Slot {0} · Unavailable", key.id), label)
-                },
-            );
-            ComboBox::from_id_salt(("game-profile", model))
-                .width(320.0f32.min(ui.available_width()))
-                .truncate()
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut pick, None, tr("None"));
-                    for c in &entries {
-                        ui.selectable_value(
-                            &mut pick,
-                            Some((c.slot.clone(), c.name.is_empty())),
-                            label(c),
-                        );
-                    }
-                });
-            update(rule, model, pick);
-        }
+        update(rule, model, pick);
         read
     }
 }

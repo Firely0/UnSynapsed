@@ -2754,7 +2754,10 @@ impl App {
                     self.page,
                     (self.page == Screen::Product).then(|| self.product.scroll_key()),
                 ),
-                self.page == Screen::Dashboard,
+                matches!(
+                    self.page,
+                    Screen::Dashboard | Screen::Games | Screen::LinkedDevices
+                ),
                 |ui| match self.page {
                     Screen::Dashboard => self.overview(ui),
                     Screen::Devices => self.hardware_page(ui),
@@ -2763,6 +2766,7 @@ impl App {
                     Screen::Performance => self.sensor(ui),
                     Screen::Pairing => self.pairing(ui),
                     Screen::Games => self.games(ui),
+                    Screen::LinkedDevices => self.settings(ui),
                     Screen::Settings => self.preferences(ui),
                     Screen::General => self.device_preferences(ui),
                     Screen::AboutSettings => self.about_preferences(ui),

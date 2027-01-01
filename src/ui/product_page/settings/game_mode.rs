@@ -624,9 +624,14 @@ impl App {
                 }),
             );
             if command(ui, tr("Stop Advanced Shortcut Control")).clicked() {
-                self.stop_keyboard_blocks();
+                self.user_stop_keyboard_blocks();
             }
             return;
+        }
+        if self.hybrid_startup_remembered(pid)
+            && command(ui, tr("Stop Advanced Shortcut Control")).clicked()
+        {
+            self.revoke_hybrid_startup(pid);
         }
         if !ready
             || !self.shortcut_session_allowed()
@@ -674,18 +679,29 @@ impl App {
         } else {
             "Start"
         };
-        if ui
-            .push_id(self.hybrid_start_id(pid, profile, keys), |ui| {
-                command(ui, tr(action))
+        let id = self.hybrid_start_id(pid, profile, keys);
+        let start = ui.push_id(id, |ui| command(ui, tr(action))).inner.clicked();
+        let remember = ui
+            .push_id((id, "remember"), |ui| {
+                ui.add(
+                    Button::new(tr("Start and remember for next launch"))
+                        .wrap()
+                        .corner_radius(4),
+                )
             })
             .inner
-            .clicked()
-        {
-            if let Err(e) = self.arm_hybrid(pid, profile, keys) {
-                self.info(format!("{e:#}"));
-            }
-            ui.ctx().request_repaint();
+            .clicked();
+        let result = if start {
+            self.arm_hybrid(pid, profile, keys)
+        } else if remember {
+            self.arm_hybrid_choice(pid, profile, keys, true)
+        } else {
+            return;
+        };
+        if let Err(e) = result {
+            self.info(format!("{e:#}"));
         }
+        ui.ctx().request_repaint();
     }
     pub(in crate::ui) fn verify_keyboard_blocks(
         &mut self,
@@ -850,6 +866,9 @@ impl App {
                 self.stop_keyboard_blocks();
             }
             if !hybrid && gaming::hybrid::enabled_for(pid, &form.saved) {
+                if self.hybrid_startup_matches_profile(pid, &profile) {
+                    self.revoke_hybrid_startup(pid);
+                }
                 caption(
                     ui,
                     tr("Read or save the current Gaming Mode choices first."),

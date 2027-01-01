@@ -1,10 +1,15 @@
-//! User-initiated installed-game discovery. Read local store manifests, never
+//! Local installed-game discovery for the gallery and explicit picker. Read local store manifests, never
 //! command lines or launch URIs. Opening a result still requires a user choice.
 #[cfg(any(test, target_os = "macos"))]
 pub(super) mod bundle;
+#[cfg(any(windows, test))]
+mod gog;
 #[cfg(target_os = "linux")]
 mod linux;
 mod package;
+mod programs;
+#[cfg(any(windows, test))]
+mod riot;
 pub use package::PackageApp;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,7 +18,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Install {
     pub title: String,
     pub store: &'static str,
@@ -21,20 +26,86 @@ pub struct Install {
     pub folder: PathBuf,
     pub executable: Option<PathBuf>,
     pub cover: Option<PathBuf>,
+    pub icon: Option<PathBuf>,
 }
+impl Install {
+    /// Stable gallery identity, independent of the executable chosen by the user.
+    /// This is not a trusted identity for process matching or input permissions.
+    pub fn discovery_id(&self) -> String {
+        use ring::digest::{SHA256, digest};
+        let path = |p: &Path| {
+            let text = p.to_string_lossy();
+            if cfg!(windows) {
+                text.replace('/', "\\").to_ascii_lowercase()
+            } else {
+                text.into_owned()
+            }
+        };
+        let folder = path(&self.folder);
+        let (kind, location, detail) = match &self.identity {
+            Identity::Steam(id) => ("steam", folder, id.to_string()),
+            Identity::Gog(id) => ("gog", folder, id.to_string()),
+            Identity::Riot(product) => ("riot", folder, (*product).into()),
+            Identity::Windows(app) => ("package", String::new(), app.aumid.to_ascii_lowercase()),
+            Identity::Program => (
+                "program",
+                self.executable.as_deref().map_or(folder, path),
+                self.title.to_lowercase(),
+            ),
+        };
+        let bytes = serde_json::to_vec(&(self.store, kind, location, detail))
+            .expect("discovery identity contains only strings");
+        digest(&SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+pub fn valid_discovery_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The removed gallery can restore these even when the store is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HiddenGame {
+    pub title: String,
+    pub store: String,
+}
+
+impl HiddenGame {
+    pub fn valid(&self) -> bool {
+        !self.title.is_empty()
+            && self.title.len() <= 256
+            && !self.title.chars().any(char::is_control)
+            && self.store.len() <= 128
+            && !self.store.chars().any(char::is_control)
+    }
+}
+
+pub type HiddenGames = BTreeMap<String, HiddenGame>;
+
 /// A folder-only Steam discovery retains its app ID. It can share the
 /// directory with another game, or even with a separate executable pick.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Identity {
     Steam(u32),
+    Gog(u64),
+    Riot(&'static str),
     Program,
     Windows(PackageApp),
 }
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Results {
     pub games: Vec<Install>,
     pub truncated: bool,
     pub windows_unavailable: bool,
+    /// GDK package identities observed in the explicit worker scan.
+    pub game_packages: BTreeSet<String>,
 }
 const MAX_GAMES: usize = 2048;
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -166,6 +237,31 @@ fn art(cache: &Path, id: &str) -> Option<PathBuf> {
     }
     found
 }
+fn steam_icon(cache: &Path, id: &str) -> Option<PathBuf> {
+    if !folder(cache) {
+        return None;
+    }
+    let flat = cache.join(format!("{id}_icon.jpg"));
+    if ordinary(&flat) && flat.is_file() {
+        return Some(flat);
+    }
+    let root = cache.join(id);
+    if !folder(&root) {
+        return None;
+    }
+    for dir in std::iter::once(root.clone()).chain(files(&root).take(32)) {
+        if folder(&dir) {
+            for name in ["icon.jpg", "icon.png"] {
+                let file = dir.join(name);
+                if ordinary(&file) && file.is_file() {
+                    return Some(file);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn manifest(path: &Path, common: &Path, cache: &Path) -> Option<Install> {
     let id = path
         .file_name()?
@@ -203,6 +299,7 @@ fn manifest(path: &Path, common: &Path, cache: &Path) -> Option<Install> {
         folder: dir,
         executable: None,
         cover: art(cache, id),
+        icon: steam_icon(cache, id),
     })
 }
 impl Results {
@@ -274,6 +371,15 @@ impl Results {
                 .or_default()
                 .insert(game.title.clone());
         }
+        // Duplicate records from different library roots prefer a local
+        // image, without turning a shared launcher into an executable.
+        self.games.sort_by_key(|game| {
+            (
+                !matches!(game.identity, Identity::Riot(_)),
+                game.cover.is_none(),
+                game.icon.is_none(),
+            )
+        });
         let mut seen = BTreeSet::new();
         self.games.retain_mut(|g| {
             if g.store == EPIC
@@ -285,6 +391,15 @@ impl Results {
             }
             let manual = (g.store == EPIC && g.executable.is_none()).then(|| g.title.clone());
             seen.insert((location(g), g.identity.clone(), manual))
+        });
+        // Only merge cross-store program records with both the same
+        // resolved path and title. Different titles sharing a wrapper and
+        // package/app IDs remain independent choices.
+        let mut programs = BTreeSet::new();
+        self.games.retain(|game| {
+            game.executable.is_none()
+                || matches!(&game.identity, Identity::Windows(_) | Identity::Steam(_))
+                || programs.insert((location(game), game.title.to_lowercase()))
         });
         self.games.sort_by_cached_key(|i| {
             (
@@ -339,6 +454,7 @@ fn epic_manifest(s: &str) -> Option<Install> {
         folder: dir,
         executable: (!helper(&stem)).then_some(file),
         cover: None,
+        icon: None,
     })
 }
 #[cfg(windows)]
@@ -366,6 +482,47 @@ fn steam_install() -> Option<PathBuf> {
     let n = data.iter().position(|c| *c == 0)?;
     Some(std::ffi::OsString::from_wide(&data[..n]).into())
 }
+/// Automatic discovery excludes ordinary registered Windows applications.
+/// The explicit picker can still find them. A GDK manifest is a local game
+/// declaration; ordinary app packages cannot be classified by their name.
+pub fn discover_games() -> Results {
+    let mut results = discover();
+    results.games.retain(automatic_game);
+    results
+}
+
+fn automatic_game(game: &Install) -> bool {
+    if !matches!(&game.identity, Identity::Windows(_)) {
+        return true;
+    }
+    let manifest = game.folder.join("MicrosoftGame.config");
+    ordinary(&manifest) && manifest.is_file()
+}
+
+/// Explicit Add Games & Programs picker. Keep ordinary applications out of
+/// automatic gallery discovery.
+pub fn discover_picker() -> Results {
+    let mut results = discover();
+    programs::scan(&mut results);
+    programs::prune_companions(&mut results);
+    results.finish();
+    results.game_packages = results
+        .games
+        .iter()
+        .filter(|g| matches!(&g.identity, Identity::Windows(_)) && automatic_game(g))
+        .map(Install::discovery_id)
+        .collect();
+    results
+}
+
+pub fn is_program(game: &Install) -> bool {
+    game.store == "Applications"
+        || matches!(
+            &game.identity,
+            Identity::Windows(_) | Identity::Steam(431960 | 227260 | 993090)
+        )
+}
+
 pub fn discover() -> Results {
     let mut results = Results::default();
     #[cfg(windows)]
@@ -376,8 +533,11 @@ pub fn discover() -> Results {
             results.steam(&steam);
         }
         if let Some(data) = env::var_os("ProgramData") {
-            results.epic(&PathBuf::from(data).join("Epic/EpicGamesLauncher/Data/Manifests"));
+            let data = PathBuf::from(data);
+            results.epic(&data.join("Epic/EpicGamesLauncher/Data/Manifests"));
+            riot::scan(&mut results, &data.join("Riot Games"));
         }
+        gog::scan(&mut results);
         if results.games.len() < MAX_GAMES {
             results.windows_unavailable = package::scan(&mut results).is_err();
         }
@@ -449,6 +609,7 @@ mod tests {
         let path = library.join("appmanifest_55.acf");
         fs::write(&path, metadata)?;
         fs::write(cache.join("library_header.jpg"), b"")?;
+        fs::write(cache.join("icon.jpg"), b"")?;
         let mut r = Results::default();
         r.steam(&root);
         r.steam(&root);
@@ -461,6 +622,7 @@ mod tests {
                 folder: r.games[0].folder.clone(),
                 executable: None,
                 cover: None,
+                icon: None,
             };
             let path = same
                 .folder
@@ -480,6 +642,7 @@ mod tests {
             g.cover.as_deref(),
             Some(cache.join("library_header.jpg").as_path())
         );
+        assert_eq!(g.icon, Some(cache.join("icon.jpg")));
         for m in [
             metadata.replace("\"6\"", "\"1\""),
             metadata.replace("55", "5"),
@@ -528,6 +691,39 @@ mod tests {
         assert_eq!(games[2].identity, Identity::Steam(11));
         assert_eq!(games[3].identity, Identity::Steam(12));
         assert!(games[2..].iter().all(|g| g.executable.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_discovery_deduplicates_same_game_but_excludes_generic_windows_apps() -> Result<()>
+    {
+        let (_d, root) = temp()?;
+        let mut results = Results::default();
+        for (store, identity, exe) in [
+            ("GOG", Identity::Gog(42), "game.exe"),
+            ("Epic Games", Identity::Program, "game.exe"),
+            ("Epic Games", Identity::Program, "other.exe"),
+        ] {
+            results.games.push(Install {
+                title: "Game".into(),
+                store,
+                identity,
+                folder: root.clone(),
+                executable: Some(root.join(exe)),
+                cover: None,
+                icon: None,
+            });
+        }
+        results.finish();
+        assert_eq!(results.games.len(), 2);
+        let mut app = results.games[0].clone();
+        app.identity = Identity::Windows(PackageApp {
+            aumid: "Fixture_8abcdefgh1234!Game".into(),
+            full_name: "Fixture_1.0.0.0_x64__8abcdefgh1234".into(),
+        });
+        assert!(!automatic_game(&app));
+        fs::write(root.join("MicrosoftGame.config"), "<Game/>")?;
+        assert!(automatic_game(&app));
         Ok(())
     }
 

@@ -37,6 +37,7 @@ pub(super) struct Desktop {
     prefs: preferences::State,
     pub games_open: bool,
     pub game_filter: String,
+    pub(super) game_toolbar_in_header: bool,
     pub scanned: bool,
     pub mouse_unavailable: bool,
     pub assignment: bool,
@@ -513,6 +514,7 @@ impl App {
         true
     }
     pub(super) fn header(&mut self, ui: &mut Ui) {
+        self.desk.game_toolbar_in_header = false;
         if self.onboard.is_none() {
             self.desktop_input(ui);
         }
@@ -625,7 +627,8 @@ impl App {
         {
             match self.page {
                 Screen::Macro => self.refresh_macros(),
-                Screen::Games | Screen::LinkedDevices => self.scan_games(ui.ctx()),
+                Screen::Games => self.refresh_game_discovery(ui.ctx()),
+                Screen::LinkedDevices => self.scan_games(ui.ctx()),
                 _ => {
                     if !self.refresh_light(ui.ctx()) {
                         self.refresh_devices()
@@ -814,7 +817,7 @@ impl App {
         if let Some((label, hint)) = self.keyboard_block_status()
             && stop_session(ui, start, wide, label, &hint)
         {
-            self.stop_keyboard_blocks();
+            self.user_stop_keyboard_blocks();
         }
         for (i, s) in ["grid", "gear", "home"].into_iter().enumerate() {
             let c = o + vec2(w - 108. + i as f32 * 44., 60.);
@@ -854,7 +857,6 @@ impl App {
                     (Screen::Games, "GAMES", 61.),
                     (Screen::LinkedDevices, "DEVICES", 74.),
                 ]);
-                self.game_header(ui, o);
             }
 
             Workspace::Settings => {
@@ -889,7 +891,7 @@ impl App {
         }
         let min_x = match group {
             Workspace::Dashboard => 24.,
-            Workspace::Settings => 8.,
+            Workspace::Settings | Workspace::Games => 8.,
             _ => 357.,
         };
         let active = if self.page.in_studio() {
@@ -899,6 +901,24 @@ impl App {
         };
         if let Some(page) = page_tabs(ui, o, w, min_x, &mut tabs, active) {
             self.go(page);
+        }
+        // Keep the gallery controls on the same row as the centered tabs.
+        // Narrow windows retain the wrapped toolbar in the scrollable page.
+        let tab_width = tabs.iter().map(|t| t.2 + 20.).sum::<f32>() - 20.;
+        let game_filter_width = self.game_gallery_filter_width(ui) + 16.;
+        if group == Workspace::Games
+            && self.page == Screen::Games
+            && (w - tab_width) / 2. >= game_filter_width + 16.
+        {
+            self.desk.game_toolbar_in_header = true;
+            let mut actions = child(ui, rect(o, 8., 86., 280., 32.), "game-header-actions");
+            actions.horizontal(|ui| self.game_gallery_actions(ui));
+            let mut filters = child(
+                ui,
+                rect(o, w - game_filter_width - 8., 83., game_filter_width, 39.),
+                "game-header-filters",
+            );
+            filters.horizontal(|ui| self.game_gallery_filters(ui));
         }
         if matches!(group, Workspace::Mouse | Workspace::Dock) {
             self.artwork.symbol(ui, "layers", o + vec2(21., 101.), 21.);
@@ -1373,40 +1393,10 @@ impl App {
         });
     }
 
-    fn game_header(&mut self, ui: &mut Ui, o: Pos2) {
-        if hit(ui, rect(o, 7., 85., 31., 32.), "add-game")
-            .on_hover_text(tr("Add a game or program"))
-            .clicked()
-        {
-            self.edit_game(None);
-        }
-        text(
-            ui,
-            o + vec2(22., 102.),
-            Align2::CENTER_CENTER,
-            "+",
-            27.,
-            INK,
-        );
-        self.artwork.symbol(ui, "games", o + vec2(59., 102.), 19.);
-        if hit(ui, rect(o, 42., 85., 31., 32.), "game-device")
-            .on_hover_text(tr("Scan for installed games"))
-            .clicked()
-        {
-            self.scan_games(ui.ctx());
-        }
-        let mut filter = child(ui, rect(o, 80., 88., 174., 28.), "filter");
-        filter.add(
-            TextEdit::singleline(&mut self.desk.game_filter)
-                .hint_text(tr("Search"))
-                .desired_width(164.),
-        );
-        let right = ui.max_rect().right_top();
-        self.game_gallery_menus(ui, right);
-    }
     fn polling_devices(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             heading(ui, tr("Full-screen polling"));
+            ui.horizontal_wrapped(|ui| {
             let mut found = false;
             for pid in self.hardware.connected_models() {
                 if let Some(p) = PRODUCTS.get(&pid).filter(|p| p.switching()) {
@@ -1428,42 +1418,55 @@ impl App {
             if command(ui, tr("Devices & Modules")).clicked() {
                 self.go(Screen::Devices);
             }
+            });
         });
     }
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         match self.page {
             Screen::LinkedDevices => {
-                self.linked_devices(ui);
+                let extent = self.linked_devices(ui);
                 if self.profile_games_active() {
                     return;
                 }
-                if !self.has_profile_target(Target::Mouse) {
-                    self.polling_devices(ui);
-                    return;
-                }
-                card(ui, |ui| {
-                    heading(ui, tr("Full-screen polling"));
-                    ui.checkbox(&mut self.p.smart, tr("Smart Polling Rate Switcher"));
-                    caption(
-                        ui,
-                        tr(
-                            "Enter full-screen game executable names, separated by commas. Leave blank to match all full-screen apps.",
-                        ),
+                ui.horizontal_top(|ui| {
+                    // Same left inset and occupied width as the device cards.
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    ui.add_space(12.);
+                    ui.allocate_ui_with_layout(
+                        vec2(extent, 0.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(extent);
+                            if !self.has_profile_target(Target::Mouse) {
+                                self.polling_devices(ui);
+                                return;
+                            }
+                            card(ui, |ui| {
+                                heading(ui, tr("Full-screen polling"));
+                                ui.checkbox(&mut self.p.smart, tr("Smart Polling Rate Switcher"));
+                                caption(
+                                    ui,
+                                    tr(
+                                        "Enter full-screen game executable names, separated by commas. Leave blank to match all full-screen apps.",
+                                    ),
+                                );
+                                ui.add(
+                                    TextEdit::singleline(&mut self.p.games)
+                                        .desired_width(ui.available_width())
+                                        .hint_text("game.exe, another.exe"),
+                                );
+                                ui.label(tr("Polling rate in game"));
+                                let supported = self.mouse_rates();
+                                let selected = self.p.edit_rate(self.pid, true);
+                                if let Some(hz) =
+                                    hardware::rate_choices(ui, supported, u16::MAX, Some(*selected))
+                                {
+                                    *selected = hz;
+                                }
+                            })
+                        },
                     );
-                    ui.add(
-                        TextEdit::singleline(&mut self.p.games)
-                            .desired_width(ui.available_width())
-                            .hint_text("game.exe, another.exe"),
-                    );
-                    ui.label(tr("Polling rate in game"));
-                    let supported = self.mouse_rates();
-                    let selected = self.p.edit_rate(self.pid, true);
-                    if let Some(hz) =
-                        hardware::rate_choices(ui, supported, u16::MAX, Some(*selected))
-                    {
-                        *selected = hz;
-                    }
-                })
+                });
             }
             Screen::Shortcuts => self.shortcuts(ui),
             _ => {

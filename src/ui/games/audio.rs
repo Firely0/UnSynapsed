@@ -26,38 +26,40 @@ fn choose(
         });
     (pick != *current).then_some(pick)
 }
-pub(super) fn linked(ui: &mut Ui, g: &mut Game) {
-    if g.audio.is_empty() {
+pub(super) fn linked(ui: &mut Ui, g: &mut Game, model: u16) {
+    let Some(p) = PRODUCTS.get(&model) else {
         return;
-    }
-    ui.separator();
-    overline(ui, tr("GAME AUDIO"));
-    for (&model, set) in &mut g.audio {
-        let Some(p) = PRODUCTS.get(&model) else {
+    };
+    let mut set = g.audio.get(&model).cloned().unwrap_or_default();
+    for field in Field::ALL {
+        let choices = set.choices(field, p);
+        if choices.is_empty() && set.get(field).is_none() {
             continue;
-        };
-        for field in Field::ALL {
-            if set.get(field).is_some() {
-                let choices = set.choices(field, p);
-                ui.label(format!("{} · {}", p.name, tr(field.column())));
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(pick) = choose(
-                        ui,
-                        ("game-audio", model, field),
-                        set.get(field).unwrap_or(&Mode::Current),
-                        &choices,
-                    ) {
-                        set.set(field, Some(pick));
-                    }
-                    if small(ui, tr("Remove link")).clicked() {
-                        set.set(field, None);
-                    }
-                });
-            }
+        }
+        ui.label(tr(field.column()));
+        let mut pick = set.get(field).cloned();
+        ComboBox::from_id_salt(("game-audio", model, field))
+            .width(ui.available_width().max(1.))
+            .truncate()
+            .selected_text(pick.as_ref().map_or(tr("None"), |mode| tr(mode.label())))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut pick, None, tr("None"));
+                for mode in choices {
+                    let label = tr(mode.label());
+                    ui.selectable_value(&mut pick, Some(mode.clone()), label);
+                }
+            });
+        if pick.as_ref() != set.get(field) {
+            set.set(field, pick);
         }
     }
-    g.audio.retain(|_, s| !s.empty());
+    if set.empty() {
+        g.audio.remove(&model);
+    } else {
+        g.audio.insert(model, set);
+    }
 }
+
 impl App {
     pub(in crate::ui) fn game_tone(&self, model: u16) -> Option<&Mode> {
         self.games.mixes.get(&model)?.get(audio::Output)

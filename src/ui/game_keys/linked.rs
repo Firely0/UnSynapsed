@@ -854,7 +854,21 @@ impl App {
         }
         tr("Review")
     }
-    pub(in crate::ui) fn linked_key_panel(&mut self, ui: &mut Ui) {
+    pub(in crate::ui) fn linked_key_panel_at(&mut self, ui: &mut Ui, left: f32, width: f32) {
+        if !self.linked_permitted() || !self.profile_games_current() {
+            return;
+        }
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            ui.add_space(left);
+            ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                self.linked_key_panel(ui);
+            });
+        });
+    }
+
+    fn linked_key_panel(&mut self, ui: &mut Ui) {
         if !self.linked_permitted() || !self.profile_games_current() {
             return;
         }
@@ -891,132 +905,134 @@ impl App {
             self.auto_read_assignments();
         }
         let mut occupied = BTreeSet::new();
-        CollapsingHeader::new(trf!("Local input profiles  ·  {0}", waiting.len()))
-            .id_salt("review-inputs")
-            .default_open(true)
-            .show(ui, |ui| {
-                crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show(ui);
-                caption(
-                    ui,
-                    tr("Mappings follow the focused program, including while UnSynapsed runs in the tray. Changed mappings and macros need a new review."),
-                );
-                ui.checkbox(&mut self.game_keys.session_only, tr("This session only"));
-                let remember = !self.game_keys.session_only;
-                let mut ready = Vec::new();
-                let mut enable_one = None;
-                for (id, title, game, path) in waiting {
-                    if !occupied.insert(path.clone()) {
-                        continue;
-                    }
-                    ui.push_id(("linked-input", &id), |ui| {
-                        ui.separator();
-                        ui.label(RichText::new(title).strong());
-                        caption(ui, path.display().to_string());
-                        for key in game.local_inputs() {
-                            ui.label(format!(
-                                "{}   ·   {}",
-                                super::super::games::device_name(key.model),
-                                key.profile
-                            ));
+        card(ui, |ui| {
+            CollapsingHeader::new(trf!("Local input profiles  ·  {0}", waiting.len()))
+                .id_salt("review-inputs")
+                .default_open(true)
+                .show(ui, |ui| {
+                    crate::ui::style::FeatureDisclosure::software_with_origin(true, false).show(ui);
+                    caption(
+                        ui,
+                        tr("Mappings follow the focused program, including while UnSynapsed runs in the tray. Changed mappings and macros need a new review."),
+                    );
+                    ui.checkbox(&mut self.game_keys.session_only, tr("This session only"));
+                    let remember = !self.game_keys.session_only;
+                    let mut ready = Vec::new();
+                    let mut enable_one = None;
+                    for (id, title, game, path) in waiting {
+                        if !occupied.insert(path.clone()) {
+                            continue;
                         }
-                        let (pid, c) = match self.linked_plan(&game) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                caption(ui, notice(e.to_string()));
-                                if game.local_approval.is_some() && small(ui, tr("Disable automatic switching")).clicked() {
-                                    self.disable_input_link(&id);
-                                }
-                                return;
+                        ui.push_id(("linked-input", &id), |ui| {
+                            ui.separator();
+                            ui.label(RichText::new(title).strong());
+                            caption(ui, path.display().to_string());
+                            for key in game.local_inputs() {
+                                ui.label(format!(
+                                    "{}   ·   {}",
+                                    super::super::games::device_name(key.model),
+                                    key.profile
+                                ));
                             }
-                        };
-                        #[cfg(target_os = "linux")]
-                        self.game_keys.wayland.show(ui, &path, &c);
-                        if let Some(approved) = game.local_approval {
-                            let current = c.approval(&game).is_ok_and(|digest| digest == approved);
-                            ui.horizontal_wrapped(|ui| {
-                                if current {
-                                    if self.local_links_paused() {
-                                        ui.colored_label(SOFT, tr("Automatic · Paused"));
-                                    } else {
-                                        ui.colored_label(GREEN, tr("Automatic · Waiting for focus"));
+                            let (pid, c) = match self.linked_plan(&game) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    caption(ui, notice(e.to_string()));
+                                    if game.local_approval.is_some() && small(ui, tr("Disable automatic switching")).clicked() {
+                                        self.disable_input_link(&id);
                                     }
-                                } else {
-                                    ui.label(tr("Mappings changed. Review before enabling again."));
+                                    return;
                                 }
-                                if small(ui, tr("Disable")).clicked() {
-                                    self.disable_input_link(&id);
+                            };
+                            #[cfg(target_os = "linux")]
+                            self.game_keys.wayland.show(ui, &path, &c);
+                            if let Some(approved) = game.local_approval {
+                                let current = c.approval(&game).is_ok_and(|digest| digest == approved);
+                                ui.horizontal_wrapped(|ui| {
+                                    if current {
+                                        if self.local_links_paused() {
+                                            ui.colored_label(SOFT, tr("Automatic · Paused"));
+                                        } else {
+                                            ui.colored_label(GREEN, tr("Automatic · Waiting for focus"));
+                                        }
+                                    } else {
+                                        ui.label(tr("Mappings changed. Review before enabling again."));
+                                    }
+                                    if small(ui, tr("Disable")).clicked() {
+                                        self.disable_input_link(&id);
+                                    }
+                                });
+                                if current { return; }
+                            }
+                            if c.needs_filter() {
+                                caption(ui, notice(c.warning(game.mouse.is_some())));
+                                #[cfg(target_os = "macos")]
+                                crate::ui::desktop::mac_permissions::local_input(ui);
+                                if c.legacy_macros().is_some() {
+                                    caption(ui, tr(LEGACY_MACRO_HINT));
                                 }
-                            });
-                            if current { return; }
-                        }
-                        if c.needs_filter() {
-                            caption(ui, notice(c.warning(game.mouse.is_some())));
-                            #[cfg(target_os = "macos")]
-                            crate::ui::desktop::mac_permissions::local_input(ui);
-                            if c.legacy_macros().is_some() {
-                                caption(ui, tr(LEGACY_MACRO_HINT));
+                                if game.mouse.is_some() {
+                                    caption(ui, tr("Use standard device outputs. A button that already runs an onboard macro may have no separate key to intercept."));
+                                }
+                                caption(ui, tr("Games using raw input may ignore these mappings."));
                             }
-                            if game.mouse.is_some() {
-                                caption(ui, tr("Use standard device outputs. A button that already runs an onboard macro may have no separate key to intercept."));
+                            if let Some(buttons) = &c.live_buttons {
+                                ui.label(trf!("Temporary side buttons   {0}", buttons.key_count()));
+                                caption(ui, tr("These buttons change directly on the mouse while this program has focus. UnSynapsed restores them when you switch away."));
                             }
-                            caption(ui, tr("Games using raw input may ignore these mappings."));
-                        }
-                        if let Some(buttons) = &c.live_buttons {
-                            ui.label(trf!("Temporary side buttons   {0}", buttons.key_count()));
-                            caption(ui, tr("These buttons change directly on the mouse while this program has focus. UnSynapsed restores them when you switch away."));
-                        }
-                        if let Some((_, [x,y])) = c.live_dpi {
-                            ui.label(trf!("Temporary DPI   {0} × {1}", x, y));
-                        }
-                        for (model, desc) in c.assigned_by_device() {
-                            ui.label(format!("{} · {}", device_name(model), labels::assignment(desc)));
-                        }
-                        for pair in &c.pairs {
-                            ui.label(trf!("Snap Tap   {0} + {1}", crate::bindings::key_name(pair[0]), crate::bindings::key_name(pair[1])));
-                        }
-                        #[cfg(any(windows,target_os="linux"))]
-                        if let Some(desc) = c.blocked_labels() {
-                            ui.label(trf!("Disabled    {0}", desc));
-                        }
-                        for (model, skip) in c.skipped_by_device() {
-                            caption(ui, trf!("Skipped    {0} · {1}", device_name(model), labels::skipped(skip)));
-                        }
-                        if command(ui, if remember { tr("Enable automatically") } else { tr("Enable for this session") }).clicked() {
-                            enable_one = Some(ready.len());
-                        }
-                        ready.push((pid, profile_names(&game), id.clone(), path, c));
-                    });
-                }
-                let mode = if remember { tr("automatically") } else { tr("for this session") };
-                let all = ready.len() > 1 && command(ui, trf!("Enable all {0} available links {1}", ready.len(), mode)).clicked();
-                let mut sessions = Vec::new();
-                for (i, (pid, name, id, path, c)) in ready.into_iter().enumerate() {
-                    if all || enable_one == Some(i) {
-                        match Session::new(pid, name, id, path, c, &self.worker) {
-                            Ok(s) => sessions.push(s),
-                            Err(e) => {
-                                self.info(format!("Could not enable local inputs. {e:#}"));
-                                return;
+                            if let Some((_, [x,y])) = c.live_dpi {
+                                ui.label(trf!("Temporary DPI   {0} × {1}", x, y));
+                            }
+                            for (model, desc) in c.assigned_by_device() {
+                                ui.label(format!("{} · {}", device_name(model), labels::assignment(desc)));
+                            }
+                            for pair in &c.pairs {
+                                ui.label(trf!("Snap Tap   {0} + {1}", crate::bindings::key_name(pair[0]), crate::bindings::key_name(pair[1])));
+                            }
+                            #[cfg(any(windows,target_os="linux"))]
+                            if let Some(desc) = c.blocked_labels() {
+                                ui.label(trf!("Disabled    {0}", desc));
+                            }
+                            for (model, skip) in c.skipped_by_device() {
+                                caption(ui, trf!("Skipped    {0} · {1}", device_name(model), labels::skipped(skip)));
+                            }
+                            if command(ui, if remember { tr("Enable automatically") } else { tr("Enable for this session") }).clicked() {
+                                enable_one = Some(ready.len());
+                            }
+                            ready.push((pid, profile_names(&game), id.clone(), path, c));
+                        });
+                    }
+                    let mode = if remember { tr("automatically") } else { tr("for this session") };
+                    let all = ready.len() > 1 && command(ui, trf!("Enable all {0} available links {1}", ready.len(), mode)).clicked();
+                    let mut sessions = Vec::new();
+                    for (i, (pid, name, id, path, c)) in ready.into_iter().enumerate() {
+                        if all || enable_one == Some(i) {
+                            match Session::new(pid, name, id, path, c, &self.worker) {
+                                Ok(s) => sessions.push(s),
+                                Err(e) => {
+                                    self.info(format!("Could not enable local inputs. {e:#}"));
+                                    return;
+                                }
                             }
                         }
                     }
-                }
-                if !sessions.is_empty() {
-                    let approvals: Result<Vec<_>> = sessions.iter().map(|s| {
-                        let game = self.game_links().get(&s.game).context("Link changed")?;
-                        let approval = remember.then(|| s.config.approval(game)).transpose()?;
-                        Ok((s.game.clone(), approval))
-                    }).collect();
-                    match approvals {
-                        Ok(changes) if self.save_input_approvals(&changes) => {
-                            self.game_keys.linked.extend(sessions);
-                            self.game_keys.failed_link = None;
+                    if !sessions.is_empty() {
+                        let approvals: Result<Vec<_>> = sessions.iter().map(|s| {
+                            let game = self.game_links().get(&s.game).context("Link changed")?;
+                            let approval = remember.then(|| s.config.approval(game)).transpose()?;
+                            Ok((s.game.clone(), approval))
+                        }).collect();
+                        match approvals {
+                            Ok(changes) if self.save_input_approvals(&changes) => {
+                                self.game_keys.linked.extend(sessions);
+                                self.game_keys.failed_link = None;
+                            }
+                            Ok(_) => (),
+                            Err(e) => self.info(format!("Could not approve local inputs. {e:#}")),
                         }
-                        Ok(_) => (),
-                        Err(e) => self.info(format!("Could not approve local inputs. {e:#}")),
                     }
-                }
-            });
+                });
+        });
     }
 }
 

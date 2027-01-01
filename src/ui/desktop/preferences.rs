@@ -109,6 +109,8 @@ struct Preferences {
     schema_version: u32,
     #[serde(skip_serializing_if = "crate::catalog::levels::outputs::automatic::Settings::empty")]
     automatic_audio: crate::catalog::levels::outputs::automatic::Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hybrid_startup: Option<crate::ui::game_keys::HybridStartup>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     gaming_fullscreen_exceptions: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -176,6 +178,8 @@ struct Preferences {
     scenes: BTreeMap<String, Light>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     games: crate::games::Games,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    hidden_discoveries: crate::games::installed::HiddenGames,
     // These drafts must never enter the process watcher before review.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     imported_games: Vec<ImportedLink>,
@@ -225,6 +229,7 @@ impl Default for Preferences {
         Self {
             schema_version: 1,
             automatic_audio: Default::default(),
+            hybrid_startup: None,
             gaming_fullscreen_exceptions: Default::default(),
             gaming_fullscreen_folders: Default::default(),
             local_api: None,
@@ -265,6 +270,7 @@ impl Default for Preferences {
             mouse_settings: Default::default(),
             scenes: BTreeMap::new(),
             games: Default::default(),
+            hidden_discoveries: Default::default(),
             imported_games: Default::default(),
             pause_linked_inputs: false,
             global: Vec::new(),
@@ -412,6 +418,13 @@ impl Preferences {
         ensure!(
             value.games.len() <= 512 && value.games.iter().all(|(n, g)| g.valid(n)),
             "Invalid game selection"
+        );
+        ensure!(
+            value.hidden_discoveries.len() <= 8192
+                && value.hidden_discoveries.iter().all(|(id, game)| {
+                    crate::games::installed::valid_discovery_id(id) && game.valid()
+                }),
+            "Invalid hidden game selection"
         );
         ensure!(
             ImportedLink::valid_all(&value.imported_games),
@@ -853,6 +866,45 @@ impl App {
         language
     }
 
+    pub(in crate::ui) fn game_gallery_preference(&self, key: &str) -> Option<(String, String)> {
+        serde_json::from_value(self.desk.prefs.data.extensions.get(key)?.clone()).ok()
+    }
+
+    pub(in crate::ui) fn save_game_gallery_preference(
+        &mut self,
+        key: &str,
+        view: &str,
+        order: &str,
+    ) {
+        let value = serde_json::json!([view, order]);
+        if self.desk.prefs.data.extensions.get(key) == Some(&value) {
+            return;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.extensions.insert(key.into(), value);
+        self.store_preserving_status(next);
+    }
+
+    pub(in crate::ui) fn game_lighting_section_open(&self) -> bool {
+        self.desk
+            .prefs
+            .data
+            .extensions
+            .get("linked_game_lighting_open")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub(in crate::ui) fn save_game_lighting_section_open(&mut self, open: bool) {
+        if self.game_lighting_section_open() == open {
+            return;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.extensions
+            .insert("linked_game_lighting_open".into(), open.into());
+        self.store_preserving_status(next);
+    }
+
     pub(in crate::ui) fn save_language(&mut self, language: Language) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.language = Some(language.code().into());
@@ -1291,6 +1343,21 @@ impl App {
         next.global.retain(|link| link.mixer_is_present(bank));
         self.store_preferences(next)
     }
+    #[cfg(windows)]
+    pub(in crate::ui) fn hybrid_startup(&self) -> Option<&crate::ui::game_keys::HybridStartup> {
+        self.desk.prefs.data.hybrid_startup.as_ref()
+    }
+
+    #[cfg(windows)]
+    pub(in crate::ui) fn save_hybrid_startup(
+        &mut self,
+        grant: Option<crate::ui::game_keys::HybridStartup>,
+    ) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.hybrid_startup = grant;
+        self.store_preferences(next)
+    }
+
     pub(in crate::ui) fn startup_lighting(&self) -> &BTreeMap<crate::studio::Output, Startup> {
         &self.desk.prefs.data.startup_lighting
     }
@@ -1401,9 +1468,42 @@ impl App {
     }
     pub(in crate::ui) fn commit_game_links(
         &mut self,
-        mut games: crate::games::Games,
+        games: crate::games::Games,
         consumed: Option<&ImportedLink>,
     ) -> bool {
+        self.commit_game_links_with_hidden(games, consumed, self.hidden_discoveries().clone())
+    }
+    pub(in crate::ui) fn hidden_discoveries(&self) -> &crate::games::installed::HiddenGames {
+        &self.desk.prefs.data.hidden_discoveries
+    }
+    pub(in crate::ui) fn save_hidden_discoveries(
+        &mut self,
+        hidden: crate::games::installed::HiddenGames,
+    ) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        if !Self::valid_hidden_discoveries(&hidden) {
+            self.info("Invalid hidden game selection");
+            return false;
+        }
+        next.hidden_discoveries = hidden;
+        self.store_preferences(next)
+    }
+    fn valid_hidden_discoveries(hidden: &crate::games::installed::HiddenGames) -> bool {
+        hidden.len() <= 8192
+            && hidden
+                .iter()
+                .all(|(id, game)| crate::games::installed::valid_discovery_id(id) && game.valid())
+    }
+    pub(in crate::ui) fn commit_game_links_with_hidden(
+        &mut self,
+        mut games: crate::games::Games,
+        consumed: Option<&ImportedLink>,
+        hidden: crate::games::installed::HiddenGames,
+    ) -> bool {
+        if !Self::valid_hidden_discoveries(&hidden) {
+            self.info("Invalid hidden game selection");
+            return false;
+        }
         for (id, game) in &mut games {
             game.retain_approval(self.game_links().get(id));
         }
@@ -1416,6 +1516,7 @@ impl App {
             next.imported_games.remove(index);
         }
         next.games = games;
+        next.hidden_discoveries = hidden;
         let saved = self.store_preferences(next);
         if saved {
             self.review_changed_links();
@@ -4038,6 +4139,28 @@ mod tests {
         assert_eq!(reloaded.extensions, original.extensions);
         let data: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)?;
         assert!(data.get("headset_restore").is_none() && data.get("device_restore").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn linked_game_lighting_section_survives_preferences_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        assert!(!app.game_lighting_section_open());
+        app.save_game_gallery_preference("linked_games_gallery", "Games", "Name (A - Z)");
+        app.save_game_lighting_section_open(true);
+        let mut reopened = App::workspace(&Context::default());
+        reopened.test_desktop(&dir);
+        assert!(reopened.game_lighting_section_open());
+        assert_eq!(
+            reopened.game_gallery_preference("linked_games_gallery"),
+            Some(("Games".into(), "Name (A - Z)".into())),
+        );
+        reopened.save_game_lighting_section_open(false);
+        let mut again = App::workspace(&Context::default());
+        again.test_desktop(&dir);
+        assert!(!again.game_lighting_section_open());
         Ok(())
     }
 
