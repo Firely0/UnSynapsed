@@ -9,6 +9,15 @@ UnSynapsed is an open-source alternative to Razer Synapse for **Windows, macOS, 
 
 Support varies by model, connection and operating system. Hardware testing is ongoing, and some [Windows remaps](docs/guide.md#windows-input-support) require an optional input filter. This page describes the current source. Check the [latest release notes](https://github.com/remesis/UnSynapsed/releases/latest) for changes included in the download.
 
+## Screenshots
+
+<p align="center">
+  <a href="docs/screenshots/dashboard.png"><img src="docs/screenshots/dashboard.png" alt="Check battery levels for your mouse, keyboard and headset" width="49%"></a>
+  <a href="docs/screenshots/mouse-performance.png"><img src="docs/screenshots/mouse-performance.png" alt="Set the Naga V3 Pro to 8,000 Hz through a Mouse Dock V2 Pro" width="49%"></a>
+  <a href="docs/screenshots/chroma-studio.png"><img src="docs/screenshots/chroma-studio.png" alt="Build a lighting gradient in Chroma Studio" width="49%"></a>
+  <a href="docs/screenshots/virtual-surround.png"><img src="docs/screenshots/virtual-surround.png" alt="Position virtual speakers for a BlackShark V3 Pro" width="49%"></a>
+</p>
+
 ## What you can do
 
 - **Customize controls.** Remap buttons, assign shortcuts, and set up a second layer with HyperShift.

@@ -714,6 +714,52 @@ mod tests {
         assert_eq!(f.keys.held().collect::<Vec<_>>(), [4]);
     }
     #[test]
+    fn disabled_dock_wheel_only_filters_its_vertical_direction_until_focus_loss() -> Result<()> {
+        use crate::{
+            bindings::{ActionKind, Binding},
+            catalog::PRODUCTS,
+            game_keys::mouse_ports::EPIC_DOCK,
+            product::Assignment,
+        };
+        let mut set = Profiles::default();
+        set.entries.get_mut(&set.selected).unwrap()[0].insert(
+            "ScrollDown".into(),
+            Assignment {
+                binding: Binding::new(ActionKind::Disabled),
+                name: None,
+            },
+        );
+        let config = Config::reviewed(&PRODUCTS[&EPIC_DOCK], Some(&set), &[])?;
+        assert!(config.disabled_wheel_session());
+        let mut filter = listener();
+        filter.keys = State::open(&config, &filter.target)?;
+        assert!(filter.observe(true));
+        for delta in [-120i16, -1, -240, 120, 1, 0] {
+            let data = u32::from(delta as u16) << 16;
+            assert_eq!(
+                pointer_action(&mut filter.keys, WM_MOUSEWHEEL, data),
+                if delta < 0 {
+                    Change::Consume
+                } else {
+                    Change::Pass
+                }
+            );
+            assert_eq!(
+                pointer_action(&mut filter.keys, WM_MOUSEHWHEEL, data),
+                Change::Pass
+            );
+        }
+        assert_eq!(
+            pointer_action(&mut filter.keys, WM_MBUTTONDOWN, 0),
+            Change::Pass
+        );
+        assert!(!filter.observe(false));
+        assert!(!filter.observe(true)); // A fresh listener is required.
+        finish_keys(&mut filter, |_| {
+            panic!("a wheel mute cannot leave a held output")
+        })
+    }
+    #[test]
     fn missed_release_during_a_brief_overlay_ends_the_listener() {
         let mut filter = listener();
         assert!(filter.observe(true));

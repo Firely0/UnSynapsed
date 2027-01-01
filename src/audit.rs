@@ -409,7 +409,8 @@ fn additional_connection(p: &Product) -> bool {
 fn additional(p: &Product) -> Value {
     use crate::game_keys::mouse_ports;
     // Keep the complete editable list for older readers. A separate subset
-    // requires an explicit session tied to this mouse, never a desktop hook.
+    // requires an explicit session. Only the listed wheel directions also
+    // have a separate foreground Disable action.
     let local = desktop_inputs(p).map(|b| b.id.as_str()).collect::<Vec<_>>();
     let scoped = desktop_inputs(p)
         .filter(|b| mouse_ports::physical_only(p, b))
@@ -438,6 +439,13 @@ fn additional(p: &Product) -> Value {
             "wayland": mouse_ports::wayland(p.pid),
             "switch_123": mouse_ports::basic_switch(p.pid),
         });
+        let wheel: Vec<_> = scoped
+            .iter()
+            .filter(|id| mouse_ports::dock_wheel(p.pid, id))
+            .collect();
+        if !wheel.is_empty() {
+            result["mouse_session"]["disable_scroll"] = json!(wheel);
+        }
     }
     add_connection_details(p, &mut result);
     add_media_features(p, &mut result);
@@ -879,6 +887,11 @@ mod tests {
                 let inputs = row["desktop_inputs"].as_array().unwrap();
                 let selected = session["inputs"].as_array().unwrap();
                 assert!(selected.iter().all(|b| inputs.contains(b)));
+                if matches!(p.pid, 0x0025 | 0x003f | 0x0045) {
+                    assert_eq!(session["disable_scroll"], json!(["ScrollUp", "ScrollDown"]));
+                } else {
+                    assert!(session.get("disable_scroll").is_none());
+                }
                 scoped.insert(
                     p.pid,
                     (

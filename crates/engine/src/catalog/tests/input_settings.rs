@@ -34,6 +34,116 @@ fn lancehead_te_only_repairs_stages_on_the_matching_direct_route() -> Result<()>
     Ok(())
 }
 
+// Synthetic 04/86 reply for slot 4. The two rows repeat 800 and 1600 DPI.
+const MIRRORED_STAGES: [u8; 17] = [4, 2, 2, 1, 3, 32, 3, 32, 3, 32, 2, 6, 64, 6, 64, 6, 64];
+
+#[test]
+fn stage_diagnostic_distinguishes_bad_ids_from_unknown_axis_data() {
+    let mut table = MIRRORED_STAGES;
+    for len in 0..table.len() {
+        assert_eq!(stages::diagnostic(&table[..len]), None);
+    }
+    for (id, z, expected) in [
+        (2, 1600, "IDs consecutive, Z mirrors X/Y"),
+        (1, 1600, "IDs irregular, Z mirrors X/Y"),
+        (2, 1601, "IDs consecutive, Z unexpected"),
+        (1, 1601, "IDs irregular, Z unexpected"),
+    ] {
+        table[10] = id;
+        table[15..17].copy_from_slice(&u16::to_be_bytes(z));
+        assert_eq!(stages::diagnostic(&table).as_deref(), Some(expected));
+    }
+    table[8..10].fill(0);
+    table[15..17].fill(0);
+    assert_eq!(
+        stages::diagnostic(&table).as_deref(),
+        Some("IDs irregular, Z zero")
+    );
+}
+
+#[test]
+fn basilisk_v4_pro_saves_mirrored_dpi_stages_only_after_a_current_review() -> Result<()> {
+    let target = Value::Stages {
+        active: 1,
+        count: 2,
+        dpi: [[800; 2], [2400, 1600], [0; 2], [0; 2], [0; 2]],
+    };
+    let settings = BTreeMap::from([("DPI stages".into(), target)]);
+    let device = |active, ignore_write| {
+        let mut sim = Simulated {
+            ignore_write,
+            ..Default::default()
+        };
+        let mut data = MIRRORED_STAGES.to_vec();
+        data[1] = active;
+        sim.values.insert((4, 6, 0, 0), data);
+        let writes = sim.writes.clone();
+        let link = Link {
+            pid: 0xe3,
+            io: Box::new(sim),
+        };
+        (link, writes)
+    };
+    let (mut link, writes) = device(2, false);
+    let plan = onboard_settings::review(&mut link, 4, &settings)?;
+    assert_eq!(plan.len(), 1);
+    assert!(writes.borrow().is_empty());
+    // A changed selection invalidates the review. An ignored SET must
+    // fail readback without resending it.
+    for (active, ignored, attempts) in [(1, false, 0), (2, true, 1)] {
+        let (mut other, sent) = device(active, ignored);
+        assert!(onboard_settings::store(&mut other, &plan, |_| Ok(())).is_err());
+        assert_eq!(sent.borrow().len(), attempts);
+    }
+    onboard_settings::store(&mut link, &plan, |_| Ok(()))?;
+    assert_eq!(
+        *writes.borrow(),
+        [vec![
+            0x1f, 4, 6, 4, 1, 2, 0, 3, 32, 3, 32, 0, 0, 1, 9, 96, 6, 64, 0, 0
+        ]]
+    );
+    Ok(())
+}
+
+#[test]
+fn basilisk_v4_pro_checks_the_stage_table_and_connection_before_saving() {
+    let target = Value::Stages {
+        active: 1,
+        count: 1,
+        dpi: [[800; 2], [0; 2], [0; 2], [0; 2], [0; 2]],
+    };
+    let settings = BTreeMap::from([("DPI stages".into(), target)]);
+    let review = |pid, receiver, data| {
+        let mut sim = Simulated {
+            receiver,
+            ..Default::default()
+        };
+        sim.values.insert((4, 6, 0, 0), data);
+        let writes = sim.writes.clone();
+        let mut link = Link {
+            pid,
+            io: Box::new(sim),
+        };
+        let result = onboard_settings::review(&mut link, 4, &settings);
+        assert!(writes.borrow().is_empty());
+        result
+    };
+    let mut data = MIRRORED_STAGES.to_vec();
+    assert!(review(0xe3, None, data[..16].to_vec()).is_err());
+    data.resize(38, 0);
+    assert!(review(0xe2, None, data.clone()).is_ok());
+    assert!(review(0xea, None, data.clone()).is_err());
+    assert!(review(0xe3, Some((crate::model::DOCK, false)), data.clone()).is_err());
+    data.resize(80, 0);
+    assert!(review(0xe3, None, data.clone()).is_ok());
+    // Wrong slot, repeated ID, unequal axes, unknown Z and nonzero extension.
+    for (offset, value) in [(0, 3), (10, 1), (7, 33), (16, 63), (38, 1)] {
+        let mut invalid = data.clone();
+        invalid[offset] = value;
+        assert!(review(0xe3, None, invalid).is_err(), "offset {offset}");
+    }
+}
+
 #[test]
 fn mechanical_switch_timings_use_their_own_reports_without_optical_storage() -> Result<()> {
     let c = Control::SwitchOptimization;

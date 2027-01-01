@@ -482,9 +482,16 @@ Shortcuts, mouse actions, media controls, disabled buttons and compatible macros
 
 On the [Naga Epic Chroma](legacy-usb.md#naga-epic-chroma), open **Customize** on the dock or wired mouse. Choose **12 buttons** for the thumb grid. The dock also has right and middle click, Back, Forward and vertical scrolling. Save the assignments locally. Keep the mouse on its factory button settings.
 
-Add the program in **Linked Games**. Return to **Customize → Buttons on this mouse**, review your assignments and choose the program. On Windows, **Enable extra actions for this session** keeps the original input. If you assign F to thumb button 1, the program can receive both **1** and **F**. On [Wayland](#wayland-input-setup), **Enable for this session** replaces the selected inputs. macOS and X11 support editing only for these buttons.
+**To disable scrolling**, select **Standard** in the top view. Choose **Scroll up → Disable → Save locally**. Repeat for **Scroll down** if you want both directions off. Add the program in **Linked Games**, then return to **Customize → Local button playback**. Review the directions and choose the program.
 
-These actions require an explicit start and work only while the chosen program has focus. Your ordinary keyboard stays separate. Reconnecting the USB device requires a new session. For the wired mouse's ordinary clicks and wheel, use the separate **Local button playback** option. Only one manual session runs at a time.
+- On Windows, macOS and X11, the selected directions stop working on **all mice** while that program has focus. On the dock, choose **Disable for all mice this session**. The wired mouse uses **Enable for this session** for its ordinary button and wheel assignments.
+- On [Wayland](#wayland-input-setup), choose **Enable for this session**. Only the selected USB device is affected.
+
+Switch away to scroll normally. Returning to the program resumes the effect. Choose **Stop** or unplug the receiver to end the dock session. Your other assignments stay saved. Wheel tilt can send the same vertical events. Games reading raw input may ignore these changes.
+
+**For thumb buttons and extra actions**, add the program in **Linked Games**. Return to **Customize → Buttons on this mouse**, review your assignments and choose the program. On Windows, **Enable extra actions for this session** keeps the original input. If you assign F to thumb button 1, the program can receive both **1** and **F**. On [Wayland](#wayland-input-setup), **Enable for this session** replaces the selected inputs. macOS and X11 support editing only for these extra actions.
+
+These actions require an explicit start and work only while the chosen program has focus. Your ordinary keyboard stays separate. Reconnecting the USB device requires a new session. Only one manual session runs at a time.
 
 The same option is available on [specific older Naga and Mamba connections](legacy-usb.md#fixed-thumb-buttons-and-wireless-mice). For a Naga with a **123 / Num** switch underneath, select **123** before using the thumb buttons. The Naga 2012 and six-button Naga Hex need Windows for the thumb grid. The Mamba receivers support the listed pointer buttons only.
 
@@ -868,7 +875,7 @@ For a Bluetooth mouse or keyboard, scan the paired devices first. Open **Linked 
 
 In **Settings > Devices > Wayland**, optionally select your USB device or receiver, then choose **Check Wayland**. This checks the focused application, desktop portal versions, write permission for `/dev/uinput` and read permission for each input interface on the selected device. It never opens an input node, records keys or starts a sharing session. Each row shows a Linux event node, the USB interface number if known, the input type and its current access. A single receiver can have separate keyboard, mouse and media inputs. **Other** can include media controls. The type is a hint. A readable keyboard interface alone doesn’t prove that a particular button will work.
 
-- **Access denied** means Linux blocked the permission check. Check access for your current user and the intended device only.
+- **Access denied** on an input interface or `/dev/uinput` affects local input. Switching existing onboard slots, audio or lighting does not need those permissions. For a **While focused** link, check **Focused application** and the [focus helper](../integrations/wayland/README.md#check-a-link) first.
 - **Unavailable** means UnSynapsed couldn’t verify the node. For a disconnected device, reconnect it and run the check again. If `/dev/uinput` is missing, check that your distribution provides the uinput module.
 - Event numbers can change after reconnecting. Run the check again before relying on a device path. Never grant access to every input device.
 
@@ -1799,7 +1806,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --audit-catalog` | Emits the compiled model and connection inventory as JSON. No device access or profile reads. |
 | `UnSynapsed --read-controls PID` | Prints the build and reads controls by hexadecimal connection ID. On supported models it also checks button layers, the active slot or the special-key report format without recording input. A supported Bluetooth ID requests a scan of the paired device family. Use the desktop app for network lights. |
 | `UnSynapsed --test-polling PID` | Windows only. Use the USB ID of the connected mouse, receiver or dock from `--inventory`. Keep the test window active and move in wide, fast circles until it closes. The first second is excluded. The next ten measure reports delivered to Windows. Motion, foreground focus and Smart Polling can affect the result. |
-| `UnSynapsed --read-controls 00E3` | Checks both button layers on the original Basilisk V4 Pro receiver. Input 14 is the profile button. If both layers echo the same mode, the app checks them in reverse order and requires evidence that the saved slot distinguishes them. The report omits assignments. |
+| `UnSynapsed --read-controls 00E3` | Checks both button layers on the original Basilisk V4 Pro receiver. Use `00E2` for the wired connection. Input 14 is the profile button. Input 57 also reports whether the app recognizes the live format for each layer of the Hypershift button. If both layers echo the same mode, the app checks them in reverse order and requires evidence that the saved slot distinguishes them. The report omits assignments. The DPI stage summary checks the active slot’s record numbering and third axis without repeating the DPI values. |
 | `UnSynapsed --read-controls 0096` | Checks the Naga X scroll click and side buttons in slot 1. The layer check reports which selectors the mouse echoed without printing the assignments. |
 | `UnSynapsed --read-controls 00B7 --via 00B3` | Checks a paired DeathAdder V3 Pro through its HyperPolling Wireless Dongle. Substitute the mouse and receiver IDs for another supported pair. Reports the polling source and available rates when the receiver answers. |
 | `UnSynapsed --read-controls 0116` | Checks Switchblade key and display access separately, without sending images or reading keystrokes. Use `0114` for the DeathStalker Ultimate. |

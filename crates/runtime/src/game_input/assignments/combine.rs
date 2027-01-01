@@ -82,7 +82,7 @@ impl Config {
 
     fn prepare_merge(&mut self, other: &mut Self) -> Result<()> {
         ensure!(
-            !self.requires_physical_buttons() && !other.requires_physical_buttons(),
+            self.manual_mouse.is_none() && other.manual_mouse.is_none(),
             "Open Buttons on this mouse in Customize."
         );
         // An empty profile can still have useful diagnostics. Do not give

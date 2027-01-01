@@ -111,6 +111,15 @@ def mouse_session(path, platform, record):
         raise ValueError(f"Invalid mouse session for {path['pid']}")
     count = len(buttons)
     path["mouseInputs"] = count
+    # Older release inventories have only the extra action session.
+    # The separate scroll option never makes a dock eligible for a link.
+    if "disable_scroll" in scope:
+        wheel = scope["disable_scroll"]
+        if (not isinstance(wheel, list) or len(wheel) != 2
+                or not all(key in wheel and key in buttons for key in ("ScrollUp", "ScrollDown"))
+                or count != len(local) or not scope["wayland"]):
+            raise ValueError(f"Invalid scroll directions for {path['pid']}")
+        path["disableScroll"] = True
     if scope["switch_123"]:
         path["switch123"] = True
     if count == len(local):
@@ -126,8 +135,10 @@ def mouse_session(path, platform, record):
         path["mouseWayland"] = True
         label = "Button remapping and macros on Wayland"
     else:
-        label = "Offline button editing only"
+        label = "Extra button actions, editing only" if path.get("disableScroll") else "Offline button editing only"
     path["features"].append(f"{label} ({count})")
+    if path.get("disableScroll"):
+        path["features"].append("Disable scroll up or down in one app")
 
 
 def game_input(path, platform, record, software_pair):

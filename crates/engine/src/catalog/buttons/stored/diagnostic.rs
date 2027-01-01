@@ -1,4 +1,4 @@
-//! Read-only layer checks for --read-controls. Print selectors and comparisons
+//! Read-only layer checks for --read-controls. Print selectors and format checks
 //! only. Never include actions, profile names or identifiers.
 use super::{BTreeSet, PRODUCTS, Route, TRINITY, spec};
 use crate::{
@@ -21,7 +21,8 @@ impl Session {
                 3, 4, 5, 9, 10, 14, 52, 53, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 80, 81,
                 82, 83, 84, 85, 96, 109,
             ],
-            0x00e3 => &[3, 4, 5, 9, 10, 14, 52, 53, 57, 96, 106, 128],
+            0x00e2 | 0x00e3 => &[3, 4, 5, 9, 10, 14, 52, 53, 57, 96, 106, 128],
+            0x00ea | 0x00eb => &[3, 4, 5, 9, 10, 14, 52, 53, 57, 106, 128],
             0x0099 => &[3, 4, 5, 9, 10, 15, 52, 53, 96, 106],
             _ => return None,
         };
@@ -103,7 +104,26 @@ impl Session {
                     ));
                 }
                 match result {
-                    Ok(values) if slot == 0 => live = Some(values),
+                    Ok(values) if slot == 0 => {
+                        if id == 57 {
+                            for (layer, value) in values.iter().enumerate() {
+                                let target = super::super::Target {
+                                    pid: link.pid,
+                                    id,
+                                    shift: layer == 1,
+                                };
+                                let format = if target.can_restore(&value.action) {
+                                    "recognized"
+                                } else {
+                                    "unrecognized"
+                                };
+                                rows.push(format!(
+                                    "Input {id} layer {layer}: live format {format}"
+                                ));
+                            }
+                        }
+                        live = Some(values);
+                    }
                     Ok(values) if slot == active => {
                         if let Some(live) = &live {
                             for (layer, (a, b)) in live.iter().zip(values).enumerate() {

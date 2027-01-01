@@ -37,6 +37,13 @@ If you prefer the terminal or have a source checkout, run `kpackagetool6 --type 
 
 In **Linked Games**, select the game executable. To use a profile saved on a device, choose **Read onboard slots** under **Onboard profiles, audio and lighting**, select its slot and choose **While focused**. Save the link. Switch between the game and another window. A game that hides its process identity may need **While running** for output changes. Focus-dependent input requires a verified executable and an active, unlocked login session. External shortcuts, input permissions and screen sharing have their own approvals.
 
+If **While running** works but **While focused** does not, open **Settings > Devices > Wayland**, choose **Check Wayland** and look at **Focused application**.
+
+- **Unavailable** · Check that the focus helper is enabled in the same desktop session as UnSynapsed.
+- **Detected** · UnSynapsed can identify the current window. In **Linked Games > Running programs**, check that each link points to the executable that owns the game window.
+
+**Access denied** beside `/dev/input/event*` or `/dev/uinput` concerns local input. Switching existing onboard slots, audio or lighting does not need those permissions. The setup command under **Linux device permissions** manages the device’s control interface separately.
+
 The helpers run inside the shell. They send the focused process ID, a temporary focus counter and fullscreen state over the local session bus only when a listener is present. They never send titles, document names, keystrokes or screen contents. UnSynapsed verifies the shell against the Wayland display and resolves the executable locally. Closing UnSynapsed stops the listener. On KDE the installed script periodically checks whether the listener is present.
 
 ## Optional pointer support

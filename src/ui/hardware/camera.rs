@@ -399,6 +399,10 @@ mod tests {
             Profile,
         }
         use Interrupt::*;
+        let pid = 0xe0c;
+        let c = Control::Camera(Property::Picture);
+        let drafts = PRODUCTS[&pid].controls.contains(&c);
+        assert_eq!(drafts, cfg!(any(windows, target_os = "linux")));
         for (live, interrupt) in [
             (true, Escape),
             (true, Disable),
@@ -418,8 +422,6 @@ mod tests {
             unsynapsed_engine::simulation::with_library_root(dir.path(), || {
                 let ctx = Context::default();
                 let (mut app, script) = App::scripted(&ctx);
-                let pid = 0xe0c;
-                let c = Control::Camera(Property::Picture);
                 let mut old = Picture::draft(pid).unwrap();
                 app.hardware.select(pid);
                 if live {
@@ -436,7 +438,7 @@ mod tests {
                         app.product_controls(ui, pid, Some((c.tab_for(pid), control_group(c))));
                     })
                 };
-                let rail = |out: &FullOutput, n: usize| {
+                let knob = |out: &FullOutput, n: usize| {
                     out.shapes
                         .iter()
                         .filter_map(|s| match &s.shape {
@@ -444,9 +446,16 @@ mod tests {
                             _ => None,
                         })
                         .nth(n)
-                        .unwrap()
                 };
-                draw(&mut app, vec![]);
+                let first = draw(&mut app, vec![]);
+                // Offline drafts come from the platform catalog. Exercise the
+                // simulated live readings even where the camera backend is absent.
+                if !live && !drafts {
+                    assert!(knob(&first, 0).is_none());
+                    assert!(script.next_request().is_none());
+                    return;
+                }
+                let rail = |out: &FullOutput, n| knob(out, n).expect("picture slider");
                 // A separate preview was already loaded before the gesture.
                 let mut prior = old;
                 prior.levels[2] = 91;

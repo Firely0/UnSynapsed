@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 pub(super) use workspaces::DesktopAccess;
 
 pub(super) const LEGACY_MACRO_HINT: &str = "M1–M5 normally send F13–F17 during playback. Those keys on other keyboards may trigger the same actions. Some Fn shortcuts may change while the program has focus.";
+pub(super) const WHEEL_SCOPE: &str = "Local button playback disables the selected scroll directions on all mice while the chosen program has focus.";
+const WHEEL_STOP: &str = "Switch away to scroll normally. Stop or unplug the receiver to end the session. Your other assignments stay saved.";
+const WHEEL_ENABLE: &str = "Disable for all mice this session";
 
 /// A separately reviewed, computer-local start permission. The USB arrival
 /// token is never serialized; each launch must resolve and verify it again.
@@ -271,6 +274,8 @@ impl App {
                 cfg!(windows) || crate::game_input::device_scoped(),
                 "These buttons need Windows or a Wayland session with device access."
             );
+        }
+        if config.requires_physical_buttons() || config.disabled_wheel_session() {
             let arrival = self
                 .hardware
                 .arrival(p.pid)
@@ -1760,9 +1765,8 @@ impl App {
     }
     pub(in crate::ui) fn key_session_card(&mut self, ui: &mut Ui, p: &Product) {
         if crate::game_keys::mouse_ports::model(p) {
-            // The wired mouse can also have its original pointer profile.
-            // Separate player IDs and buttons prevent either opt-in from
-            // starting the other profile's actions.
+            // Keep the separate opt-ins for the identified mouse and
+            // desktop playback (on docks, only disabled wheel directions).
             let active = self
                 .game_keys
                 .armed
@@ -1772,7 +1776,7 @@ impl App {
             if active != Some(false) {
                 ui.push_id("local-mouse-buttons", |ui| self.session_card(ui, p, true));
             }
-            if active == Some(true) || crate::game_keys::mouse_ports::dock(p.pid) {
+            if active == Some(true) {
                 return;
             }
         }
@@ -1798,6 +1802,8 @@ impl App {
             return;
         };
         let profile = set.selected.clone();
+        let wheel = config.disabled_wheel_session();
+        let all_mice = wheel && !crate::game_input::device_scoped();
         let content = |ui: &mut Ui| {
             heading(
                 ui,
@@ -1813,11 +1819,24 @@ impl App {
                 self.linked_key_status(ui);
                 return;
             }
+            if wheel && self.game_keys.armed.as_ref().is_none_or(|s| s.pid == p.pid) {
+                // Keep both the directions and the scope visible, even
+                // after starting. A collapsed list could conceal a change.
+                for label in config.assigned() {
+                    ui.label(labels::assignment(label));
+                }
+                if all_mice {
+                    ui.colored_label(Color32::from_rgb(243, 185, 76), tr(WHEEL_SCOPE));
+                } else {
+                    caption(ui, notice(config.warning(mouse)));
+                }
+                caption(ui, tr(WHEEL_STOP));
+            }
             if self.game_keys.armed.is_some() {
                 self.game_key_status(ui);
                 return;
             }
-            if !config.assigned().is_empty() {
+            if !wheel && !config.assigned().is_empty() {
                 let count = config.assigned().len();
                 CollapsingHeader::new(trf!("Key assignments  ·  {0}", count))
                     .default_open(count <= 6)
@@ -1949,7 +1968,7 @@ impl App {
                 if !Self::physical_button_notice(ui, p.pid) {
                     return;
                 }
-            } else {
+            } else if !wheel {
                 caption(ui, notice(config.warning(mouse)));
             }
             #[cfg(target_os = "macos")]
@@ -2009,19 +2028,49 @@ impl App {
                                 .on_hover_text(path.display().to_string());
                         }
                     });
-                start = ui
-                    .add_enabled(
-                        selection(current).is_some() && self.game_keys.release_error.is_none(),
-                        Button::new(if physical && cfg!(windows) {
-                            tr("Enable extra actions for this session")
-                        } else if config.travel.is_some() {
-                            tr("Test switches")
-                        } else {
-                            tr("Enable for this session")
-                        }),
-                    )
-                    .clicked();
+                if !wheel {
+                    start = ui
+                        .add_enabled(
+                            selection(current).is_some() && self.game_keys.release_error.is_none(),
+                            Button::new(if physical && cfg!(windows) {
+                                tr("Enable extra actions for this session")
+                            } else if config.travel.is_some() {
+                                tr("Test switches")
+                            } else {
+                                tr("Enable for this session")
+                            }),
+                        )
+                        .clicked();
+                }
             });
+            if wheel {
+                use crate::game_keys::pointer::Button as Mouse;
+                // A press begun before a reconnect, program change or
+                // different direction selection cannot approve the new scope.
+                let target = selection(current);
+                let review = (
+                    "disable-scroll",
+                    self.hardware.arrival(p.pid),
+                    &profile,
+                    target,
+                    config.uses(Mouse::Up as u8),
+                    config.uses(Mouse::Down as u8),
+                );
+                let text = if all_mice {
+                    tr(WHEEL_ENABLE)
+                } else {
+                    tr("Enable for this session")
+                };
+                start = ui
+                    .push_id(review, |ui| {
+                        ui.add_enabled(
+                            target.is_some() && self.game_keys.release_error.is_none(),
+                            Button::new(text).wrap(),
+                        )
+                    })
+                    .inner
+                    .clicked();
+            }
             if let Some((id, _, path)) = selection(current) {
                 caption(ui, path.display().to_string());
                 #[cfg(target_os = "linux")]
@@ -2233,6 +2282,171 @@ impl App {
             }
         }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn dock_wheel_requires_its_own_review_after_a_change_or_reconnect() -> anyhow::Result<()> {
+    use crate::{
+        bindings::{ActionKind, Binding},
+        catalog::units::Unit,
+        game_keys::{mouse_ports::EPIC_DOCK as DOCK, pointer::Button as Mouse},
+        games::Game,
+        product::Assignment,
+        ui::test_input::{drag, label},
+    };
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    configure(&ctx);
+    let (mut app, script) = App::scripted(&ctx);
+    app.test_desktop(&dir);
+    let path = dir.path().join("viewer.exe");
+    std::fs::write(&path, [])?;
+    assert!(
+        app.save_game_links(
+            [(
+                "viewer.exe".into(),
+                Game {
+                    program: Some(path),
+                    ..Game::new_link()
+                }
+            )]
+            .into()
+        )
+    );
+    let p = &PRODUCTS[&DOCK];
+    app.hardware.inventory_current = true;
+    app.hardware.connected = vec![DOCK];
+    app.hardware.select(DOCK);
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"dock", 1));
+    let set = app.library.products.entry(DOCK).or_default();
+    let layer = &mut set.entries.get_mut("Default").unwrap()[0];
+    let disabled = Assignment {
+        binding: Binding::new(ActionKind::Disabled),
+        name: None,
+    };
+    layer.insert("ScrollUp".into(), disabled.clone());
+    for id in ["KEY_1", "ScrollDown"] {
+        layer.insert(
+            id.into(),
+            Assignment {
+                binding: Binding {
+                    value: 8,
+                    ..Binding::new(ActionKind::Shortcut)
+                },
+                name: None,
+            },
+        );
+    }
+    let saved = serde_json::to_vec(set)?;
+    let frame = |app: &mut App, events, scale| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(if scale == 1. { 420. } else { 354. }, 1440.),
+            )),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        crate::ui::offscreen_frame(&ctx, input, |ui| app.key_session_card(ui, p))
+    };
+    for &language in Language::ALL {
+        language.activate();
+        configure_fonts(&ctx);
+        for scale in [1., 1.5] {
+            let output = frame(&mut app, vec![], scale);
+            for phrase in [WHEEL_ENABLE, WHEEL_SCOPE, WHEEL_STOP] {
+                let translated = tr(phrase);
+                if language != Language::English {
+                    assert_ne!(translated, phrase, "{language:?}");
+                }
+                let (clip, text) = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == translated => Some((s.clip_rect, t)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{language:?} {phrase}"));
+                let bounds = text.visual_bounding_rect();
+                assert!(
+                    !text.galley.elided && clip.expand(1.).contains_rect(bounds),
+                    "{language:?} {bounds:?} {clip:?}"
+                );
+                if phrase == WHEEL_ENABLE {
+                    assert!(output.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Rect(b) if b.rect.height() < 100. && b.rect.expand(1.).contains_rect(bounds))
+                    }), "{language:?} {bounds:?}");
+                }
+            }
+            assert!(label(&output, tr(WHEEL_SCOPE)).y < label(&output, tr(WHEEL_ENABLE)).y);
+        }
+    }
+    Language::English.activate();
+    let click = |app: &mut App, name| {
+        let pos = label(&frame(app, vec![], 1.), name);
+        frame(app, drag(pos, pos, PointerButton::Primary).into(), 1.);
+    };
+    click(&mut app, WHEEL_ENABLE);
+    assert!(app.game_keys.armed.is_none()); // No program chosen.
+    app.game_keys.selected = Some("viewer.exe".into());
+    let pos = label(&frame(&mut app, vec![], 1.), WHEEL_ENABLE);
+    let [hover, press, _, release] = drag(pos, pos, PointerButton::Primary);
+    frame(&mut app, vec![hover, press], 1.);
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"dock", 2));
+    frame(&mut app, vec![release], 1.);
+    assert!(
+        app.game_keys.armed.is_none(),
+        "the old press cannot authorize a new receiver"
+    );
+    click(&mut app, WHEEL_ENABLE);
+    let session = app.game_keys.armed.as_ref().unwrap();
+    assert!(session.config.disabled_wheel_session() && app.applicable(session));
+    assert!(session.config.uses(Mouse::Up as u8));
+    assert!(!session.config.uses(Mouse::Down as u8) && !session.config.uses(30));
+    click(&mut app, "Stop");
+    assert!(app.game_keys.armed.is_none());
+    assert_eq!(serde_json::to_vec(&app.library.products[&DOCK])?, saved);
+    click(&mut app, "Enable extra actions for this session");
+    let session = app.game_keys.armed.as_ref().unwrap();
+    assert!(session.config.requires_physical_buttons() && app.applicable(session));
+    assert!(!session.config.uses(Mouse::Up as u8));
+    assert!(session.config.uses(Mouse::Down as u8) && session.config.uses(30));
+    click(&mut app, "Stop");
+    click(&mut app, WHEEL_ENABLE);
+    assert!(app.game_keys.armed.is_some());
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"dock", 3));
+    app.poll_game_keys(&ctx);
+    assert!(app.game_keys.armed.is_none());
+    click(&mut app, WHEEL_ENABLE);
+    assert!(app.game_keys.armed.is_some());
+    app.library
+        .products
+        .get_mut(&DOCK)
+        .unwrap()
+        .entries
+        .get_mut("Default")
+        .unwrap()[0]
+        .insert("ScrollDown".into(), disabled);
+    app.poll_game_keys(&ctx);
+    assert!(app.game_keys.armed.is_none());
+    app.library
+        .products
+        .insert(DOCK, serde_json::from_slice(&saved)?);
+    frame(&mut app, vec![], 1.);
+    assert!(app.game_keys.armed.is_none() && script.next_request().is_none());
+    Ok(())
 }
 
 #[cfg(all(test, windows))]

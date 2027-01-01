@@ -69,9 +69,9 @@ pub struct Config {
     fullscreen_shortcuts: bool,
     pub travel: Option<stream::Plan>,
     assignments: assignments::Table,
-    // An explicit manual session using only independently identified inputs.
-    // Never merge it into a seat-wide profile or persist it with a game.
-    physical_buttons: Option<u16>,
+    // Both kinds require a separate opt-in per USB arrival and program.
+    // Never merge them into a profile or persist them with a game.
+    manual_mouse: Option<(u16, MouseSession)>,
     #[cfg(any(windows, target_os = "linux"))]
     block: Block,
     #[cfg(target_os = "linux")]
@@ -81,6 +81,18 @@ pub struct Config {
     owners: BTreeMap<u8, u16>,
     connections: BTreeMap<u16, InputSource>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseSession {
+    Buttons,
+    DisabledWheel,
+}
+impl MouseSession {
+    fn allows(self, pid: u16, key: u8) -> bool {
+        use crate::game_keys::{mouse_ports, pointer::Button};
+        mouse_ports::eligible(pid, key)
+            && (self == Self::Buttons || key == Button::Up as u8 || key == Button::Down as u8)
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Activation {
     pairs: bool,
@@ -88,6 +100,26 @@ struct Activation {
 }
 
 impl Config {
+    fn check_mouse_session(&self, pid: u16) -> Result<()> {
+        let Some((owner, session)) = self.manual_mouse else {
+            return Ok(());
+        };
+        ensure!(
+            owner == pid
+                && (session == MouseSession::DisabledWheel
+                    || cfg!(windows)
+                    || (device_scoped() && crate::game_keys::mouse_ports::wayland(pid)))
+                && self.connections.get(&pid).is_some_and(|source| {
+                    source.arrival.pid == pid
+                        && !source.arrival.bluetooth
+                        && source.arrival != source.arrival.persistent()
+                        && source.child.is_none()
+                })
+                && self.sources().all(|&key| session.allows(pid, key)),
+            "The selected device changed. Refresh the device list."
+        );
+        Ok(())
+    }
     pub fn bind_input(
         &mut self,
         pid: u16,
@@ -135,7 +167,7 @@ impl Config {
         use ring::digest::{SHA256, digest};
         ensure!(
             !game.removed
-                && self.physical_buttons.is_none()
+                && self.manual_mouse.is_none()
                 && game.program.is_some()
                 && game.local_inputs().next().is_some()
                 && game.local_dpi == self.live_dpi.is_some()
@@ -513,6 +545,7 @@ impl Session {
             !config.empty(),
             "Enable a gaming shortcut or a key pair first"
         );
+        config.check_mouse_session(pid)?;
         Pairs(config.pairs.clone()).validate()?;
         // Check foreground eligibility before arming a link or entering
         // a switch travel test. Every per-process Mac filter needs AX,
@@ -838,22 +871,7 @@ impl Session {
                 !unsynapsed_engine::TEST_SUPPORT,
                 "Local input is unavailable in test builds"
             );
-            if let Some(pid) = keys.physical_buttons {
-                ensure!(
-                    (cfg!(windows)
-                        || (device_scoped() && crate::game_keys::mouse_ports::wayland(pid)))
-                        && keys
-                            .connections
-                            .get(&pid)
-                            .is_some_and(|source| source.arrival.pid == pid
-                                && !source.arrival.bluetooth
-                                && source.child.is_none())
-                        && keys
-                            .sources()
-                            .all(|&key| crate::game_keys::mouse_ports::eligible(pid, key)),
-                    "The selected device changed. Refresh the device list."
-                );
-            }
+            keys.check_mouse_session(self.pid)?;
             let claim = claims::Claim::foreground(keys)?;
             (Some(platform::Guard::start(&target, keys)?), Some(claim))
         } else {

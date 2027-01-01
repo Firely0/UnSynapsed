@@ -17,6 +17,7 @@ mod maps;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 enum Output {
     Original,
+    Disabled,
     Shift,
     Program(usize),
     Navigate { id: u8, hold: bool },
@@ -135,12 +136,21 @@ impl Config {
         store: Option<&Profiles>,
         macros: &[Sequence],
     ) -> Result<Self> {
+        Self::mouse_session(p, store, macros, MouseSession::Buttons)
+    }
+
+    fn mouse_session(
+        p: &Product,
+        store: Option<&Profiles>,
+        macros: &[Sequence],
+        session: MouseSession,
+    ) -> Result<Self> {
         ensure!(
             mouse_ports::model(p),
             "No local input assignments on this device"
         );
         let mut config = Self {
-            physical_buttons: Some(p.pid),
+            manual_mouse: Some((p.pid, session)),
             ..Default::default()
         };
         let Some(set) = store else {
@@ -150,9 +160,7 @@ impl Config {
             config.profile_table(p, set, macros, None, true, profile)
         })?;
         ensure!(
-            table
-                .sources()
-                .all(|&key| mouse_ports::eligible(p.pid, key)),
+            table.sources().all(|&key| session.allows(p.pid, key)),
             "Choose a valid action for this input."
         );
         table.profiles.push((p.pid, set.selected.clone()));
@@ -164,10 +172,17 @@ impl Config {
     }
 
     pub fn requires_physical_buttons(&self) -> bool {
-        self.physical_buttons.is_some()
+        matches!(self.manual_mouse, Some((_, MouseSession::Buttons)))
+    }
+
+    pub fn disabled_wheel_session(&self) -> bool {
+        matches!(self.manual_mouse, Some((_, MouseSession::DisabledWheel)))
     }
 
     pub fn reviewed(p: &Product, store: Option<&Profiles>, macros: &[Sequence]) -> Result<Self> {
+        if mouse_ports::dock(p.pid) {
+            return Self::mouse_session(p, store, &[], MouseSession::DisabledWheel);
+        }
         Self::compile(p, store, macros, None, false)
     }
     pub fn linked(
@@ -269,6 +284,19 @@ impl Config {
         };
         let mut modifiers = Vec::new();
         for b in &p.layout().buttons {
+            // The per-device observer preserves the wheel event on Windows.
+            // A separate manual review can mute just the selected directions
+            // in the focused program. Never copy another action to this route.
+            if self.disabled_wheel_session() {
+                if let Some(a) = layers[0].get(&b.id)
+                    && mouse_ports::disabled_wheel(p.pid, &b.id, a)
+                {
+                    let key = crate::game_keys::assignments::usage(p, b)
+                        .context("Choose a valid action for this input.")?;
+                    table.add(key, false, &b.label, a, &[], Some(Output::Disabled))?;
+                }
+                continue;
+            }
             if mouse_ports::physical_only(p, b) != self.requires_physical_buttons() {
                 if sources.is_some() && layers.iter().any(|layer| layer.contains_key(&b.id)) {
                     table.skipped.push(format!(
@@ -373,6 +401,9 @@ impl Config {
                 let Some(a) = layer.get(&b.id) else { continue };
                 let standard = table.routing.get(&key).and_then(|r| r[0]);
                 if self.requires_physical_buttons() && a.binding.kind == ActionKind::Disabled {
+                    if !shift && mouse_ports::disabled_wheel(p.pid, &b.id, a) {
+                        continue;
+                    }
                     table.skipped.push(format!(
                         "{} · Choose a valid action for this input.",
                         b.label
@@ -690,7 +721,7 @@ impl Routing {
                 Some((Change::Consume, None))
             }
             Some(Output::Program(index)) => Some((Change::Consume, Some(index))),
-            Some(Output::EndOfBank) => Some((Change::Consume, None)),
+            Some(Output::Disabled | Output::EndOfBank) => Some((Change::Consume, None)),
             Some(Output::Navigate { id, hold }) => {
                 let owner = self.owner(usage);
                 self.maps
@@ -1144,6 +1175,99 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn disabled_dock_wheel_directions_are_manual_and_independent_of_extra_actions() -> Result<()> {
+        use crate::{
+            catalog::units::Unit,
+            game_keys::pointer::Button,
+            games::{Game, LocalKeys},
+        };
+        for pid in [0x003f, 0x0025, 0x0045] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let game = Game {
+                program: Some(std::env::temp_dir().join("viewer.exe")),
+                mouse: Some(LocalKeys {
+                    model: pid,
+                    profile: set.selected.clone(),
+                }),
+                ..Game::new_link()
+            };
+            let layers = set.entries.get_mut(&set.selected).unwrap();
+            layers[0].insert("RightClick".into(), assigned(ActionKind::Shortcut, 8));
+            layers[0].insert("ScrollButton".into(), assigned(ActionKind::Disabled, 1));
+            layers[0].insert("KEY_1".into(), assigned(ActionKind::Shortcut, 7));
+            layers[1].insert("ScrollDown".into(), assigned(ActionKind::Disabled, 1));
+            for (up, down) in [(true, false), (false, true), (true, true), (false, false)] {
+                let standard = &mut set.entries.get_mut(&set.selected).unwrap()[0];
+                for (id, disabled) in [("ScrollUp", up), ("ScrollDown", down)] {
+                    let action = if disabled {
+                        assigned(ActionKind::Disabled, 1)
+                    } else {
+                        assigned(ActionKind::Shortcut, 4)
+                    };
+                    standard.insert(id.into(), action);
+                }
+                let saved = serde_json::from_slice(&serde_json::to_vec(&set)?)?;
+                let wheel = Config::reviewed(p, Some(&saved), &[])?;
+                let extra = Config::physical_buttons(p, Some(&saved), &[])?;
+                assert_eq!(wheel.uses(Button::Up as u8), up, "{pid:04X} up");
+                assert_eq!(wheel.uses(Button::Down as u8), down, "{pid:04X} down");
+                assert_eq!(wheel.assigned().len(), usize::from(up) + usize::from(down));
+                assert_eq!(wheel.empty(), !(up || down));
+                assert!(wheel.assignments.actions.is_empty());
+                assert!(wheel.live_buttons.is_none() && wheel.live_dpi.is_none());
+                assert!(!wheel.requires_physical_buttons() && extra.requires_physical_buttons());
+                assert_eq!(extra.uses(Button::Up as u8), !up);
+                assert_eq!(extra.uses(Button::Down as u8), !down);
+                assert!(extra.uses(Button::Right as u8) && !extra.uses(Button::Middle as u8));
+                assert_eq!(extra.uses(30), pid == 0x003f);
+                assert!(extra.sources().all(|&u| !wheel.uses(u)));
+                assert!(wheel.approval(&game).is_err());
+                assert!(Config::default().with_mouse(wheel.clone()).is_err());
+                assert!(Config::linked(p, &saved, &[], Sources::default()).is_err());
+                assert!(Config::shortcut(p, &saved, &[], Sources::default()).is_err());
+                assert!(wheel.check_mouse_session(pid).is_err());
+                let dock = Unit::new(pid, b"dock", 1);
+                for unit in [dock, dock.persistent(), Unit::paired(pid, b"bluetooth")] {
+                    let mut session = wheel.clone();
+                    session.bind_input(pid, unit, None)?;
+                    assert_eq!(session.check_mouse_session(pid).is_ok(), unit == dock);
+                    assert!(session.check_mouse_session(0x003e).is_err());
+                    #[cfg(target_os = "linux")]
+                    if unit == dock {
+                        let inputs = session.wayland_inputs()?;
+                        assert_eq!(inputs.len(), session.assigned().len());
+                        assert!(inputs.values().all(|&source| source == dock));
+                    }
+                }
+                let mut state = State::open(
+                    &wheel,
+                    &Target {
+                        app: "viewer".into(),
+                        window: 1,
+                    },
+                )?;
+                assert!(state.routing.playback.is_none());
+                for delta in [120, -120, 1, -30, 480, -600, 0] {
+                    let blocked = delta > 0 && up || delta < 0 && down;
+                    assert_eq!(
+                        state.scroll(false, delta, 120),
+                        if blocked {
+                            Change::Consume
+                        } else {
+                            Change::Pass
+                        }
+                    );
+                    assert_eq!(state.scroll(true, delta, 120), Change::Pass);
+                }
+                assert!(state.routing.held.is_empty());
+                assert_eq!(state.change(Button::Middle as u8, true), Change::Pass);
+                assert_eq!(state.change(30, true), Change::Pass);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn shifted_native_dock_button_passes_without_running_its_standard_action() -> Result<()> {
         use crate::game_keys::pointer::Button;

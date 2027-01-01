@@ -42,7 +42,9 @@ Some editions share an ID. The [CrossFire DeathAdder 3500](https://input.yesky.c
 
 Use [Buttons on this mouse](guide.md#naga-epic-chroma-buttons) for the thumb grid on either connection and for the wireless pointer buttons. A connected dock alone cannot confirm that its mouse is awake. The session requires the selected USB unit and its original connection, with the mouse interface `00` for pointer events and keyboard interface `01` for thumb presses. Interface `02` can also identify as a keyboard and stays out. The public [wired](https://us.forums.blizzard.com/en/wow/t/game-freeze-and-memory-leak/590123?page=2) and [dock](https://us.forums.blizzard.com/en/wow/t/patch-butchering-fps/124106) device listings show these USB interfaces. RazerHid's USB entries in Mac Synapse 2 version 1.87 distinguish the keyboard on `01` from the separate interface on `02` for both products.
 
-Windows keeps the original input and adds the chosen action. Wayland requires access to the matching event devices for replacement. On macOS and X11 these controls can be edited only. Existing wired pointer assignments still use the ordinary local profile. No mouse or dock settings are written by these assignments.
+For these extra actions, Windows keeps the original input and adds the chosen action. Wayland requires access to the matching event devices for replacement. On macOS and X11 these extra actions can be edited only. Existing wired pointer assignments still use the ordinary local profile. No mouse or dock settings are written by these assignments.
+
+To [disable scrolling](guide.md#naga-epic-chroma-buttons) up or down on the dock, use **Standard** and start **Local button playback** separately. This affects **all mice** on Windows, macOS and X11 while the chosen program has focus, even if the wireless mouse sleeps. Wayland requires the receiver’s matching mouse input. Unplugging the receiver ends the session.
 
 ## Fixed thumb buttons and wireless mice
 
@@ -54,6 +56,8 @@ These connections also use [Buttons on this mouse](guide.md#naga-epic-chroma-but
 | `002E` [Naga 2012](https://dl.razerzone.com/master-guides/Naga2012/Naga2012OMG-ENG.pdf#page=7), `0036` [Naga Hex](https://dl.razerzone.com/master-guides/NagaHex/NagaHexOMG-ENG.pdf#page=7) | Keyboard `01`, collection `01`, **123** | Windows only |
 | `0040` [Naga 2014](https://dl.razerzone.com/master-guides/Naga2014/Naga2014OMG-ENG.pdf#page=6) | Keyboard `02` | Windows or Wayland |
 | `0025` [Mamba 2012 receiver](https://dl.razerzone.com/master-guides/Mamba2012/Mamba2012OMG-ENG.pdf#page=6), `0045` [Mamba RGB receiver](https://dl.razerzone.com/master-guides/Mamba/MambaOMG-ENG.pdf#page=6) | Mouse `00`, base plus Back and Forward | Windows or Wayland |
+
+The two Mamba receivers also offer the same separate [scroll direction controls](guide.md#naga-epic-chroma-buttons) as the Naga Epic Chroma dock.
 
 Connection IDs follow the Windows Synapse 2 device list and the interface numbers in Mac Synapse 2 version 1.87's RazerHid entries. Public Windows listings also identify the [Naga](https://us.forums.blizzard.com/en/hearthstone/t/major-framerate-drops-on-pc-windows-10/7997), [Naga Epic](https://community.telltale.com/discussion/27314/jurassicpark100-exe-has-stopped-working), [Naga 2014](https://us.forums.blizzard.com/en/wow/t/outdated-driver/185429) and [Mamba RGB](https://us.forums.blizzard.com/en/wow/t/as-soon-as-i-log-immediate-black-screen/133586) interfaces. The [Naga 2012](https://forums.elderscrollsonline.com/en-gb/discussion/118351/new-performance-fps-issues-hotfix) and [Naga Hex](https://us.forums.blizzard.com/en/overwatch/t/crash-when-l-try-to-load-overwatch/120095) require the exact `MI_01&Col01` keyboard. The current Linux input path cannot verify that collection. Other editions and unconfirmed collections stay outside the session.
 

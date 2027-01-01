@@ -43,6 +43,18 @@ pub fn dock(pid: u16) -> bool {
     matches!(pid, 0x0025 | EPIC_DOCK | 0x0045)
 }
 
+/// Only these Standard inputs can be muted in a separate, manually
+/// reviewed session. The per-mouse observer cannot suppress an event.
+pub fn dock_wheel(pid: u16, id: &str) -> bool {
+    dock(pid) && matches!(id, "ScrollUp" | "ScrollDown")
+}
+
+pub fn disabled_wheel(pid: u16, id: &str, action: &crate::product::Assignment) -> bool {
+    dock_wheel(pid, id)
+        && action.binding.kind == crate::bindings::ActionKind::Disabled
+        && action.name.is_none()
+}
+
 pub(crate) fn supported(pid: u16) -> bool {
     dock(pid) || thumb(pid).is_some()
 }
@@ -123,13 +135,25 @@ mod tests {
                 assert_eq!(physical_only(p, b), eligible(p.pid, key));
                 assert_eq!(assignments::linkable_input(p, b), !physical_only(p, b));
                 let menu = defaults::menu(p.model, &b.id).unwrap();
-                assert_eq!(menu.offers(ActionKind::Disabled), !physical_only(p, b));
+                let wheel = matches!(b.id.as_str(), "ScrollUp" | "ScrollDown");
+                let can_disable = !physical_only(p, b) || wheel;
+                assert_eq!(
+                    menu.offers(ActionKind::Disabled),
+                    can_disable,
+                    "{:04X} {}",
+                    p.pid,
+                    b.id
+                );
                 let disable = Assignment {
                     binding: Binding::new(ActionKind::Disabled),
                     name: None,
                 };
                 assert_eq!(
                     assignments::validate(p, b, false, &disable, &[]).is_ok(),
+                    can_disable
+                );
+                assert_eq!(
+                    assignments::validate(p, b, true, &disable, &[]).is_ok(),
                     !physical_only(p, b)
                 );
             }

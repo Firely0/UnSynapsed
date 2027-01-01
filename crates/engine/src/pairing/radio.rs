@@ -529,6 +529,14 @@ mod tests {
                 let command = (d[1], d[6], d[7]);
                 dev.forwarded.push(command);
                 match command {
+                    (MOUSE, 2, 0x84) => self.1[8..11].copy_from_slice(&[2, 1, 57]),
+                    (_, 2, 0x8c) if d[9] == 57 => {
+                        let binding = match d[10] {
+                            0 => [12, 5, 1, 2, 3, 4, 212],
+                            _ => [17, 1, 213, 0, 0, 0, 0],
+                        };
+                        self.1[11..18].copy_from_slice(&binding);
+                    }
                     (MOUSE, 5, 0x84) => self.1[8] = dev.active.unwrap_or(1),
                     (MOUSE, 7, 0x81) => self.1[8] = dev.threshold,
                     (MOUSE, 7, 1) => dev.threshold = d[8],
@@ -556,6 +564,10 @@ mod tests {
                     }
                     (MOUSE | 0x9f, 0, 0x40) => dev.polling_code = d[9],
                     (MOUSE, 4, 0x85) => self.1[9..13].copy_from_slice(&[10, 40, 10, 40]),
+                    (MOUSE, 4, 0x86) if d[8] == 4 => {
+                        self.1[5] = 10;
+                        self.1[8..18].copy_from_slice(&[4, 1, 1, 0, 12, 128, 12, 128, 12, 128]);
+                    }
                     (0x80, 0, 0x84) => self.1[8] = dev.keyboard_mode,
                     (0x80, 0, 4) => dev.keyboard_mode = d[8],
                     (0x80, 5, 0x84 | 0x80) => self.1[8] = 1,
@@ -907,6 +919,20 @@ mod tests {
             assert!(trace.contains("Mouse firmware  1.2.3.4"));
             assert_eq!(trace.contains("Receiver firmware  5.6.7.8"), pid == 0xe3);
             assert!(trace.contains("Stored polling profile 4  1000 Hz (live 8000 Hz)"));
+            assert!(
+                trace.contains("Input 57 layer 0: live format recognized"),
+                "{trace}"
+            );
+            assert!(
+                trace.contains("Input 57 layer 1: live format unrecognized"),
+                "{trace}"
+            );
+            assert!(!trace.contains("212") && !trace.contains("213"));
+            assert!(
+                trace.contains("DPI stages 4: IDs consecutive, Z mirrors X/Y"),
+                "{trace}"
+            );
+            assert!(!trace.contains("3200"));
             assert!(rows.iter().any(|(c, value)| c.label() == "Polling"
                 && *value == Ok(crate::catalog::Value::Polling(8000))));
             let d = device.borrow();

@@ -405,6 +405,87 @@ fn wired_basilisk_requires_fresh_evidence_in_the_live_bank() -> Result<()> {
     Ok(())
 }
 #[test]
+fn restoring_a_factory_hypershift_action_keeps_all_five_parameters() -> Result<()> {
+    // Distinct synthetic bytes make a lossy translation visible.
+    for (pid, old, next) in [
+        (0xe2, [12, 5, 1, 2, 3, 4, 5], [0; 7]),
+        (0xe3, [17, 1, 89, 0, 0, 0, 0], [2, 2, 0, 17, 0, 0, 0]),
+        (0xea, [12, 1, 0, 0, 0, 0, 0], [2, 2, 0, 31, 0, 0, 0]),
+        (0xeb, [12, 5, 1, 2, 3, 4, 5], FOUR),
+    ] {
+        let p = &PRODUCTS[&pid];
+        let mut set = Profiles::default();
+        let mut layers = Layers::default();
+        layers[0].insert(
+            "DKM_HYPERSHIFT".into(),
+            Assignment {
+                binding: Binding::from_report(&next).unwrap(),
+                name: None,
+            },
+        );
+        set.entries.insert("Work".into(), layers);
+        let plan = Plan::manual(p, &set, "Work", None, Some(2), &[], false)?.unwrap();
+        assert_eq!(plan.keys.len(), 1);
+        assert_eq!(plan.keys[0].id, 57);
+        let (mut link, state) = mouse();
+        link.pid = pid;
+        let key = Target {
+            pid,
+            id: 57,
+            shift: false,
+        };
+        assert!(!Target { id: 4, ..key }.can_restore(&old));
+        assert!(!Target { pid: 0xa7, ..key }.can_restore(&old));
+        assert!(!key.can_restore(&[17, 1, 88, 0, 0, 0, 0]));
+        assert!(!key.can_restore(&[17, 1, 89, 1, 0, 0, 0]));
+        assert!(!key.can_restore(&[12, 2, 1, 1, 0, 0, 0]));
+        assert!(!key.can_restore(&[12, 1, 255, 0, 0, 0, 0]));
+        assert!(!key.can_restore(&[22, 4, 0, 1, 0, 0, 0]));
+        assert!(Binding::from_report(&old).is_none());
+        {
+            let mut mouse = state.borrow_mut();
+            mouse.switches = [(57, 0), (4, 0)];
+            mouse.values = [old, TWO];
+            mouse.slot = 2;
+        }
+        let mut active = BTreeMap::new();
+        Request { plan, focus: None }.apply_on(link, &mut active)?;
+        assert_eq!(state.borrow().values, [next, TWO]);
+        let plan = Plan::manual(p, &set, &set.selected, None, Some(2), &[], true)?.unwrap();
+        let link = Link {
+            pid,
+            io: Box::new(Mouse(state.clone(), [0; 90])),
+        };
+        Request { plan, focus: None }.apply_on(link, &mut active)?;
+        assert_eq!(state.borrow().values, [old, TWO]);
+        assert_eq!(state.borrow().writes, [57, 57]);
+        // A lost acknowledgement after the switch changed must undo the
+        // exact mode parameters, just as a successful profile return does.
+        {
+            let mut mouse = state.borrow_mut();
+            mouse.switches.swap(0, 1);
+            mouse.values.swap(0, 1);
+            mouse.lose_ack = true;
+            mouse.writes.clear();
+        }
+        let plan = Plan::manual(p, &set, "Work", None, Some(2), &[], false)?.unwrap();
+        let link = Link {
+            pid,
+            io: Box::new(Mouse(state.clone(), [0; 90])),
+        };
+        let error = Request { plan, focus: None }
+            .apply_on(link, &mut active)
+            .err()
+            .unwrap();
+        assert_eq!(error.downcast_ref::<Step>(), Some(&Step::Write));
+        assert_eq!(active[&pid].changed_buttons(), 0);
+        assert_eq!(state.borrow().values, [TWO, old]);
+        assert_eq!(state.borrow().writes, [57, 57]);
+    }
+    Ok(())
+}
+
+#[test]
 fn manual_tilts_address_the_live_switch_and_layer_not_the_output_id() -> Result<()> {
     for pid in [0x8f, 0x90, 0x99] {
         let p = &PRODUCTS[&pid];

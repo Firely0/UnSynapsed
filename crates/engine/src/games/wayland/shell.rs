@@ -2,16 +2,25 @@
 //! not expose arbitrary foreign window PIDs to a Wayland client. Accept
 //! one small report from the *compositor*, never a caller-supplied title,
 //! executable, or client app ID. Never execute or install scripts here.
-use super::{Peer, Publisher, REQUEST_TIMEOUT, View, connect, process};
+use super::{Peer, Publisher, REQUEST_TIMEOUT, View, connect};
 use anyhow::{Context as _, Result, ensure};
 use futures_lite::StreamExt;
-use std::{path::Path, time::Duration};
+use std::{
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::time::timeout;
-use zbus::{Connection, MatchRule, MessageStream, fdo::DBusProxy, message::Type};
+use zbus::{
+    Connection, MatchRule, MessageStream, fdo::DBusProxy, message::Type, names::OwnedUniqueName,
+};
 
 const CLIENT: &str = "io.github.remesis.UnSynapsed.FocusClient";
 const PATH: &str = "/io/github/remesis/UnSynapsed/Focus";
 const IFACE: &str = "io.github.remesis.UnSynapsed.Focus1";
+// https://github.com/KDE/kwin/blob/v6.8.4/plasma-kwin_wayland.service.in
+const KWIN_WRAPPER: &str = "org.kde.KWinWrapper";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Desktop {
@@ -50,6 +59,74 @@ fn decode(body: &str) -> Result<super::Snapshot> {
     ))
 }
 
+async fn service_owner(dbus: &DBusProxy<'_>, name: &str) -> Result<(OwnedUniqueName, Peer)> {
+    let owner = dbus.get_name_owner(name.try_into()?).await?;
+    let uid = dbus
+        .get_connection_unix_user(owner.as_str().try_into()?)
+        .await?;
+    let pid = dbus
+        .get_connection_unix_process_id(owner.as_str().try_into()?)
+        .await?
+        .try_into()?;
+    ensure!(pid > 0);
+    Ok((owner, Peer { uid, pid }))
+}
+
+async fn owner_changes(bus: &Connection, name: &str) -> Result<MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg(0, name)
+        .build()?;
+    Ok(MessageStream::for_match_rule(rule, bus, std::num::NonZeroUsize::new(4)).await?)
+}
+
+struct KWinProcess {
+    status: String,
+    exe: io::Result<PathBuf>,
+}
+
+impl KWinProcess {
+    fn read(peer: Peer) -> Result<Self> {
+        let dir = PathBuf::from(format!("/proc/{}", peer.pid));
+        let before = fs::metadata(&dir)?;
+        ensure!(before.uid() == peer.uid);
+        let status = fs::read_to_string(dir.join("status"))?;
+        let exe = fs::read_link(dir.join("exe"));
+        let after = fs::metadata(&dir)?;
+        ensure!(after.uid() == peer.uid && before.ino() == after.ino());
+        Ok(Self { status, exe })
+    }
+
+    fn field(&self, field: &str) -> Option<&str> {
+        self.status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+    }
+
+    fn matches(&self, binary: &str, registered: bool) -> bool {
+        match &self.exe {
+            Ok(path) => path.is_absolute() && path.file_name().is_some_and(|n| n == binary),
+            // CAP_SYS_NICE can make KWin's /proc/PID/exe unreadable.
+            // Only for a verified D-Bus pair, cross-check the task name
+            // (Linux can truncate it to 15 bytes) in that case.
+            Err(e) if registered && e.kind() == io::ErrorKind::PermissionDenied => self
+                .field("Name:\t")
+                .is_some_and(|n| n == binary || Some(n) == binary.get(..15)),
+            Err(_) => false,
+        }
+    }
+
+    fn launched_by(&self, wrapper: &Self, peer: Peer, service: Option<Peer>) -> bool {
+        let registered = service == Some(peer);
+        self.field("PPid:").and_then(|s| s.trim().parse().ok()) == Some(peer.pid)
+            && self.matches("kwin_wayland", registered)
+            && wrapper.matches("kwin_wayland_wrapper", registered)
+    }
+}
+
 impl Desktop {
     pub(super) fn detect(session: &str) -> Option<Self> {
         let mut names = session.split(':').filter_map(|s| {
@@ -72,63 +149,38 @@ impl Desktop {
         }
     }
 
-    fn verified(self, peer: Peer, pid: u32) -> bool {
-        if pid == peer.pid as u32 {
-            return true;
-        }
-        // Plasma can pass a pre-bound display FD from its crash-restart
-        // wrapper to KWin. In that case SO_PEERCRED is the wrapper parent.
-        self == Self::Plasma
-            && pid > 0
-            && pid <= i32::MAX as u32
-            && process(peer.pid, peer.uid)
-                .as_deref()
-                .and_then(Path::file_name)
-                .is_some_and(|n| n == "kwin_wayland_wrapper")
-            && process(pid as i32, peer.uid)
-                .as_deref()
-                .and_then(Path::file_name)
-                .is_some_and(|n| n == "kwin_wayland")
-            && std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| {
-                s.lines()
-                    .find_map(|line| line.strip_prefix("PPid:"))
-                    .and_then(|s| s.trim().parse().ok())
-                    == Some(peer.pid)
-            })
-    }
-
     pub(super) async fn owner(
         self,
         dbus: &DBusProxy<'_>,
         peer: Peer,
-    ) -> Result<zbus::names::OwnedUniqueName> {
-        let owner = dbus.get_name_owner(self.service().try_into()?).await?;
-        let uid = dbus
-            .get_connection_unix_user(owner.as_str().try_into()?)
-            .await?;
-        let pid = dbus
-            .get_connection_unix_process_id(owner.as_str().try_into()?)
-            .await?;
-        ensure!(uid == peer.uid && self.verified(peer, pid));
-        Ok(owner)
+    ) -> Result<(OwnedUniqueName, Option<MessageStream>)> {
+        let (owner, shell) = service_owner(dbus, self.service()).await?;
+        if shell == peer {
+            return Ok((owner, None));
+        }
+        // Plasma's restart wrapper can own the socket and pass it to KWin.
+        ensure!(self == Self::Plasma && shell.uid == peer.uid);
+        let child = KWinProcess::read(shell)?;
+        let wrapper = KWinProcess::read(peer)?;
+        let (service, changes) = if child.exe.is_ok() && wrapper.exe.is_ok() {
+            (None, None)
+        } else {
+            // A task name alone is never proof. Require the registered wrapper
+            // to be the display peer and stop on a change to either service.
+            let changes = owner_changes(dbus.inner().connection(), KWIN_WRAPPER).await?;
+            let (_, launcher) = service_owner(dbus, KWIN_WRAPPER).await?;
+            (Some(launcher), Some(changes))
+        };
+        ensure!(child.launched_by(&wrapper, peer, service));
+        Ok((owner, changes))
     }
     pub(super) async fn listen(self, display: &Path, source: &Publisher) -> Result<()> {
-        let (bus, peer, owner, mut messages, mut changes) = timeout(REQUEST_TIMEOUT, async {
+        let (bus, peer, owner, mut messages, watches) = timeout(REQUEST_TIMEOUT, async {
             let (_, peer) = connect(display).await?;
             let bus = Connection::session().await?;
             let dbus = DBusProxy::new(&bus).await?;
-            let service = self.service();
-            let changes = MatchRule::builder()
-                .msg_type(Type::Signal)
-                .sender("org.freedesktop.DBus")
-                .interface("org.freedesktop.DBus")
-                .member("NameOwnerChanged")
-                .arg(0, service)
-                .build()?;
-            let changes =
-                MessageStream::for_match_rule(changes, &bus, std::num::NonZeroUsize::new(4))
-                    .await?;
-            let owner = self.owner(&dbus, peer).await?;
+            let changes = owner_changes(&bus, self.service()).await?;
+            let (owner, wrapper) = self.owner(&dbus, peer).await?;
             let rule = MatchRule::builder()
                 .msg_type(Type::MethodCall)
                 .sender(owner.as_str())
@@ -139,14 +191,21 @@ impl Desktop {
             let messages =
                 MessageStream::for_match_rule(rule, &bus, std::num::NonZeroUsize::new(16)).await?;
             bus.request_name(CLIENT).await?;
-            Ok::<_, anyhow::Error>((bus, peer, owner, messages, changes))
+            Ok::<_, anyhow::Error>((bus, peer, owner, messages, (changes, wrapper)))
         })
         .await??;
 
+        let (mut changes, mut wrapper) = watches;
         loop {
             let msg = tokio::select! {
                 biased;
                 _ = changes.next() => return Ok(()),
+                _ = async {
+                    match &mut wrapper {
+                        Some(changes) => changes.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => return Ok(()),
                 msg = messages.next() => msg.context("Shell disconnected")??,
             };
             let header = msg.header();
@@ -318,6 +377,46 @@ mod tests {
             assert_eq!(Desktop::detect(name), None);
         }
     }
+
+    #[test]
+    fn protected_kwin_and_its_wrapper_still_have_to_match_the_display() {
+        let peer = Peer { uid: 1000, pid: 41 };
+        let protected = |name: &str, parent: i32| KWinProcess {
+            status: format!("Name:\t{name}\nPPid:\t{parent}\n"),
+            exe: Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        let mut wrapper = protected("kwin_wayland_wr", 1);
+        let mut shell = protected("kwin_wayland", 41);
+        let service = Some(peer);
+        assert!(shell.launched_by(&wrapper, peer, service));
+        for wrong in [
+            None,
+            Some(Peer { uid: 2000, ..peer }),
+            Some(Peer { pid: 42, ..peer }),
+        ] {
+            assert!(!shell.launched_by(&wrapper, peer, wrong));
+        }
+        assert!(!protected("kwin_wayland", 42).launched_by(&wrapper, peer, service));
+        assert!(!protected("other", 41).launched_by(&wrapper, peer, service));
+        assert!(!shell.launched_by(&protected("kwin_wayland_w", 1), peer, service));
+        wrapper.exe = Ok("/usr/bin/kwin_wayland_wrapper".into());
+        assert!(shell.launched_by(&wrapper, peer, service));
+        assert!(!shell.launched_by(&wrapper, peer, None));
+        for exe in [
+            Ok("/usr/bin/unrelated".into()),
+            Ok("kwin_wayland".into()),
+            Err(io::ErrorKind::NotFound.into()),
+        ] {
+            shell.exe = exe;
+            assert!(!shell.launched_by(&wrapper, peer, service));
+        }
+        shell.exe = Ok("/usr/bin/kwin_wayland".into());
+        assert!(shell.launched_by(&wrapper, peer, None));
+        wrapper.exe = Err(io::ErrorKind::PermissionDenied.into());
+        assert!(shell.launched_by(&wrapper, peer, service));
+        assert!(!shell.launched_by(&wrapper, peer, None));
+    }
+
     #[test]
     fn report_is_minimal_and_never_supplies_an_executable() {
         let s = r#"{"pid":135,"id":4,"fullscreen":false}"#;

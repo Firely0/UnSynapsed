@@ -1517,13 +1517,16 @@ impl App {
             .and_then(|s| s.preferences.get(profile.unwrap_or(&s.selected)))
             .and_then(crate::game_keys::depth::Mappings::get);
         let audio = headset::input(p, &key.id);
+        let standard = layers.and_then(|v| v[0].get(&key.id));
+        // Hypershift belongs to the extra actions session. It cannot
+        // inherit the separate Standard-only scroll restriction.
         let local_layer = shift
             && (crate::product::keymaps::desktop(p.model)
-                || crate::game_keys::mouse_ports::physical_only(p, key));
-        let local_override = local_layer
-            && layers
-                .and_then(|v| v[0].get(&key.id))
-                .is_some_and(|a| !row.original(p, key, false, a));
+                || crate::game_keys::mouse_ports::physical_only(p, key))
+            && !standard
+                .is_some_and(|a| crate::game_keys::mouse_ports::disabled_wheel(p.pid, &key.id, a));
+        let local_override =
+            local_layer && standard.is_some_and(|a| !row.original(p, key, false, a));
         let custom = layer.and_then(|map| map.get(&key.id)).filter(|a| {
             audio.is_none()
                 && (local_override
@@ -2299,6 +2302,7 @@ impl App {
     }
 
     fn input_layout(&mut self, ui: &mut Ui, p: &Product) {
+        use crate::game_keys::mouse_ports;
         let width = ui.available_width();
         crate::ui::hardware::connection_guide(ui, p);
         #[cfg(windows)]
@@ -2309,12 +2313,32 @@ impl App {
             self.product_map(ui, p, None);
         }
         self.local_activation(ui, p);
-        if crate::game_keys::mouse_ports::model(p)
-            && (crate::game_keys::mouse_ports::dock(p.pid)
-                || input_views(p).get(self.product.view)
-                    == Some(&crate::game_keys::mouse_ports::SIDE))
+        if mouse_ports::model(p)
+            && (mouse_ports::dock(p.pid)
+                || input_views(p).get(self.product.view) == Some(&mouse_ports::SIDE))
         {
-            Self::physical_button_notice(ui, p.pid);
+            let top = self.product.view == 0
+                && self.product.layer == 0
+                && !crate::game_input::device_scoped();
+            let editing = self.product.editing.and_then(|i| p.layout().buttons.get(i));
+            if top
+                && editing.is_none()
+                && self
+                    .library
+                    .products
+                    .get(&p.model)
+                    .and_then(|set| set.entries.get(&set.selected))
+                    .is_some_and(|layers| {
+                        layers[0]
+                            .iter()
+                            .any(|(id, a)| mouse_ports::disabled_wheel(p.pid, id, a))
+                    })
+            {
+                ui.vertical_centered(|ui| caption(ui, tr(game_keys::WHEEL_SCOPE)));
+            } else if !top || !editing.is_some_and(|b| mouse_ports::dock_wheel(p.pid, &b.id)) {
+                // For a wheel step the drawer describes the selected action.
+                Self::physical_button_notice(ui, p.pid);
+            }
         }
         let (s, _) = ui.allocate_exact_size(vec2(width, 46.), Sense::hover());
         let layers = function_row::supported(p.model)
@@ -2361,6 +2385,8 @@ impl App {
 
     fn local_activation(&mut self, ui: &mut Ui, p: &Product) {
         if !buttons::live::Plan::available(p)
+            // These mice have a sensor but no live button addresses.
+            || crate::game_keys::mouse_ports::model(p)
             || !self.hardware.connected.contains(&p.pid)
             || self.stopped
         {
@@ -2512,6 +2538,9 @@ impl App {
                 || crate::product::keymaps::desktop(p.model))
         {
             kinds.retain(|k| !matches!(k, ActionKind::HyperShift | ActionKind::LocalKeymap));
+            if crate::game_keys::mouse_ports::dock_wheel(p.pid, &input.id) {
+                kinds.retain(|k| *k != ActionKind::Disabled);
+            }
         }
         kinds
     }
@@ -3480,6 +3509,72 @@ mod tests {
     }
 
     #[test]
+    fn dock_wheel_disable_saves_locally_without_a_live_or_hypershift_assignment()
+    -> anyhow::Result<()> {
+        use crate::ui::test_input::{drag, frame, label};
+        let ctx = Context::default();
+        configure(&ctx);
+        for pid in [0x0025, 0x003e, 0x003f, 0x0045] {
+            let dir = tempfile::tempdir()?;
+            unsynapsed_engine::simulation::with_library_root(
+                dir.path(),
+                || -> anyhow::Result<()> {
+                    let (mut app, script) = crate::ui::reconnect::workflows::editor(
+                        &ctx,
+                        &dir,
+                        crate::catalog::units::Unit::new(pid, b"dock", 1),
+                    );
+                    let p = &PRODUCTS[&pid];
+                    app.product.select(p);
+                    app.hardware.select(pid);
+                    for id in ["ScrollUp", "ScrollDown"] {
+                        let index = p.layout().buttons.iter().position(|b| b.id == id).unwrap();
+                        let b = &p.layout().buttons[index];
+                        let native = app.action_at(p, b, true, None);
+                        assert!(
+                            App::layer_kinds(p, b, None, false).contains(&ActionKind::Disabled)
+                        );
+                        assert_eq!(
+                            App::layer_kinds(p, b, None, true).contains(&ActionKind::Disabled),
+                            pid == 0x003e
+                        );
+                        assert!(buttons::physical(p, &b.input, &b.view).is_none());
+                        app.edit_product_button(index);
+                        app.product.draft.binding = Binding::new(ActionKind::Disabled);
+                        let draw = |app: &mut App, events| {
+                            frame(&ctx, 900., events, |_| app.edit_input(&ctx, p, b))
+                        };
+                        draw(&mut app, vec![]);
+                        let drawer = draw(&mut app, vec![]);
+                        let pos = label(&drawer, "SAVE LOCALLY");
+                        draw(&mut app, drag(pos, pos, PointerButton::Primary).into());
+                        assert!(app.product.editing.is_none(), "{pid:04X} {id}");
+                        assert!(app.action_at(p, b, false, None).1);
+                        assert_eq!(app.action_at(p, b, true, None), native);
+                        assert!(!app.foreground_inputs(pid));
+                    }
+                    let saved = crate::model::Library::load(crate::routes::route(app.pid).model)?;
+                    let layers = &saved.products[&pid].entries["Default"];
+                    assert!(layers[1].is_empty());
+                    assert_eq!(layers[0].len(), 2);
+                    assert!(
+                        layers[0]
+                            .values()
+                            .all(|a| a.binding.kind == ActionKind::Disabled)
+                    );
+                    let map = frame(&ctx, 540., vec![], |ui| app.local_activation(ui, p));
+                    assert!(!map.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("Activate local assignments…"))
+                    }));
+                    assert!(script.next_request().is_none());
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mouse_button_sessions_show_each_fixed_thumb_switch_without_a_firmware_route() {
         use crate::game_keys::mouse_ports::{self, SIDE};
         let ctx = Context::default();
@@ -3525,6 +3620,13 @@ mod tests {
                 );
                 assert_eq!(
                     kinds.contains(&ActionKind::Disabled),
+                    (!mouse_ports::dock(pid) && b.view != SIDE)
+                        || matches!(b.input.as_str(), "ScrollUp" | "ScrollDown"),
+                    "{pid:04X} {}",
+                    b.id
+                );
+                assert_eq!(
+                    App::layer_kinds(p, b, None, true).contains(&ActionKind::Disabled),
                     !mouse_ports::dock(pid) && b.view != SIDE
                 );
                 assert!(buttons::physical(p, &b.input, &b.view).is_none());

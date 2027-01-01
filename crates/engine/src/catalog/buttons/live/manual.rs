@@ -217,7 +217,7 @@ impl Applied {
             None => {
                 let (link, _) = editor.0.as_mut().context("Read controls first")?;
                 ensure!(
-                    link.pid == target.pid && Binding::from_report(&old).is_some(),
+                    link.pid == target.pid && target.can_restore(&old),
                     "Cannot restore the original button. Read it again."
                 );
                 Change::capture(link, target, old, old)?
