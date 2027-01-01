@@ -455,6 +455,22 @@ impl App {
             .get(self.restore_profile_name(unit.pid))
             .filter(|saved| restore::profile_scope(unit.pid, saved.slot.as_ref()))
     }
+    // A local profile may be stored in more than one bank. An approval
+    // for one of them never follows its name to another. At startup we
+    // can still ask the worker to verify a slot we have not observed yet.
+    fn matching_settings(&self, unit: Unit) -> Option<&Saved> {
+        let pid = unit.pid;
+        self.saved_settings(unit).filter(|saved| {
+            saved.slot.as_ref().is_none_or(|slot| {
+                self.active_catalog_slot(pid).is_none_or(|id| id == slot.id)
+                    && self
+                        .switching
+                        .identities
+                        .get(&pid)
+                        .is_none_or(|key| key == slot)
+            })
+        })
+    }
     fn shared_settings(&self, unit: Unit) -> Option<&Saved> {
         self.restore_settings()
             .get(&unit.folder())
@@ -1066,7 +1082,7 @@ impl App {
                 .watches
                 .get(&pid)
                 .is_some_and(|w| matches!(w.rate, Handover::Done));
-            let request = self.saved_settings(unit).and_then(|s| {
+            let request = self.matching_settings(unit).and_then(|s| {
                 Request::from_profile(
                     unit,
                     s,
@@ -1154,7 +1170,7 @@ impl App {
             return;
         }
         let Some(saved) = self
-            .saved_settings(unit)
+            .matching_settings(unit)
             .filter(|s| s.follows_static_color())
         else {
             return;
