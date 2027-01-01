@@ -7,6 +7,7 @@ use crate::{
         self,
         local::{desktop::assignments::Actions, supports_key},
     },
+    input_mode::legacy,
     product::{Assignment, Input, defaults},
 };
 
@@ -81,13 +82,13 @@ fn keyboard_source(base: &crate::bindings::Binding) -> Option<u8> {
 pub fn legacy_macro_key(model: u16, id: &str) -> Option<u8> {
     // In the legacy macro-key mode only, M1–M5 send F13–F17. Their factory
     // assignments remain disabled. The Tournament board lacks this column.
-    if !matches!(model, 0x011a | 0x011b) {
+    if !legacy::supports(model) {
         return None;
     }
     let &[n @ b'1'..=b'5'] = id.strip_prefix("DKM_M_0")?.as_bytes() else {
         return None;
     };
-    let usage = 104 + (n - b'1');
+    let usage = legacy::FIRST + (n - b'1');
     supports_key(usage).then_some(usage)
 }
 pub(crate) fn keyboard_input(model: u16, id: &str) -> Option<u8> {

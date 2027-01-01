@@ -128,11 +128,12 @@ impl App {
                     ))
                     .clicked()
             {
+                let unavailable = self.unavailable_chords();
                 let key = (0..8)
                     .flat_map(|mods| (104..=115).map(move |usage| Chord { mods, usage }))
                     .find(|k| {
                         crate::catalog::onboard::local::supports_key(k.usage)
-                            && !reserved.contains(&Some(*k))
+                            && !unavailable.contains(k)
                             && !next.iter().any(|l| l.conflicts(*k, false))
                     })
                     .unwrap_or(Chord { usage: 58, mods: 7 });

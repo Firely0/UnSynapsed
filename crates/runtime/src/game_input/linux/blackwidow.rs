@@ -2,6 +2,7 @@
 //! exceed X11's keycode range. Subscribe only to the assigned switches
 //! on this USB keyboard, for the lifetime of the focused window.
 use super::{State, Target};
+use crate::input_mode::legacy;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
@@ -82,7 +83,7 @@ impl Keys {
             return Ok(Self::default());
         };
         ensure!(
-            matches!(pid, 0x011a | 0x011b) && (1..=ALL).contains(&selected),
+            legacy::supports(pid) && (1..=ALL).contains(&selected),
             "Unsupported BlackWidow macro keys"
         );
         let prefix = format!("0003:1532:{pid:04X}.");
@@ -266,13 +267,13 @@ mod tests {
             let code = 0x290 + n;
             assert_eq!(
                 edge(&mut held, 1 << n, KEY, code, 1)?,
-                Some((104 + n as u8, true))
+                Some((legacy::FIRST + n as u8, true))
             );
             assert_eq!(edge(&mut held, 31, KEY, code, 2)?, None);
             assert_eq!(edge(&mut held, 31, KEY, code, 1)?, None);
             assert_eq!(
                 edge(&mut held, 31, KEY, code, 0)?,
-                Some((104 + n as u8, false))
+                Some((legacy::FIRST + n as u8, false))
             );
         }
         for code in [30, 183, 187, 0x291, 0x295] {

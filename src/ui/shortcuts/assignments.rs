@@ -4,6 +4,7 @@
 use super::*;
 use crate::ui::assignment::Extra;
 use eframe::egui;
+use unsynapsed_engine::input_mode::legacy;
 mod pickers;
 mod scroll;
 mod slider;
@@ -119,10 +120,9 @@ impl Destination {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn skip_unmapped(unavailable: &mut BTreeSet<Chord>, reserved: &BTreeSet<u8>) {
+fn reserve_keys(unavailable: &mut BTreeSet<Chord>, reserved: impl Iterator<Item = u8>) {
     // An unusable physical key cannot be recovered by adding modifiers.
-    for &usage in reserved.range(104..=115) {
+    for usage in reserved {
         unavailable.extend((0..16).map(|mods| Chord { usage, mods }));
     }
 }
@@ -261,9 +261,29 @@ impl App {
     pub(super) fn unavailable_chords(&self) -> BTreeSet<Chord> {
         let mut unavailable = self.shortcuts.unavailable.clone();
         unavailable.extend(self.record_reservations().into_iter().flatten());
+        // An implicit trigger must not also be a playback source. Include the first
+        // assignment on a new board and saved profiles on disconnected boards.
+        if self
+            .hardware
+            .connected
+            .iter()
+            .copied()
+            .chain(self.hardware.selected)
+            .any(legacy::supports)
+            || self.library.products.iter().any(|(&model, set)| {
+                legacy::supports(model)
+                    && set.entries.values().flatten().any(|keys| {
+                        keys.keys().any(|id| {
+                            crate::game_keys::assignments::legacy_macro_key(model, id).is_some()
+                        })
+                    })
+            })
+        {
+            reserve_keys(&mut unavailable, legacy::USAGES);
+        }
         #[cfg(target_os = "linux")]
         if let Some(keys) = self.shortcuts.registry.unavailable_wayland_keys() {
-            skip_unmapped(&mut unavailable, keys);
+            reserve_keys(&mut unavailable, keys.range(104..=115).copied());
         }
         unavailable
     }
@@ -1726,6 +1746,68 @@ pub(super) fn with_lighting(
 mod tests {
     use super::*;
     #[test]
+    fn automatic_launch_keys_stay_clear_of_legacy_macro_mode() -> anyhow::Result<()> {
+        use crate::game_input::Config;
+        use crate::game_keys::assignments::Sources;
+        let action = Destination::Launch(Launch::Website("https://example.org/".into()));
+        for pid in [0x011a, 0x011b] {
+            let dir = tempfile::tempdir()?;
+            let mut app = App::workspace(&Context::default());
+            app.test_desktop(&dir);
+            // A connected or previewed keyboard might be getting its very first binding.
+            app.hardware.connected = vec![pid];
+            let binding = app.propose(action.clone()).unwrap();
+            assert!(!(104..=108).contains(&binding.value));
+            let trigger = app.shortcuts.inline.link.clone().unwrap();
+            assert_eq!(binding, trigger.chord.binding());
+            assert!(app.save_global_links(vec![trigger.clone()]));
+            app.hardware.connected.clear();
+            app.hardware.selected = Some(pid);
+            assert!(!(104..=108).contains(&app.free_chord(&action).unwrap().usage));
+            app.hardware.selected = None;
+            let p = &PRODUCTS[&pid];
+            let set = app.library.products.entry(p.model).or_default();
+            set.entries.get_mut(&set.selected).unwrap()[0].insert(
+                "DKM_M_01".into(),
+                crate::product::Assignment {
+                    binding,
+                    name: None,
+                },
+            );
+            for config in [
+                Config::reviewed(p, Some(set), &[])?,
+                Config::linked(p, set, &[], Sources::default())?,
+            ] {
+                assert_eq!(config.legacy_macros(), Some((pid, 1)));
+                assert!(config.uses(104) && config.presses(trigger.chord.usage));
+                assert!(!config.conflicts_with(trigger.chord.usage));
+                assert!((104..=108).all(|k| config.conflicts_with(k)));
+            }
+            // Also cover disconnected profiles, modifier fallbacks and a re-opened draft.
+            let unavailable = app.unavailable_chords();
+            assert!(
+                (104..=108)
+                    .all(|usage| (0..16).all(|mods| unavailable.contains(&Chord { usage, mods })))
+            );
+            assert_eq!(app.propose(action.clone()), Some(trigger.chord.binding()));
+            assert!(app.shortcuts.inline.link.is_none());
+            assert_eq!(app.global_links(), &[trigger]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_board_without_macro_keys_keeps_the_original_shortcut_choices() {
+        let mut app = App::workspace(&Context::default());
+        app.hardware.connected = vec![0x011c];
+        let reserved = app.unavailable_chords();
+        assert!(!reserved.contains(&Chord {
+            usage: 104,
+            mods: 0
+        }));
+    }
+
+    #[test]
     fn software_clutch_uses_a_draft_keyboard_trigger_and_no_drawer_editor() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
@@ -2461,7 +2543,7 @@ mod tests {
         };
         let original = app.propose(action.clone()).unwrap();
         let mut reserved: BTreeSet<_> = (104..=114).collect();
-        skip_unmapped(&mut app.shortcuts.unavailable, &reserved);
+        reserve_keys(&mut app.shortcuts.unavailable, reserved.iter().copied());
         let last = Chord {
             usage: 115,
             mods: 0,
@@ -2472,7 +2554,7 @@ mod tests {
             original
         );
         reserved.insert(115);
-        skip_unmapped(&mut app.shortcuts.unavailable, &reserved);
+        reserve_keys(&mut app.shortcuts.unavailable, reserved.iter().copied());
         assert_eq!(app.free_chord(&action), None);
         assert_eq!(
             app.free_chord(&Destination::Cycle {

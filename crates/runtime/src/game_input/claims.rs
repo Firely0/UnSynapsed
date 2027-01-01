@@ -66,7 +66,7 @@ impl Drop for Claim {
 pub(super) fn foreground_sources(config: &Config) -> BTreeSet<u8> {
     let mut sources: BTreeSet<_> = config.sources().copied().collect();
     if config.legacy_macros().is_some() {
-        sources.extend(104..=108);
+        sources.extend(crate::input_mode::legacy::USAGES);
     }
     // An Alt source can intercept any of the corresponding chords.
     if sources.contains(&0xe2) || sources.contains(&0xe6) {

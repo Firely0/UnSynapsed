@@ -10,6 +10,14 @@ use std::{
     time::Instant,
 };
 
+/// This mode changes all five physical keys, even when just one is assigned.
+pub const FIRST: u8 = 104;
+pub const USAGES: std::ops::RangeInclusive<u8> = FIRST..=108;
+
+pub fn supports(pid: u16) -> bool {
+    matches!(pid, 0x011a | 0x011b)
+}
+
 /// Foreground polling runs on the UI thread. Queue both edges on the same
 /// worker so rapid focus changes never wait on USB or release a newer lease.
 pub struct Guard {
@@ -20,10 +28,7 @@ pub struct Guard {
 }
 impl Host {
     pub fn legacy_keys(&self, pid: u16, target: &Target) -> Result<Guard> {
-        ensure!(
-            matches!(pid, 0x011a | 0x011b),
-            "No macro keys on this keyboard"
-        );
+        ensure!(supports(pid), "No macro keys on this keyboard");
         let guard = Guard {
             host: self.clone(),
             pid,
@@ -117,7 +122,7 @@ impl Request {
 // Probe only with GET. Once a keyboard replies, keep that exact handle for
 // all mode changes, including restoration on disconnect or application exit.
 fn open(pid: u16) -> Result<(Keys, Vec<u8>)> {
-    ensure!(matches!(pid, 0x011a | 0x011b), "Unsupported keyboard");
+    ensure!(supports(pid), "Unsupported keyboard");
     let probe = |index, usage| {
         let io = crate::link::open_interface(pid, index, usage)?;
         Keys::probe(Link { pid, io })
@@ -137,7 +142,7 @@ pub(super) struct Keys {
 }
 impl Keys {
     pub(super) fn probe(mut link: Link) -> Result<(Self, Vec<u8>)> {
-        ensure!(matches!(link.pid, 0x011a | 0x011b), "Unsupported keyboard");
+        ensure!(supports(link.pid), "Unsupported keyboard");
         let (tx, initial) = read(&mut link, 0xff)
             .map(|data| (0xff, data))
             .or_else(|_| read(&mut link, 0).map(|data| (0, data)))?;

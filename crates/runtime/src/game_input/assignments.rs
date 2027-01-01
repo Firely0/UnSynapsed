@@ -8,6 +8,7 @@ use crate::{
         assignments::{Sources, check_source, linkable_profile, supported},
         mouse_ports, pointer,
     },
+    input_mode::legacy,
     product::{Assignment, AssignmentLabel, defaults, function_row::Row as FunctionRow},
 };
 use anyhow::Context;
@@ -361,7 +362,7 @@ impl Config {
                 }
                 continue;
             };
-            if software_only && matches!(p.pid, 0x011a | 0x011b) && (104..=108).contains(&key) {
+            if software_only && legacy::supports(p.pid) && legacy::USAGES.contains(&key) {
                 if assigned {
                     table.skipped.push(format!(
                         "{} · No matching local input on this device or plate",
@@ -517,10 +518,10 @@ impl Config {
         }
         // Record ownership before combining profiles. A mouse emitting an
         // F-key must never cause a keyboard mode change.
-        if matches!(p.pid, 0x011a | 0x011b) {
-            let mask = (104..=108)
+        if legacy::supports(p.pid) {
+            let mask = legacy::USAGES
                 .filter(|key| table.routing.contains_key(key))
-                .fold(0u8, |bits, key| bits | (1 << (key - 104)));
+                .fold(0u8, |bits, key| bits | (1 << (key - legacy::FIRST)));
             table.legacy_macros = (mask != 0).then_some((p.pid, mask));
         }
         table.interruptible(p, set, self)?;
@@ -543,7 +544,7 @@ impl Config {
         }
         // Legacy macro mode enables all five M keys at once. Reserve
         // F13–F17 for conflict checks without filtering unassigned keys.
-        self.uses(key) || (self.legacy_macros().is_some() && (104..=108).contains(&key))
+        self.uses(key) || (self.legacy_macros().is_some() && legacy::USAGES.contains(&key))
     }
     pub fn includes(&self, pid: u16) -> bool {
         self.assignments.profiles.iter().any(|&(id, _)| id == pid)
