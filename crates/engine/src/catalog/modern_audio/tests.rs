@@ -1496,6 +1496,7 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
     struct Headset {
         model: Model,
         active: [bool; 9],
+        staged: Option<u8>,
         mask: [u8; 11],
         gains: [u8; 10],
         edited: bool,
@@ -1523,23 +1524,27 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
                 (0x6b, []) => self.mask.to_vec(),
                 (0xe1, &[flag @ 1..=2]) => {
                     assert_ne!(self.batch, flag == 1);
+                    assert!(self.staged.is_none());
                     self.batch = flag == 1;
                     vec![0]
                 }
-                (0x95, [1, gains @ ..]) if self.batch && self.active[1] => {
-                    assert_eq!(gains[0], if self.edited { 6 } else { 0x84 });
-                    assert_eq!(gains[1..], [1; 9]);
+                (0x95, [1, gains @ ..]) if self.batch => {
+                    assert!(self.staged.replace(1).is_none());
+                    if self.active[1] {
+                        assert_eq!(gains[0], if self.edited { 6 } else { 0x84 });
+                        assert_eq!(gains[1..], [1; 9]);
+                    } else {
+                        // Selecting this position must preserve its saved curve.
+                        assert_eq!(gains, self.gains);
+                    }
                     self.gains.copy_from_slice(gains);
                     vec![0]
                 }
-                (0xe0, &[i, voice, 1, active, preset, edited @ 0..=1]) if self.batch => {
-                    assert_eq!((voice, preset), (i, i));
-                    if i == 1 {
-                        self.edited = edited == 1;
-                    } else {
-                        assert_eq!(edited, 0);
-                    }
-                    self.active[i as usize] = active == 1;
+                (0xe0, &[1, 1, 1, 1, 1, edited @ 0..=1]) if self.batch => {
+                    assert_eq!(self.staged.take(), Some(1));
+                    self.edited = edited == 1;
+                    self.active.fill(false);
+                    self.active[1] = true;
                     vec![0]
                 }
                 (0xeb, mask) if !self.batch => {
@@ -1573,6 +1578,7 @@ fn stored_preset_selection_round_trips_on_each_blackshark_connection() -> Result
             io: Box::new(Headset {
                 model: model(pid).unwrap(),
                 active: std::array::from_fn(|i| i == 0),
+                staged: None,
                 mask: [0; 11],
                 gains: [1; 10],
                 edited: false,

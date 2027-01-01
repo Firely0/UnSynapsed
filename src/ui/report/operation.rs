@@ -1032,6 +1032,8 @@ impl Completed {
                 Step::Commit => "finish update",
                 Step::Footsteps => "update footstep bands",
                 Step::Verify => "verify presets",
+                Step::VerifyCurve => "verify preset bands",
+                Step::VerifyFootsteps => "verify footstep bands",
                 Step::Processing => "enable processing",
             };
             lines.push(format!("EQ step = {operation}"));

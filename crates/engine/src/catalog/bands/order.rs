@@ -445,25 +445,43 @@ pub enum Step {
     Commit,
     Footsteps,
     Verify,
+    VerifyCurve,
+    VerifyFootsteps,
     Processing,
 }
 fn batch(d: &mut impl Device, a: &Table, b: &Table, step: &mut Step) -> Result<()> {
     if a == b {
         return Ok(());
     }
+    // The stereo SET_CLOUD_EQ path in the BlackShark V3 middleware stages
+    // one position's stored bands, then marks that position active. The
+    // headset retires the old position. Writing two order flags alone can
+    // be acknowledged without switching the DSP. Use the same sequence to
+    // restore a selection, never substituting defaults for an edited curve.
+    let selection = a.bands == b.bands
+        && a.slots.iter().zip(&b.slots).all(|(old, new)| {
+            Slot {
+                active: new.active,
+                ..*old
+            } == *new
+        });
     // Always close a batch after an ambiguous acknowledgement, including
     // on the begin report. Do not retry a write before reading the table.
     let attempt = (|| -> Result<()> {
         *step = Step::Begin;
         d.call(97, &[1])?;
         for i in 0..N {
-            if a.bands[i] != b.bands[i] {
+            if selection && !b.slots[i].active {
+                continue;
+            }
+            let send_curve = selection || a.bands[i] != b.bands[i];
+            if send_curve {
                 let mut g = [i as u8; 11];
                 g[1..].copy_from_slice(&b.bands[i].map(encode));
                 *step = Step::Curve;
                 d.call(21, &g)?;
             }
-            if a.slots[i] != b.slots[i] || a.bands[i] != b.bands[i] {
+            if send_curve || a.slots[i] != b.slots[i] {
                 *step = Step::Order;
                 d.call(96, &b.slots[i].bytes(i as u8))?;
             }
@@ -507,16 +525,23 @@ fn transition(
         *step = Step::Footsteps;
         d.call(107, &mask)?;
     }
-    *step = Step::Verify;
     // A directory scan can straddle the moment the headset activates
     // the new preset. Allow one more read of a known intermediate state.
     // Never retry a SET, accept a partial result or ignore an outside edit.
     for _ in 0..2 {
+        *step = Step::Verify;
         let observed = table(d, curves)?;
+        *step = Step::VerifyFootsteps;
         let mask = new.map(|_| steps(d)).transpose()?;
-        if observed == *after && mask == new {
+        *step = if observed.slots != after.slots {
+            Step::Verify
+        } else if observed.bands != after.bands {
+            Step::VerifyCurve
+        } else if mask != new {
+            Step::VerifyFootsteps
+        } else {
             return Ok(());
-        }
+        };
         if !consistent(&observed, before, after) || (mask != old && mask != new) {
             break;
         }
@@ -654,6 +679,8 @@ mod tests {
         inject: Option<u8>,
         gate: Option<u8>,
         ignore_gate: bool,
+        ignore_selection: bool,
+        ignore_mask: bool,
         writes: Vec<u8>,
     }
     fn mock() -> Fake {
@@ -677,6 +704,8 @@ mod tests {
             inject: None,
             gate: None,
             ignore_gate: false,
+            ignore_selection: false,
+            ignore_mask: false,
             writes: Vec::new(),
         }
     }
@@ -724,7 +753,15 @@ mod tests {
                 }
                 96 => {
                     assert!(self.batch);
-                    self.t.slots[i] = Slot::from(data, pos)?;
+                    let slot = Slot::from(data, pos)?;
+                    if !self.ignore_selection {
+                        if slot.active {
+                            for s in &mut self.t.slots {
+                                s.active = false;
+                            }
+                        }
+                        self.t.slots[i] = slot;
+                    }
                 }
                 21 => {
                     assert!(self.batch);
@@ -732,7 +769,9 @@ mod tests {
                 }
                 107 => {
                     assert!(!self.batch);
-                    self.mask.copy_from_slice(data);
+                    if !self.ignore_mask {
+                        self.mask.copy_from_slice(data);
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -745,6 +784,68 @@ mod tests {
         }
     }
     #[test]
+    fn unchanged_directory_or_footstep_mask_after_acks_cannot_confirm_a_switch() -> Result<()> {
+        for (selection, step) in [(true, Step::Verify), (false, Step::VerifyFootsteps)] {
+            let mut io = mock();
+            let prior = io.t;
+            io.ignore_selection = selection;
+            io.ignore_mask = !selection;
+            let mut evidence = None;
+            assert!(
+                change_device_observed(&mut io, prior.board()?, Edit::Activate(1), &mut evidence)
+                    .is_err()
+            );
+            assert_eq!(
+                evidence,
+                Some(WriteEvidence::Equalizer {
+                    step,
+                    recovered: true
+                })
+            );
+            assert_eq!(io.t, prior);
+            assert_eq!(io.mask, active_mask(&prior));
+            let restore = if selection {
+                &[107][..]
+            } else {
+                &[97, 21, 96, 97][..]
+            };
+            assert_eq!(io.writes[5..], *restore);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn switching_preserves_an_edited_preset_in_both_directions_and_recovers_on_a_lost_reply()
+    -> Result<()> {
+        for failure in [None, Some(21), Some(96), Some(107)] {
+            let mut io = mock();
+            io.t.slots[2].edited = true;
+            io.t.bands[2] = [-6, -5, -2, -1, 0, 1, 2, 4, 5, 6];
+            let original = io.t;
+            io.inject = failure;
+            let activated = change_device(&mut io, original.board()?, Edit::Activate(2));
+            if failure.is_some() {
+                assert!(activated.is_err());
+                assert!(io.inject.is_none());
+            } else {
+                activated?;
+                let current = io.t.board()?;
+                assert_eq!(current.active, 2);
+                assert!(current.edited(2));
+                assert_eq!(current.gains, original.bands[2]);
+                assert_eq!(io.writes, [97, 21, 96, 97, 107]);
+                io.writes.clear();
+                change_device(&mut io, current, Edit::Activate(0))?;
+                assert_eq!(io.writes, [97, 21, 96, 97, 107]);
+            }
+            assert!(!io.batch);
+            assert_eq!(io.t, original);
+            assert_eq!(io.mask, active_mask(&original));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn one_previous_directory_row_after_batch_close_triggers_a_read_not_a_second_batch()
     -> Result<()> {
         let mut io = mock();
@@ -752,7 +853,7 @@ mod tests {
         io.delayed = Some(io.t.slots[0]);
         change_device(&mut io, before, Edit::Activate(1))?;
         assert_eq!(read_board(&mut io)?.active, 1);
-        assert_eq!(io.writes, [97, 96, 96, 97, 107]);
+        assert_eq!(io.writes, [97, 21, 96, 97, 107]);
         Ok(())
     }
     #[test]
@@ -763,7 +864,7 @@ mod tests {
         let bands = io.t.bands;
         change_device(&mut io, before, Edit::Activate(1))?;
         assert_eq!(io.t.bands, bands);
-        assert_eq!(io.writes, [97, 96, 96, 97, 107]);
+        assert_eq!(io.writes, [97, 21, 96, 97, 107]);
         let current = read_board(&mut io)?;
         assert_eq!(current.active, 1);
         io.supports_steps = false;
@@ -865,7 +966,7 @@ mod tests {
         let mut io = mock();
         let prior = io.t.board()?;
         change_device(&mut io, prior, Edit::Activate(10))?;
-        assert!(!io.writes.contains(&21));
+        assert_eq!(io.writes, [97, 21, 96, 97, 107]);
         let b = io.t.board()?;
         assert_eq!(b.active, 10);
         assert_eq!(io.mask[0], 4);
