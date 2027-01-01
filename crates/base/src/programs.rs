@@ -65,11 +65,29 @@ pub fn process_path(pid: i32) -> Option<PathBuf> {
     let mut buf = [0u8; 4096];
     // SAFETY: proc_pidpath writes at most the buffer length supplied.
     let size = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    Some(PathBuf::from(
-        std::str::from_utf8(buf.get(..usize::try_from(size).ok()?)?)
-            .ok()?
-            .trim_end_matches('\0'),
-    ))
+    process_text(&buf, size).map(PathBuf::from)
+}
+
+// proc_pidpath and proc_name both return zero on failure. Never turn that
+// into an empty executable identity for a foreground rule.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn process_text(buf: &[u8], len: i32) -> Option<&str> {
+    let value = std::str::from_utf8(buf.get(..usize::try_from(len).ok()?)?)
+        .ok()?
+        .trim_end_matches('\0');
+    (!value.is_empty() && !value.contains('\0')).then_some(value)
+}
+
+#[test]
+fn mac_process_identity_requires_a_nonempty_complete_result() {
+    assert_eq!(process_text(b"Mail", 4), Some("Mail"));
+    assert_eq!(process_text(b"Mail\0x", 5), Some("Mail"));
+    for len in [-1, 0, 5] {
+        assert_eq!(process_text(b"Mail", len), None);
+    }
+    assert_eq!(process_text(b"\0", 1), None);
+    assert_eq!(process_text(b"A\0B", 3), None);
+    assert_eq!(process_text(b"\xff", 1), None);
 }
 
 #[test]

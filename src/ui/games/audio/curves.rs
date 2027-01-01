@@ -63,7 +63,9 @@ impl Edit {
         {
             ui.push_id((self.tab as u8, i), |ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 155.).clamp(75., 295.);
-                ui.add(Slider::new(band, -12..=12).suffix(" dB").text(label));
+                ui.add(numeric_slider(band, -12..=12, |field| {
+                    field.suffix(" dB").text(label)
+                }));
             });
         }
         caption(

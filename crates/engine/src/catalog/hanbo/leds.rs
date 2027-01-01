@@ -129,6 +129,7 @@ impl<T: Wire> Lights<T> {
             if !refresh && self.last[row] == Some(command) {
                 continue;
             }
+            crate::link::start_shortcut_write(PID)?;
             crate::catalog::scenes::require_device_management(PID)?;
             self.pipe
                 .frame(if row == 0 { 0x32 } else { 0x40 }, &command)?;
@@ -225,6 +226,22 @@ mod tests {
         assert_eq!(l.pipe.flags, [0; 2]);
         Ok(())
     }
+    #[test]
+    fn a_canceled_dial_frame_never_reaches_the_cooler() -> Result<()> {
+        let mut lights = Lights::new(Mock::default());
+        lights.begin(None, [true; 3])?;
+        let result = crate::link::with_shortcut_write(
+            PID,
+            || bail!("resumed"),
+            || lights.show([true; 3], &[1; 162], true),
+        );
+        assert!(lights.pipe.frames.is_empty());
+        assert_eq!(result.unwrap_err().to_string(), "resumed");
+        lights.show([true; 3], &[1; 162], false)?;
+        assert_eq!(lights.pipe.frames.len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn opt_out_prevents_new_frames_and_release_of_custom_mode() -> Result<()> {
         use std::sync::{Arc, atomic::AtomicBool};

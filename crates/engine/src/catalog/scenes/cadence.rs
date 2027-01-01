@@ -62,10 +62,10 @@ impl Bank {
         if !self.fast_matrix() {
             return None;
         }
-        self.0
+        self.players
             .iter()
             .filter_map(|(&target, p)| {
-                let (last, check) = p.early_check(now, self.0.len() > 1)?;
+                let (last, check) = p.early_check(now, self.players.len() > 1)?;
                 Some((last, target, check))
             })
             .min_by_key(|&(last, _, _)| last)
@@ -248,7 +248,7 @@ impl Bank {
     /// Pull new measurements only. A stopped or replaced player cannot
     /// contribute a cached reading to the next device.
     pub fn frame_timings(&mut self) -> impl Iterator<Item = FrameTiming> + '_ {
-        self.0.values_mut().filter_map(|p| {
+        self.players.values_mut().filter_map(|p| {
             let (sampled, counts) = p.stream.as_mut()?.timing.take(p.token)?;
             let arrival = p.arrival?;
             (p.game.is_none() && p.scale != 0 && same_arrival(p.link.pid, Some(arrival))).then_some(
@@ -330,14 +330,15 @@ mod tests {
             player.arrival = Some(unit);
             routes.insert(pid, unit);
             expected.insert(pid, state);
-            bank.0.insert(Output::Product(PRODUCTS[&pid].model), player);
+            bank.players
+                .insert(Output::Product(PRODUCTS[&pid].model), player);
         }
-        assert_eq!(bank.0.len(), 3);
+        assert_eq!(bank.players.len(), 3);
         with_device_lighting(Default::default(), || -> Result<()> {
             device_lighting_routes(routes.clone());
             bank.tick()?;
             bank.tick()?;
-            for player in bank.0.values_mut() {
+            for player in bank.players.values_mut() {
                 let meter = &mut player.stream.as_mut().unwrap().timing;
                 let c = meter.counts().unwrap();
                 assert_eq!((c.submitted, c.skipped), (1, 1));

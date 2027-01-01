@@ -1,5 +1,5 @@
 //! WYVRN cooldowns count advances of the playing or idle animation.
-//! https://doc.wyvrn.com/docs/wyvrn-sdk/cpp/#hotkey-cooldown
+//! <https://doc.wyvrn.com/docs/wyvrn-sdk/cpp/#hotkey-cooldown>
 //! Keep only the timing of the visible keyboard layers. Counting skips
 //! whole loops in constant time and never renders or copies color planes.
 use super::{Animation, Events, Kind, Library, PRESET_SHOT, playback::Mode, resume::MAX_PAUSED};

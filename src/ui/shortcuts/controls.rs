@@ -321,9 +321,7 @@ mod tests {
         with_library_root(dir.path(), || -> Result<()> {
             for pid in [0x00a9, 0x0092, 0x02f6] {
                 let model = PRODUCTS[&pid].model;
-                let mut app = App::workspace(&Context::default());
-                let (worker, script) = Worker::scripted();
-                app.worker = worker;
+                let (mut app, script) = App::scripted(&Context::default());
                 app.test_desktop(&dir);
                 let unit = Unit::paired(pid, b"paired");
                 app.hardware.connected = vec![pid];
@@ -436,9 +434,7 @@ mod tests {
             for route in ["macro", "shortcut", "tray"] {
                 for replaced in [false, true] {
                     let ctx = Context::default();
-                    let mut app = App::workspace(&ctx);
-                    let (worker, script) = Worker::scripted();
-                    app.worker = worker;
+                    let (mut app, script) = App::scripted(&ctx);
                     let unit = Unit::new(pid, b"copies", 1);
                     app.hardware.connected = vec![pid];
                     app.hardware.arrivals.insert(pid, unit);
@@ -504,7 +500,7 @@ mod tests {
                                 &ctx,
                                 Chord { mods: 3, usage: 67 },
                                 destination,
-                                std::time::Instant::now(),
+                                DevicePress::Key(PressTime::now()),
                                 None,
                             );
                             app.poll_switches(&ctx);

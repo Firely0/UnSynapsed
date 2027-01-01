@@ -52,10 +52,18 @@ impl Sensor {
         Ok(v[2..].try_into()?)
     }
     fn set(&self, l: &mut Link, op: u8, payload: &[u8]) -> Result<()> {
+        self.set_tracked(l, op, payload, || {})
+    }
+    fn set_tracked(
+        &self,
+        l: &mut Link,
+        op: u8,
+        payload: &[u8],
+        record: impl FnOnce(),
+    ) -> Result<()> {
         let mut data = self.address.to_vec();
         data.extend_from_slice(payload);
-        l.request(self.tx, CLASS, op, data.len() as u8, &data)?;
-        Ok(())
+        l.set_tracked(self.tx, (CLASS, op), &data, record)
     }
     fn active(&self, l: &mut Link) -> Result<bool> {
         match self.get(l, 3)? {
@@ -297,8 +305,7 @@ pub fn change(l: &mut Link, old: Setting, new: Setting) -> Result<()> {
                 exact(&sensor, l, *op)? == *a,
                 "Calibration settings changed. Read controls again."
             );
-            attempted.push((i, *op, a, b));
-            sensor.set(l, *op, b)?;
+            sensor.set_tracked(l, *op, b, || attempted.push((i, *op, a, b)))?;
             if *op == 3 {
                 // The active flag can stay clear until the mat data has
                 // been supplied. Verify the complete selection below.
@@ -345,7 +352,7 @@ pub fn change(l: &mut Link, old: Setting, new: Setting) -> Result<()> {
             Ok(())
         })();
         if let Err(reason) = rollback {
-            bail!("{err:#}. Could not verify restoration. {reason:#}")
+            return Err(err.context(format!("Could not verify restoration. {reason:#}")));
         }
         return Err(err);
     }

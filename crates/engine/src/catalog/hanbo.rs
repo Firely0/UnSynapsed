@@ -3,7 +3,10 @@
 //! delivery. Only a reviewed advanced radiator curve starts a live feed.
 use super::{
     Change, Control, Readings, Value,
-    system::cooling::{profile::Sensor, sensors::Reader},
+    system::cooling::{
+        profile::{Sensor, Temperatures},
+        sensors::Reader,
+    },
 };
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -214,6 +217,7 @@ impl<T: Wire> Controller<T> {
         // Brightness changes and their rollback share this command. A
         // handoff must leave the independent radiator feed usable.
         if cmd == 0x70 {
+            crate::link::start_shortcut_write(PID)?;
             crate::catalog::scenes::require_device_management(PID)?;
         }
         let reply = self.device.exchange(cmd, args);
@@ -312,8 +316,7 @@ impl<T: Wire> Controller<T> {
         );
         Ok(())
     }
-    fn temperature(&mut self, reader: &mut Reader) -> Result<()> {
-        let t = reader.read()?;
+    fn temperature(&mut self, expected: Setting, t: Temperatures) -> Result<()> {
         let cpu = t
             .cpu
             .context("A live CPU temperature is required for a radiator curve")?
@@ -322,6 +325,12 @@ impl<T: Wire> Controller<T> {
         ensure!(
             (1..=125).contains(&cpu) && gpu <= 125,
             "Invalid system temperatures"
+        );
+        // Sampling can take longer than the feed interval. Check the
+        // complete preset after that wait, including its custom curve.
+        ensure!(
+            self.preset(Part::Fan)? == expected,
+            "The radiator mode changed externally"
         );
         let v = self.ask(0xc0, &[cpu as u8, 0, gpu as u8, 0])?;
         ensure!(v[2] == 1, "The cooler did not confirm system temperatures");
@@ -345,11 +354,8 @@ impl<T: Wire> Controller<T> {
             .is_some_and(|r| r.updated.elapsed() >= Duration::from_secs(1))
         {
             let mut t = self.feed.take().unwrap();
-            ensure!(
-                self.preset(Part::Fan)? == t.current,
-                "The radiator mode changed externally"
-            );
-            if let Err(e) = self.temperature(&mut t.sensor) {
+            let sample = t.sensor.read();
+            if let Err(e) = sample.and_then(|v| self.temperature(t.current, v)) {
                 self.feed = Some(t);
                 self.stop()
                     .context("Check radiator control. Could not restore the previous profile")?;
@@ -377,17 +383,23 @@ impl<T: Wire> Controller<T> {
                 ensure!(next.valid(part), "Invalid fan or pump profile");
                 let tracking = if part == Part::Fan && next.mode == Mode::Advanced {
                     // Do not replace an unknown application's temperature feed.
+                    let previous = self.feed.as_ref().filter(|t| t.current == old);
                     ensure!(
-                        self.feed.is_some() || old.mode != Mode::Advanced,
+                        previous.is_some() || old.mode != Mode::Advanced,
                         "Select a built-in fan mode before starting a local curve."
                     );
+                    let saved = previous.map_or(old, |t| t.saved);
                     let mut sensor = Reader::new(Sensor::Both)?;
-                    self.temperature(&mut sensor)?;
+                    self.temperature(old, sensor.read()?)?;
+                    ensure!(
+                        self.preset(part)? == old,
+                        "The radiator mode changed externally"
+                    );
                     Some(Tracking {
                         sensor,
                         updated: Instant::now(),
                         current: next,
-                        saved: self.feed.as_ref().map_or(old, |t| t.saved),
+                        saved,
                     })
                 } else {
                     None

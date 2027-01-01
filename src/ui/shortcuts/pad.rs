@@ -10,7 +10,7 @@ use crate::catalog::{
     },
 };
 use crate::product::Preference;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) use crate::catalog::system::cooling::hyperboost::supported;
 
@@ -25,7 +25,7 @@ pub(super) fn title(blade: u16) -> String {
 
 #[derive(Default)]
 pub(super) struct Status {
-    armed: Option<(Ready, Instant)>,
+    armed: Option<(Ready, PressTime)>,
     waiting: Option<(Pair, u64)>,
 }
 
@@ -85,7 +85,7 @@ impl App {
         }
     }
 
-    fn active_pad(&self) -> Option<(Ready, Instant)> {
+    fn active_pad(&self) -> Option<(Ready, PressTime)> {
         self.shortcuts
             .pad
             .armed
@@ -109,7 +109,7 @@ impl App {
         Some(blade)
     }
 
-    fn submit_pad(&mut self, action: Request, at: Instant) {
+    fn submit_pad(&mut self, action: Request, at: PressTime) {
         if !self.scene_ready()
             || self.shortcuts.pad.waiting.is_some()
             || self.pad_pair() != Some(action.pair())
@@ -129,12 +129,12 @@ impl App {
         }
     }
 
-    pub(super) fn run_pad_shortcut(&mut self, key: Chord, blade: u16, at: Instant) {
+    pub(super) fn run_pad_shortcut(&mut self, key: Chord, blade: u16, at: PressTime) {
         let Some((ready, since)) = self.active_pad() else {
             return;
         };
         if ready.pair().blade.pid == blade
-            && since <= at
+            && since.instant() <= at.instant()
             && at.elapsed() < crate::hotkeys::TRIGGER_LIFETIME
             && self.shortcuts.waiting.is_empty()
             && self
@@ -183,7 +183,7 @@ impl App {
         }
         match result {
             Ok(ready) => {
-                self.shortcuts.pad.armed = Some((ready, Instant::now()));
+                self.shortcuts.pad.armed = Some((ready, PressTime::now()));
             }
             Err(message) => self.info(message),
         }
@@ -227,7 +227,7 @@ impl App {
                 ) {
                     self.submit_pad(
                         current.map_or(Request::Check(pair), |(r, _)| Request::Refresh(r)),
-                        Instant::now(),
+                        PressTime::now(),
                     );
                 }
                 if current.is_some() && command(ui, tr("Pause")).clicked() {

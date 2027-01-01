@@ -6,7 +6,11 @@ use crate::catalog::units::Unit;
 /// Exercise the real handover against a synthetic factory slot. The only
 /// permitted write is live DPI. No worker, discovery or device handle.
 pub fn same_slot_overlay(unit: Unit, ticket: profiles::Switch) -> Result<profiles::Switched> {
-    let count = if ticket.from.is_none() { 4 } else { 2 };
+    let count = if ticket.overlay.as_ref().unwrap().capturing() {
+        4
+    } else {
+        2
+    };
     run_same_slot(unit, ticket, count)
 }
 
@@ -49,8 +53,9 @@ fn run_same_slot(unit: Unit, ticket: profiles::Switch, count: usize) -> Result<p
         })
         .collect();
     with_control_links(links, || {
-        if ticket.from.is_none() {
-            let plan = ticket.overlay.as_ref().unwrap().plan().clone();
+        let overlay = ticket.overlay.as_ref().unwrap();
+        if overlay.capturing() {
+            let plan = overlay.plan().clone();
             side_buttons::Request { plan, focus: None }
                 .apply(&worker.radios, &mut worker.extra.local)?;
         }
@@ -65,21 +70,7 @@ pub struct Script {
 
 impl Worker {
     pub fn scripted() -> (Self, Script) {
-        let (tx, commands) = channel();
-        let (replies, rx) = channel();
-        let worker = Self {
-            tx,
-            rx,
-            chroma: Default::default(),
-            monitor_dpi: Default::default(),
-            gaming_watch: Default::default(),
-            hybrid_automatic: Default::default(),
-            lighting_disabled: Default::default(),
-            device_lighting: Default::default(),
-            release_pending: Default::default(),
-            last_id: 0,
-            handle: None,
-        };
+        let (worker, commands, replies) = Self::channels();
         (worker, Script { commands, replies })
     }
 }

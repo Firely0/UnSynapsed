@@ -16,7 +16,38 @@ const MAX_CLIENTS: usize = 4;
 const MAX_HEADER_BYTES: usize = 8192;
 const DEFAULT_PORT: u16 = 8765;
 
-type Snapshot = (Instant, Arc<Value>, u64, Instant);
+#[derive(Clone)]
+struct Snapshot {
+    devices: Arc<Value>,
+    revision: u64,
+    refreshed_at: Instant,
+    changed_at: Instant,
+}
+
+impl Snapshot {
+    fn pending(now: Instant) -> Self {
+        Self {
+            devices: Arc::new(Value::Null),
+            revision: 0,
+            refreshed_at: now,
+            changed_at: now,
+        }
+    }
+
+    fn update(&mut self, devices: Value, now: Instant) {
+        // A pending inventory has no new timestamp. The first valid scan, even
+        // for an empty desk, publishes a revision. Losing it revokes those rows.
+        if devices.is_null() && self.devices.is_null() {
+            return;
+        }
+        self.refreshed_at = now;
+        if self.devices.as_ref() != &devices {
+            self.devices = Arc::new(devices);
+            self.revision = self.revision.saturating_add(1);
+            self.changed_at = now;
+        }
+    }
+}
 
 pub(crate) struct Server {
     snapshot: Arc<Mutex<Snapshot>>,
@@ -111,12 +142,7 @@ impl Server {
         request_timeout: Duration,
     ) -> anyhow::Result<Self> {
         listener.set_nonblocking(true)?;
-        let snapshot = Arc::new(Mutex::new((
-            Instant::now(),
-            Arc::new(Value::Null),
-            0,
-            Instant::now(),
-        )));
+        let snapshot = Arc::new(Mutex::new(Snapshot::pending(Instant::now())));
         let stop = Arc::new(AtomicBool::new(false));
         let (data, quit) = (snapshot.clone(), stop.clone());
         let mut session_bytes = [0u8; 16];
@@ -208,22 +234,8 @@ impl Server {
 
     pub(crate) fn publish(&self, devices: Value) {
         if let Ok(mut data) = self.snapshot.lock() {
-            update_snapshot(&mut data, devices);
+            data.update(devices, Instant::now());
         }
-    }
-}
-
-fn update_snapshot(data: &mut Snapshot, devices: Value) {
-    // A pending inventory has no new timestamp. The first valid scan, even
-    // for an empty desk, publishes a revision. Losing it revokes those rows.
-    if devices.is_null() && data.1.is_null() {
-        return;
-    }
-    data.0 = Instant::now();
-    if data.1.as_ref() != &devices {
-        data.1 = Arc::new(devices);
-        data.2 = data.2.saturating_add(1);
-        data.3 = data.0;
     }
 }
 
@@ -461,19 +473,24 @@ fn serve(
     let Some(request) = read_request(stream, read_timeout, request_timeout, stop)? else {
         return Ok(());
     };
-    let (stamp, devices, revision, changed_at) = data
+    let snapshot = data
         .lock()
         .map_err(|_| std::io::Error::other("snapshot unavailable"))?
         .clone();
     let (code, mut body) = if local_authority(&request, stream.local_addr()?.port()) {
-        response(&request, token, &devices, stamp.elapsed())
+        response(
+            &request,
+            token,
+            &snapshot.devices,
+            snapshot.refreshed_at.elapsed(),
+        )
     } else {
         (400, json!({"error":"bad_request"}))
     };
     if code == 200 && body.get("snapshot_age_ms").is_some() {
-        attach_snapshot_metadata(&mut body, revision, session_id);
-        body["snapshot_change_age_ms"] = if devices.is_array() {
-            json!(changed_at.elapsed().as_millis())
+        attach_snapshot_metadata(&mut body, snapshot.revision, session_id);
+        body["snapshot_change_age_ms"] = if snapshot.devices.is_array() {
+            json!(snapshot.changed_at.elapsed().as_millis())
         } else {
             Value::Null
         };
@@ -717,19 +734,23 @@ mod tests {
 
     #[test]
     fn unchanged_snapshot_reuses_allocation_and_revision() {
-        let mut data = (Instant::now(), Arc::new(Value::Null), 0, Instant::now());
-        update_snapshot(&mut data, json!([]));
-        assert_eq!(data.2, 1);
-        let original = data.1.clone();
-        let previous_change = data.3;
-        update_snapshot(&mut data, json!([]));
-        assert!(Arc::ptr_eq(&original, &data.1));
-        assert_eq!(data.3, previous_change);
-        assert_eq!(data.2, 1);
-        update_snapshot(&mut data, json!([{"pid":"02B4"}]));
-        assert_eq!(data.2, 2);
-        assert_eq!(data.3, data.0);
-        assert!(!Arc::ptr_eq(&original, &data.1));
+        let start = Instant::now();
+        let mut data = Snapshot::pending(start);
+        data.update(json!([]), start);
+        assert_eq!(data.revision, 1);
+        let original = data.devices.clone();
+        let refresh = start + Duration::from_secs(1);
+        data.update(json!([]), refresh);
+        assert!(Arc::ptr_eq(&original, &data.devices));
+        assert_eq!(data.refreshed_at, refresh);
+        assert_eq!(data.changed_at, start);
+        assert_eq!(data.revision, 1);
+        let change = refresh + Duration::from_secs(1);
+        data.update(json!([{"pid":"02B4"}]), change);
+        assert_eq!(data.revision, 2);
+        assert_eq!(data.changed_at, change);
+        assert_eq!(data.refreshed_at, change);
+        assert!(!Arc::ptr_eq(&original, &data.devices));
     }
     #[test]
     fn snapshot_metadata_distinguishes_sessions() {
@@ -762,21 +783,22 @@ mod tests {
     }
     #[test]
     fn a_lost_scan_revokes_the_cached_inventory_until_a_fresh_scan() {
-        let start = Instant::now() - Duration::from_secs(1);
-        let mut data = (start, Arc::new(Value::Null), 0, start);
-        update_snapshot(&mut data, Value::Null);
-        assert_eq!((data.0, data.2), (start, 0));
-        update_snapshot(&mut data, json!([{"pid":"00AF"}]));
-        assert_eq!(data.2, 1);
-        update_snapshot(&mut data, Value::Null);
-        assert!(data.1.is_null());
-        assert_eq!(data.2, 2);
-        let lost = data.0;
-        update_snapshot(&mut data, Value::Null);
-        assert_eq!((data.0, data.2), (lost, 2));
-        update_snapshot(&mut data, json!([]));
-        assert_eq!(data.2, 3);
-        assert!(data.1.as_array().unwrap().is_empty());
+        let start = Instant::now();
+        let time = |seconds| start + Duration::from_secs(seconds);
+        let mut data = Snapshot::pending(start);
+        data.update(Value::Null, time(1));
+        assert_eq!((data.refreshed_at, data.revision), (start, 0));
+        data.update(json!([{"pid":"00AF"}]), time(2));
+        assert_eq!(data.revision, 1);
+        data.update(Value::Null, time(3));
+        assert!(data.devices.is_null());
+        assert_eq!(data.revision, 2);
+        data.update(Value::Null, time(4));
+        assert_eq!((data.refreshed_at, data.revision), (time(3), 2));
+        assert_eq!(data.changed_at, time(3));
+        data.update(json!([]), time(5));
+        assert_eq!(data.revision, 3);
+        assert!(data.devices.as_array().unwrap().is_empty());
     }
 
     #[test]

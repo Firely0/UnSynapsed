@@ -32,7 +32,7 @@ struct Links {
 }
 
 impl Links {
-    fn collect(lib: &Library, macros: &mut BTreeSet<String>) -> Self {
+    fn collect(lib: &Library) -> Self {
         let mut links = Self::default();
         for hint in &lib.pending_switches {
             for local in std::iter::once(&hint.source).chain(&hint.suggestion) {
@@ -42,9 +42,6 @@ impl Links {
                     .or_default()
                     .insert(local.name.clone());
             }
-        }
-        for p in &lib.profiles {
-            macros.extend(p.macro_names.values().cloned());
         }
         for (&target, name) in &lib.selected {
             if let Some(id) = model_id(target) {
@@ -57,12 +54,6 @@ impl Links {
             .or_default()
             .extend(lib.onboard.values().cloned());
         for (&id, set) in &lib.products {
-            macros.extend(
-                set.entries
-                    .values()
-                    .flatten()
-                    .flat_map(|layer| layer.values().filter_map(|a| a.name.clone())),
-            );
             let group = links.profiles.entry(catalog_pid(id)).or_default();
             group.extend(
                 set.onboard
@@ -76,11 +67,8 @@ impl Links {
             );
         }
         for step in lib.macros.iter().flat_map(|m| &m.steps) {
-            match step {
-                Step::Macro(n) => {
-                    macros.insert(n.clone());
-                }
-                Step::Switch(a) => match a.as_ref() {
+            if let Step::Switch(a) = step {
+                match a.as_ref() {
                     Action::Local(local) => {
                         links
                             .profiles
@@ -107,8 +95,7 @@ impl Links {
                         links.scenes.insert(name.clone());
                     }
                     _ => {}
-                },
-                _ => {}
+                }
             }
         }
         links
@@ -223,7 +210,7 @@ impl Placements {
 impl Restore {
     pub fn merge(
         self,
-        mut destination: Destination<'_>,
+        destination: Destination<'_>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Merged> {
         checkpoint(&cancelled)?;
@@ -235,7 +222,7 @@ impl Restore {
         }
         let prior = destination.library;
         let pending = pending::Index::new(&self.library.pending_switches, &prior.pending_switches)?;
-        let links = Links::collect(prior, &mut destination.macro_links);
+        let links = Links::collect(prior);
         let mut library = prior.clone();
         let aliases = library.merge_avoiding(&self.library.macros, destination.macro_links)?;
         library.folders.import(

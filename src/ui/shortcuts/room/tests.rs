@@ -178,8 +178,13 @@ fn turns_cannot_leak_between_keys_or_cross_a_stream_change() {
     }
     allow(&mut app, &up, &[one, three]);
     allow(&mut app, &down, &[two]);
-    let brighter =
-        |app: &mut App| app.queue_brightness(up.chord, backlight::Action::Up, Instant::now());
+    let brighter = |app: &mut App| {
+        app.queue_brightness(
+            up.chord,
+            backlight::Action::Up,
+            DevicePress::Key(PressTime::now()),
+        )
+    };
     brighter(&mut app);
     app.flush_brightness();
     let Some(Action::Shortcut(job)) = left.try_recv().unwrap() else {
@@ -193,7 +198,11 @@ fn turns_cannot_leak_between_keys_or_cross_a_stream_change() {
     );
     app.wifi.controlled_light(one).unwrap().waiting = false;
     brighter(&mut app);
-    app.queue_brightness(down.chord, backlight::Action::Down, Instant::now());
+    app.queue_brightness(
+        down.chord,
+        backlight::Action::Down,
+        DevicePress::Key(PressTime::now()),
+    );
     let c = app.wifi.controlled_light(one).unwrap();
     assert!(c.send(Action::Refresh));
     assert!(matches!(left.try_recv(), Ok(Some(Action::Refresh))));

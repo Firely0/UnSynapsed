@@ -120,15 +120,15 @@ fn apply_checked(
     target.1 = change.next;
     let data = presets::data(0, zone, change.next)?;
     authorize(l)?;
-    let ack = l.request(TX, 15, 2, data.len() as u8, &data);
     // A missing reply can still mean success. Re-read both zones before
     // deciding. Never retry the write or roll over someone else's change.
-    let actual = effects(l);
-    if actual.as_ref().ok() != Some(&expected) {
-        ack?;
-        actual?;
-        anyhow::bail!("Device did not confirm the new value");
-    }
+    super::scenes::verified_set(l, TX, (15, 2), &data, |l| {
+        ensure!(
+            effects(l)? == expected,
+            "Device did not confirm the new value"
+        );
+        Ok(())
+    })?;
     check_levels(l, allowed)
 }
 

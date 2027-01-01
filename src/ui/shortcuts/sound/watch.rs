@@ -2,10 +2,7 @@
 //! a listener. Replacing a profile drops its receiver and queued presses.
 use super::*;
 use crate::catalog::levels::outputs::{Pair, ROUTE};
-use std::{
-    sync::mpsc::{self, Receiver, Sender},
-    time::Instant,
-};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 #[derive(Default)]
 pub(in crate::ui::shortcuts) struct Watch(BTreeMap<Pair, Listener>);
@@ -19,7 +16,7 @@ impl Watch {
 
 struct Listener {
     _stop: Sender<()>,
-    events: Receiver<Result<Instant, String>>,
+    events: Receiver<Result<PressTime, String>>,
     error: Option<String>,
 }
 const MAX_AGE: Duration = Duration::from_millis(250);
@@ -33,16 +30,16 @@ impl Listener {
             .spawn(move || {
                 let run = || -> anyhow::Result<()> {
                     let dev = crate::catalog::onboard::local::SpeakerInput::open(pair.pid)?;
-                    let mut last = None::<Instant>;
+                    let mut last = None::<PressTime>;
                     while matches!(
                         shutdown.recv_timeout(Duration::from_millis(18)),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ) {
                         if dev.switched()? {
-                            let now = Instant::now();
-                            let repeated = last.replace(now).is_some_and(|t| {
-                                now.duration_since(t) < Duration::from_millis(150)
-                            });
+                            let now = PressTime::now();
+                            let repeated = last
+                                .replace(now)
+                                .is_some_and(|t| t.age_at(now) < Duration::from_millis(150));
                             if !repeated && send.try_send(Ok(now)).is_ok() {
                                 ctx.request_repaint()
                             }
@@ -139,19 +136,21 @@ mod tests {
                 error: None,
             },
         );
-        tx.send(Ok(Instant::now())).unwrap();
+        tx.send(Ok(PressTime::now())).unwrap();
         watch.discard_pending();
         let l = watch.0.get_mut(&pair).unwrap();
         assert!(!l.poll(false));
-        tx.send(Ok(Instant::now())).unwrap();
+        tx.send(Ok(PressTime::now())).unwrap();
         assert!(!l.poll(true));
         assert!(!l.poll(false));
-        tx.send(Ok(Instant::now() - Duration::from_secs(1)))
-            .unwrap();
+        tx.send(Ok(
+            (std::time::Instant::now() - Duration::from_secs(1)).into()
+        ))
+        .unwrap();
         assert!(!l.poll(false));
-        tx.send(Ok(Instant::now())).unwrap();
+        tx.send(Ok(PressTime::now())).unwrap();
         assert!(l.poll(false));
-        tx.send(Ok(Instant::now())).unwrap();
+        tx.send(Ok(PressTime::now())).unwrap();
         drop(tx);
         assert!(!l.poll(false));
         assert!(l.error.is_some());

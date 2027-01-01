@@ -30,7 +30,6 @@ mod welcome;
 use actions::{assignment, resolve_macro};
 pub use fields::{FieldReview, ProfileReview};
 pub use installed::{Installed, ProfileChoice};
-pub use welcome::welcome;
 
 /// Keep only the stores that the initial import actually read. Changing a
 /// decision must never pick up a later database edit or a new device profile.
@@ -58,6 +57,31 @@ impl Store {
 }
 
 impl Snapshot {
+    // The database can change during evaluation, even after session.verify().
+    // Publish the picker and its saved macro destinations together.
+    pub(super) fn capture(
+        &mut self,
+        dir: &Path,
+        choices: &reuse::Choices,
+        mut evaluate: impl FnMut(
+            &mut Self,
+            &mut store::Reader<'_>,
+            &reuse::Choices,
+        ) -> Result<(Library, String)>,
+    ) -> Result<(Library, String)> {
+        let (snapshot, attempt, result) = store::capture(dir, |reader| {
+            let mut snapshot = Self::default();
+            let attempt = choices.for_snapshot();
+            let result = evaluate(&mut snapshot, reader, &attempt);
+            Ok((snapshot, attempt, result))
+        })?;
+        *self = snapshot;
+        if result.is_ok() {
+            choices.accept_snapshot(attempt);
+        }
+        result
+    }
+
     pub fn preview(
         &mut self,
         dir: Option<&Path>,
@@ -70,16 +94,9 @@ impl Snapshot {
         if self.stores.is_empty()
             && let Some(dir) = dir
         {
-            // Retry into a new candidate. Never keep checkboxes, warnings
-            // or profile assignments from an interrupted source generation.
-            let (snapshot, result) = store::capture(dir, |reader| {
-                let mut snapshot = Self::default();
-                let result =
-                    snapshot.evaluate(Some(reader), lib, product, profiles, macros, choices);
-                Ok((snapshot, result))
-            })?;
-            *self = snapshot;
-            result
+            self.capture(dir, choices, |snapshot, reader, attempt| {
+                snapshot.evaluate(Some(reader), lib, product, profiles, macros, attempt)
+            })
         } else {
             self.evaluate(None, lib, product, profiles, macros, choices)
         }
@@ -177,12 +194,6 @@ impl Snapshot {
     }
 }
 
-pub fn import(dir: &Path, lib: &Library) -> Result<(Library, String)> {
-    // Settings, CLI and setup use the same device discovery and GUID cache.
-    // Here only macros referenced by imported profiles should be included.
-    welcome(dir, lib, true, false)
-}
-
 /// Only offer profile migration for a registered editor or a captured
 /// settings schema. An empty Synapse profile stub is not a device editor.
 pub fn can_import(p: &Product) -> bool {
@@ -192,14 +203,23 @@ pub fn can_import(p: &Product) -> bool {
         && (p.can_assign() || settings::supported(p))
 }
 
-/// Import assignments and recognized settings into the local library. Transport
-/// aliases share the primary PID, even when their HID capabilities differ.
-pub fn import_buttons(dir: &Path, p: &Product, lib: &Library) -> Result<(Library, String)> {
-    ensure!(can_import(p), "No supported profile fields for this device");
-    store::capture(dir, |reader| {
-        selected_buttons(p, lib, &Default::default(), None, |key, notes| {
+/// Non-interactive import keeps the same destination names as the desktop
+/// review, without enabling partial selection or reading standalone macros.
+/// Transport aliases share the primary PID, even when their HID capabilities differ.
+pub fn import_selected(
+    dir: &Path,
+    product: Option<&Product>,
+    lib: &Library,
+    choices: &reuse::Choices,
+) -> Result<(Library, String)> {
+    if let Some(p) = product {
+        ensure!(can_import(p), "No supported profile fields for this device");
+    }
+    store::capture(dir, |reader| match product {
+        Some(p) => selected_buttons(p, lib, choices, None, |key, notes| reader.read(key, notes)),
+        None => welcome::stage_selected(lib, true, false, choices, None, |key, notes| {
             reader.read(key, notes)
-        })
+        }),
     })
 }
 
@@ -2025,7 +2045,7 @@ mod tests {
         let mut alias = lib.clone();
         alias.macros[0].name = "Saved".into();
         alias.profiles.clear();
-        let choices = reuse::Choices([("Jump".into(), "Saved".into())].into());
+        let choices = reuse::Choices::reusing([("Jump".into(), "Saved".into())].into());
         let mut package = load(&doc)?;
         package.options.legacy = true;
         package.options.timing = true;
@@ -2347,7 +2367,7 @@ mod tests {
             name: "Saved".into(),
             steps: vec![Step::Delay(8)],
         });
-        let choices = reuse::Choices([("Shared".into(), "Saved".into())].into());
+        let choices = reuse::Choices::reusing([("Shared".into(), "Saved".into())].into());
         let mut replay = Batch::new(&before, &choices);
         merge_catalog(p, &rows, &macros, &mut replay)?;
         replay.session.verify()?;
@@ -2570,7 +2590,7 @@ mod tests {
             for explicit in [false, true] {
                 let mut choices = reuse::Choices::default();
                 if explicit {
-                    choices.0.insert("Tap (2)".into(), "Saved".into());
+                    choices.aliases.insert("Tap (2)".into(), "Saved".into());
                 }
                 let read = |lib| {
                     fixtures::installed(docs.clone(), macros.to_vec(), Vec::new())

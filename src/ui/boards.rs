@@ -71,10 +71,9 @@ impl Group {
         index: usize,
         product: &crate::catalog::Product,
         app: &App,
-        bank: (bool, Option<&str>),
+        layer: &product_page::MapLayer<'_>,
     ) -> Option<usize> {
-        let (shift, profile) = bank;
-        let row = app.function_row(product, profile);
+        let (shift, profile) = (layer.shift, layer.profile);
         let members = self
             .inputs
             .iter()
@@ -88,8 +87,7 @@ impl Group {
             })
             .collect::<Vec<_>>();
         let editable = |key: &Input| {
-            App::opens_input(product, row, key, shift)
-                && !app.shift_key_at(product, key, shift, profile)
+            layer.can_select(product, key) && !app.shift_key_at(product, key, shift, profile)
         };
         let active = members.iter().any(|(_, b)| editable(b));
         let custom = members
@@ -126,6 +124,11 @@ impl Group {
         let mut selected = None;
         Popup::new(id, ui.ctx().clone(), r, ui.layer_id())
             .open_memory(None)
+            .close_behavior(if layer.macro_picker {
+                PopupCloseBehavior::CloseOnClickOutside
+            } else {
+                PopupCloseBehavior::default()
+            })
             .show(|ui| {
                 for (i, key) in &members {
                     let mut title = input_caption(&key.label);

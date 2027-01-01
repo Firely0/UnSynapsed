@@ -5,9 +5,14 @@ use std::{cell::RefCell, rc::Rc};
 const MOUSE_PID: u16 = 0xa7;
 const KEYBOARD_PID: u16 = 0x257;
 type AlterRead = fn(usize, &mut [u8; 90]);
+type AlterMacro = fn(&mut State, &mut [u8; 90]);
 
 #[derive(Default)]
 struct State {
+    flash: Option<Link>,
+    macro_reads: usize,
+    on_macro_read: Option<AlterMacro>,
+    inventories: usize,
     actions: BTreeMap<[u8; 3], [u8; 7]>,
     writes: Vec<[u8; 10]>,
     reads: Vec<(u8, [u8; 3])>,
@@ -33,6 +38,20 @@ impl Transport for Device {
     }
     fn send(&mut self, cmd: &[u8; 90]) -> Result<()> {
         let mut state = self.state.borrow_mut();
+        if cmd[6] == 6 {
+            assert_eq!(cmd[1], spec(self.pid).unwrap().tx);
+            let flash = state.flash.as_mut().expect("Unexpected macro access");
+            flash.io.send(cmd)?;
+            self.reply = flash.io.recv()?;
+            if cmd[7] == 0x89 {
+                state.macro_reads += 1;
+                if let Some(alter) = state.on_macro_read {
+                    alter(&mut state, &mut self.reply);
+                    self.reply[88] = self.reply[2..88].iter().fold(0, |a, b| a ^ b);
+                }
+            }
+            return Ok(());
+        }
         self.reply = *cmd;
         self.reply[0] = 2;
         if matches!(
@@ -74,6 +93,7 @@ impl Transport for Device {
             }
         }
         if cmd[6] == 2 && cmd[7] == 0x84 {
+            state.inventories += 1;
             assert_eq!(cmd[5], 80);
             match self.pid {
                 0x60 => {
@@ -957,7 +977,14 @@ fn reserves_live_and_stored_references_and_resolves_local_names() {
             .is_err()
     );
     assert!(state.borrow().writes.is_empty());
-    let resolved = BTreeMap::from([("Example".to_owned(), 0x102)]);
+    let seq = crate::bindings::Sequence {
+        name: "Example".into(),
+        steps: vec![crate::bindings::Step::Down(4), crate::bindings::Step::Up(4)],
+    };
+    state.borrow_mut().flash = Some(crate::simulation::mock(false));
+    let (bytes, count) = seq.encode_and_count().unwrap();
+    let stamp = link.upload_into(0x102, &seq, &bytes, count).unwrap();
+    let resolved = BTreeMap::from([(seq.name, ResolvedMacro { id: 0x102, stamp })]);
     plan.commit(&mut link, &resolved, |_| Ok(())).unwrap();
     assert_eq!(
         state.borrow().writes,
@@ -1126,6 +1153,81 @@ fn v2_fixed_mode_requires_a_different_switch_in_this_bank() -> Result<()> {
         assert_eq!(state.writes.len(), 2);
         assert!(state.writes.iter().all(|row| row[..3] == [0, 65, 1]));
         assert!(state.reads.iter().all(|(tx, a)| *tx < 31 && a[0] == 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stored_macro_must_survive_the_fixed_selector_proof() -> Result<()> {
+    use crate::bindings::{Sequence, Step};
+    let seq = Sequence {
+        name: "Example".into(),
+        steps: vec![Step::Down(4), Step::Up(4)],
+    };
+    let (bytes, count) = seq.encode_and_count()?;
+    let layers = edit("side-3-KEY_2", ActionKind::MacroRepeat, 0);
+    let action = [3, 3, 0, 1, 1, 0, 0];
+    let shortcut = [2, 2, 0, 4, 0, 0, 0];
+    for fixed in [false, true] {
+        // The original or projected pair can need a witness, even on a no-op.
+        for (current, other) in [(shortcut, shortcut), (shortcut, action), (action, action)] {
+            for fault in ["none", "macro", "sibling"] {
+                let (mut link, state) = device(MOUSE_PID);
+                {
+                    let mut s = state.borrow_mut();
+                    s.flash = Some(crate::simulation::mock(false));
+                    s.alter_read = fixed.then_some(zero_mode);
+                    s.actions.insert([2, 64, 1], shortcut);
+                    s.actions.insert([2, 65, 0], current);
+                    s.actions.insert([2, 65, 1], other);
+                }
+                let stamp = link.upload_into(1, &seq, &bytes, count)?;
+                let resolved = BTreeMap::from([(seq.name.clone(), ResolvedMacro { id: 1, stamp })]);
+                let plan = review_stored(&mut link, 0x1f, 2, &layers)?;
+                {
+                    let mut s = state.borrow_mut();
+                    s.reads.clear();
+                    s.macro_reads = 0;
+                    s.inventories = 0;
+                    s.on_macro_read = match fault {
+                        "macro" => Some(|s, reply| {
+                            if s.reads.iter().any(|(_, address)| address[1] == 64) {
+                                // Same ID, metadata and length. Only the events changed.
+                                reply[15..19].copy_from_slice(&[1, 5, 2, 5]);
+                            }
+                        }),
+                        "sibling" => Some(|s, _| {
+                            s.actions.insert([2, 65, 1], [0; 7]);
+                        }),
+                        _ => None,
+                    };
+                }
+                let result = plan.commit(&mut link, &resolved, |_| Ok(()));
+                let s = state.borrow();
+                let blocked = fault == "sibling" || (fixed && fault == "macro");
+                assert_eq!(
+                    result.is_err(),
+                    blocked,
+                    "{fixed} {current:?} {other:?} {fault}"
+                );
+                assert_eq!(s.macro_reads, 1);
+                if blocked || current == action {
+                    assert!(s.writes.is_empty());
+                } else {
+                    assert_eq!(s.writes, [[2, 65, 0, 3, 3, 0, 1, 1, 0, 0]]);
+                }
+                if fault == "none" {
+                    let counts = match (fixed, current == action, other == action) {
+                        (false, true, _) => (4, 1),
+                        (false, false, _) => (8, 1),
+                        (true, true, _) => (30, 4),
+                        (true, false, false) => (37, 4),
+                        (true, false, true) => (53, 6),
+                    };
+                    assert_eq!((s.reads.len(), s.inventories), counts);
+                }
+            }
+        }
     }
     Ok(())
 }

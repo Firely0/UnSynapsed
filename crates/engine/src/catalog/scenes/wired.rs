@@ -176,26 +176,27 @@ pub(super) fn capture(
     Ok((panel, Profile(None), BTreeMap::from([(r.id, current)])))
 }
 
-fn change_mode(l: &mut Link, next: u8) -> Result<()> {
+fn change_mode(l: &mut Link, next: u8, record: impl FnOnce()) -> Result<()> {
     owner(l)?;
     require_device_management(l.pid)?;
-    let sent = l.request(TX, 0, 4, 2, &[next, 0]);
-    if mode(l)? != next {
-        sent?;
-        bail!("Lighting changed during verification")
-    }
-    Ok(())
+    verified_set(l, TX, (0, 4), &[next, 0], |l| {
+        record();
+        ensure!(mode(l)? == next, "Lighting changed during verification");
+        Ok(())
+    })
 }
 
-fn select(l: &mut Link, id: u8) -> Result<()> {
+fn select(l: &mut Link, id: u8, record: impl FnOnce()) -> Result<()> {
     owner(l)?;
     require_device_management(l.pid)?;
-    let sent = l.request(TX, 15, 2, 6, &[0, 0, id, 0, 0, 0]);
-    if selector(l)? != Value::Effect(id, [0; 3]) {
-        sent?;
-        bail!("Lighting changed during verification")
-    }
-    Ok(())
+    verified_set(l, TX, (15, 2), &[0, 0, id, 0, 0, 0], |l| {
+        record();
+        ensure!(
+            selector(l)? == Value::Effect(id, [0; 3]),
+            "Lighting changed during verification"
+        );
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -215,7 +216,7 @@ fn release(l: &mut Link, r: Region, phase: Phase) -> Result<()> {
         return Ok(());
     }
     if state == (DRIVER, matrix::CUSTOM) && phase != Phase::TakingMode {
-        select(l, 3)?;
+        select(l, 3, || {})?;
     } else {
         ensure!(
             state == (DRIVER, SPECTRUM) && phase != Phase::Playing,
@@ -226,7 +227,7 @@ fn release(l: &mut Link, r: Region, phase: Phase) -> Result<()> {
         mode(l)? == DRIVER && selector(l)? == SPECTRUM,
         "Lighting control changed while stopping effects. Refresh and try again."
     );
-    change_mode(l, 0)?;
+    change_mode(l, 0, || {})?;
     ensure!(
         selector(l)? == SPECTRUM,
         "Lighting changed during verification"
@@ -235,22 +236,23 @@ fn release(l: &mut Link, r: Region, phase: Phase) -> Result<()> {
 }
 
 fn activate(l: &mut Link, r: Region) -> Result<()> {
-    let mut phase = Phase::TakingMode;
+    let mut phase = None;
     let started = (|| {
-        change_mode(l, DRIVER)?;
+        change_mode(l, DRIVER, || phase = Some(Phase::TakingMode))?;
         ensure!(
             selector(l)? == SPECTRUM,
             "Lighting changed before entering Studio"
         );
-        phase = Phase::TakingEffect;
-        select(l, 8)?;
+        select(l, 8, || phase = Some(Phase::TakingEffect))?;
         ensure!(
             read(l)?.color == matrix::CUSTOM,
             "Lighting changed during verification"
         );
         Ok(())
     })();
-    if started.is_err() {
+    if started.is_err()
+        && let Some(phase) = phase
+    {
         release(l, r, phase).context("Scene interrupted. Check device lighting")?;
     }
     started

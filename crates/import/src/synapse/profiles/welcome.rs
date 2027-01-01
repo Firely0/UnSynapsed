@@ -4,20 +4,7 @@ use super::*;
 use crate::catalog::PRODUCTS;
 use std::collections::BTreeSet;
 
-pub fn welcome(
-    dir: &Path,
-    lib: &Library,
-    profiles: bool,
-    macros: bool,
-) -> Result<(Library, String)> {
-    ensure!(profiles || macros, "Select profiles or macros to import");
-    store::capture(dir, |reader| {
-        stage(lib, profiles, macros, |name, warnings| {
-            reader.read(name, warnings)
-        })
-    })
-}
-
+#[cfg(test)]
 pub(super) fn stage(
     lib: &Library,
     profiles: bool,
@@ -176,7 +163,7 @@ pub(super) fn stage_selected(
     }
     if !batch.renamed.is_empty() {
         summary.push(
-            if choices.0.is_empty() {
+            if choices.aliases.is_empty() {
                 "Name conflicts kept separate"
             } else {
                 "Imported names and reused macros"
@@ -432,7 +419,7 @@ mod tests {
                 },
             );
         }
-        let choices = reuse::Choices([("Leaf (2)".into(), "Saved".into())].into());
+        let choices = reuse::Choices::reusing([("Leaf (2)".into(), "Saved".into())].into());
         for (product, all) in [(None, true), (None, false), (Some(167), false)] {
             let mut run = |lib: &Library, policy: &reuse::Choices| {
                 snapshot
@@ -500,7 +487,8 @@ mod tests {
                 let default = run(&before, &Default::default())?;
                 let rows = reuse::matches(&before, &default);
                 assert_eq!(rows.len(), 1);
-                let selected = reuse::Choices([(rows[0].incoming.clone(), "Saved".into())].into());
+                let selected =
+                    reuse::Choices::reusing([(rows[0].incoming.clone(), "Saved".into())].into());
                 let result = run(&before, &selected)?;
                 assert_eq!(result.macros.len(), 2);
                 assert_eq!(result.macros[1].steps, [Delay(31)]);

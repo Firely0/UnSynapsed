@@ -4,6 +4,7 @@
 use super::*;
 use crate::ui::assignment::Extra;
 use eframe::egui;
+mod pickers;
 mod scroll;
 mod slider;
 pub(super) use scroll::PendingScroll;
@@ -1095,122 +1096,12 @@ impl App {
             match panel {
                 Extra::DesktopMacro => {
                     chosen = self.desktop_macro_picker(ui);
-                    if !local
-                        && chosen.is_none()
-                        && self.trigger_can_hold()
-                        && (self.page != Screen::Product || self.catalog_key_allowed())
-                        && let Some(name) = self.shortcuts.inline.sequence.as_deref()
-                        && self.revisions().contains_key(name)
-                        && let Some(seq) = self.library.macros.iter().find(|s| s.name == name)
-                        && let Some(single) = single_key(
-                            &seq.steps,
-                            self.shortcuts.inline.method,
-                            self.global_links(),
-                        )
-                    {
-                        let key = crate::bindings::key_name(single.value as u8);
-                        ui.separator();
-                        caption(
-                            ui,
-                            tr(
-                                "For a single key, hold the button to hold the key. This replaces the macro assignment and its timing on Save.",
-                            ),
-                        );
-                        if ui
-                            .button(trf!("Use keyboard function · {0}", key))
-                            .clicked()
-                        {
-                            binding = Some(single);
-                        }
+                    if !local && chosen.is_none() {
+                        binding = self.single_key_alternative(ui);
                     }
                 }
                 Extra::Profiles => {
-                    if let Some(target) = self.switch_profile_picker(ui, model) {
-                        chosen = Some(Destination::Local(target));
-                    }
-                    let targets = self
-                        .stored_choices()
-                        .into_iter()
-                        .filter(|s| s.model == model)
-                        .collect::<Vec<_>>();
-                    let native = !local
-                        && crate::catalog::onboard::MODELS
-                            .get(&model)
-                            .is_some_and(|s| s.slots > 1 && s.navigation.contains('S'));
-                    if targets.is_empty() {
-                        caption(
-                            ui,
-                            tr("Store profiles on the device to choose one by name."),
-                        );
-                    } else {
-                        let actions = self.destinations();
-                        let draft = &mut self.shortcuts.inline;
-                        let selected = targets.iter().find(|s| {
-                            draft
-                                .slot
-                                .as_ref()
-                                .is_some_and(|slot| slot.matches(&s.slot))
-                        });
-                        ComboBox::from_id_salt("profile-target")
-                            .width(ui.available_width())
-                            .truncate()
-                            .selected_text(
-                                selected.map_or(tr("Choose a profile"), |s| s.name.as_str()),
-                            )
-                            .show_ui(ui, |ui| {
-                                for dest in &targets {
-                                    let title = trf!("{0} · Slot {1}", dest.name, dest.slot.id);
-                                    ui.selectable_value(
-                                        &mut draft.slot,
-                                        Some(dest.slot.clone()),
-                                        title,
-                                    );
-                                }
-                            });
-                        with_lighting(ui, &mut draft.scene, &actions);
-                        let hardware = native && draft.scene.is_none();
-                        if hardware {
-                            caption(
-                                ui,
-                                tr("This device can switch to the slot with UnSynapsed closed."),
-                            );
-                        } else {
-                            caption(
-                                ui,
-                                tr("UnSynapsed must be running to activate this shortcut."),
-                            );
-                        }
-                        let selected = targets.iter().find(|s| {
-                            draft
-                                .slot
-                                .as_ref()
-                                .is_some_and(|slot| slot.matches(&s.slot))
-                        });
-                        let light_ok = draft.scene.as_ref().is_none_or(|(output, title)| {
-                            actions.iter().any(|(d, _)| {
-                                matches!(
-                                    d,
-                                    Destination::Lighting { target, name }
-                                        if target == output && name == title
-                                )
-                            })
-                        });
-                        if primary(ui, tr("Use profile"), light_ok && selected.is_some())
-                            && let Some(target) = selected
-                        {
-                            if hardware {
-                                let mut b = Binding::new(ActionKind::ProfileSlot);
-                                b.value = target.slot.id.into();
-                                binding = Some(b);
-                            } else {
-                                chosen = Some(Destination::Profile {
-                                    model,
-                                    slot: target.slot.clone(),
-                                    scene: draft.scene.clone(),
-                                });
-                            }
-                        }
-                    }
+                    (chosen, binding) = self.profile_assignment_picker(ui, local, model);
                 }
                 Extra::App => {
                     let linked = self.preferred_application(model);
@@ -1234,26 +1125,7 @@ impl App {
                 Extra::Audio => {
                     chosen = self.sound_picker(ui, current);
                 }
-                Extra::GlobalBrightness => {
-                    caption(
-                        ui,
-                        tr(
-                            "Adjust all available Chroma outputs. Each turn changes live brightness by 1%. Saved profiles stay unchanged.",
-                        ),
-                    );
-                    let available = !self.brightness_targets().is_empty() || self.has_live_light();
-                    if !available {
-                        caption(ui, tr("Connect a supported lighting device first."));
-                    }
-                    for action in backlight::Action::ALL {
-                        if ui
-                            .add_enabled(available, Button::new(brightness::label(action)))
-                            .clicked()
-                        {
-                            chosen = Some(Destination::GlobalBrightness(action));
-                        }
-                    }
-                }
+                Extra::GlobalBrightness => chosen = self.global_brightness_picker(ui),
                 Extra::Brightness => {
                     for action in backlight::Action::ALL {
                         if ui.button(tr(action.name())).clicked() {
@@ -1261,26 +1133,7 @@ impl App {
                         }
                     }
                 }
-                Extra::Text => {
-                    if let Some(mut block) = self.shortcuts.inline.block.take() {
-                        block.editor(ui);
-                        let conflict = self
-                            .global_links()
-                            .iter()
-                            .any(|l| l.enabled && l.chord == playback::PASTE);
-                        if conflict {
-                            caption(
-                                ui,
-                                tr("Remove the shortcut assigned to Paste in App Shortcuts first."),
-                            );
-                        }
-                        if primary(ui, tr("Use text"), block.valid() && !conflict) {
-                            chosen = Some(Destination::Text(block));
-                        } else {
-                            self.shortcuts.inline.block = Some(block);
-                        }
-                    }
-                }
+                Extra::Text => chosen = self.text_assignment_picker(ui),
                 Extra::Launch => {
                     if let Some(target) = launch::choose(ui, &mut self.shortcuts.inline.picker) {
                         chosen = Some(Destination::Launch(target));
@@ -1288,139 +1141,10 @@ impl App {
                         self.reset_assignment_link();
                     }
                 }
-                Extra::Keymap => {
-                    let previous = self
-                        .shortcuts
-                        .inline
-                        .previous
-                        .as_ref()
-                        .or_else(|| {
-                            self.global_links()
-                                .iter()
-                                .find(|l| l.chord.binding() == *current)
-                        })
-                        .map(|l| l.action.clone());
-                    let profile = self
-                        .library
-                        .products
-                        .get(&crate::catalog::onboard::joystick::PID);
-                    chosen = self
-                        .shortcuts
-                        .inline
-                        .maps
-                        .show(ui, profile, previous.as_ref());
-                }
-                Extra::Sensitivity => {
-                    caption(ui, tr("Choose an action. UnSynapsed must be running."));
-                    // Resolve the same device as App Shortcuts. Never substitute a
-                    // second mouse for an absent or ambiguous sensor. Wheel motion
-                    // needs a verified live button, unavailable on these inputs.
-                    if let Some(sensor) = self.shortcut_sensor(model) {
-                        for action in sensitivity::choices(sensor, self.trigger_can_hold(), false) {
-                            if ui.button(notice(action.label())).clicked() {
-                                chosen = Some(Destination::Sensitivity { model, action });
-                            }
-                        }
-                        if sensor.accepts(Adjustment::OnTheFly) {
-                            caption(
-                                ui,
-                                tr(
-                                    "For on-the-fly sensitivity, assign a key in App Shortcuts and hold it while scrolling.",
-                                ),
-                            );
-                        }
-                    } else {
-                        caption(
-                            ui,
-                            tr("Connect one mouse of this model to choose a sensitivity action."),
-                        );
-                    }
-                }
+                Extra::Keymap => chosen = self.keymap_assignment_picker(ui, current),
+                Extra::Sensitivity => chosen = self.sensitivity_assignment_picker(ui, model),
                 Extra::Devices | Extra::Lighting => {
-                    caption(ui, tr("Choose an action. UnSynapsed must be running."));
-                    let mut found = false;
-                    if matches!(panel, Extra::Devices)
-                        && let Some(target) = self.switch_profile_picker(ui, model)
-                    {
-                        chosen = Some(Destination::Local(target));
-                    }
-                    for (action, title) in
-                        self.destinations()
-                            .into_iter()
-                            .filter(|(action, _)| match panel {
-                                Extra::Lighting => matches!(
-                                    action,
-                                    Destination::Lighting { .. } | Destination::Room(_)
-                                ),
-                                // New mouse-wheel triggers are created only
-                                // from a held mouse button. Explicit global
-                                // shortcuts remain available below.
-                                _ => {
-                                    (!matches!(
-                                        action,
-                                        Destination::Hypershift { .. }
-                                            | Destination::Sensitivity {
-                                                action: Adjustment::Clutch(_),
-                                                ..
-                                            }
-                                    ) || self.trigger_can_hold())
-                                        && !matches!(action, Destination::Macro { .. })
-                                        && action.wheel_model().is_none()
-                                }
-                            })
-                    {
-                        found = true;
-                        if ui.button(title).clicked() {
-                            chosen = Some(action);
-                        }
-                    }
-                    if matches!(panel, Extra::Devices) {
-                        // Mouse Button 6 is offered by Mouse Function only. That
-                        // picker checks the input route and reuses this model's
-                        // trigger without exposing it on unrelated devices.
-                        let mut available = self
-                            .global_links()
-                            .iter()
-                            .filter(|l| {
-                                l.enabled
-                                    && !l.mouse6()
-                                    && (!matches!(l.action, Destination::Hypershift { .. })
-                                        || self.trigger_can_hold())
-                                    && !matches!(
-                                        l.action,
-                                        Destination::WheelButton(_)
-                                            | Destination::NextPad { .. }
-                                            | Destination::CameraView(_)
-                                    )
-                                    && !self.shortcuts.registry.errors.contains_key(&l.chord)
-                            })
-                            .peekable();
-                        if available.peek().is_some() {
-                            ui.separator();
-                            heading(ui, tr("APP SHORTCUTS"));
-                        }
-                        for l in available {
-                            let title = self.shortcut_title(&l.action);
-                            found = true;
-                            if ui
-                                .button(format!("{title} · {}", l.chord.label()))
-                                .clicked()
-                            {
-                                binding = Some(l.chord.binding());
-                            }
-                        }
-                    }
-                    if !found {
-                        caption(
-                            ui,
-                            match panel {
-                                Extra::Lighting => tr("Save a lighting scene first."),
-                                _ => tr(
-                                    "Connect a device with a stored profile, or save a lighting scene.",
-                                ),
-                            },
-                        );
-                    }
+                    (chosen, binding) = self.device_assignment_picker(ui, panel, model);
                 }
             }
         }
@@ -1475,29 +1199,7 @@ impl App {
         if hide_clutch || hide_fly {
             // The ordinary assignment drawer must not grow a second editor.
             // Keep real registration errors and the existing Save transaction.
-            if hide_fly {
-                caption(ui, tr("Hold a button and scroll to adjust DPI."));
-                caption(ui, tr(sensitivity::WHEEL_SCOPE));
-            }
-            if let Some(link) = &self.shortcuts.inline.link {
-                caption(ui, self.save_hint(link.chord, hide_fly));
-            } else {
-                caption(
-                    ui,
-                    format!(
-                        "{} · {}",
-                        tr("Shortcut"),
-                        crate::bindings::key_name(shown.value as u8)
-                    ),
-                );
-                caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
-            }
-            if let Some(error) = self.shortcuts.inline.error.as_ref().or_else(|| {
-                self.button_link(binding.as_ref().unwrap_or(current))
-                    .and_then(|l| self.shortcuts.registry.errors.get(&l.chord))
-            }) {
-                ui.colored_label(Color32::LIGHT_RED, notice(error));
-            }
+            self.sensitivity_shortcut_hint(ui, shown, hide_fly);
             return binding;
         }
         if let Some(l) = &self.shortcuts.inline.link {
@@ -1537,76 +1239,118 @@ impl App {
                     }
                 }
             }
-            if let Destination::Launch(a) = &l.action {
-                ui.add(Label::new(a.display()).wrap());
-            }
-            if l.mouse6() {
-                caption(ui,self.usb_hint(l.chord).unwrap_or_else(|| trf!(
-                        "Save reserves {0} with all modifiers on every keyboard while this device is connected. Keep UnSynapsed running.",
-                        l.chord.label()
-                    )));
-                #[cfg(target_os = "macos")]
-                caption(
-                    ui,
-                    tr(
-                        "Allow Accessibility and Input Monitoring in macOS settings. Games that read only hardware events may ignore it.",
-                    ),
-                );
-                #[cfg(target_os = "linux")]
-                caption(
-                    ui,
-                    if crate::hotkeys::wayland::session() {
-                        tr(
-                            "Wayland sends the Forward button. Games that read only hardware events may ignore it.",
-                        )
-                    } else {
-                        tr(
-                            "X11 reports this as button 10. Games that read only hardware events may ignore it.",
-                        )
-                    },
-                );
-            } else {
-                let verify_mouse = self.page == Screen::Product
-                    && matches!(l.action, Destination::HorizontalScroll { .. })
-                    && PRODUCTS.get(&model).is_some_and(|p| p.family == "Mouse");
-                caption(ui, self.save_hint(l.chord, verify_mouse));
-            }
+            self.proposed_shortcut_hint(ui, model, l);
         } else if let Some(key) = mouse6_conflict(
             self.global_links(),
-            binding.as_ref().unwrap_or(current),
+            shown,
             self.shortcuts.inline.mouse6_target,
         ) {
             ui.colored_label(Color32::LIGHT_RED, reserved_message(key));
-        } else if let Some(link) = self.button_link(binding.as_ref().unwrap_or(current)) {
-            let title = self.shortcut_title(&link.action);
-            if matches!(link.action, Destination::Hypershift { .. }) {
-                caption(
-                    ui,
-                    tr(
-                        "Save Hypershift assignments on this device. This shortcut holds that layer during local playback.",
-                    ),
-                );
-            }
-            caption(
-                ui,
-                trf!("App shortcut · {0} · {1}", link.chord.label(), title),
-            );
-            if let Destination::Launch(action) = &link.action {
-                ui.add(Label::new(action.display()).wrap());
-                caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
-            }
-            if link.mouse6() {
-                caption(ui,self.usb_hint(link.chord).unwrap_or_else(||tr("All modifiers work with this trigger on any keyboard. Keep UnSynapsed running.").to_owned()));
-            }
-            if let Some(error) = self.shortcuts.registry.errors.get(&link.chord) {
-                ui.colored_label(Color32::LIGHT_RED, notice(error));
-            }
+        } else if let Some(link) = self.button_link(shown) {
+            self.saved_shortcut_hint(ui, link);
         }
         if let Some(e) = &self.shortcuts.inline.error {
             ui.colored_label(Color32::LIGHT_RED, notice(e));
         }
         binding
     }
+
+    fn sensitivity_shortcut_hint(&self, ui: &mut Ui, shown: &Binding, hide_fly: bool) {
+        if hide_fly {
+            caption(ui, tr("Hold a button and scroll to adjust DPI."));
+            caption(ui, tr(sensitivity::WHEEL_SCOPE));
+        }
+        if let Some(link) = &self.shortcuts.inline.link {
+            caption(ui, self.save_hint(link.chord, hide_fly));
+        } else {
+            caption(
+                ui,
+                format!(
+                    "{} · {}",
+                    tr("Shortcut"),
+                    crate::bindings::key_name(shown.value as u8)
+                ),
+            );
+            caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
+        }
+        if let Some(error) = self.shortcuts.inline.error.as_ref().or_else(|| {
+            self.button_link(shown)
+                .and_then(|l| self.shortcuts.registry.errors.get(&l.chord))
+        }) {
+            ui.colored_label(Color32::LIGHT_RED, notice(error));
+        }
+    }
+
+    fn proposed_shortcut_hint(&self, ui: &mut Ui, model: u16, link: &Link) {
+        if let Destination::Launch(a) = &link.action {
+            ui.add(Label::new(a.display()).wrap());
+        }
+        if link.mouse6() {
+            let hint = self.usb_hint(link.chord).unwrap_or_else(|| {
+                trf!(
+                    "Save reserves {0} with all modifiers on every keyboard while this device is connected. Keep UnSynapsed running.",
+                    link.chord.label()
+                )
+            });
+            caption(ui, hint);
+            #[cfg(target_os = "macos")]
+            caption(
+                ui,
+                tr(
+                    "Allow Accessibility and Input Monitoring in macOS settings. Games that read only hardware events may ignore it.",
+                ),
+            );
+            #[cfg(target_os = "linux")]
+            caption(
+                ui,
+                if crate::hotkeys::wayland::session() {
+                    tr(
+                        "Wayland sends the Forward button. Games that read only hardware events may ignore it.",
+                    )
+                } else {
+                    tr(
+                        "X11 reports this as button 10. Games that read only hardware events may ignore it.",
+                    )
+                },
+            );
+        } else {
+            let verify_mouse = self.page == Screen::Product
+                && matches!(link.action, Destination::HorizontalScroll { .. })
+                && PRODUCTS.get(&model).is_some_and(|p| p.family == "Mouse");
+            caption(ui, self.save_hint(link.chord, verify_mouse));
+        }
+    }
+
+    fn saved_shortcut_hint(&self, ui: &mut Ui, link: &Link) {
+        let title = self.shortcut_title(&link.action);
+        if matches!(link.action, Destination::Hypershift { .. }) {
+            caption(
+                ui,
+                tr(
+                    "Save Hypershift assignments on this device. This shortcut holds that layer during local playback.",
+                ),
+            );
+        }
+        caption(
+            ui,
+            trf!("App shortcut · {0} · {1}", link.chord.label(), title),
+        );
+        if let Destination::Launch(action) = &link.action {
+            ui.add(Label::new(action.display()).wrap());
+            caption(ui, tr("Keep UnSynapsed running to use this shortcut."));
+        }
+        if link.mouse6() {
+            let hint = self.usb_hint(link.chord).unwrap_or_else(|| {
+                tr("All modifiers work with this trigger on any keyboard. Keep UnSynapsed running.")
+                    .to_owned()
+            });
+            caption(ui, hint);
+        }
+        if let Some(error) = self.shortcuts.registry.errors.get(&link.chord) {
+            ui.colored_label(Color32::LIGHT_RED, notice(error));
+        }
+    }
+
     pub(in crate::ui) fn desktop_method(&self, binding: &Binding) -> Option<Playback> {
         self.global_links().iter().find_map(|l| {
             if let Destination::Macro { method, .. } = l.action

@@ -695,9 +695,7 @@ mod tests {
     #[test]
     fn pairing_review_warns_before_confirming_a_new_receiver() {
         let ctx = Context::default();
-        let mut app = App::workspace(&ctx);
-        let (worker, script) = crate::worker::Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&ctx);
         app.pair.receiver_for(DOCK);
         app.pair.pairing = Some(PairStage::Scanning);
         let id = app

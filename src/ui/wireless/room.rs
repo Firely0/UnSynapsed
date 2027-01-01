@@ -365,16 +365,15 @@ impl App {
             ui.add_enabled_ui(!waiting && ready && !locked && control == owns, |ui| {
                 let Some(c) = controls.as_ref() else { return };
                 if layout {
-                    let mut edit = self.wifi.room.rules_preview.unwrap_or(opts);
-                    panel::bends(ui, c, &mut edit, owns, &mut job, &mut lighting_tab);
-                    if edit != opts && ui.input(|i| i.focused) {
-                        self.wifi.room.rules_preview = Some(edit);
-                    }
-                    if !ui.input(|i| i.focused) {
+                    if !lighting::begin_edit(ui, "layout") {
                         self.wifi.room.rules_preview = None;
                     }
-                    if lighting::ready(ui)
-                        && let Some(value) = self.wifi.room.rules_preview.take()
+                    let mut edit = self.wifi.room.rules_preview.unwrap_or(opts);
+                    panel::bends(ui, c, &mut edit, owns, &mut job, &mut lighting_tab);
+                    if edit != opts {
+                        self.wifi.room.rules_preview = Some(edit);
+                    }
+                    if let Some(value) = lighting::take_preview(ui, &mut self.wifi.room.rules_preview)
                     {
                         opts = value;
                     }

@@ -24,7 +24,7 @@ enum Dialog {
 pub(super) struct Editor {
     table: Option<Table>,
     selected: BTreeSet<u8>,
-    drag: Option<(Pos2, BTreeSet<u8>)>,
+    drag: Option<actuation::SelectionDrag<u8>>,
     pending: bool,
     guide: Option<Guide>,
     heartbeat: Option<Instant>,

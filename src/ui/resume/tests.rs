@@ -62,10 +62,8 @@ fn deferred_reopen_uses_the_remembered_copy_and_checks_again_at_dispatch() -> an
         for case in 0..5 {
             let dir = tempfile::tempdir()?;
             let ctx = Context::default();
-            let mut app = App::workspace(&ctx);
+            let (mut app, script) = App::scripted(&ctx);
             app.test_desktop(&dir);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
             let unit = Unit::new(pid, b"original", 1);
             let (previous, target) = copies(&mut app, pid, unit);
             let set = |app: &mut App, choice: Choice| {
@@ -126,14 +124,146 @@ fn deferred_reopen_uses_the_remembered_copy_and_checks_again_at_dispatch() -> an
 }
 
 #[test]
+fn erased_usb_banks_cannot_be_remembered_or_reopened_by_old_preferences() -> anyhow::Result<()> {
+    for pid in [WIRED, NAGA_V2, 0x028d, 0x0290] {
+        for identity in [Some([0; 16]), Some([255; 16]), None] {
+            let dir = tempfile::tempdir()?;
+            let ctx = Context::default();
+            let (mut app, script) = App::scripted(&ctx);
+            app.test_desktop(&dir);
+            let unit = Unit::new(pid, b"device", 1);
+            let (old, mut target) = copies(&mut app, pid, unit);
+            let Source::Stored(slot) = &mut target.source else {
+                unreachable!()
+            };
+            slot.identity = identity;
+            let selection = if pid == WIRED {
+                app.library.stored_slots.insert(3, slot.clone());
+                app.mouse_slot_selection(3)
+            } else {
+                app.library
+                    .products
+                    .get_mut(&target.model)
+                    .unwrap()
+                    .stored_slots
+                    .insert(3, slot.clone());
+                app.catalog_slot_selection(&PRODUCTS[&pid], 3)
+            }
+            .expect("manual selection remains available");
+            app.remember_choice(pid, Some(old));
+            app.remember_stored(&selection, slot.clone());
+            let remembered = !app.active_profiles().is_empty();
+            // Simulate a preference saved before the identity guard existed.
+            app.save_active_profiles(|book| {
+                book.insert(key(pid, unit), target);
+            });
+            app.queue_resume(pid, unit);
+            app.poll_resume(&ctx);
+            app.poll_switches(&ctx);
+            assert!(
+                script.next_request().is_none(),
+                "reopened {pid:04x} {identity:?}"
+            );
+            assert!(!remembered, "remembered {pid:04x} {identity:?}");
+            assert!(!app.resume.waiting(pid));
+            assert!(!app.switching_busy());
+        }
+    }
+    let choice = Choice {
+        model: WIRED,
+        name: "Work".into(),
+        source: Source::Stored(Slot::named(2, "Profile 2")),
+    };
+    assert!(choice.can_reopen(switching::NAGA_BLE));
+    assert!(choice.can_reopen(0x00a9));
+    assert!(
+        Choice {
+            model: 0x0a4c,
+            source: Source::Stored(Slot::named(2, "Preset")),
+            ..choice.clone()
+        }
+        .can_reopen(0x0a4c)
+    );
+    assert!(
+        Choice {
+            source: Source::Stored(Slot::named(1, "Default")),
+            ..choice
+        }
+        .can_reopen(DOCK)
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_activation_supersedes_the_old_choice_only_after_confirmation() -> anyhow::Result<()> {
+    use crate::catalog::onboard::{self, Request, Response};
+    use unsynapsed_engine::simulation::{mock_with_inventory, with_library_root};
+    for linked in [true, false] {
+        for success in [true, false] {
+            let dir = tempfile::tempdir()?;
+            with_library_root(dir.path(), || -> anyhow::Result<()> {
+                let pid = NAGA_V2;
+                let unit = Unit::new(pid, b"catalog", 1);
+                let ctx = Context::default();
+                let (mut app, script) = App::scripted(&ctx);
+                app.test_desktop(&dir);
+                let (old, _) = copies(&mut app, pid, unit);
+                app.hardware.inventory_current = true;
+                let mut link = mock_with_inventory();
+                link.pid = pid;
+                let mut inv = onboard::inspect(&mut link)?;
+                let target = inv.key(1)?;
+                let set = app.library.products.get_mut(&old.model).unwrap();
+                if linked {
+                    set.entries.insert("Home".into(), Default::default());
+                    set.onboard.insert(1, "Home".into());
+                    set.stored_slots.insert(1, target.clone());
+                }
+                app.library
+                    .save(route(app.pid).model, &Library::default())?;
+                app.remember_choice(pid, Some(old.clone()));
+                app.open_product(pid);
+                inv.active = 2;
+                inv.slots.insert(2, "Work".into());
+                app.send(Job::Memory(Request::Activate(inv.clone(), 1)));
+                let Some((id, Job::Memory(_), Some(sent))) = script.next_request() else {
+                    panic!("expected a slot switch")
+                };
+                assert_eq!(sent, unit);
+                inv.active = 1;
+                let result = if success {
+                    Ok(Response::Switched(inv))
+                } else {
+                    Err("rejected".into())
+                };
+                script.deliver(Some(id), Reply::Memory(pid, result));
+                app.replies();
+                let mut next = App::workspace(&ctx);
+                next.test_desktop(&dir);
+                let expected = if success {
+                    linked.then_some(Choice {
+                        model: old.model,
+                        name: "Home".into(),
+                        source: Source::Stored(target),
+                    })
+                } else {
+                    Some(old)
+                };
+                assert!(next.active_profiles().get(&key(pid, unit)) == expected.as_ref());
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_saved_selection_never_overrides_startup_for_firmware_owned_controller_banks()
 -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let ctx = Context::default();
-    let mut app = App::workspace(&ctx);
+    let (mut app, script) = App::scripted(&ctx);
     app.test_desktop(&dir);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
     let mut models = std::collections::BTreeSet::new();
     for p in PRODUCTS
         .values()
@@ -168,10 +298,8 @@ fn a_saved_selection_never_overrides_startup_for_firmware_owned_controller_banks
 fn delayed_inspection_cannot_requeue_a_new_target() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let ctx = Context::default();
-    let mut app = App::workspace(&ctx);
+    let (mut app, script) = App::scripted(&ctx);
     app.test_desktop(&dir);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
     let pid = NAGA_V2;
     let unit = Unit::new(pid, b"mouse", 1);
     app.hardware.arrivals.insert(pid, unit);
@@ -623,9 +751,7 @@ fn a_replacement_cannot_inherit_a_late_activation_or_its_restart_choice() {
         for replaced in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             unsynapsed_engine::simulation::with_library_root(dir.path(), || {
-                let mut app = App::workspace(&Context::default());
-                let (worker, script) = Worker::scripted();
-                app.worker = worker;
+                let (mut app, script) = App::scripted(&Context::default());
                 app.test_desktop(&dir);
                 let p = &PRODUCTS[&0x85];
                 let unit = Unit::new(p.pid, b"original", 1);
@@ -782,8 +908,26 @@ fn changing_live_inputs_invalidates_replay_even_when_the_name_is_unchanged() {
         .maps
         .insert(65, Binding::new(ActionKind::SavedSetting));
     let dependent = Choice::mouse(&ticket);
+    assert!(dependent.is_none(), "this bank lacks an identifier");
     ticket.from = Slot::named(1, "Default");
     assert!(Choice::mouse(&ticket) != dependent);
+    ticket
+        .profile
+        .maps
+        .insert(65, Binding::new(ActionKind::MacroRepeat));
+    ticket.profile.macro_names.insert(65, "Work".into());
+    assert!(
+        Choice::mouse(&ticket).is_none(),
+        "numeric macro IDs can be reused"
+    );
+    ticket.profile.maps.get_mut(&65).unwrap().value = 0;
+    ticket.macros.push(Sequence {
+        name: "Work".into(),
+        steps: vec![Step::Down(4), Step::Up(4)],
+    });
+    assert!(Choice::mouse(&ticket).is_some());
+    ticket.profile.macro_names.clear();
+    ticket.macros.clear();
     ticket.profile.maps.insert(65, Binding::default());
     assert!(Choice::mouse(&ticket).as_ref() != Some(&old));
     ticket.profile.maps.clear();
@@ -799,10 +943,8 @@ fn dpi_must_confirm_its_own_row_before_revising_local_replay() -> anyhow::Result
     for case in 0..5 {
         let dir = tempfile::tempdir()?;
         let ctx = Context::default();
-        let mut app = App::workspace(&ctx);
+        let (mut app, script) = App::scripted(&ctx);
         app.test_desktop(&dir);
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
         let pid = 0xa7;
         let p = &PRODUCTS[&pid];
         let unit = Unit::new(pid, b"mouse", 1);

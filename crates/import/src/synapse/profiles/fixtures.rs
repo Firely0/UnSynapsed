@@ -51,12 +51,13 @@ pub fn mouse_records() -> (Vec<Value>, Vec<Value>) {
 }
 
 pub fn convert(lib: &Library, docs: &[Value], macros: &[Value]) -> Result<(Library, String)> {
-    welcome::stage(lib, true, false, |store, _| match store {
+    let read = |store: &str, _: &mut Vec<String>| match store {
         "nodes" => Ok(docs.to_vec()),
         "macros" => Ok(macros.to_vec()),
         "editorProfiles" => Ok(Vec::new()),
         _ => panic!("Unexpected store {store}"),
-    })
+    };
+    welcome::stage_selected(lib, true, false, &Default::default(), None, read)
 }
 
 pub fn imported_mouse() -> Result<Library> {

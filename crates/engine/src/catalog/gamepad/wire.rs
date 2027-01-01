@@ -224,11 +224,16 @@ pub(super) fn require_wired_v3_pro(io: &mut dyn Transport) -> Result<()> {
 
 impl Transport for Feature {
     fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+        self.send_observed(packet, &std::cell::Cell::default())
+    }
+
+    fn send_observed(&mut self, packet: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
         self.tx = (self.tx + 1) % 31;
         let bytes = encode(self.route, self.tx, packet)?;
         thread::sleep(self.delay);
         if packet[7] < 128 {
             crate::catalog::scenes::require_management()?;
+            written.set(true);
         }
         #[cfg(target_os = "macos")]
         self.device.send(&bytes)?;

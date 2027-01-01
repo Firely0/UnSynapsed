@@ -5,7 +5,7 @@ use crate::{bindings::motion::Space, profile_file::Options};
 
 pub(super) struct Picker {
     files: synapse::Prepared,
-    before: Library,
+    before: Destination,
     model: &'static Model,
     pub(super) missing_profiles: bool,
 }
@@ -13,7 +13,7 @@ pub(super) struct Picker {
 impl Picker {
     pub(super) fn open(
         paths: &[PathBuf],
-        before: Library,
+        before: Destination,
         model: &'static Model,
         cancel: &AtomicBool,
     ) -> Result<Self> {
@@ -100,30 +100,21 @@ pub(super) fn options(ui: &mut Ui, o: &mut Options) {
             if i != 0 {
                 ui.label("×");
             }
-            ui.add(
-                DragValue::new(dimension)
-                    .range(1..=131072)
-                    .clamp_existing_to_range(false)
-                    .suffix(" px"),
-            );
+            ui.add(numeric_drag(dimension, 1..=131072, |field| {
+                field.suffix(" px")
+            }));
         }
-        ui.add(
-            DragValue::new(&mut o.scale)
-                .speed(0.01)
-                .range(0.25..=8.)
-                .suffix("×"),
-        );
+        ui.add(numeric_drag(&mut o.scale, 0.25..=8., |field| {
+            field.speed(0.01).suffix("×")
+        }));
     });
     if selected.spaces.contains(&Space::Screen) {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Source screen origin"));
             for (axis, n) in ["X", "Y"].into_iter().zip(&mut o.source_origin) {
-                ui.add(
-                    DragValue::new(n)
-                        .range(-131072..=131072)
-                        .prefix(format!("{axis} "))
-                        .suffix(" px"),
-                );
+                ui.add(numeric_drag(n, -131072..=131072, |field| {
+                    field.prefix(format!("{axis} ")).suffix(" px")
+                }));
             }
         });
         if let Some([w, h]) = o.target_screen {
@@ -179,7 +170,7 @@ mod tests {
         let model = ROUTES[0].model;
         let cancel = AtomicBool::new(false);
         let Transfer::MacroOptions(mut picker) = Input::Macros(vec![path.clone()])
-            .read_cancellable(Library::default(), model, &cancel)?
+            .read_cancellable(Library::default().into(), model, &cancel)?
         else {
             panic!()
         };

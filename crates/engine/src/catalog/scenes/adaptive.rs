@@ -302,12 +302,6 @@ impl Level {
         }
         Ok(Some(channel))
     }
-    fn update(&mut self, l: &mut Link, profile: &Profile, next: u8) -> Result<()> {
-        if let Some(channel) = self.prepare(l, profile, next)? {
-            self.send(l, profile, channel, next)?;
-        }
-        Ok(())
-    }
     fn send(
         &mut self,
         l: &mut Link,
@@ -315,8 +309,13 @@ impl Level {
         channel: LiveChannel,
         next: u8,
     ) -> Result<()> {
+        let (sent, _, possible) = crate::link::track_edit(l.pid, || channel.write(l, next));
+        // Only an uncertain transfer can leave a pending level for wake.
+        // A rejected SET leaves our previous level as the only receipt.
+        if !possible {
+            return sent;
+        }
         self.pending = Some(next);
-        let sent = channel.write(l, next);
         // A write may have succeeded even if its confirmation read failed.
         // Retry only the read, never the write. A readable different level
         // is not a transport failure and must not be retried.
@@ -615,7 +614,7 @@ impl Rule {
         }
     }
     fn interrupt_ambient(&self, scenes: &mut Bank) {
-        for player in scenes.0.values_mut() {
+        for player in scenes.players.values_mut() {
             if player.link.pid == self.link.pid
                 && player.arrival == self.arrival
                 && player.key == self.profile
@@ -635,7 +634,10 @@ impl Rule {
             self.interrupt_ambient(scenes);
         }
         self.verify_route()?;
-        let mut scene = scenes.0.values_mut().find(|p| p.link.pid == self.link.pid);
+        let mut scene = scenes
+            .players
+            .values_mut()
+            .find(|p| p.link.pid == self.link.pid);
         if let Some(s) = scene.as_ref() {
             ensure!(
                 s.key == self.profile && s.arrival == self.arrival,
@@ -688,8 +690,20 @@ impl Rule {
             }
         }
         self.changed = levels;
-        for level in &mut self.changed {
-            level.update(&mut self.link, &self.profile, scale(level.normal, percent))?;
+        for index in 0..self.changed.len() {
+            let level = &mut self.changed[index];
+            let next = scale(level.normal, percent);
+            if let Some(channel) = level.prepare(&mut self.link, &self.profile, next)?
+                && let Err(error) = level.send(&mut self.link, &self.profile, channel, next)
+            {
+                // A failed wake SET already attempted the restore. Cleanup
+                // may retry an unreadable preflight and recover other zones,
+                // but must never submit this same SET a second time.
+                if next == level.normal {
+                    self.changed.remove(index);
+                }
+                return Err(error);
+            }
         }
         if let Some(s) = scene.as_ref().filter(|s| s.elite.is_some()) {
             s.check_arrival()?;
@@ -746,7 +760,7 @@ impl Rule {
         } else {
             Vec::new()
         };
-        for p in scenes.0.values_mut().filter(|p| {
+        for p in scenes.players.values_mut().filter(|p| {
             p.link.pid == self.link.pid && p.key == self.profile && p.arrival == self.arrival
         }) {
             playback::set_scale(p, 100);
@@ -755,7 +769,7 @@ impl Rule {
         self.restore_levels()
             .inspect_err(|_| self.interrupt_ambient(scenes))?;
         if let Some(mouse) = scenes
-            .0
+            .players
             .values_mut()
             .find(|p| {
                 p.link.pid == self.link.pid && p.key == self.profile && p.arrival == self.arrival
@@ -848,7 +862,7 @@ pub(in crate::catalog) fn exercise_elite_dimmer(link: Link, bank: &mut Bank) -> 
     )?;
     rule.apply(bank, 0)?;
     let pid = super::elite_lighting::PID;
-    let p = bank.0.get_mut(&Output::Product(pid)).unwrap();
+    let p = bank.players.get_mut(&Output::Product(pid)).unwrap();
     p.elite.as_ref().unwrap().check(&mut p.link)?;
     rule.restore(bank)
 }
@@ -958,7 +972,7 @@ fn brightness(
         bases.push((zone, level.normal));
         owned.insert(zone, level);
     }
-    let result = memory.adjust(scope, None, &bases, |id, before, next| {
+    let result = memory.adjust_live(scope, &bases, |id, before, next, undo| {
         let level = owned.get_mut(&id).context("Lighting zone missing")?;
         profile.check(l, false)?;
         let raw = Level::read(l, level.control)?;
@@ -968,7 +982,7 @@ fn brightness(
             scale(before, percent)
         };
         let target = scale(next, percent);
-        if level.relinquished || (raw != expected && raw != target) {
+        if level.relinquished || (raw != expected && !(undo && raw == target)) {
             level.relinquished = true;
             bail!(
                 "{} changed while adjusting brightness",
@@ -976,7 +990,9 @@ fn brightness(
             );
         }
         level.last = raw;
-        level.update(l, profile, target)?;
+        if let Some(channel) = level.prepare(l, profile, target)? {
+            level.send(l, profile, channel, target)?;
+        }
         // A replacement profile can report the same level. Never use
         // its readback to commit this gesture or roll back over it.
         profile
@@ -1039,7 +1055,7 @@ impl Bank {
     // Other players have their own stop semantics and stay dark as before.
     fn stop_dark(&mut self, pid: u16) -> Result<()> {
         let mut error = None;
-        for (_, mut player) in self.0.extract_if(.., |_, p| p.link.pid == pid) {
+        for (_, mut player) in self.players.extract_if(.., |_, p| p.link.pid == pid) {
             if player.scale != 0
                 || player.stream.is_none()
                 || frame_effects_only(pid)
@@ -1082,7 +1098,7 @@ impl Rules {
         ensure!(!self.recovering(pid), "Lighting recovery is pending");
         if pid == hanbo::PID {
             ensure!(scope.slot.is_none(), "No lighting memory on the cooler");
-            if let Some(l) = scenes.1.as_mut() {
+            if let Some(l) = scenes.cooler.as_mut() {
                 return memory.program(scope, l.token, 255, l.program.brightness()?, |n| {
                     l.program.set_brightness(n)?;
                     l.frame()
@@ -1093,7 +1109,7 @@ impl Rules {
             }
             return hanbo::Levels::open()?.adjust(memory, scope);
         }
-        if let Some(player) = scenes.0.values_mut().find(|p| p.link.pid == pid) {
+        if let Some(player) = scenes.players.values_mut().find(|p| p.link.pid == pid) {
             // A failed check of the player's own device ends capture. A
             // stale gesture for a different slot must leave it alone.
             player
@@ -1275,7 +1291,7 @@ impl Rules {
         target: Option<Output>,
     ) -> Result<()> {
         let ids: Vec<_> = scenes
-            .0
+            .players
             .iter()
             .filter_map(|(t, s)| {
                 (s.token == token && target.is_none_or(|a| a == *t)).then_some(s.link.pid)
@@ -1544,7 +1560,7 @@ impl Rules {
         if let Some((true, _delay)) = final_power {
             for (id, mut rule) in self.active.extract_if(.., |_, r| r.settings.options.sleep) {
                 if let Err(e) = rule.apply(scenes, 0) {
-                    scenes.0.retain(|_, player| player.link.pid != id);
+                    scenes.players.retain(|_, player| player.link.pid != id);
                     error = Some(e);
                 } else if let Err(e) = scenes.stop_dark(id) {
                     error = Some(e);
@@ -1565,7 +1581,7 @@ impl Rules {
                 if let Err(e) = rule.apply(scenes, 0) {
                     // Do not let a subsequent Bank::stop relight a partly
                     // darkened player or repeat an uncertain transfer.
-                    scenes.0.retain(|_, player| player.link.pid != id);
+                    scenes.players.retain(|_, player| player.link.pid != id);
                     error = Some(e);
                 } else if let Err(e) = scenes.stop_dark(id) {
                     error = Some(e);
@@ -1620,7 +1636,7 @@ impl Rules {
                 return true;
             }
             *next = now + Duration::from_secs(4);
-            if scenes.0.values().any(|p| p.link.pid == rule.link.pid) {
+            if scenes.players.values().any(|p| p.link.pid == rule.link.pid) {
                 return false;
             }
             // restore_levels verifies the original profile and layout, then
@@ -2107,6 +2123,83 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_live_level_does_not_authorize_wake_or_dial_rollback() -> Result<()> {
+        use crate::brightness::{Memory, Scope, Turns};
+        let pid = 0x21e;
+        for dial in [false, true] {
+            for status in [3, 4, 5] {
+                let (link, state) = super::super::mode_tests::device(pid, &[3]);
+                let mut rules = Rules::default();
+                let mut bank = Bank::default();
+                rules.active.insert(pid, display_rule(link, None)?);
+                // A competing controller can choose the same value as our
+                // rejected SET. Status 4 still allows a verified readback.
+                state.borrow_mut().set_status = Some((4, status));
+                let result = if dial {
+                    let mut turns = Turns::default();
+                    turns.push(crate::catalog::backlight::Action::Toggle);
+                    let scope = Scope {
+                        pid,
+                        slot: None,
+                        turns: &turns,
+                        origin: Default::default(),
+                    };
+                    rules
+                        .brightness(
+                            &mut bank,
+                            &Default::default(),
+                            &mut Memory::default(),
+                            scope,
+                        )
+                        .map(drop)
+                } else {
+                    rules.advance(
+                        &mut bank,
+                        signal(0, true, 0),
+                        Instant::now(),
+                        Update::Desktop,
+                    )
+                };
+                state.borrow_mut().set_status = None;
+                assert_eq!(result.is_ok(), status == 4, "dial={dial}, status={status}");
+                rules.stop(Some(pid), &mut bank)?;
+                let mut expected = vec![vec![15, 4, 0, 5, 0]];
+                if !dial && status == 4 {
+                    expected.push(vec![15, 4, 0, 5, 127]);
+                }
+                assert_eq!(state.borrow().writes, expected);
+                assert!(!rules.recovering(pid));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_wake_set_is_not_repeated_by_automatic_cleanup() -> Result<()> {
+        let pid = 0x21e;
+        let (link, state) = super::super::mode_tests::device(pid, &[3]);
+        let mut rules = Rules::default();
+        let mut bank = Bank::default();
+        let mut rule = display_rule(link, None)?;
+        rule.apply(&mut bank, 0)?;
+        rules.active.insert(pid, rule);
+        // The mock interrupts the first SET in transport, before storing
+        // it. A retry would visibly raise the level in the write log.
+        state.borrow_mut().fail_lighting = Some((4, 1));
+        let wake = rules.advance(
+            &mut bank,
+            signal(0, false, 0),
+            Instant::now(),
+            Update::Desktop,
+        );
+        assert!(wake.is_err());
+        assert_eq!(state.borrow().fail_lighting, Some((4, 0)));
+        assert_eq!(state.borrow().writes, [vec![15, 4, 0, 5, 0]]);
+        assert!(!rules.recovering(pid));
+        Ok(())
+    }
+
+    #[test]
     fn stopping_retries_only_unreadable_preflight_and_never_repeats_a_set() -> Result<()> {
         let pid = 0x21e;
         // First ownership GET, final zone GET, first readback after SET, SET itself.
@@ -2156,12 +2249,12 @@ mod tests {
         state.borrow_mut().writes.clear();
         let (player, _) = keyboard_player(pid, 6, 22, 0x62)?;
         let target = Output::Product(pid);
-        bank.0.insert(target, player);
+        bank.players.insert(target, player);
         rule.apply(&mut bank, 25)?;
-        assert_eq!(bank.0[&target].scale, 25);
+        assert_eq!(bank.players[&target].scale, 25);
         assert!(state.borrow().writes.is_empty());
         rule.restore(&mut bank)?;
-        assert_eq!(bank.0[&target].scale, 100);
+        assert_eq!(bank.players[&target].scale, 100);
         state.borrow_mut().regions = vec![5, 1, 3, 20, 6];
         assert!(rule.apply(&mut bank, 0).is_err());
         assert!(state.borrow().writes.is_empty());
@@ -2609,7 +2702,7 @@ mod tests {
             }
             let before = state.borrow().writes.len();
             let mut scenes = Bank::default();
-            scenes.0.insert(Output::Product(pid), player);
+            scenes.players.insert(Output::Product(pid), player);
             let revoked =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(case == "disabled"));
             let result = with_management(&revoked, || {
@@ -2618,7 +2711,7 @@ mod tests {
                     scenes.stop(None, None, None)
                 })
             });
-            assert!(scenes.0.is_empty());
+            assert!(scenes.players.is_empty());
             assert!(status.borrow().writes.is_empty());
             let state = state.borrow();
             let received = &state.writes[before..];
@@ -2662,12 +2755,12 @@ mod tests {
                 rule_state.borrow_mut().identity += 1;
             }
             let mut scenes = Bank::default();
-            scenes.0.insert(Output::Product(pid), player);
+            scenes.players.insert(Output::Product(pid), player);
             let result = with_recovery_deadline(Instant::now() + Duration::from_secs(5), || {
                 rules.stop_on_shutdown(&mut scenes)
             });
             assert_eq!(result.is_err(), failed, "{result:?}");
-            assert!(scenes.0.is_empty());
+            assert!(scenes.players.is_empty());
             scenes.stop(None, None, None)?;
             assert!(rule_state.borrow().writes.is_empty());
             let state = state.borrow();
@@ -2698,7 +2791,7 @@ mod tests {
                 assert_eq!(player.zones[&5].last.level, Value::Brightness(0));
                 let mut scenes = Bank::default();
                 scenes
-                    .0
+                    .players
                     .insert(Output::Product(PRODUCTS[&pid].model), player);
                 let before = state.borrow().writes.len();
                 match change {
@@ -2713,7 +2806,7 @@ mod tests {
                 } else {
                     scenes.stop_dark(pid)
                 };
-                assert!(scenes.0.is_empty());
+                assert!(scenes.players.is_empty());
                 let state = state.borrow();
                 let restored = &state.writes[before..];
                 if change == "unchanged" {
@@ -2749,16 +2842,16 @@ mod tests {
             let (_, _, mut player) = super::super::tests::fixture()?;
             player.frame()?;
             let target = Output::Product(0xf2c);
-            scenes.0.insert(target, player);
+            scenes.players.insert(target, player);
             rules.desktop_power_event(&mut scenes, sleeping, shutting_down, false)?;
             if cancel {
                 rules.desktop_power_event(&mut scenes, false, false, false)?;
             }
             rules.stop(explicit_stop.then_some(0xf2c), &mut scenes)?;
             if shutting_down && !cancel && !explicit_stop {
-                assert!(!scenes.0.contains_key(&target));
+                assert!(!scenes.players.contains_key(&target));
             } else {
-                assert_eq!(scenes.0[&target].scale, 100);
+                assert_eq!(scenes.players[&target].scale, 100);
             }
             scenes.stop(None, None, None)?;
         }
@@ -2779,7 +2872,7 @@ mod tests {
             argb_fps: None,
         });
         let mut scenes = Bank::default();
-        scenes.0.insert(Output::Product(panel.pid), player);
+        scenes.players.insert(Output::Product(panel.pid), player);
         Ok(scenes)
     }
     #[test]
@@ -2836,7 +2929,7 @@ mod tests {
             scenes.tick().unwrap_err().root_cause().to_string(),
             "Ambient screen capture failed. The desktop closed the session."
         );
-        assert!(scenes.0.is_empty());
+        assert!(scenes.players.is_empty());
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -2850,12 +2943,12 @@ mod tests {
         let (_, _, mut player) = super::super::tests::fixture()?;
         player.frame()?;
         let target = Output::Product(0xf2c);
-        scenes.0.insert(target, player);
+        scenes.players.insert(target, player);
         for event in [Update::Desktop, Update::Sleep] {
             rules.advance(&mut scenes, signal(0, true, 0), Instant::now(), event)?;
             // No regular Studio frame in between the two events.
             assert_eq!(
-                scenes.0[&target].zones[&26].last.level,
+                scenes.players[&target].zones[&26].last.level,
                 Value::Brightness(0)
             );
         }
@@ -2886,14 +2979,14 @@ mod tests {
             let (_, _, mut player) = super::super::tests::fixture()?;
             player.frame()?;
             let target = Output::Product(0xf2c);
-            scenes.0.insert(target, player);
+            scenes.players.insert(target, player);
             let (fd, _) = std::os::unix::net::UnixStream::pair()?;
             send.send(Some(std::os::fd::OwnedFd::from(fd).into()))?;
             if tick_first {
                 rules.power_event(&mut scenes, false, false, |_| unreachable!())?;
                 rules.tick(&mut scenes)?;
                 assert_eq!(
-                    scenes.0[&target].zones[&26].last.level,
+                    scenes.players[&target].zones[&26].last.level,
                     Value::Brightness(0)
                 );
             }
@@ -2902,10 +2995,10 @@ mod tests {
             }
             rules.stop(explicit_stop.then_some(0xf2c), &mut scenes)?;
             if cancelled || explicit_stop {
-                assert_eq!(scenes.0[&target].scale, 100);
+                assert_eq!(scenes.players[&target].scale, 100);
             } else {
                 // Worker cleanup would otherwise write the saved brightness.
-                assert!(!scenes.0.contains_key(&target));
+                assert!(!scenes.players.contains_key(&target));
             }
             scenes.stop(None, None, None)?;
         }
@@ -3401,18 +3494,18 @@ mod tests {
         let (_, _, mut p) = super::super::tests::fixture()?;
         p.frame()?;
         let target = Output::Product(0xf2c);
-        scenes.0.insert(target, p);
+        scenes.players.insert(target, p);
         r.apply(&mut scenes, 25)?;
         scenes.tick()?;
         assert_eq!(
-            scenes.0[&target].zones[&26].last.level,
+            scenes.players[&target].zones[&26].last.level,
             Value::Brightness(7)
         );
         assert_eq!(levels(&mut r)?, [127, 32]);
         r.restore(&mut scenes)?;
         scenes.tick()?;
         assert_eq!(
-            scenes.0[&target].zones[&26].last.level,
+            scenes.players[&target].zones[&26].last.level,
             Value::Brightness(26)
         );
         assert_eq!(levels(&mut r)?, [127, 127]);

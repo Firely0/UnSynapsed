@@ -102,7 +102,7 @@ impl Active {
         };
         session.dispatch(Job::Edit(
             DOCK,
-            EditTarget::Live(2),
+            EditTarget::Live(key.clone()),
             Area::Power,
             Box::new(profile),
             Fields {
@@ -133,6 +133,7 @@ impl Active {
             target: self.key.clone(),
             from: Some(self.key.clone()),
             mouse: true,
+            temporary: false,
             resume_only: true,
             rule: Some(Box::new(Profile {
                 hz: 1000,
@@ -168,7 +169,7 @@ fn matching_names_do_not_authorize_a_rule_for_an_erased_profile() -> Result<()> 
             session
                 .dispatch(Job::Edit(
                     DOCK,
-                    EditTarget::Live(2),
+                    EditTarget::Live(session.observed_key.clone().unwrap()),
                     Area::Power,
                     Box::new(profile),
                     Fields {
@@ -258,6 +259,72 @@ fn a_refresh_cannot_attach_the_previous_rate_rule_to_a_replaced_mouse_bank() -> 
         assert_eq!(next.slot, 2);
         assert_ne!(next.active_key().unwrap(), a.key);
         assert!(a.writes.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_game_switch_needs_two_identifiable_banks_before_any_slot_write() -> Result<()> {
+    use crate::simulation::with_control_links;
+    for pid in [DOCK, 0x00a7, 0x028d] {
+        for blank in [0, u8::MAX] {
+            for (source, target) in [(2, 1), (1, 2)] {
+                let active = Rc::new(Cell::new(source));
+                let writes = Writes::default();
+                let link = || Link {
+                    pid,
+                    io: Box::new(RecordWrites(
+                        Box::new(Port {
+                            base: two_slot_mouse(active.clone(), false).io,
+                            fault: Rc::new(Cell::new(Fault::EmptyBank(blank))),
+                            snapshot: false,
+                            read_rate: false,
+                        }),
+                        writes.clone(),
+                    )),
+                };
+                let mouse = pid == DOCK;
+                let mut worker = Session {
+                    link: mouse.then(link),
+                    observed_slot: Some(source),
+                    ..Default::default()
+                };
+                let slots = with_control_links((!mouse).then(link).into_iter().collect(), || {
+                    worker.read_slots(pid)
+                })?;
+                assert_eq!(slots[1].identity, Some([blank; 16]));
+                // A legacy link might store only a number and label. The
+                // active key may not have reached the UI before dispatch.
+                let mut ticket = profiles::Switch {
+                    overlay: None,
+                    pid,
+                    mouse,
+                    target: slots[target - 1].clone(),
+                    from: None,
+                    rule: None,
+                    temporary: true,
+                    resume_only: false,
+                };
+                ticket.target.identity = None;
+                let mut switch = |request, opens| {
+                    let links = (0..if mouse { 0 } else { opens }).map(|_| link());
+                    with_control_links(links.collect(), || worker.switch_profile(request))
+                };
+                let result = switch(ticket.clone(), 1);
+                assert!(
+                    writes.borrow().is_empty(),
+                    "{pid:04x} {source} → {target}: {:?}",
+                    writes.borrow()
+                );
+                assert!(result.is_err());
+                assert_eq!(active.get(), source);
+                // A deliberate selection can still move off an erased bank.
+                ticket.temporary = false;
+                switch(ticket, 2)?;
+                assert_eq!(usize::from(active.get()), target);
+                assert_eq!(*writes.borrow(), [[5, 4]]);
+            }
+        }
     }
     Ok(())
 }

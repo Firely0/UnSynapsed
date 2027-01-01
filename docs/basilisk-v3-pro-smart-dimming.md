@@ -35,6 +35,6 @@ For the other catalog entries, the device-specific Synapse middleware defines a 
 
 These entries have protocol evidence. Physical dimming and firmware revisions still need confirmation on the individual devices. The Naga V3 Pro uses its existing dedicated editor.
 
-A native edit targets only the active slot. The app checks the receiver route, slot and original value before writing and reads the setting back. An acknowledgement alone cannot confirm success. The tests in `crates/engine/src/catalog.rs` replay the captured levels and cover stale and malformed replies without accessing hardware.
+A native edit targets only the active slot. The app checks the receiver route, slot and original value before writing and reads the setting back. An acknowledgement alone cannot confirm success. The [power saving tests](../crates/engine/src/catalog/tests/power_saving.rs) replay the captured levels and cover stale and malformed replies without accessing hardware.
 
 Where live brightness control is available, an existing software motion rule stays editable until turned off. A rejected native read also leaves the software control available. Software dimming responds to desktop pointer movement and needs UnSynapsed running.

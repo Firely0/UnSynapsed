@@ -71,6 +71,7 @@ struct TestState {
     profile_marker: Cell<u8>,
     corrupt: Cell<bool>,
     lost: Cell<u8>,
+    rejected: Cell<Option<u8>>,
     ignore_set_once: Cell<u8>,
     game_indicator: Cell<u8>,
     live_indicator: Cell<bool>,
@@ -205,6 +206,10 @@ impl Transport for Board {
         Ok(())
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
+        if Some(self.reply[7]) == self.state.rejected.get() {
+            self.state.rejected.set(None);
+            self.reply[0] = 5;
+        }
         if self.reply[7] == self.state.lost.get() {
             self.state.lost.set(0);
             bail!("Lost reply");
@@ -540,6 +545,50 @@ fn stale_identity_mismatch_and_unexpected_switch_are_read_only() -> Result<()> {
     s.data.borrow_mut().insert((CONTINUOUS, 0), vec![1, 1]);
     assert!(start.update(&mut link, delta()).is_err());
     assert!(s.writes.borrow().is_empty());
+    Ok(())
+}
+#[test]
+fn rapid_trigger_refusal_is_preserved_when_the_profile_changes_before_restore() -> Result<()> {
+    let (mut link, s) = device();
+    s.rejected.set(Some(RAPID));
+    let plan = Plan::review(&mut link, 1, &delta())?;
+    let error = plan
+        .commit(&mut link, |_| {
+            ensure!(
+                s.rejected.get().is_some(),
+                "Device profiles changed. Review again"
+            );
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<crate::link::DeviceStatus>()
+            .and_then(|s| s.code_for(link.pid)),
+        Some(5),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("Could not restore"),
+        "{error:#}"
+    );
+    assert_eq!(
+        s.writes.borrow().iter().map(|r| r[0]).collect::<Vec<_>>(),
+        [POINT, POINT, RAPID]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rejected_rapid_trigger_change_does_not_own_a_matching_external_edit() -> Result<()> {
+    let (mut link, s) = device();
+    let start = Snapshot::load(&mut link)?;
+    s.rejected.set(Some(RAPID));
+    assert!(start.update(&mut link, delta()).is_err());
+    assert_eq!(
+        s.writes.borrow().iter().map(|r| r[0]).collect::<Vec<_>>(),
+        [POINT, POINT, RAPID, POINT, POINT]
+    );
     Ok(())
 }
 #[test]
@@ -1366,6 +1415,44 @@ mod native_snap_tap_recovery {
         drop(gate);
         assert_eq!(clean.status(), GateStatus::Done);
         assert!(state.writes.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_rejected_disable_does_not_acquire_a_snap_tap_session() -> Result<()> {
+        let (state, lease, mut gate) = keyboard()?;
+        state.rejected.set(Some(0x27));
+        assert!(gate.step_to(false).is_err());
+        gate.finish()?;
+        assert_eq!(lease.status(), GateStatus::Done);
+        assert_eq!(state.writes.borrow().len(), 1);
+        assert_eq!(state.data.borrow()[&(0x27, 0)][2], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_game_mode_restore_cannot_be_retried_by_cleanup() -> Result<()> {
+        let (state, lease, mut gate) = keyboard()?;
+        let Some(crate::catalog::Control::GameMode { live }) =
+            crate::catalog::gaming::control(&PRODUCTS[&PID])
+        else {
+            panic!("Missing Gaming Mode")
+        };
+        state.live_indicator.set(live);
+        gate.tick()?;
+        state.game_indicator.set(1);
+        state.ignore_set_once.set(0x27);
+        state.rejected.set(Some(0x27));
+        assert!(gate.tick().is_err());
+        // The worker finishes the gate as soon as a tick fails.
+        assert!(gate.finish().is_err());
+        assert_eq!(lease.status(), GateStatus::Recovery);
+        assert_eq!(state.writes.borrow().len(), 2);
+        assert_eq!(state.data.borrow()[&(0x27, 0)][2], 0);
+        recover(&mut gate, &lease, read(&state)?, lease.unit())?;
+        assert_eq!(state.writes.borrow().len(), 3);
+        assert_eq!(state.data.borrow()[&(0x27, 0)][2], 1);
+        assert_eq!(lease.status(), GateStatus::Done);
         Ok(())
     }
 

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(not(windows), test))]
 use std::fs;
 use std::{collections::BTreeMap, io, path::Path};
+pub(crate) use workspace::ImportTarget;
 pub(in crate::ui) use workspace::{WorkspaceRepair, WorkspaceSave};
 
 // The first nine entries also define the default keyboard shortcuts.
@@ -291,6 +292,15 @@ impl App {
     }
 }
 impl Preferences {
+    fn macro_links(&self) -> std::collections::BTreeSet<String> {
+        self.global
+            .iter()
+            .filter_map(|link| link.macro_name())
+            .chain(self.stand.macro_names())
+            .map(str::to_owned)
+            .collect()
+    }
+
     // Stale links can survive an older build or a partial restore. A
     // newly created or imported effect must never inherit those triggers.
     fn scene_name_taken(&self, name: &str) -> bool {
@@ -710,7 +720,8 @@ enum TargetPage {
 }
 
 fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
-    if !prefs.shortcuts
+    if !ui.is_enabled()
+        || !prefs.shortcuts
         || keyboard::listening(ui.ctx())
         || Popup::is_any_open(ui.ctx())
         || ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
@@ -718,7 +729,7 @@ fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
         return None;
     }
     ui.input_mut(|i| {
-        if !i.focused {
+        if edit_cancelled(i) {
             return None;
         }
         let (index, page) = i.events.iter().enumerate().find_map(|(index, e)| {
@@ -982,23 +993,18 @@ impl App {
     }
 
     pub(super) fn desktop_input(&mut self, ui: &Ui) {
-        if self.import_modal() || self.updates.modal() || self.desk.guide.is_some() {
+        if self.modal_input_blocked() || self.desk.guide.is_some() {
             return;
         }
         if self.page != Screen::Settings {
             self.desk.prefs.launch = None;
         }
-        if self.confirmation.is_some()
-            || self.profile_removal.is_some()
-            || self.recorder.is_some()
-            || self.editor.game_take.is_some()
-            || self.editor.armed.is_some()
+        if self.editor.armed.is_some()
             || self.editor.record_at.is_some()
             || self.editor.loading
             || self.desk.games_open
             || self.desk.more
             || self.desk.assignment
-            || self.desk.message.is_some()
         {
             return;
         }
@@ -1311,6 +1317,9 @@ impl App {
     }
     pub(in crate::ui) fn global_links(&self) -> &[shortcuts::Link] {
         &self.desk.prefs.data.global
+    }
+    pub(in crate::ui) fn import_macro_links(&self) -> std::collections::BTreeSet<String> {
+        self.desk.prefs.data.macro_links()
     }
     // The editor saves on a later frame and the write can fail. Do not
     // let a new global action take the key that would return on restart.
@@ -1714,14 +1723,13 @@ impl App {
                 let mut port = ui
                     .data_mut(|d| d.remove_temp::<u16>(draft))
                     .unwrap_or(config.port);
+                // A malformed environment port reads as zero. Opening Settings
+                // must not substitute a valid port and start a listener.
                 let edit = ui.add_sized(
                     [ui.available_width().max(1.), ui.spacing().interact_size.y],
-                    DragValue::new(&mut port)
-                        .range(1..=65535)
-                        // A malformed environment port is represented as zero.
-                        // Rendering Settings must never enable a different port.
-                        .clamp_existing_to_range(false)
-                        .update_while_editing(false),
+                    numeric_drag(&mut port, 1..=65535, |field| {
+                        field.update_while_editing(false)
+                    }),
                 );
                 if edit.dragged() {
                     ui.data_mut(|d| d.insert_temp(draft, port));
@@ -3096,14 +3104,14 @@ fn room_effect_controls(ui: &mut Ui, l: &mut Light, caps: RoomEffects) {
         });
     }
     if l.effect != 0 {
-        ui.add(
-            Slider::new(&mut l.level, 0..=100)
-                .suffix("%")
-                .text(tr("Brightness")),
-        );
+        ui.add(numeric_slider(&mut l.level, 0..=100, |field| {
+            field.suffix("%").text(tr("Brightness"))
+        }));
     }
     if matches!(l.effect, 4 | 5) {
-        ui.add(Slider::new(&mut l.speed, 1..=3).text(tr("Speed")));
+        ui.add(numeric_slider(&mut l.speed, 1..=3, |field| {
+            field.text(tr("Speed"))
+        }));
     }
     if l.effect == 4 {
         ui.checkbox(&mut l.reverse, tr("Reverse direction"));
@@ -3121,11 +3129,11 @@ fn studio_playback_controls(ui: &mut Ui, light: &mut Light) {
         caption(ui, tr("Choose a playback output in Settings > Lighting."));
         let mut gain = playback.audio_gain();
         if ui
-            .add(
-                Slider::new(&mut gain, 1..=crate::studio::MAX_AUDIO_GAIN)
-                    .suffix("%")
-                    .text(tr("Sensitivity")),
-            )
+            .add(numeric_slider(
+                &mut gain,
+                1..=crate::studio::MAX_AUDIO_GAIN,
+                |field| field.suffix("%").text(tr("Sensitivity")),
+            ))
             .changed()
         {
             playback.set_audio_gain(gain);
@@ -4712,6 +4720,9 @@ mod tests {
         app.recorder = Some(Recorder::new(0));
         assert!(!invoke(&mut app, Key::W, c, false));
         app.recorder = None;
+        app.game_lights.confirm_exit = true;
+        assert!(!invoke(&mut app, Key::W, c, false));
+        app.game_lights.confirm_exit = false;
         app.desk.prefs.data.shortcuts = false;
         assert!(!invoke(&mut app, Key::W, c, false));
         assert_eq!(app.page, Screen::Macro);
@@ -4738,25 +4749,37 @@ mod tests {
     #[test]
     fn keyboard_navigation_requires_focus_and_consumes_the_shortcut() {
         let prefs = Preferences::default();
-        for focused in [false, true] {
+        for (focused, enabled, interrupted) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+            (true, true, false),
+        ] {
             let ctx = Context::default();
+            let mut events = vec![Event::Key {
+                key: Key::Num2,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }];
+            if interrupted {
+                events.extend([Event::WindowFocused(false), Event::WindowFocused(true)]);
+            }
             let input = RawInput {
                 focused,
-                events: vec![Event::Key {
-                    key: Key::Num2,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::COMMAND,
-                }],
+                events,
                 ..Default::default()
             };
             let mut matched = false;
             crate::ui::offscreen_frame(&ctx, input, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
                 matched |= matches!(navigation(ui, &prefs), Some(TargetPage::Page(13)));
                 assert!(navigation(ui, &prefs).is_none());
             });
-            assert_eq!(matched, focused);
+            assert_eq!(matched, focused && enabled && !interrupted);
         }
     }
     #[test]

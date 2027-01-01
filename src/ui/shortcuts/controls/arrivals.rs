@@ -33,7 +33,7 @@ fn keyboard_and_stand_presses_from_before_a_replug_stop_before_window_lookup() -
     for source in [keyboard, stand] {
         assert!(source.current(&app));
         let error = app
-            .run_local_shortcut(local.clone(), source, pressed, None)
+            .run_local_shortcut(local.clone(), source, pressed.into(), None)
             .unwrap_err();
         assert_eq!(
             error.to_string(),

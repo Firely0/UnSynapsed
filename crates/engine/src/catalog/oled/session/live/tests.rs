@@ -1,6 +1,26 @@
 use super::*;
 use crate::catalog::oled::{HEIGHT, WIDTH};
 
+#[test]
+fn a_live_display_cannot_reopen_on_a_replacement() -> Result<()> {
+    let pid = 0x2b3;
+    let unit = Unit::new(pid, b"display", 1);
+    let replacement = Unit::new(pid, b"display", 2);
+    let mut arrivals = BTreeMap::new();
+    assert!(!tick_display(unit, &arrivals, || panic!("missing unit"))?);
+    arrivals.insert(pid, replacement);
+    assert!(!tick_display(unit, &arrivals, || panic!(
+        "replacement unit"
+    ))?);
+    arrivals.insert(pid, unit);
+    assert!(tick_display(unit, &arrivals, || {
+        assert_eq!(units::selected(), Some(unit));
+        assert!(!units::accepts(pid, || Some(replacement)));
+        Ok(())
+    })?);
+    Ok(())
+}
+
 #[derive(Default)]
 struct ScreenTest {
     id: Ids,

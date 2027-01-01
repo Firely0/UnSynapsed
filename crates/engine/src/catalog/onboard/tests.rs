@@ -136,6 +136,8 @@ use std::{cell::RefCell, rc::Rc};
 
 #[cfg(test)]
 mod local_activation;
+#[cfg(test)]
+mod macro_revalidation;
 
 struct State {
     active: u8,
@@ -151,14 +153,21 @@ struct State {
     first_directory: Option<Vec<u8>>,
     fixed_echo: Option<u8>,
     clobber_live: bool,
+    replace_after_first_key: bool,
+    after_second_header: Option<HeaderChange>,
+    after_header_write: Option<(u8, HeaderChange)>,
+    lose_allocation_reply: bool,
     export_reads: bool,
     driver: bool,
     function_row: Option<(u8, bool)>,
     slots: BTreeMap<u8, Vec<u8>>,
     dpi: BTreeMap<u8, Vec<u8>>,
     keys: BTreeMap<[u8; 3], Vec<u8>>,
+    requests: Vec<(u8, u8)>,
     writes: Vec<(u8, u8)>,
 }
+type HeaderChange = fn(&mut State);
+
 struct Device {
     pid: u16,
     inner: Rc<RefCell<State>>,
@@ -185,8 +194,12 @@ impl Transport for Device {
             assert_eq!(req[1], expected);
         }
         let a = &req[8..8 + req[5] as usize];
+        s.requests.push((class, op));
         if op < 128 {
             s.writes.push((class, op));
+        }
+        if (class, op) == (2, 12) && std::mem::take(&mut s.replace_after_first_key) {
+            s.slots.get_mut(&a[0]).unwrap()[0] ^= 1;
         }
         let data = match (class, op) {
             (0, 0x82) => vec![s.serial; 22],
@@ -227,6 +240,9 @@ impl Transport for Device {
             (5, 0x8a) => vec![self.spec.slots],
             (5, 2) => {
                 assert!(s.slots.insert(a[0], vec![0; 250]).is_none());
+                if s.lose_allocation_reply {
+                    bail!("Lost creation acknowledgement");
+                }
                 vec![]
             }
             (5, 0x88 | 8) => {
@@ -239,6 +255,19 @@ impl Transport for Device {
                     bytes.copy_from_slice(&a[5..]);
                 }
                 v[5..].copy_from_slice(bytes);
+                if op == 8
+                    && let Some((at, change)) = s.after_header_write
+                    && a[2] == at
+                {
+                    change(&mut s);
+                }
+                if op == 0x88
+                    && a[0] == 2
+                    && off == 0
+                    && let Some(change) = s.after_second_header.take()
+                {
+                    change(&mut s);
+                }
                 if s.wrong_offset {
                     v[2] ^= 1;
                 }
@@ -349,6 +378,10 @@ fn device(pid: u16) -> (Link, Rc<RefCell<State>>) {
         first_directory: None,
         fixed_echo: None,
         clobber_live: false,
+        replace_after_first_key: false,
+        after_second_header: None,
+        after_header_write: None,
+        lose_allocation_reply: false,
         export_reads: false,
         wrong_offset: false,
         reject_name: None,
@@ -361,6 +394,7 @@ fn device(pid: u16) -> (Link, Rc<RefCell<State>>) {
         slots: BTreeMap::from([(1, vec![0; 250])]),
         dpi: BTreeMap::new(),
         keys: BTreeMap::new(),
+        requests: vec![],
         writes: vec![],
     }));
     let io = Box::new(Device {
@@ -425,6 +459,21 @@ fn mute_sample(pid: u16) -> Source {
     local
 }
 
+impl Inventory {
+    /// Simulate a switch from the factory profile to a named USB bank.
+    pub fn named_sample(pid: u16) -> Result<Self> {
+        let (mut link, state) = device(pid);
+        {
+            let mut s = state.borrow_mut();
+            s.driver = false;
+            s.active = 2;
+            s.slots
+                .insert(2, onboard_meta::new_header("Work")?.to_vec());
+        }
+        inspect(&mut link)
+    }
+}
+
 /// Store a sample on a simulated device, then export it from there. Lets the
 /// file format be tested with what a device export really contains.
 pub fn exported_sample(pid: u16) -> Result<crate::model::Library> {
@@ -436,6 +485,75 @@ pub fn exported_sample(pid: u16) -> Result<crate::model::Library> {
     let inventory = Review::read(&mut link, local, slot)?.store(&mut link)?;
     state.borrow_mut().export_reads = true;
     Ok(inventory.export(&mut link, slot)?.0)
+}
+
+#[test]
+fn allocation_rechecks_the_directory_after_profile_header_reads() -> Result<()> {
+    fn take_slot(s: &mut State) {
+        s.slots
+            .insert(3, onboard_meta::new_header("Other").unwrap().to_vec());
+    }
+    let changes: [(u16, HeaderChange); 4] = [
+        (0xa7, take_slot),
+        (0x028d, take_slot),
+        (0xa7, |s| s.driver = !s.driver),
+        (0x028d, |s| s.directory = Some(vec![3, 1, 2, 0])),
+    ];
+    for (pid, change) in changes {
+        let (mut link, state) = device(pid);
+        state
+            .borrow_mut()
+            .slots
+            .insert(2, onboard_meta::new_header("Work")?.to_vec());
+        let inv = inspect(&mut link)?;
+        state.borrow_mut().after_second_header = Some(change);
+        assert!(inv.create(&mut link, 3, "New").is_err());
+        let s = state.borrow();
+        assert!(s.after_second_header.is_none());
+        assert!(s.writes.is_empty());
+        if let Some(header) = s.slots.get(&3) {
+            assert_eq!(onboard_meta::profile_name(header)?, "Other");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lost_creation_reply_identifies_the_slot_and_stops_before_writing_its_name() -> Result<()> {
+    let (mut link, state) = device(0xa7);
+    let inv = inspect(&mut link)?;
+    state.borrow_mut().lose_allocation_reply = true;
+    let error = inv.create(&mut link, 2, "New").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Could not confirm creation. Inspect onboard slot 2 before retrying"
+    );
+    assert!(format!("{error:#}").contains("Lost creation acknowledgement"));
+    assert_eq!(state.borrow().writes, [(5, 2)]);
+    Ok(())
+}
+
+#[test]
+fn slot_creation_stops_if_the_directory_changes_after_a_header_page() -> Result<()> {
+    for offset in [0, 64, 128, 192] {
+        let (mut link, state) = device(0xa7);
+        let inv = inspect(&mut link)?;
+        state.borrow_mut().after_header_write = Some((offset, |s| {
+            s.slots
+                .insert(3, onboard_meta::new_header("Other").unwrap().to_vec());
+        }));
+        let error = inv.create(&mut link, 2, "New").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Onboard slot 2 may be incomplete"),
+            "{error:#}"
+        );
+        let s = state.borrow();
+        assert_eq!(s.writes.len(), 2 + usize::from(offset / 64));
+        assert_eq!(onboard_meta::profile_name(&s.slots[&3])?, "Other");
+    }
+    Ok(())
 }
 
 #[test]
@@ -559,6 +677,40 @@ fn occupied_trinity_slot_keeps_its_name_and_rejects_live_effects_before_writing_
     assert_eq!(s.keys[&[2, 52, 0]][2], 104);
     assert_eq!(s.keys[&[2, 53, 0]][2], 105);
     assert_eq!(s.keys[&[2, 11, 1]][2], 105);
+    Ok(())
+}
+
+#[test]
+fn catalog_store_stops_before_the_next_assignment_on_a_replaced_inactive_bank() -> Result<()> {
+    let (mut link, state) = device(0x0067);
+    let mut source = sample(link.pid);
+    source.settings.clear();
+    {
+        let mut s = state.borrow_mut();
+        s.driver = false;
+        s.slots
+            .insert(2, onboard_meta::new_header("Second")?.to_vec());
+        s.replace_after_first_key = true;
+    }
+    for key in ["RepeatScrollLeft", "RepeatScrollRight"] {
+        source.layers[0].insert(
+            key.into(),
+            Assignment {
+                binding: Binding {
+                    value: 104,
+                    ..Binding::new(ActionKind::Mouse)
+                },
+                name: None,
+            },
+        );
+    }
+    let plan = Review::read(&mut link, source, 2)?;
+    let error = plan.store(&mut link).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Device profiles changed"),
+        "{error:#}"
+    );
+    assert_eq!(state.borrow().writes, [(2, 12)]);
     Ok(())
 }
 
@@ -894,6 +1046,115 @@ fn device_counts_are_mouse_only_even_when_nested() -> Result<()> {
 }
 
 #[test]
+fn switches_still_accept_a_short_mode_and_explicitly_unnamed_keyboard_default() -> Result<()> {
+    let (mut link, state) = device(0x028d);
+    {
+        let mut s = state.borrow_mut();
+        s.short_mode = true;
+        s.reject_name = Some((1, 0, 3));
+        s.slots.insert(2, onboard_meta::new_header("Two")?.to_vec());
+    }
+    let inv = inspect(&mut link)?;
+    assert_eq!(inv.key(1)?, crate::model::Slot::named(1, "Default"));
+    let second = inv.activate(&mut link, 2)?;
+    assert_eq!(second.active, 2);
+    assert_eq!(second.activate(&mut link, 1)?.active, 1);
+    assert_eq!(state.borrow().writes, [(0, 4), (5, 4), (5, 4)]);
+    Ok(())
+}
+
+#[test]
+fn switching_stops_if_a_header_or_mode_changes_during_the_directory_read() -> Result<()> {
+    fn replace(s: &mut State) {
+        s.slots.get_mut(&2).unwrap()[0] ^= 1;
+    }
+    fn enter_driver(s: &mut State) {
+        s.driver = true;
+    }
+    for (active, target, change) in [
+        (3, 2, replace as fn(&mut State)),
+        (2, 3, replace),
+        (2, 3, enter_driver),
+    ] {
+        let (mut link, state) = device(0xa7);
+        {
+            let mut s = state.borrow_mut();
+            s.driver = false;
+            s.active = active;
+            s.slots
+                .insert(2, onboard_meta::new_header("Work")?.to_vec());
+            s.slots
+                .insert(3, onboard_meta::new_header("Play")?.to_vec());
+        }
+        let inv = inspect(&mut link)?;
+        state.borrow_mut().after_second_header = Some(change);
+        assert!(inv.activate(&mut link, target).is_err());
+        assert_eq!(state.borrow().active, inv.active);
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_switch_reads_back_a_lost_ack_without_repeating_the_selector() -> Result<()> {
+    struct LostAck {
+        inner: Box<dyn Transport>,
+        state: Rc<RefCell<State>>,
+        accepted: bool,
+        replaced: bool,
+    }
+    impl Transport for LostAck {
+        fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
+            self.inner.send(packet)?;
+            if packet[6..8] == [5, 4] {
+                let mut state = self.state.borrow_mut();
+                if !self.accepted {
+                    state.active = 1;
+                }
+                if self.replaced {
+                    state.slots.get_mut(&2).unwrap()[0] ^= 1;
+                }
+                bail!("Lost switch acknowledgement");
+            }
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.inner.recv()
+        }
+    }
+    for (accepted, replaced) in [(true, false), (false, false), (true, true)] {
+        let pid = 0xa7;
+        let (mut link, state) = device(pid);
+        state.borrow_mut().driver = false;
+        state
+            .borrow_mut()
+            .slots
+            .insert(2, onboard_meta::new_header("Second")?.to_vec());
+        let inv = inspect(&mut link)?;
+        link.io = Box::new(LostAck {
+            inner: link.io,
+            state: state.clone(),
+            accepted,
+            replaced,
+        });
+        let mut session = crate::catalog::Session::default();
+        let result = crate::simulation::with_control_links(vec![link], || {
+            session.memory(&Default::default(), Request::Activate(inv, 2))
+        });
+        if accepted && !replaced {
+            assert!(matches!(result?, Response::Switched(now) if now.active == 2));
+            assert_eq!(session.physical_switch(), None);
+        } else {
+            assert!(result.is_err());
+            state.borrow_mut().active = 2;
+            assert_eq!(session.physical_switch(), Some((pid, 2)));
+        }
+        assert_eq!(state.borrow().writes, [(5, 4)]);
+    }
+    Ok(())
+}
+
+#[test]
 fn preview_store_with_macro_then_switch_without_replaying_the_profile() -> Result<()> {
     let (mut link, state) = device(0xa7);
     let local = macro_sample(link.pid);
@@ -903,6 +1164,16 @@ fn preview_store_with_macro_then_switch_without_replaying_the_profile() -> Resul
     let inv = review.store(&mut link)?;
     assert_eq!(inv.active, 1);
     assert_eq!(inv.slots[&2], local.name);
+    // Check both identity pages, the still-empty macro directory and
+    // the active selector once each before allocating the macro.
+    let upload = [(5, 0x88), (5, 0x88), (6, 0x80), (5, 0x84), (6, 8)];
+    assert!(
+        state
+            .borrow()
+            .requests
+            .windows(upload.len())
+            .any(|w| w == upload)
+    );
     assert!(!inv.driver);
     assert_eq!(state.borrow().keys[&[2, 65, 0]][..3], [7, 1, 4]);
     assert_eq!(state.borrow().keys[&[2, 64, 0]][2..4], [0, 1]);
@@ -1482,6 +1753,30 @@ mod single_button {
     }
 
     #[test]
+    fn an_erased_identity_cannot_link_a_named_slot_for_a_single_button_save() -> Result<()> {
+        for erased in [0, u8::MAX] {
+            let mut f = Fixture::new(0x99, 2, false)?;
+            f.state.borrow_mut().slots.get_mut(&2).unwrap()[..16].fill(erased);
+            let key = f.session.observed_key().unwrap();
+            assert_eq!(key.label, "Stored");
+            f.lib
+                .products
+                .get_mut(&0x99)
+                .unwrap()
+                .stored_slots
+                .insert(2, key);
+            if let Ok(mut edit) = f.review() {
+                assert!(
+                    !edit.approve(&f.lib),
+                    "approved an erased {erased:02x} identity"
+                );
+            }
+            assert!(f.state.borrow().writes.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unknown_or_driver_mode_is_never_a_stored_edit() -> Result<()> {
         let mut f = Fixture::new(0x99, 2, false)?;
         f.state.borrow_mut().driver = true;
@@ -1525,18 +1820,27 @@ fn catalog_button_approval_pins_the_source_actions_and_original_button() -> Resu
         overlay: None,
         upload: None,
     };
-    assert!(session.prepare_button(target, &mut edit)?);
+    assert!(session.prepare_button(target, &mut edit, None)?);
     state
         .borrow_mut()
         .keys
         .insert([0, 64, 0], vec![2, 2, 0, 5, 0, 0, 0]);
-    assert!(session.prepare_button(target, &mut edit).is_err());
+    assert!(session.prepare_button(target, &mut edit, None).is_err());
     state.borrow_mut().keys.insert([0, 64, 0], vec![0; 7]);
     edit.sequence.as_mut().unwrap().steps.push(Step::Delay(10));
-    assert!(session.prepare_button(target, &mut edit).is_err());
+    assert!(session.prepare_button(target, &mut edit, None).is_err());
     assert!(state.borrow().writes.is_empty());
-    assert!(session.prepare_button(target, &mut edit)?);
-    assert!(!session.prepare_button(target, &mut edit)?);
+    use crate::catalog::units::{Scope, Unit};
+    let arrival = |n| Scope::Device(Unit::new(pid, b"mouse", n));
+    assert!(arrival(1).run(|| session.prepare_button(target, &mut edit, None))?);
+    assert!(
+        arrival(2)
+            .run(|| session.prepare_button(target, &mut edit, None))
+            .is_err()
+    );
+    assert!(state.borrow().writes.is_empty());
+    assert!(session.prepare_button(target, &mut edit, None)?);
+    assert!(!session.prepare_button(target, &mut edit, None)?);
     let mut reuse = buttons::Edit {
         sequence: edit.sequence.clone(),
         binding: edit.binding.clone(),
@@ -1550,7 +1854,7 @@ fn catalog_button_approval_pins_the_source_actions_and_original_button() -> Resu
     assert_eq!(state.borrow().keys[&[0, 64, 0]], report);
     state.borrow_mut().writes.clear();
     reuse.old = report;
-    assert!(!session.prepare_button(target, &mut reuse)?);
+    assert!(!session.prepare_button(target, &mut reuse, None)?);
     assert_eq!(session.button(target, Some(reuse))?, report);
     assert!(state.borrow().writes.is_empty());
     Ok(())

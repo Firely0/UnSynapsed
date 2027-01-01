@@ -232,6 +232,51 @@ impl Session {
         Ok(Verified { safe, failures })
     }
 
+    pub(super) fn apply_lighting_release(
+        &mut self,
+        action: &LightingRelease,
+        deadline: Instant,
+        hardware_blocked: bool,
+        policy: &scenes::DeviceLighting,
+    ) -> Result<()> {
+        let result = scenes::with_recovery_deadline(deadline, || {
+            self.release_local_lighting(action, deadline, hardware_blocked)
+        });
+        // Revoke only AFTER the old senders have been joined.
+        // On an unsuccessful release fail closed as well.
+        match action {
+            LightingRelease::All => {
+                self.lighting_revoked.store(true, Ordering::Release);
+                self.manage_lighting(false);
+            }
+            LightingRelease::Device(unit) => {
+                policy.revoke_after_release(*unit, deadline);
+                self.reconcile_device_lighting();
+            }
+            LightingRelease::Reset(pid, unit) => {
+                if result.is_err() {
+                    self.discard_failed_reset(*pid, *unit);
+                }
+            }
+        }
+        result
+    }
+
+    pub(super) fn finish_device_lighting(&mut self, generation: u64) {
+        let blocked_resets = self
+            .reset_lighting
+            .iter()
+            .copied()
+            .filter(|&(_, unit)| !scenes::device_lighting_allowed(unit))
+            .collect::<Vec<_>>();
+        scenes::finish_device_lighting(generation);
+        for scope in blocked_resets {
+            if scenes::device_lighting_allowed(scope.1) {
+                self.reset_lighting.remove(&scope);
+            }
+        }
+    }
+
     pub(super) fn release_local_lighting(
         &mut self,
         action: &LightingRelease,
@@ -397,7 +442,7 @@ impl Session {
                 .is_some_and(|current| previous.same_awake_child(current, pid))
     }
 
-    pub(super) fn discard_failed_reset(&mut self, pid: u16, unit: Unit) {
+    fn discard_failed_reset(&mut self, pid: u16, unit: Unit) {
         self.reset_lighting.insert((pid, unit));
         if self.arrival(pid) == Some(unit) {
             let keep = self
@@ -566,6 +611,33 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("timed out"));
         assert!(state.reset_lighting.is_empty());
+    }
+
+    #[test]
+    fn failed_resets_wait_for_the_matching_device_handoff_to_complete() {
+        let unit = Unit::new(0x0f1f, b"argb", 1);
+        let peer = Unit::new(0x028d, b"keyboard", 1);
+        let policy = scenes::DeviceLighting::default();
+        let _guard = scenes::install_device_lighting(policy.clone());
+        let mut state = Session {
+            usb: vec![unit.pid, peer.pid],
+            arrivals: [(unit.pid, unit), (peer.pid, peer)].into(),
+            ..Default::default()
+        };
+        for target in [unit, peer] {
+            let reset = LightingRelease::Reset(target.pid, target);
+            let error = state
+                .apply_lighting_release(&reset, Instant::now(), false, &policy)
+                .unwrap_err();
+            assert!(error.to_string().contains("timed out"));
+        }
+        let disabled = policy.update(&[unit.folder()].into()).unwrap();
+        let enabled = policy.update(&BTreeSet::new()).unwrap();
+        state.finish_device_lighting(disabled);
+        assert!(state.reset_lighting.contains(&(unit.pid, unit)));
+        state.finish_device_lighting(enabled);
+        assert!(!state.reset_lighting.contains(&(unit.pid, unit)));
+        assert!(state.reset_lighting.contains(&(peer.pid, peer)));
     }
 
     #[test]

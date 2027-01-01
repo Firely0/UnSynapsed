@@ -283,6 +283,17 @@ class ManifestCheck(unittest.TestCase):
                 with patch.dict(obj, {field: value}):
                     self.assertFalse(wrist_rest_matches(doc, 128))
 
+    def test_wrist_rest_validates_coordinates_before_checking_row_numbers(self):
+        matrix = [{"MatrixPos": [9, 0], "DevicePos": [7, 0]}]
+        layout = dict(self.layout, PID=0x028D, EID=129, DeviceMaxRow=8, DeviceMaxCol=24,
+                      MatrixMaxRow=14, MatrixMaxCol=26, LedMatrix=matrix)
+        doc = {"ledConfig": {"ledConfig_129_1": layout}}
+        for key in ("MatrixPos", "DevicePos"):
+            for invalid in ([], [1], [1, 2, 3], [True, 0]):
+                with self.subTest(key=key, invalid=invalid), patch.dict(matrix[0], {key: invalid}):
+                    with self.assertRaisesRegex(ValueError, "invalid (LED position|numeric device field)"):
+                        wrist_rest_matches(doc, 129)
+
     def test_live_addresses_check_direction_visual_bounds_and_wire_bounds(self):
         (self.root / "leds.tsv").write_text(
             "0010.1\tframe\t6\t22\t0:1\t0:0:0:0:0,0,1,1:0 516:0:0:0:0,0,1,1:B5\n",

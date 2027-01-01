@@ -90,14 +90,9 @@ pub(super) fn properties(ui: &mut Ui, path: &Path) -> Option<Step> {
     draw(ui.painter(), r, path, 1.);
     let mut t = path.duration() as f64 / 1000.;
     ui.label(tr("Duration"));
-    ui.add(
-        DragValue::new(&mut t)
-            .range(0.0..=99999.999)
-            .max_decimals(3)
-            .speed(0.001)
-            .suffix(" s")
-            .clamp_existing_to_range(false),
-    )
+    ui.add(numeric_drag(&mut t, 0.0..=99999.999, |field| {
+        field.max_decimals(3).speed(0.001).suffix(" s")
+    }))
     .changed()
     .then(|| Step::Path(path.retimed((t * 1000.).round() as u32).into()))
 }

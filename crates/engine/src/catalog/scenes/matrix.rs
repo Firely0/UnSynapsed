@@ -691,7 +691,12 @@ impl Stream {
         } else {
             6
         };
-        let ack = l.request(self.tx, 15, 2, length, &[0, 0, 8]);
+        let (ack, _, possible) =
+            crate::link::track_edit(l.pid, || l.request(self.tx, 15, 2, length, &[0, 0, 8]));
+        // If our SET was refused, a Custom echo belongs to another controller.
+        if !possible {
+            return ack.map(drop);
+        }
         if zones.values().any(|z| z.region.shared_argb) {
             return confirm_shared_argb_activation(l, zones, ack);
         }
@@ -1120,17 +1125,17 @@ mod tests {
         let mut bank = Bank::default();
         let pro = Output::Product(0x028d);
         let other = Output::Product(0x026c);
-        bank.0.insert(pro, direct_player(0x028d, 9, 24)?.0);
-        bank.0.insert(other, direct_player(0x026c, 6, 22)?.0);
+        bank.players.insert(pro, direct_player(0x028d, 9, 24)?.0);
+        bank.players.insert(other, direct_player(0x026c, 6, 22)?.0);
         let now = Instant::now();
-        for (target, player) in &mut bank.0 {
+        for (target, player) in &mut bank.players {
             player.verified = now - Duration::from_millis(if *target == pro { 600 } else { 560 });
             player.stream.as_mut().unwrap().refresh = Some(player.verified);
         }
         assert_eq!(bank.next_check(now), Some((pro, cadence::Check::Profile)));
         bank.tick()?;
         let profiles = |t| {
-            bank.0[&t]
+            bank.players[&t]
                 .stream
                 .as_ref()
                 .unwrap()
@@ -1146,17 +1151,17 @@ mod tests {
         );
         bank.tick()?;
         let now = Instant::now();
-        for (target, player) in &mut bank.0 {
+        for (target, player) in &mut bank.players {
             player.stream.as_mut().unwrap().refresh =
                 Some(now - Duration::from_millis(if *target == pro { 930 } else { 960 }));
         }
         assert_eq!(bank.next_check(now), Some((other, cadence::Check::Layout)));
-        for player in bank.0.values_mut() {
+        for player in bank.players.values_mut() {
             player.verified = now - Duration::from_secs(1);
         }
         assert!(bank.next_check(now).is_none());
         bank.tick()?;
-        for player in bank.0.values() {
+        for player in bank.players.values() {
             let counts = player.stream.as_ref().unwrap().timing.counts().unwrap();
             assert_eq!((counts.profiles, counts.layouts), (2, 2));
         }
@@ -1508,7 +1513,7 @@ mod tests {
         // Custom mode is still rejected without an owner.
         assert!(Panel::capture(&mut player.link, &routes).is_err());
         let mut bank = Bank::default();
-        bank.0.insert(Output::Product(pid), player);
+        bank.players.insert(Output::Product(pid), player);
         assert_eq!(bank.probe(pid, &routes)?, panel);
         assert!(bank.probe(pid, &[(pid, 0xf1)].into()).is_err());
         state.borrow_mut().levels.insert(5, 120);
@@ -1536,7 +1541,8 @@ mod tests {
         assert_eq!(player.zones[&5].saved.level, Value::Brightness(38));
         assert_eq!(player.zones[&5].last.level, Value::Brightness(38));
         let mut bank = Bank::default();
-        bank.0.insert(Output::Product(player.link.pid), player);
+        bank.players
+            .insert(Output::Product(player.link.pid), player);
         // Stop while dimmed to zero, before the next refresh.
         state.borrow_mut().levels.insert(5, 0);
         bank.end_games(&Default::default())?;
@@ -1578,7 +1584,7 @@ mod tests {
             let pid = player.link.pid;
             let output = Output::Product(pid);
             let mut bank = Bank::default();
-            bank.0.insert(output, player);
+            bank.players.insert(output, player);
             let paint = crate::chroma::fixture(
                 crate::chroma::Kind::Mousepad,
                 serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
@@ -1587,7 +1593,8 @@ mod tests {
             bank.tick()?;
             let writes = state.borrow().writes.len();
             state.borrow_mut().levels.insert(5, 38);
-            bank.0.get_mut(&output).unwrap().verified = Instant::now() - Duration::from_secs(2);
+            bank.players.get_mut(&output).unwrap().verified =
+                Instant::now() - Duration::from_secs(2);
             if quick && scale == 100 {
                 bank.tick()?;
                 bank.end_games(&Default::default())?;
@@ -1611,7 +1618,7 @@ mod tests {
         let out = Output::Product(pid);
         player.frame()?;
         let mut bank = Bank::default();
-        bank.0.insert(out, player);
+        bank.players.insert(out, player);
         let paint = crate::chroma::fixture(
             crate::chroma::Kind::Mousepad,
             serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
@@ -1621,7 +1628,7 @@ mod tests {
         assert_eq!(bank.game_owner(out), Some(paint.owner));
         let writes = state.borrow().writes.len();
         state.borrow_mut().external = true;
-        bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(2);
+        bank.players.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(2);
         assert!(bank.tick().is_err());
         assert!(bank.game_owner(out).is_none());
         assert_eq!(state.borrow().writes.len(), writes);
@@ -1637,7 +1644,7 @@ mod tests {
         let level = state.borrow().levels.clone();
         let output = Output::Product(p.link.pid);
         let mut bank = Bank::default();
-        bank.0.insert(output, p);
+        bank.players.insert(output, p);
         let paint = crate::chroma::fixture(
             crate::chroma::Kind::Mousepad,
             serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
@@ -1701,6 +1708,29 @@ mod tests {
         assert_eq!(s.levels[&5], 38);
         assert_eq!(s.effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
         assert!(s.writes.iter().all(|w| w[1] != 4));
+        Ok(())
+    }
+
+    #[test]
+    fn refused_native_recovery_never_reports_a_matching_external_color_as_ours() -> Result<()> {
+        for reset in [true, false] {
+            let state = Rc::new(RefCell::new(State::default()));
+            let mut player = start(&state)?;
+            let Program::Layers(t) = &mut player.program else {
+                unreachable!()
+            };
+            t.layers[0].quick = Some(crate::studio::quick::Live::default());
+            player.frame()?;
+            let before = state.borrow().writes.len();
+            player.link = super::super::matching_refusal(player.link, [15, 2]);
+            let result = if reset {
+                super::super::reset_static_on(&mut player.link, &radio::Routes::new())
+            } else {
+                player.restore()
+            };
+            assert!(result.unwrap_err().is::<crate::link::DeviceStatus>());
+            assert_eq!(state.borrow().writes.len(), before + 1);
+        }
         Ok(())
     }
 

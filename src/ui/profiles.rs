@@ -127,7 +127,8 @@ impl App {
             self.info(format!("Slot {slot} saved. The local profile changed during the transfer and was left intact."));
             return;
         }
-        if let Err(e) = next.remember_slot(slot, request.prepared()).and_then(|()| {
+        let prepared = request.prepared();
+        if let Err(e) = next.remember_slot(slot, prepared.clone()).and_then(|()| {
             if let Some(k) = review.key.clone() {
                 next.stored_slots.insert(slot, k);
             }
@@ -139,7 +140,7 @@ impl App {
             return;
         }
         if let Some(key) = review.key {
-            self.remember_slot_settings(&request.profile, key);
+            self.remember_slot_settings(&prepared, &request.macros, key);
         }
         self.msg = format!("Saved “{name}” to onboard slot {slot}.");
         self.desk.last_status.clear();
@@ -638,7 +639,7 @@ impl App {
                 self.confirmation = Some(Job::Apply(
                     Section::Lights,
                     Box::new(self.library.profiles[index].clone()),
-                    vec![],
+                    Default::default(),
                 ));
             }
         } else {

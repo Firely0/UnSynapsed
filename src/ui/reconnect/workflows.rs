@@ -5,9 +5,7 @@ use crate::catalog::{Change, Control, Value};
 use crate::worker::{Inventory, script::Script};
 
 pub(in crate::ui) fn editor(ctx: &Context, dir: &tempfile::TempDir, unit: Unit) -> (App, Script) {
-    let mut app = App::workspace(ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(ctx);
     app.test_desktop(dir);
     script.deliver(
         None,
@@ -32,10 +30,8 @@ fn catalog_edits_pin_the_transport_and_cannot_approve_a_replacement() -> anyhow:
     };
 
     let dir = tempfile::tempdir()?;
-    let mut app = App::workspace(&Context::default());
+    let (mut app, script) = App::scripted(&Context::default());
     app.test_desktop(&dir);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
     for p in PRODUCTS.values().filter(|p| !p.dedicated()) {
         let pid = p.pid;
         let receivers = pairing::RECEIVERS

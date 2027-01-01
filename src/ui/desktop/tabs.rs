@@ -438,15 +438,26 @@ impl App {
         for item in visible {
             let b = rect(o, x, 6., item.width, 35.);
             let mut body = b;
-            let close = item.key.as_ref().map(|_| {
+            if item.key.is_some() {
                 body.max.x = (b.right() - 26.).max(b.left());
+            }
+            // Keyboard traversal follows the visual order: open, then close.
+            let response = hit(ui, body, ("tab", item.destination));
+            response.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::SelectableLabel,
+                    response.enabled(),
+                    item.selected,
+                    &item.text,
+                )
+            });
+            let close = item.key.as_ref().map(|_| {
                 hit(
                     ui,
                     Rect::from_min_max(body.right_top(), b.right_bottom()),
                     ("close-tab", item.destination),
                 )
             });
-            let response = hit(ui, body, ("tab", item.destination));
             let hovering = response.hovered() || close.as_ref().is_some_and(Response::hovered);
             if item.selected {
                 ui.painter().rect_filled(b, 5, GREEN);
@@ -487,7 +498,7 @@ impl App {
                 if close.clicked() || close.middle_clicked() || response.middle_clicked() {
                     closing = item.key.map(|key| (key, item.selected));
                 }
-                close.on_hover_text(trf!("Close {0}", item.text));
+                icon_button(close, &trf!("Close {0}", item.text));
             }
             if response.clicked() {
                 action = Some(item.destination);
@@ -505,22 +516,25 @@ impl App {
                 ui.set_max_width(420.);
                 ScrollArea::vertical().max_height(396.).show(ui, |ui| {
                     for item in hidden {
-                        ui.horizontal(|ui| {
-                            let row = ui.selectable_label(false, &item.text);
-                            if row.clicked() {
-                                action = Some(item.destination);
-                                ui.close();
-                            }
-                            if let Some(key) = item.key
-                                && (ui
-                                    .small_button("×")
-                                    .on_hover_text(trf!("Close {0}", item.text))
+                        ui.push_id(item.destination, |ui| {
+                            ui.horizontal(|ui| {
+                                let row = ui.selectable_label(false, &item.text);
+                                if row.clicked() {
+                                    action = Some(item.destination);
+                                    ui.close();
+                                }
+                                if let Some(key) = item.key
+                                    && (icon_button(
+                                        ui.small_button("×"),
+                                        &trf!("Close {0}", item.text),
+                                    )
                                     .clicked()
-                                    || row.middle_clicked())
-                            {
-                                closing = Some((key, false));
-                                ui.close();
-                            }
+                                        || row.middle_clicked())
+                                {
+                                    closing = Some((key, false));
+                                    ui.close();
+                                }
+                            })
                         });
                     }
                 });
@@ -627,6 +641,48 @@ mod tests {
         loaded.tab_command(Command::Close);
         assert_eq!(loaded.window_items().len(), 4);
     }
+    #[test]
+    fn keyboard_traversal_visits_the_tab_before_its_close_button() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let mut frame = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.workspace_tabs(ui, Pos2::ZERO, 1280.);
+                },
+            )
+        };
+        frame(vec![]);
+        for label in [
+            crate::APP_NAME.to_owned(),
+            tr("MACRO").to_owned(),
+            trf!("Close {0}", tr("MACRO")),
+        ] {
+            let key = |pressed| Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                modifiers: Modifiers::NONE,
+                pressed,
+                repeat: false,
+            };
+            let out = frame(vec![key(true)]);
+            assert!(
+                out.platform_output
+                    .events
+                    .iter()
+                    .any(|e| e.widget_info().label.as_ref() == Some(&label)),
+                "{label} {:?}",
+                out.platform_output.events
+            );
+            frame(vec![key(false)]);
+        }
+    }
+
     #[test]
     fn clicking_the_cross_hides_only_that_tab_and_reopening_it_is_remembered() {
         let ctx = Context::default();
@@ -741,6 +797,8 @@ mod tests {
         app.page = Screen::Customize;
         app.desk.assignment = true;
         app.desk.changes.note(&app.action, None, true, true);
+        app.jump(false);
+        assert!(!app.desk.changes.asking());
         let active = app.window_items().into_iter().find(|i| i.selected).unwrap();
         app.close_active_tab(active.key.unwrap());
         assert_eq!(app.page, Screen::Customize);

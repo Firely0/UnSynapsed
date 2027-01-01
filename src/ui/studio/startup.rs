@@ -108,7 +108,7 @@ impl State {
                 self.startup.retain(|t, _| !group.targets.contains_key(t));
                 return;
             }
-            Job::GlobalBrightness(request) => {
+            Job::GlobalBrightness(request, _) => {
                 self.startup.retain(|target, _| match target {
                     Output::Mouse | Output::Dock => request.targets.dedicated.is_none(),
                     Output::Product(model) => !request
@@ -135,7 +135,7 @@ impl State {
             Job::LightingOwner(pid, _) => *pid,
             Job::Change(c) if c.control.device_lighting() => c.pid,
             Job::QuickLighting(p) => p.pid,
-            Job::Backlight(r) => r.pid,
+            Job::Backlight(r, _) => r.pid,
             Job::PowerLight(r) => r.pid,
             Job::LightingRule(r) => r.pid,
             _ => return,

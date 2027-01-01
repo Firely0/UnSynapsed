@@ -96,6 +96,13 @@ fn click(ctx: &Context, e: &mut Editor, p: Pos2, m: Modifiers) {
     run(ctx, e, vec![Event::PointerMoved(p), pointer(p, true, m)], m);
     run(ctx, e, vec![pointer(p, false, m)], m);
 }
+fn drag_then_hover(ctx: &Context, e: &mut Editor, from: Pos2, to: Pos2) {
+    let [press, held, mut release] = drag_with_release_motion(from, to);
+    release.push(Event::PointerMoved(from));
+    for events in [press, held, release] {
+        run(ctx, e, events, Modifiers::NONE);
+    }
+}
 fn disconnected_frame(editor: &mut Editor) -> FullOutput {
     let ctx = Context::default();
     crate::ui::configure_fonts(&ctx);
@@ -909,6 +916,72 @@ fn a_new_scene_explains_a_zone_only_connection_and_can_preview_individual_keys()
 }
 
 #[test]
+fn final_pointer_motion_resizes_the_panels_without_editing_the_timeline() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let m = Modifiers::NONE;
+    e.canvas.preview_height = Some(220.);
+    let before = e.draft.clone();
+    run(&ctx, &mut e, vec![], m);
+    let frame = run(&ctx, &mut e, vec![], m);
+    let panels: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == Color32::from_gray(26) && r.rect.height() == 720. => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(panels.len(), 3);
+    let divider = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == EDGE && r.rect.height() == 2. && r.rect.width() > 300. => {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .expect("preview divider");
+    let finish =
+        |e: &mut Editor, from: Pos2, delta: Vec2| drag_then_hover(&ctx, e, from, from + delta);
+    finish(&mut e, divider, vec2(0., 40.));
+    finish(
+        &mut e,
+        panels[0].right_center() + vec2(3., 0.),
+        vec2(40., 0.),
+    );
+    finish(
+        &mut e,
+        panels[2].left_center() - vec2(3., 0.),
+        vec2(-40., 0.),
+    );
+    assert_eq!(
+        (e.canvas.preview_height, e.rack.width, e.properties_width),
+        (Some(260.), 290., Some(294.))
+    );
+    assert!(e.history.is_empty() && e.draft == before);
+}
+
+#[test]
+fn final_pointer_motion_pans_the_board_without_changing_its_selection() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let m = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], m);
+    let frame = run(&ctx, &mut e, vec![], m);
+    let from = label(&frame, "W");
+    e.canvas.hand = true;
+    e.canvas.zoom = 4.;
+    let before = e.draft.clone();
+    drag_then_hover(&ctx, &mut e, from, from + vec2(40., 0.));
+    assert_eq!(e.canvas.pan.x, 40.);
+    assert!(e.history.is_empty() && e.draft == before);
+}
+
+#[test]
 fn rotating_a_board_moves_real_contours_and_the_center_picker_together() {
     use crate::studio::Orientation;
     let target = Output::Product(619);
@@ -934,8 +1007,21 @@ fn rotating_a_board_moves_real_contours_and_the_center_picker_together() {
             e.canvas.center = true;
             let painted = run(&ctx, &mut e, vec![], m);
             let point = label(&painted, "W");
+            let before = e.draft.clone();
+            for event in
+                crate::ui::test_input::drag(point, point + vec2(30., 0.), PointerButton::Secondary)
+            {
+                run(&ctx, &mut e, vec![event], m);
+            }
+            assert!(e.canvas.center && e.draft == before);
             click(&ctx, &mut e, point, m);
             let picked = e.draft.local_center(&e.draft.layers[0], map);
+            e.canvas.center = true;
+            let history_len = e.history.len();
+            drag_then_hover(&ctx, &mut e, label(&painted, "D"), point);
+            assert!(!e.canvas.center);
+            assert_eq!(e.draft.local_center(&e.draft.layers[0], map), picked);
+            assert_eq!(e.history.len(), history_len);
             for i in 0..2 {
                 assert!(
                     (picked[i] - expected[i]).abs() < 40.,
@@ -996,7 +1082,15 @@ fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
         plain,
     );
     run(&ctx, &mut e, vec![Event::PointerMoved(d)], plain);
-    run(&ctx, &mut e, vec![pointer(d, false, plain)], plain);
+    run(
+        &ctx,
+        &mut e,
+        vec![
+            pointer(d, false, plain),
+            Event::PointerMoved(label(&f, "F")),
+        ],
+        plain,
+    );
     assert_eq!(selected(&e), [26, 4, 22, 7]);
     run(
         &ctx,
@@ -1267,6 +1361,35 @@ fn context_menu_actions_copy_paste_reset_clear_and_refresh() {
 
     menu_action(&ctx, &mut e, "Refresh");
     assert_eq!(e.canvas.retry_lighting, Some(619));
+}
+
+#[test]
+fn interrupted_paint_strokes_do_not_continue_after_focus_returns() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let frame = run(&ctx, &mut e, vec![key(Key::P, plain)], plain);
+    let (w, a, d) = (label(&frame, "W"), label(&frame, "A"), label(&frame, "D"));
+    run(
+        &ctx,
+        &mut e,
+        vec![Event::PointerMoved(w), pointer(w, true, plain)],
+        plain,
+    );
+    run(&ctx, &mut e, vec![Event::PointerMoved(a)], plain);
+    let painted = e.draft.clone();
+    assert!(selected(&e).contains(&26));
+    assert!(!selected(&e).contains(&7));
+    run(
+        &ctx,
+        &mut e,
+        vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+        plain,
+    );
+    run(&ctx, &mut e, vec![Event::PointerMoved(d)], plain);
+    run(&ctx, &mut e, vec![pointer(d, false, plain)], plain);
+    assert_eq!(e.draft, painted);
 }
 
 #[test]

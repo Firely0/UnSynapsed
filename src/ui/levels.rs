@@ -418,12 +418,9 @@ impl State {
                                     *level = gain_percent(db);
                                 }
                                 if ui
-                                    .add(
-                                        eframe::egui::DragValue::new(&mut db)
-                                            .range(4..=40)
-                                            .speed(1.)
-                                            .suffix(" dB"),
-                                    )
+                                    .add(numeric_drag(&mut db, 4..=40, |field| {
+                                        field.speed(1.).suffix(" dB")
+                                    }))
                                     .changed()
                                 {
                                     *level = gain_percent(db);

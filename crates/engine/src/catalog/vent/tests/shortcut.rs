@@ -34,7 +34,11 @@ fn binding(s: &Arc<Mutex<State>>, u: Unit) -> Result<Link> {
 
 fn run(s: &Arc<Mutex<State>>, r: Request) -> Result<Ready> {
     let p = r.pair();
-    r.run(|a, b| Ok(a == p.blade && b == p.pad), |u| binding(s, u))
+    r.run(
+        |a, b| Ok(a == p.blade && b == p.pad),
+        |u| binding(s, u),
+        || true,
+    )
 }
 
 #[test]
@@ -205,12 +209,40 @@ fn power_owner_and_replacement_checked_again_before_the_single_write() {
                         check += 1;
                         Ok(check != n)
                     },
-                    |u| binding(&s, u)
+                    |u| binding(&s, u),
+                    || true,
                 )
                 .is_err()
         );
         assert!(s.lock().unwrap().out.is_empty());
     }
+    assert_changed_pad_blocks_step(3);
+}
+
+#[test]
+fn wake_during_the_last_power_read_cancels_the_shortcut() {
+    let s = state();
+    let ready = run(&s, Request::Check(pair())).unwrap();
+    s.lock().unwrap().pad_reports.clear();
+    // The host suspends and resumes as the final power check returns.
+    // The same pair remains attached and every device reply is valid.
+    let awake = || {
+        // Two checks during discovery, then one immediately before SET.
+        let state = s.lock().unwrap();
+        state.pad_reports.iter().filter(|r| r.1 == 0xd7).count() < 3
+    };
+    let result = Request::Next(ready).run(|_, _| Ok(true), |u| binding(&s, u), awake);
+    assert!(!awake());
+    assert!(result.is_err());
+    assert!(s.lock().unwrap().out.is_empty());
+}
+
+#[test]
+fn a_target_changed_during_the_last_usb_scan_blocks_the_shortcut() {
+    assert_changed_pad_blocks_step(4);
+}
+
+fn assert_changed_pad_blocks_step(scan: u8) {
     for change in [
         (|s: &mut State| s.power[0] = 0) as fn(&mut State),
         |s| s.power[1] = 0,
@@ -228,12 +260,13 @@ fn power_owner_and_replacement_checked_again_before_the_single_write() {
                 .run(
                     |_, _| {
                         check += 1;
-                        if check == 3 {
+                        if check == scan {
                             change(&mut s.lock().unwrap());
                         }
                         Ok(true)
                     },
-                    |u| binding(&s, u)
+                    |u| binding(&s, u),
+                    || true,
                 )
                 .is_err()
         );

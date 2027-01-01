@@ -1,5 +1,6 @@
 //! Dashboard preferences and offscreen input. No devices or listeners.
 use super::*;
+use crate::ui::test_input::button;
 use crate::worker::Inventory;
 
 fn frame(ctx: &Context, app: &mut App, width: f32, events: Vec<Event>) -> FullOutput {
@@ -28,20 +29,16 @@ fn point(frame: &FullOutput, text: &str) -> Pos2 {
         .unwrap_or_else(|| panic!("Missing {text}"))
 }
 
-fn button(pos: Pos2, pressed: bool) -> Event {
-    Event::PointerButton {
-        pos,
-        pressed,
-        button: PointerButton::Primary,
-        modifiers: Modifiers::NONE,
-    }
-}
-
 fn click(ctx: &Context, app: &mut App, text: &str) {
     let pos = point(&frame(ctx, app, 1280., vec![]), text);
     frame(ctx, app, 1280., vec![Event::PointerMoved(pos)]);
     for pressed in [true, false] {
-        frame(ctx, app, 1280., vec![button(pos, pressed)]);
+        frame(
+            ctx,
+            app,
+            1280.,
+            vec![button(pos, PointerButton::Primary, pressed)],
+        );
     }
 }
 
@@ -212,16 +209,12 @@ fn drag_splices_one_section_only_and_aborts_after_a_hotplug() {
     let mut app = App::workspace(&ctx);
     app.test_desktop(&dir);
     app.desk.arranging = true;
-    let drag = |app: &mut App, stale| {
+    let drag = |app: &mut App, stale, pointer, pause: Vec<Event>| {
         let view = frame(&ctx, app, 1280., vec![]);
         let from = point(&view, "MACRO");
         let to = point(&view, "ADD WIFI DEVICE");
-        frame(
-            &ctx,
-            app,
-            1280.,
-            vec![Event::PointerMoved(from), button(from, true)],
-        );
+        let [hover, press, movement, release] = crate::ui::test_input::drag(from, to, pointer);
+        frame(&ctx, app, 1280., vec![hover, press]);
         frame(
             &ctx,
             app,
@@ -231,12 +224,22 @@ fn drag_splices_one_section_only_and_aborts_after_a_hotplug() {
         if stale {
             app.hardware.tray_generation += 1;
         }
-        frame(&ctx, app, 1280., vec![Event::PointerMoved(to)]);
-        frame(&ctx, app, 1280., vec![button(to, false)]);
+        frame(&ctx, app, 1280., pause);
+        frame(&ctx, app, 1280., vec![movement]);
+        frame(&ctx, app, 1280., vec![release]);
     };
-    drag(&mut app, true);
+    drag(&mut app, true, PointerButton::Primary, vec![]);
     assert!(app.dashboard_layout().is_empty());
-    drag(&mut app, false);
+    drag(&mut app, false, PointerButton::Secondary, vec![]);
+    assert!(app.dashboard_layout().is_empty());
+    drag(
+        &mut app,
+        false,
+        PointerButton::Primary,
+        vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+    );
+    assert!(app.dashboard_layout().is_empty());
+    drag(&mut app, false, PointerButton::Primary, vec![]);
     assert_eq!(
         app.dashboard_layout().order[1],
         ["macro", "wifi", "profiles", "games"]
@@ -276,9 +279,7 @@ fn pairing_details_require_one_current_physical_receiver() {
 fn receiver_menu_uses_cached_inventory_and_only_opens_the_review_dialog() {
     let ctx = Context::default();
     configure(&ctx);
-    let mut app = App::workspace(&ctx);
-    let (worker, script) = crate::worker::Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(&ctx);
     let dock = Unit::new(DOCK, b"one", 1);
     app.hardware.refresh(
         Ok(Inventory {

@@ -7,7 +7,7 @@ use crate::catalog::{
 };
 use crate::product::Profiles;
 
-fn plan(pid: u16, keys: [&str; 2], plate: Option<u8>, name: &str) -> Result<Plan> {
+pub(super) fn plan(pid: u16, keys: [&str; 2], plate: Option<u8>, name: &str) -> Result<Plan> {
     let mut set = Profiles::default();
     let mut layers = Layers::default();
     for (index, key) in keys.into_iter().enumerate() {
@@ -40,6 +40,69 @@ fn plan(pid: u16, keys: [&str; 2], plate: Option<u8>, name: &str) -> Result<Plan
 }
 
 #[test]
+fn distinct_live_macros_share_one_search_but_get_separate_final_checks() -> Result<()> {
+    let pid = 0x85;
+    let (mut link, state) = device(pid);
+    let unit = Unit::new(pid, b"mouse", 1);
+    let mut set = Profiles::default();
+    let mut layers = Layers::default();
+    let mut macros = Vec::new();
+    for (key, name, code) in [("Button4", "First", 4), ("Button5", "Second", 5)] {
+        layers[0].insert(
+            key.into(),
+            Assignment {
+                binding: Binding::new(ActionKind::MacroRepeat),
+                name: Some(name.into()),
+            },
+        );
+        macros.push(Sequence {
+            name: name.into(),
+            steps: vec![Step::Down(code), Step::Up(code)],
+        });
+    }
+    set.entries.insert("Game".into(), layers);
+    // A same-name mismatch, unrelated entries and both matches in reverse order.
+    for id in 1..=32 {
+        let seq = match id {
+            1 => &Sequence {
+                name: macros[0].name.clone(),
+                steps: macros[1].steps.clone(),
+            },
+            31 => &macros[1],
+            32 => &macros[0],
+            _ => &Sequence {
+                name: "Other".into(),
+                steps: macros[0].steps.clone(),
+            },
+        };
+        let (bytes, count) = seq.encode_and_count()?;
+        link.upload_into(id, seq, &bytes, count)?;
+    }
+    state.borrow_mut().requests.clear();
+    state.borrow_mut().writes.clear();
+    let plan = Plan::manual(&PRODUCTS[&pid], &set, "Game", None, Some(1), &macros, false)?.unwrap();
+    let activation = Activation::new(plan, unit, "Default".into());
+    assert!(
+        Scope::Device(unit)
+            .run(|| activation.apply_on(link, &mut BTreeMap::new()))?
+            .is_none()
+    );
+    let s = state.borrow();
+    assert_eq!(s.writes, [(2, 12), (2, 12)]);
+    assert_eq!(s.keys[&[0, 4, 0]][2..4], [0, 32]);
+    assert_eq!(s.keys[&[0, 5, 0]][2..4], [0, 31]);
+    let count = |op| s.requests.iter().filter(|&&pair| pair == (6, op)).count();
+    // The review searches once. Selection checks each match again and
+    // each dependent SET requires another fresh directory and body check.
+    assert_eq!(count(0x80), 5);
+    assert_eq!(count(0x8b), 5);
+    assert_eq!(count(0x88), 7);
+    assert_eq!(count(0x89), 7);
+    assert_eq!(count(0x8c), 43);
+    Ok(())
+}
+
+#[test]
 fn missing_macros_require_one_explicit_review_before_switching_basilisk_and_naga_inputs()
 -> Result<()> {
     for pid in [0x85, 0xa7, 0xa8] {
@@ -60,11 +123,11 @@ fn missing_macros_require_one_explicit_review_before_switching_basilisk_and_naga
                 .keys
                 .insert([1, ids[1], 0], vec![3, 3, 0, 1, 1, 0, 0]);
             let mut ticket = activation();
-            assert!(ticket.prepare(&mut link)?);
+            assert!(ticket.prepare(&mut link)?.is_none());
             assert_eq!(ticket.missing().collect::<Vec<_>>(), ["Spell"]);
             assert!(state.borrow().writes.is_empty());
             ticket.approve();
-            assert!(!ticket.prepare(&mut link)?);
+            assert!(ticket.prepare(&mut link)?.is_some());
             assert_eq!(link.macro_ids()?, [2]);
             assert_eq!(link.macro_name(2)?, "Spell");
             assert!(state.borrow().writes.iter().all(|&(class, _)| class == 6));
@@ -107,7 +170,7 @@ fn same_name_different_events_preserves_the_original_and_checks_its_identity() -
         state.borrow_mut().writes.clear();
         Scope::Device(unit).run(|| -> Result<()> {
             let mut ticket = Activation::new(plan.clone(), unit, "Default".into());
-            assert!(ticket.prepare(&mut link)?);
+            assert!(ticket.prepare(&mut link)?.is_none());
             assert!(state.borrow().writes.is_empty());
             ticket.approve();
             state.borrow_mut().changed_macro = changed;
@@ -140,7 +203,11 @@ fn rejected_or_changed_local_activation_never_uploads_or_assigns() -> Result<()>
         let (mut link, state) = device(pid);
         state.borrow_mut().plate = 4;
         let mut ticket = Activation::new(plan.clone(), unit, "Default".into());
-        assert!(Scope::Device(unit).run(|| ticket.prepare(&mut link))?);
+        assert!(
+            Scope::Device(unit)
+                .run(|| ticket.prepare(&mut link))?
+                .is_none()
+        );
         if change != 0 {
             ticket.approve()
         }

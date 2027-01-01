@@ -156,13 +156,23 @@ impl Palette {
                         ctx.set_cursor_icon(CursorIcon::Grab);
                     }
                 }
-                if r.drag_started_by(PointerButton::Primary) {
+                let primary = primary_pointer(&r);
+                if self.dragging && !(primary && (r.dragged() || r.drag_stopped())) {
+                    self.dragging = false;
+                    self.selected = None;
+                }
+                if primary && r.drag_started() {
                     self.selected = ctx
                         .input(|i| i.pointer.press_origin())
                         .and_then(|p| at(p, b));
                     self.dragging = self.selected.is_some();
-                } else if r.clicked() {
-                    self.selected = hovered.filter(|c| Some(*c) != self.selected);
+                } else if r.clicked() && (primary || !r.clicked_by(PointerButton::Primary)) {
+                    let choice = if primary {
+                        edit_position(&r).and_then(|p| at(p, b))
+                    } else {
+                        hovered
+                    };
+                    self.selected = choice.filter(|c| Some(*c) != self.selected);
                 }
                 for &c in Control::ALL {
                     let over = hovered == Some(c) || self.selected == Some(c);
@@ -272,9 +282,10 @@ impl App {
             return Drop::default();
         };
         let (mouse, released, down) = ui.input(|i| {
+            let release = primary_release(i);
             (
-                i.pointer.interact_pos(),
-                i.pointer.primary_released(),
+                release.or_else(|| i.pointer.interact_pos()),
+                release.is_some(),
                 i.pointer.primary_down(),
             )
         });
@@ -519,6 +530,92 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_drops_and_taps_use_the_released_control_and_key() {
+        use crate::ui::test_input;
+        let ctx = Context::default();
+        let (mut app, _script) = App::scripted(&ctx);
+        let p = &PRODUCTS[&719];
+        app.product.pid = Some(p.pid);
+        app.product.section = p.tabs().iter().position(|&tab| tab == "Customize").unwrap();
+        app.product.controller.open = true;
+        let keys = ["KEY_A", "KEY_S"].map(|id| {
+            p.layout()
+                .buttons
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.id == id)
+                .unwrap()
+        });
+        let draw = |app: &mut App, events| {
+            let mut positions = [Pos2::ZERO; 2];
+            let mut drop = Drop::default();
+            let out = test_input::frame(&ctx, 1000., events, |ui| {
+                let (mut bounds, _) = ui.allocate_exact_size(vec2(1000., 380.), Sense::hover());
+                app.product
+                    .controller
+                    .layout(ui, p, &app.library, &mut app.boards, &mut bounds);
+                let board = boards::Board::new(ui, p.model, bounds, &keys);
+                positions = keys.map(|(i, _)| board.bounds(i).center());
+                drop = app.controller_drop(ui, p, &board);
+            });
+            (drop, positions, out)
+        };
+        let (_, [a, s], out) = draw(&mut app, vec![]);
+        let image = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .expect("controller image");
+        let from = Rect::from_points(&path(Control::A, image)).center();
+        let [hover, press, moved, release] = test_input::drag(from, a, PointerButton::Primary);
+        draw(&mut app, vec![hover, press]);
+        let held = draw(&mut app, vec![Event::PointerMoved(s)]).0;
+        assert_eq!(held.highlight, Some(keys[1].0));
+        assert!(held.target.is_none());
+        let drop = draw(&mut app, vec![moved, release, Event::PointerMoved(s)]).0;
+        assert_eq!(drop.target, Some((keys[0].0, Control::A)));
+        assert!(app.product.controller.selected.is_none());
+
+        for interruption in test_input::interruptions(a)
+            .into_iter()
+            .chain([vec![test_input::touch(TouchPhase::Cancel, a)], vec![]])
+        {
+            app.product.controller.open = true;
+            draw(&mut app, vec![]);
+            let [hover, press, moved, release] = test_input::drag(from, a, PointerButton::Primary);
+            draw(&mut app, vec![hover, press]);
+            draw(&mut app, vec![moved]);
+            assert!(app.product.controller.dragging);
+            if interruption.is_empty() {
+                test_input::frame(&ctx, 1000., vec![], |_| {});
+            } else {
+                draw(&mut app, interruption);
+            }
+            assert!(draw(&mut app, vec![release]).0.target.is_none());
+            assert!(app.product.controller.selected.is_none());
+        }
+        draw(&mut app, vec![]);
+        for event in test_input::mixed_drag(from, a) {
+            assert!(draw(&mut app, vec![event]).0.target.is_none());
+        }
+        assert!(app.product.controller.selected.is_none());
+        let other = Rect::from_points(&path(Control::B, image)).center();
+        for (after, choice) in [
+            (Event::PointerMoved(other), Some(Control::A)),
+            (Event::PointerGone, None),
+        ] {
+            let [hover, press, _, release] = test_input::drag(from, from, PointerButton::Primary);
+            draw(&mut app, vec![hover, press]);
+            assert!(draw(&mut app, vec![release, after]).0.target.is_none());
+            assert_eq!(app.product.controller.selected, choice);
+        }
+    }
+
     #[test]
     fn all_controller_controls_are_visible_and_hittable() {
         assert_eq!(SHAPES.len(), Control::ALL.len());

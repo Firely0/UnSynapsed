@@ -209,17 +209,18 @@ futures-lite = "2.7"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
-rustix = { version = "1.1", features = ["event", "net", "process"] }
+rustix = { version = "1.1", features = ["event", "net", "process", "time"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 xkbcommon-dl = "0.4"
 x11rb = { version = "0.13", features = ["dpms", "screensaver", "xtest", "randr", "xinput"] }
-ksni = { version = "=0.3.9", features = ["blocking"] }
+ksni = "=0.4.0"
 kodecs-pipewire = "=0.2.0"
 pulseaudio = "=0.3.2"
-zbus = { version = "=5.19.2", default-features = false, features = ["blocking-api", "tokio"] }
+# Keep D-Bus subscriptions alive between synchronous worker requests.
+zbus = { version = "=6.12.0", default-features = false, features = ["tokio-multithread", "proxy", "object-manager"] }
 
 [package]
 name = "unsynapsed"
@@ -287,6 +288,7 @@ rfd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
+tokio.workspace = true
 x11rb.workspace = true
 zbus.workspace = true
 

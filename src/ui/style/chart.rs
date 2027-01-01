@@ -35,25 +35,21 @@ pub(in crate::ui) fn frequency_chart(ui: &mut Ui, bands: &[(&str, i32, i32)], ga
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::ResizeVertical);
-        let val = if res.double_clicked() {
+        let primary = primary_pointer(&res);
+        let val = if !res.enabled() {
+            gains[i]
+        } else if primary && res.double_clicked() {
             0
-        } else if (res.is_pointer_button_down_on() || res.clicked())
-            && let Some(point) = res.interact_pointer_pos()
-        {
+        } else if primary && let Some(point) = edit_position(&res) {
             let offset = (chart.center().y - point.y) * 2. / chart.height();
             ((offset * max).round() as i32).clamp(f.1, f.2)
-        } else if res.has_focus() {
-            ui.input(|input| {
-                let delta = i32::from(input.key_pressed(Key::ArrowUp))
-                    - i32::from(input.key_pressed(Key::ArrowDown));
-                if delta == 0 {
-                    gains[i]
-                } else {
-                    (gains[i] + delta).clamp(f.1, f.2)
-                }
-            })
         } else {
-            gains[i]
+            let delta = crate::ui::focus::band_step(&res);
+            if delta == 0 {
+                gains[i]
+            } else {
+                gains[i].saturating_add(delta).clamp(f.1, f.2)
+            }
         };
         gains[i] = val;
         let y = chart.center().y - chart.height() * (val as f32) / (2. * max);
@@ -96,4 +92,15 @@ pub(in crate::ui) fn frequency_chart(ui: &mut Ui, bands: &[(&str, i32, i32)], ga
             format_args!("{val:+}")
         ));
     }
+}
+
+#[test]
+fn only_primary_pointer_input_edits_equalizer_bands() {
+    use crate::ui::test_input;
+    let chart = |ui: &mut Ui, gains: &mut [i32; 2]| {
+        frequency_chart(ui, &[("100Hz", -9, 9), ("1kHz", -9, 9)], gains);
+    };
+    test_input::assert_primary_drag([0, 0], 7., vec2(0., -50.), chart);
+
+    test_input::assert_disabled_drag_expires([0, 0], 7., vec2(0., -50.), chart);
 }

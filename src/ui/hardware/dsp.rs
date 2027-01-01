@@ -17,14 +17,13 @@ fn level<T: Copy + Into<i32> + TryFrom<i32>>(
 fn decimal(ui: &mut Ui, name: &str, v: &mut f64, lo: f64, hi: f64, unit: &str) {
     ui.horizontal(|ui| {
         ui.label(name);
-        ui.add(
-            egui::DragValue::new(v)
-                .range(lo..=hi)
+        ui.add(numeric_drag(v, lo..=hi, |field| {
+            field
                 .speed(0.1)
                 .fixed_decimals(1)
                 .suffix(unit)
-                .update_while_editing(false),
-        );
+                .update_while_editing(false)
+        }));
     });
 }
 fn dial(ui: &mut Ui, value: &mut bool, one: &str, two: &str) {
@@ -258,21 +257,32 @@ fn band_editor(ui: &mut Ui, id: Id, index: usize, b: &mut Band) {
                                 ui.add(Label::new(name).truncate()).on_hover_text(name);
                             },
                         );
-                        let value = match field {
-                            1 => egui::DragValue::new(&mut b.frequency)
-                                .range(20..=20000)
-                                .suffix(" Hz"),
-                            2 => egui::DragValue::new(&mut q)
-                                .range(0.3..=15.)
-                                .speed(0.1)
-                                .fixed_decimals(1),
-                            _ => egui::DragValue::new(&mut g)
-                                .range(-12.0..=12.0)
-                                .speed(0.1)
-                                .fixed_decimals(1)
-                                .suffix(" dB"),
+                        let size = [width, 32.];
+                        match field {
+                            1 => ui.add_sized(
+                                size,
+                                numeric_drag(&mut b.frequency, 20..=20000, |drag| {
+                                    drag.suffix(" Hz").update_while_editing(false)
+                                }),
+                            ),
+                            2 => ui.add_sized(
+                                size,
+                                numeric_drag(&mut q, 0.3..=15., |drag| {
+                                    drag.speed(0.1)
+                                        .fixed_decimals(1)
+                                        .update_while_editing(false)
+                                }),
+                            ),
+                            _ => ui.add_sized(
+                                size,
+                                numeric_drag(&mut g, -12.0..=12.0, |drag| {
+                                    drag.speed(0.1)
+                                        .fixed_decimals(1)
+                                        .suffix(" dB")
+                                        .update_while_editing(false)
+                                }),
+                            ),
                         };
-                        ui.add_sized([width, 32.], value.update_while_editing(false));
                     });
                 };
                 if ui.available_width() >= 660. {
@@ -383,20 +393,25 @@ fn graph(ui: &mut Ui, c: &mut Curve, index: &mut usize) {
             .map(|p| p.0)
     };
     let hover = response.hover_pos().and_then(nearest);
-    if response.clicked()
-        && let Some(i) = hover
-    {
-        *index = i;
+    let primary = primary_pointer(&response);
+    if response.clicked() && (primary || !response.clicked_by(PointerButton::Primary)) {
+        let selected = if primary {
+            edit_position(&response).and_then(nearest)
+        } else {
+            hover
+        };
+        if let Some(i) = selected {
+            *index = i;
+        }
     }
-    if response.drag_started()
-        && let Some(at) = ui.input(|i| i.pointer.press_origin())
-    {
+    if primary && let Some(at) = edit_press(&response) {
         let chosen = nearest(at);
         ui.data_mut(|d| d.insert_temp(key, chosen));
     }
-    if (response.dragged() || response.drag_stopped())
+    if primary
+        && (response.dragged() || response.drag_stopped())
         && let Some(i) = ui.data_mut(|d| d.get_temp::<Option<usize>>(key)).flatten()
-        && let Some(at) = response.interact_pointer_pos()
+        && let Some(at) = edit_position(&response)
     {
         *index = i;
         let b = &mut c.bands[i];
@@ -448,6 +463,73 @@ fn graph(ui: &mut Ui, c: &mut Curve, index: &mut usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_primary_drag_edits_a_mic_level() {
+        crate::ui::test_input::assert_primary_field(2.5, "2.5", |ui, gain| {
+            decimal(ui, "Gain", gain, -12., 12., " dB")
+        });
+    }
+
+    #[test]
+    fn only_primary_drag_moves_a_mic_band() {
+        crate::ui::test_input::assert_primary_drag(
+            Curve::new(Preset::Podcast),
+            8.,
+            vec2(25., 20.),
+            |ui, c| graph(ui, c, &mut 0),
+        );
+    }
+
+    #[test]
+    fn clicking_an_eq_point_selects_the_band_at_release() {
+        use crate::ui::test_input::{drag, frame, handle};
+        let ctx = Context::default();
+        let mut curve = Curve::new(Preset::Podcast);
+        let mut index = curve.bands.len() - 1;
+        let mut draw = |events| frame(&ctx, 540., events, |ui| graph(ui, &mut curve, &mut index));
+        let at = handle(&draw(vec![]), 8.);
+        let [hover, press, moved, release] = drag(at, at, PointerButton::Primary);
+        draw(vec![hover, press]);
+        draw(vec![moved, release, Event::PointerMoved(Pos2::ZERO)]);
+        assert_eq!(index, curve.bands.iter().position(|b| b.on).unwrap());
+        assert_eq!(curve, Curve::new(Preset::Podcast));
+    }
+
+    #[test]
+    fn a_focused_eq_graph_keeps_non_pointer_activation() {
+        use crate::ui::test_input::{activate, frame, handle, key};
+        for keyboard in [true, false] {
+            let ctx = Context::default();
+            let mut curve = Curve::new(Preset::Podcast);
+            let mut index = curve.bands.len() - 1;
+            let mut draw = |events| {
+                let mut id = Id::NULL;
+                let result = frame(&ctx, 540., events, |ui| {
+                    id = ui.id().with("mic-eq-point");
+                    graph(ui, &mut curve, &mut index);
+                });
+                (result, id)
+            };
+            let (result, id) = draw(vec![]);
+            let at = handle(&result, 8.);
+            draw(vec![Event::PointerMoved(at)]);
+            ctx.memory_mut(|m| m.request_focus(id));
+            draw(vec![]);
+            let event = if keyboard {
+                key(Key::Space)
+            } else {
+                activate(id, accesskit::Action::Click)
+            };
+            draw(vec![event]);
+            assert_eq!(
+                index,
+                curve.bands.iter().position(|b| b.on).unwrap(),
+                "keyboard={keyboard}"
+            );
+            assert_eq!(curve, Curve::new(Preset::Podcast));
+        }
+    }
+
     #[test]
     fn band_editor_preserves_all_band_values_when_rendered() {
         for width in [280., 540., 1050.] {

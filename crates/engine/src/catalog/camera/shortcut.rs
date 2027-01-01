@@ -2,9 +2,10 @@
 //! position, never driver limits, a camera handle or a startup action.
 use super::{Framing, Views};
 use crate::catalog::units::Unit;
+use crate::hotkeys::PressTime;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Action {
@@ -52,7 +53,7 @@ impl Action {
             unit,
             slot: self.slot,
             bank,
-            at: Instant::now(),
+            at: PressTime::now(),
         })
     }
 }
@@ -61,7 +62,7 @@ pub struct Request {
     unit: Unit,
     slot: u8,
     bank: Views,
-    at: Instant,
+    at: PressTime,
 }
 
 impl Request {
@@ -256,7 +257,7 @@ mod tests {
         assert_eq!(r.recall(Box::new(c.clone()), || Ok(unit)).unwrap(), frame);
         assert_eq!(r.recall(Box::new(c.clone()), || Ok(unit)).unwrap(), frame);
         assert_eq!(c.writes.get(), 3);
-        r.at -= Duration::from_secs(2);
+        r.at = (r.at.instant() - Duration::from_secs(2)).into();
         *c.axes.borrow_mut() = base.axes;
         assert!(r.recall(Box::new(c.clone()), || Ok(unit)).is_err());
         assert_eq!(c.writes.get(), 3);

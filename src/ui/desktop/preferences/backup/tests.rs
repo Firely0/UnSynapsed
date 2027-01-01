@@ -323,9 +323,7 @@ fn reviewed_merge_is_additive_copies_the_originals_and_preserves_dormant_links()
         source.desk.prefs.data.timelines,
     )?
     .write(temp.path())?;
-    let mut app = App::workspace(&ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(&ctx);
     let prefs = temp.path().join("desktop.json");
     let lib = temp.path().join("library.json");
     app.desk.prefs.test_file = Some(prefs.clone());

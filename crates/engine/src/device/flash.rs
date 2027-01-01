@@ -54,16 +54,68 @@ pub(super) fn assignment_location(model: &Model, slot: u8, key: u16) -> String {
     format!("{profile}, {layer}, {button}")
 }
 
+// A changed header or byte count rules out a match before a potentially
+// long body read. Neither can authorize an assignment without the digest
+// of the full header and event stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MacroStamp {
+    header: [u8; 32],
+    size: usize,
+    digest: [u8; 32],
+}
+
+fn header_digest(header: &[u8]) -> Result<[u8; 32]> {
+    use ring::digest::{SHA256, digest};
+    Ok(digest(&SHA256, header).as_ref().try_into()?)
+}
+
+fn stamp(header: &[u8], data: &[u8]) -> Result<MacroStamp> {
+    use ring::digest::{Context, SHA256};
+    let mut hash = Context::new(&SHA256);
+    hash.update(header);
+    hash.update(data);
+    Ok(MacroStamp {
+        header: header_digest(header)?,
+        size: data.len(),
+        digest: hash.finish().as_ref().try_into()?,
+    })
+}
+
 enum Recovery {
-    Verified,
+    Verified(MacroStamp),
     Removed,
+}
+
+// The name lookup is also the opening header of a stable read. Borrow
+// the link until the caller either skips this ID or checks its events.
+pub(crate) struct MacroCandidate<'a> {
+    link: &'a mut Link,
+    id: u16,
+    header: Vec<u8>,
+    name: String,
+}
+
+impl MacroCandidate<'_> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn matching_stamp(self, seq: &Sequence) -> Result<Option<MacroStamp>> {
+        let data = self.link.stable_macro_data(self.id, &self.header)?;
+        // Accept firmware delay encodings by comparing decoded events.
+        // Keep the exact bytes that matched for every subsequent check.
+        let actual = Sequence::decode(self.name, &data)?;
+        seq.matches_onboard(&actual)
+            .then(|| stamp(&self.header, &data))
+            .transpose()
+    }
 }
 
 impl Link {
     pub fn macro_ids(&mut self) -> Result<Vec<u16>> {
         let n = word(&cmd::MACRO_COUNT.read(self, 2, &[])?, 0)? as usize;
         ensure!(n <= MAX_MACROS, "Unexpected macro count");
-        let mut ids = vec![];
+        let mut ids = Vec::with_capacity(n);
         while ids.len() < n {
             let size = (n - ids.len()).min(32);
             let d = cmd::MACRO_IDS.read(
@@ -83,19 +135,28 @@ impl Link {
         }
         Ok(ids)
     }
-    fn macro_data(&mut self, id: u16) -> Result<Vec<u8>> {
-        let ident = id.to_be_bytes();
-        let size = u32::from_be_bytes(number(&cmd::MACRO_SIZE.read(self, 6, &ident)?, 2)?) as usize;
+    fn macro_size(&mut self, id: u16) -> Result<usize> {
+        let reply = cmd::MACRO_SIZE.read(self, 6, &id.to_be_bytes())?;
+        let size = u32::from_be_bytes(number(&reply, 2)?) as usize;
         ensure!((1..=131072).contains(&size), "Invalid macro length");
-        let mut data = Vec::new();
-        while data.len() < size {
-            let n = (size - data.len()).min(64);
-            let mut request = ident.to_vec();
-            request.extend((data.len() as u32).to_be_bytes());
-            request.push(n as u8);
+        Ok(size)
+    }
+    fn macro_chunks(&mut self, id: u16, size: usize, mut consume: impl FnMut(&[u8])) -> Result<()> {
+        let mut request = [0; 7];
+        request[..2].copy_from_slice(&id.to_be_bytes());
+        for offset in (0..size).step_by(64) {
+            let n = (size - offset).min(64);
+            request[2..6].copy_from_slice(&(offset as u32).to_be_bytes());
+            request[6] = n as u8;
             let d = cmd::MACRO_DATA.read(self, (7 + n) as u8, &request)?;
-            data.extend_from_slice(d.get(7..7 + n).context("Truncated macro data")?);
+            consume(d.get(7..7 + n).context("Truncated macro data")?);
         }
+        Ok(())
+    }
+    fn macro_data(&mut self, id: u16) -> Result<Vec<u8>> {
+        let size = self.macro_size(id)?;
+        let mut data = Vec::with_capacity(size);
+        self.macro_chunks(id, size, |chunk| data.extend_from_slice(chunk))?;
         Ok(data)
     }
     fn macro_header(&mut self, id: u16) -> Result<Vec<u8>> {
@@ -115,19 +176,55 @@ impl Link {
         Self::name_from_header(&self.macro_header(id)?)
     }
 
-    // A live button can temporarily hide a reference to an onboard macro.
-    // Its number may be reused before we restore the original binding.
-    pub(crate) fn macro_stamp(&mut self, id: u16) -> Result<[u8; 32]> {
-        use ring::digest::{Context, SHA256};
-        let header = self.macro_header(id)?;
-        let mut stamp = Context::new(&SHA256);
-        stamp.update(&header);
-        stamp.update(&self.macro_data(id)?);
+    fn stable_macro_data(&mut self, id: u16, header: &[u8]) -> Result<Vec<u8>> {
+        let data = self.macro_data(id)?;
         ensure!(
             self.macro_header(id)? == header,
             "Macro changed while reading"
         );
-        Ok(stamp.finish().as_ref().try_into()?)
+        Ok(data)
+    }
+
+    // A live button can temporarily hide a reference to an onboard macro.
+    // Its number may be reused before we restore the original binding.
+    pub(crate) fn macro_stamp(&mut self, id: u16) -> Result<MacroStamp> {
+        let header = self.macro_header(id)?;
+        let data = self.stable_macro_data(id, &header)?;
+        stamp(&header, &data)
+    }
+
+    pub(crate) fn matches_macro_stamp(&mut self, id: u16, expected: MacroStamp) -> Result<bool> {
+        use ring::digest::{Context, SHA256};
+        let header = self.macro_header(id)?;
+        if header_digest(&header)? != expected.header || self.macro_size(id)? != expected.size {
+            return Ok(false);
+        }
+        let mut hash = Context::new(&SHA256);
+        hash.update(&header);
+        self.macro_chunks(id, expected.size, |chunk| hash.update(chunk))?;
+        ensure!(
+            self.macro_header(id)? == header,
+            "Macro changed while reading"
+        );
+        Ok(hash.finish().as_ref() == expected.digest)
+    }
+
+    pub(super) fn matching_macro(&mut self, id: u16, seq: &Sequence) -> Result<Option<MacroStamp>> {
+        self.verify()?;
+        self.macro_candidate(id)?.matching_stamp(seq)
+    }
+
+    // Catalog routes verify their own inventory. A keyboard has no mouse
+    // sensor to check, but uses the same macro header and event encoding.
+    pub(crate) fn macro_candidate(&mut self, id: u16) -> Result<MacroCandidate<'_>> {
+        let header = self.macro_header(id)?;
+        let name = Self::name_from_header(&header)?;
+        Ok(MacroCandidate {
+            link: self,
+            id,
+            header,
+            name,
+        })
     }
 
     fn name_from_header(head: &[u8]) -> Result<String> {
@@ -153,12 +250,18 @@ impl Link {
     pub fn upload(&mut self, seq: &Sequence) -> Result<u16> {
         self.verify()?;
         let slot = self.slot()?;
-        Ok(self.upload_batch(&[seq], slot)?[0])
+        Ok(self.upload_batch(&[seq], slot, None, None)?[0].0)
     }
 
     // Plan every allocation before writing. Recheck flash usage and the active
     // profile just before each allocation, but scan the six button maps once.
-    pub(super) fn upload_batch(&mut self, seqs: &[&Sequence], slot: u8) -> Result<Vec<u16>> {
+    pub(super) fn upload_batch(
+        &mut self,
+        seqs: &[&Sequence],
+        slot: u8,
+        owner: Option<&Slot>,
+        reviewed: Option<&[u16]>,
+    ) -> Result<Vec<(u16, MacroStamp)>> {
         if seqs.is_empty() {
             return Ok(Vec::new());
         }
@@ -171,6 +274,14 @@ impl Link {
         let limit = space.limit;
         space.require(required)?;
         let mut existing = self.macro_ids()?.into_iter().collect::<BTreeSet<_>>();
+        // A copy may have appeared while matching names and events. Keep
+        // device order for discovery, but compare only occupied IDs here.
+        if let Some(ids) = reviewed {
+            ensure!(
+                ids.iter().copied().collect::<BTreeSet<_>>() == existing,
+                "Onboard macro slots changed. Refresh before uploading"
+            );
+        }
         ensure!(
             existing.len() + seqs.len() <= MAX_MACROS.min(usize::from(limit)),
             "Not enough free macro slots"
@@ -184,23 +295,29 @@ impl Link {
             planned.len() == seqs.len(),
             "Not enough unassigned macro slots. Check saved button assignments"
         );
-        for ((&seq, (data, count)), &id) in seqs.iter().zip(&payloads).zip(&planned) {
+        let mut uploaded = Vec::with_capacity(planned.len());
+        for ((&seq, (data, count)), id) in seqs.iter().zip(&payloads).zip(planned) {
             self.verify()?;
             let current = self.flash_space()?;
             ensure!(
                 limit == current.limit && current.available >= required,
                 "Macro memory changed. Refresh before uploading"
             );
+            if let Some(key) = owner {
+                self.verify_mouse_key(key)?;
+            }
+            // Named profile reads span multiple reports. Validate the free
+            // ID after those reads, then confirm the active selector.
             ensure!(
                 self.macro_ids()?.into_iter().collect::<BTreeSet<_>>() == existing,
                 "Onboard macro slots changed. Refresh before uploading"
             );
             ensure!(self.slot()? == slot, "Profile changed before macro upload");
-            self.upload_into(id, seq, data, *count)?;
+            uploaded.push((id, self.upload_into(id, seq, data, *count)?));
             existing.insert(id);
             required -= space_for(data);
         }
-        Ok(planned)
+        Ok(uploaded)
     }
 
     pub(crate) fn upload_into(
@@ -209,7 +326,7 @@ impl Link {
         seq: &Sequence,
         data: &[u8],
         event_count: usize,
-    ) -> Result<()> {
+    ) -> Result<MacroStamp> {
         let mut header = [0u8; 250];
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -224,9 +341,10 @@ impl Link {
         cmd::MACRO_SIZE.write(self, 6, &allocate).with_context(|| {
             format!("Allocation of macro slot {id} was not confirmed. Inspect the mouse library")
         })?;
+        let mut attempted_header = 0;
         let mut acknowledged = 0;
         let mut attempted = 0;
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<MacroStamp> {
             for (op, src) in [(cmd::MACRO_HEADER, &header[..]), (cmd::MACRO_DATA, data)] {
                 for (i, chunk) in src.chunks(64).enumerate() {
                     let mut buf = id.to_be_bytes().to_vec();
@@ -236,10 +354,17 @@ impl Link {
                     } else {
                         buf.extend(((i * 64) as u32).to_be_bytes());
                         buf.push(chunk.len() as u8);
-                        attempted = acknowledged + chunk.len();
                     }
                     buf.extend(chunk);
-                    op.write(self, buf.len() as u8, &buf)?;
+                    // A matching page from another writer cannot extend our
+                    // prefix after a local block or a device refusal.
+                    op.write_tracked(self, &buf, || {
+                        if op == cmd::MACRO_HEADER {
+                            attempted_header += chunk.len();
+                        } else {
+                            attempted = acknowledged + chunk.len();
+                        }
+                    })?;
                     if op == cmd::MACRO_DATA {
                         acknowledged += chunk.len();
                     }
@@ -251,9 +376,12 @@ impl Link {
                 actual_header == header[..actual_header.len()],
                 "Onboard metadata verification failed"
             );
-            Ok(())
+            stamp(&actual_header, data)
         })();
-        let Err(error) = result else { return Ok(()) };
+        let error = match result {
+            Ok(verified) => return Ok(verified),
+            Err(error) => error,
+        };
         // Deletion recovery requires the dedicated route's full inventory
         // and strict layer checks. Never issue an erase on a catalog route.
         if crate::catalog::onboard::spec(self.pid).is_some() {
@@ -261,8 +389,14 @@ impl Link {
                 "Macro slot {id} may be incomplete. Its contents have been preserved."
             )));
         }
-        match self.recover_upload(id, &header, data, acknowledged, attempted) {
-            Ok(Recovery::Verified) => Ok(()),
+        match self.recover_upload(
+            id,
+            &header[..attempted_header],
+            data,
+            acknowledged,
+            attempted,
+        ) {
+            Ok(Recovery::Verified(verified)) => Ok(verified),
             Ok(Recovery::Removed) => Err(error.context(format!(
                 "Upload failed. Removed the incomplete macro in slot {id}"
             ))),
@@ -275,7 +409,7 @@ impl Link {
     fn recover_upload(
         &mut self,
         id: u16,
-        header: &[u8; 250],
+        header: &[u8],
         data: &[u8],
         acknowledged: usize,
         attempted: usize,
@@ -287,12 +421,10 @@ impl Link {
         // event count and name, including any second page of the name.
         let actual = self.macro_data(id)?;
         let metadata = self.macro_header(id)?;
-        ensure!(
-            metadata == header[..metadata.len()],
-            "Upload metadata changed"
-        );
+        ensure!(header.starts_with(&metadata), "Upload metadata changed");
         if actual == data {
-            return Ok(Recovery::Verified);
+            ensure!(attempted == data.len(), "Unexpected macro contents");
+            return Ok(Recovery::Verified(stamp(&metadata, &actual)?));
         }
 
         // A timed-out write can already be on the device. Only the single

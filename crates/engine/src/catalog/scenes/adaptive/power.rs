@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use futures_lite::StreamExt;
 use std::{sync::mpsc, time::Duration};
 use tokio::sync::oneshot;
-use zbus::{Connection, Proxy, zvariant::OwnedFd};
+use zbus::{Connection, OwnedFd, Proxy};
 
 pub(super) struct Monitor {
     events: mpsc::Receiver<Option<OwnedFd>>,

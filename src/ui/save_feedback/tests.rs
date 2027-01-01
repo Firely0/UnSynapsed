@@ -17,6 +17,118 @@ fn receiver(pid: u16, first: bool) -> crate::pairing::Inventory {
 }
 
 #[test]
+fn wheel_and_oled_replies_cannot_repopulate_a_replacement_editor() {
+    for (pid, job) in [
+        (NAGA_V2, Job::Wheel(NAGA_V2, None)),
+        (
+            0x02b3,
+            Job::Oled(Box::new(crate::catalog::oled::Request::read(0x02b3, None))),
+        ),
+    ] {
+        let (mut app, script) = App::scripted(&Context::default());
+        let dir = tempfile::tempdir().unwrap();
+        app.test_desktop(&dir);
+        let unit = Unit::new(pid, b"same port", 1);
+        app.hardware.connected.push(pid);
+        app.hardware.arrivals.insert(pid, unit);
+        app.hardware.inventory_current = true;
+        app.open_product(pid);
+        app.send(job);
+        let Some((id, sent, Some(arrival))) = script.next_request() else {
+            panic!("missing scoped editor request");
+        };
+        assert_eq!(arrival, unit);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"same port", 2));
+        app.hardware.message = "New device".into();
+        let reply = match sent {
+            Job::Wheel(..) => Reply::Wheel(pid, Err("old device".into()), false, Some(pid)),
+            Job::Oled(r) => {
+                app.hardware.oled_progress = Some(r.progress);
+                app.hardware.oled_profile = Some((pid, "Old".into()));
+                Reply::Oled(pid, true, Err("old device".into()))
+            }
+            _ => panic!("different editor"),
+        };
+        script.deliver(Some(id), reply);
+        app.replies();
+        assert!(app.pending.is_none());
+        assert!(app.wheel_monitor.is_none());
+        assert!(app.hardware.oled_profile.is_none() && app.hardware.oled_progress.is_none());
+        assert_eq!(app.hardware.message, "New device");
+    }
+}
+
+#[test]
+fn stale_catalog_completions_retire_only_the_original_waiting_message() {
+    use crate::catalog::polling::{Rule, Status};
+    let pid = 0x006e;
+    let rule = Rule {
+        pid,
+        desktop: 1000,
+        fullscreen: 500,
+    };
+    let status = Status {
+        rule,
+        slot: 0,
+        rate: Some(1000),
+        live_selector: true,
+    };
+    for replacement in [None, Some("New mouse")] {
+        for (pid, job, reply) in [
+            (
+                NAGA_V2,
+                Job::Wheel(NAGA_V2, None),
+                Reply::Wheel(NAGA_V2, Err("Old wheel".into()), false, None),
+            ),
+            (
+                pid,
+                Job::Polling(rule, None),
+                Reply::Error("The device reconnected. Read the settings again.".into()),
+            ),
+            (
+                pid,
+                Job::ReviseRate(
+                    status,
+                    Rule {
+                        desktop: 500,
+                        ..rule
+                    },
+                ),
+                Reply::Polling(pid, vec![], "Old rate failure".into()),
+            ),
+        ] {
+            let (mut app, script) = App::scripted(&Context::default());
+            app.hardware.select(pid);
+            app.hardware.connected.push(pid);
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"device", 1));
+            app.send(job);
+            let (id, _, _) = script.next_request().unwrap();
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"device", 2));
+            app.msg = "New overview".into();
+            if let Some(message) = replacement {
+                app.hardware.message = message.into();
+            }
+            script.deliver(Some(id), reply);
+            app.replies();
+
+            assert!(app.pending.is_none() && script.next_request().is_none());
+            assert!(app.last_save_summary(pid, None).is_none());
+            assert_eq!(app.msg, "New overview");
+            assert_eq!(
+                app.hardware.message,
+                replacement.unwrap_or("The device or profile changed. Read controls again.")
+            );
+        }
+    }
+}
+
+#[test]
 fn only_the_reviewed_catalog_unit_can_gain_an_onboard_profile_link() {
     use crate::catalog::onboard::{Request, Response};
     use unsynapsed_engine::simulation::{
@@ -25,9 +137,7 @@ fn only_the_reviewed_catalog_unit_can_gain_an_onboard_profile_link() {
     for replaced in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         with_library_root(dir.path(), || {
-            let mut app = App::workspace(&Context::default());
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&Context::default());
             app.test_desktop(&dir);
             let pid = NAGA_V2;
             let unit = Unit::new(pid, b"catalog", 1);
@@ -112,9 +222,7 @@ fn only_the_reviewed_catalog_unit_can_gain_an_onboard_profile_link() {
 fn a_catalog_button_reply_cannot_repopulate_a_replaced_receiver_child() {
     let dir = tempfile::tempdir().unwrap();
     unsynapsed_engine::simulation::with_library_root(dir.path(), || {
-        let mut app = App::workspace(&Context::default());
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&Context::default());
         app.test_desktop(&dir);
         let pid = 0xea;
         let unit = Unit::new(DOCK, b"receiver", 1);
@@ -192,9 +300,7 @@ fn a_catalog_button_reply_cannot_repopulate_a_replaced_receiver_child() {
 }
 
 fn editor(ctx: &Context, dir: &tempfile::TempDir) -> (App, Script, Change) {
-    let mut app = App::workspace(ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(ctx);
     app.test_desktop(dir);
     let pid = 0x0228;
     let c = Change {
@@ -635,9 +741,7 @@ fn a_success_is_quiet_when_notices_are_disabled_or_have_expired() {
 }
 
 fn mouse(ctx: &Context, dir: &tempfile::TempDir) -> (App, Script) {
-    let mut app = App::workspace(ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(ctx);
     app.test_desktop(dir);
     app.pid = DOCK;
     app.online = true;

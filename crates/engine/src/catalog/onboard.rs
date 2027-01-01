@@ -25,7 +25,7 @@ pub mod knob;
 pub mod local;
 mod macros;
 pub use macros::ButtonUpload;
-pub(super) use macros::Plan as MacroPlan;
+pub(super) use macros::{Plan as MacroPlan, ResolvedMacro};
 pub(crate) use macros::{macro_bank, storage};
 pub mod output;
 pub mod pod;
@@ -472,7 +472,7 @@ fn read_key(
     // board as special. Its name/GUID cache is optional (#24). Only an
     // explicit rejection of that initial GET qualifies. Never substitute
     // a slot name after a partial read or discard a readable identity.
-    let head = match l.read_profile_header(s.tx, id) {
+    let head = match l.read_profile_identity(s.tx, id) {
         Err(e)
             if id == 1
                 && PRODUCTS[&l.pid].family == "Keyboard"
@@ -505,6 +505,19 @@ pub(super) fn active_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, bo
 /// mode. Still verify the active slot and peer around the profile identity.
 pub(super) fn polling_key(l: &mut Link, id: u8) -> Result<crate::model::Slot> {
     active_key_with(l, id, |_, _| Ok(())).map(|(key, ())| key)
+}
+
+/// The wheel has no per-command bank selector. Keep the number and the
+/// named profile's identity together without reading any inactive bank.
+pub(crate) fn wheel_key(l: &mut Link) -> Result<crate::model::Slot> {
+    let s = supported(l)?;
+    let id = active(l)?;
+    let key = read_key(l, s, id, None)?;
+    // The mouse's default slot has no header traffic to bracket.
+    if id != 1 {
+        guard(l, Some(id))?;
+    }
+    Ok(key)
 }
 
 pub(super) fn lighting_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, LightingMode)> {
@@ -599,6 +612,23 @@ impl Inventory {
         );
         Ok(())
     }
+
+    // A reviewed transfer can target an inactive slot. Checking just the
+    // selector would let a same-number replacement accept the next SET.
+    fn check_identity(&self, l: &mut Link, id: u8) -> Result<()> {
+        let spec = supported(l)?;
+        ensure!(
+            self.pid == l.pid && self.key(id)? == read_key(l, spec, id, self.receiver)?,
+            "Device profiles changed. Review again"
+        );
+        Ok(())
+    }
+
+    fn check_destination(&self, l: &mut Link, id: u8) -> Result<()> {
+        self.check_identity(l, id)?;
+        self.check(l)
+    }
+
     pub fn activate(&self, l: &mut Link, id: u8) -> Result<Inventory> {
         let s = supported(l)?;
         ensure!(
@@ -606,13 +636,29 @@ impl Inventory {
             "Choose an occupied slot"
         );
         self.recheck(l)?;
+        // An earlier header can change while the remaining directory is
+        // being read, or while the device leaves driver mode. Verify both
+        // ends of the switch immediately before each state change.
+        let check_switch = |l: &mut Link| {
+            if self.active != id {
+                ensure!(
+                    self.key(self.active)? == read_key(l, s, self.active, self.receiver)?,
+                    "Active profile changed. Review again"
+                );
+            }
+            self.check_destination(l, id)
+        };
         if self.driver {
+            check_switch(l)?;
             standalone(l, s, self.short_mode)?;
-            self.check(l)?;
         }
         if id != self.active {
-            l.request(s.tx, 5, 4, 1, &[id])?;
-            l.confirm(|l| Ok(active(l)? == id), "Active profile")?;
+            check_switch(l)?;
+            ensure!(
+                profile_mode(l, s)? == (false, self.short_mode),
+                "Device mode changed during review"
+            );
+            l.switch_slot_on(s.tx, id, active, "Active profile")?;
         }
         let now = inspect(l)?;
         ensure!(
@@ -639,32 +685,67 @@ impl Inventory {
         expected.push(id);
         expected.sort_unstable();
         self.recheck(l)?;
-        l.request(s.tx, 5, 2, 1, &[id])?;
-        l.confirm(|l| Ok(occupied(l, s)? == expected), "Onboard slot creation")?;
-        for (i, part) in data.chunks(64).enumerate() {
-            self.check(l)?;
-            let mut packet = vec![id, 0, (i * 64) as u8, 0, 250];
-            packet.extend_from_slice(part);
-            l.request(s.tx, 5, 8, packet.len() as u8, &packet)?;
-        }
+        // The review reads every named profile after listing the slots.
+        // Another editor can claim the destination during those reads.
         ensure!(
-            l.read_profile_header(s.tx, id)? == data,
-            "Could not verify profile metadata"
+            profile_mode(l, s)? == (self.driver, self.short_mode),
+            "Device mode changed during review"
         );
-        let now = inspect(l)?;
+        let current = directory(l, s)?;
         ensure!(
-            now.active == self.active
-                && now.driver == self.driver
-                && now.short_mode == self.short_mode
-                && now.slots.get(&id).is_some_and(|v| v == name)
-                && self
-                    .slots
-                    .iter()
-                    .all(|(i, label)| now.slots.get(i) == Some(label)
-                        && self.identities.get(i) == now.identities.get(i)),
-            "Unexpected profile after creation"
+            current.occupied.iter().eq(self.slots.keys())
+                && current.padded == self.padded_directory,
+            "Device profiles changed. Review again"
         );
-        Ok(now)
+        self.check(l)?;
+        // A missing reply can still leave an allocated slot. Use the same
+        // inspection guidance as the dedicated editor. Never replay creation.
+        l.request(s.tx, 5, 2, 1, &[id]).with_context(|| {
+            format!("Could not confirm creation. Inspect onboard slot {id} before retrying")
+        })?;
+        let write = (|| -> Result<Inventory> {
+            l.confirm(|l| Ok(occupied(l, s)? == expected), "Onboard slot creation")?;
+            for (i, part) in data.chunks(64).enumerate() {
+                // Allocation confirmed the first page's directory. An earlier
+                // page can outlast another change to the set of occupied slots.
+                if i != 0 {
+                    ensure!(
+                        occupied(l, s)? == expected,
+                        "Device profiles changed. Review again"
+                    );
+                }
+                self.check(l)?;
+                let mut packet = vec![id, 0, (i * 64) as u8, 0, 250];
+                packet.extend_from_slice(part);
+                l.request(s.tx, 5, 8, packet.len() as u8, &packet)?;
+            }
+            ensure!(
+                l.read_profile_header(s.tx, id)? == data,
+                "Could not verify profile metadata"
+            );
+            let now = inspect(l)?;
+            ensure!(
+                now.active == self.active
+                    && now.driver == self.driver
+                    && now.short_mode == self.short_mode
+                    && now.slots.keys().copied().eq(expected)
+                    && now.slots.get(&id).is_some_and(|v| v == name)
+                    && now
+                        .identities
+                        .get(&id)
+                        .is_some_and(|guid| guid[..] == data[..16])
+                    && self
+                        .slots
+                        .iter()
+                        .all(|(i, label)| now.slots.get(i) == Some(label)
+                            && self.identities.get(i) == now.identities.get(i)),
+                "Unexpected profile after creation"
+            );
+            Ok(now)
+        })();
+        write.with_context(|| {
+            format!("Onboard slot {id} may be incomplete. Inspect it before retrying")
+        })
     }
 }
 
@@ -861,9 +942,13 @@ impl Review {
             fresh
         };
         let inv = &plan.inventory;
+        let destination = |l: &mut Link| inv.check_destination(l, plan.slot);
         inv.recheck(l)?;
         check_lighting()?;
-        let ids = plan.uploads.resolve(l, inv)?;
+        // resolve_checked checks the active selector after this callback.
+        let ids = plan
+            .uploads
+            .resolve_checked(l, inv, |l| inv.check_identity(l, plan.slot))?;
         if !ids.is_empty() {
             let verified = macros::Plan::review(l, plan.keys.macro_names(), &plan.source.macros)?;
             ensure!(
@@ -873,13 +958,13 @@ impl Review {
         }
         inv.recheck(l)?;
         check_lighting()?;
-        onboard_settings::store_managed(l, &plan.settings, lighting, |l| inv.check(l))?;
+        onboard_settings::store_managed(l, &plan.settings, lighting, destination)?;
         if let Some(dial) = &plan.dial {
-            dial.commit(l, |l| inv.check(l))?;
+            dial.commit(l, destination)?;
         }
         keymap::with_target(l, plan.address, temporary, |l| {
             let guard = |l: &mut Link| {
-                inv.check(l)?;
+                destination(l)?;
                 if let Some(bank) = plan.bank {
                     bank.check(l)?;
                 }
@@ -939,6 +1024,17 @@ pub enum Response {
 pub fn bluetooth(pid: u16) -> bool {
     super::ble::supports_profiles(pid)
 }
+
+/// Whether a previously read bank has enough identity for an automatic
+/// selection. Bluetooth reports numbers and fixed controller presets may
+/// have no UUID. An erased USB profile header is never a numbered preset.
+pub fn can_reselect(pid: u16, slot: &crate::model::Slot) -> bool {
+    slot.identifies_bank()
+        || (slot.id != 0
+            && slot.identity.is_none()
+            && (bluetooth(pid) || spec(pid).is_some_and(|s| s.controller())))
+}
+
 fn wireless_inventory(pid: u16, capacity: u8, active: u8, ids: Vec<u8>) -> Result<Inventory> {
     let slots = ids
         .iter()
@@ -1116,7 +1212,17 @@ impl super::Session {
                 let keymap = plan.keymap();
                 Response::Stored(now, plan.source.name, plan.slot, keymap)
             }
-            Request::Activate(inv, id) => Response::Switched(inv.activate(l, id)?),
+            Request::Activate(inv, id) => match inv.activate(l, id) {
+                Ok(now) => Response::Switched(now),
+                Err(error) => {
+                    // A failed confirmation may have left another slot
+                    // active. Keep only the read-only switch monitor. Its
+                    // next successful read can invalidate the old overlay.
+                    self.2 = (inv.capacity > 1).then_some(inv.active);
+                    self.0 = Some((link, Vec::new()));
+                    return Err(error);
+                }
+            },
         };
         let inventory = match &response {
             Response::Inventory(inv)

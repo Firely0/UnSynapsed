@@ -6,18 +6,19 @@ use crate::catalog::bands::order::{Board, Edit, PRESETS, name};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 struct Drag {
-    pid: u16,
+    scope: Id,
     board: Board,
     id: u8,
 }
 
-fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
+fn list(ui: &mut Ui, scope: Id, b: Board, enabled: bool) -> Option<Edit> {
     let ids = b
         .ids
         .into_iter()
         .filter(|id| b.is_enabled(*id) == enabled)
         .collect::<Vec<_>>();
     let mut edit = None;
+    let can_drop = |d: &Drag| d.scope == scope && d.board == b && (enabled || b.can_remove(d.id));
     for (index, &id) in ids.iter().enumerate() {
         let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::hover());
         let label = tr(name(id).unwrap_or("Unknown"));
@@ -27,7 +28,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
         let r = ui
             .interact(
                 body,
-                ui.id().with(("move-preset", pid, id)),
+                ui.id().with(("move-preset", scope, id)),
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::Grab);
@@ -67,7 +68,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
         let toggle = ui
             .interact(
                 switch,
-                ui.id().with(("enable-preset", pid, id)),
+                ui.id().with(("enable-preset", scope, id)),
                 if may_toggle {
                     Sense::click()
                 } else {
@@ -104,12 +105,16 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
         } else if r.clicked() && enabled && id != b.active {
             edit = Some(Edit::Activate(id));
         }
-        r.dnd_set_drag_payload(Drag { pid, board: b, id });
+        if primary_pointer(&r) && r.drag_started() {
+            r.dnd_set_drag_payload(Drag {
+                scope,
+                board: b,
+                id,
+            });
+        }
         if let Some(d) = row.dnd_hover_payload::<Drag>()
-            && d.pid == pid
-            && d.board == b
+            && can_drop(&d)
             && d.id != id
-            && (enabled || b.can_remove(d.id))
         {
             let below = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > rect.center().y));
             let y = if below {
@@ -119,7 +124,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
             };
             ui.painter()
                 .hline(rect.x_range(), y, Stroke::new(2., GREEN));
-            if row.dnd_release_payload::<Drag>().is_some() {
+            if primary_drop(ui) && row.dnd_release_payload::<Drag>().is_some() {
                 let before = ids
                     .iter()
                     .skip(index + usize::from(below))
@@ -134,9 +139,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
         }
     }
     let (space, end) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
-    let drag = end
-        .dnd_hover_payload::<Drag>()
-        .filter(|d| d.pid == pid && d.board == b && (enabled || b.can_remove(d.id)));
+    let drag = end.dnd_hover_payload::<Drag>().filter(|d| can_drop(d));
     let color = if drag.is_some() { GREEN } else { SOFT };
     border(ui, space.shrink(1.), 3, color);
     text(
@@ -152,6 +155,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
         color,
     );
     if let Some(d) = drag
+        && primary_drop(ui)
         && end.dnd_release_payload::<Drag>().is_some()
     {
         edit = Some(Edit::Place {
@@ -165,6 +169,9 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
 
 fn organize(ui: &mut Ui, pid: u16, b: Board) -> Option<Edit> {
     let mut edit = None;
+    // egui's drag payload is global. Both lists share this card's
+    // connection and profile scope, even when another board is identical.
+    let scope = ui.id().with(pid);
     ui.columns(2, |cols| {
         for (i, col) in cols.iter_mut().enumerate() {
             col.push_id(i, |ui| {
@@ -176,7 +183,7 @@ fn organize(ui: &mut Ui, pid: u16, b: Board) -> Option<Edit> {
                         tr("Unused EQ Presets").into()
                     },
                 );
-                if let Some(action) = list(ui, pid, b, i == 0) {
+                if let Some(action) = list(ui, scope, b, i == 0) {
                     edit = Some(action);
                 }
             });
@@ -344,5 +351,56 @@ impl App {
                 next: Value::StoreEq(cmd),
             }));
         }
+    }
+}
+
+#[test]
+fn a_stored_preset_drag_belongs_to_its_original_editor() {
+    let board: Board = serde_json::from_value(serde_json::json!({
+        "ids": [0, 1, 2, 3, 10, 11, 12, 13, 14],
+        "enabled": 15, "modified": 0, "active": 0, "gains": [0,0,0,0,0,0,0,0,0,0]
+    }))
+    .unwrap();
+    let pid = 0x576;
+    for (button, switched, interrupted) in [
+        (PointerButton::Primary, false, false),
+        (PointerButton::Primary, true, false),
+        (PointerButton::Secondary, false, false),
+        (PointerButton::Primary, false, true),
+    ] {
+        let ctx = Context::default();
+        use crate::ui::test_input;
+        let draw = |editor: u8, events| {
+            let mut action = None;
+            let output = test_input::frame(&ctx, 620., events, |ui| {
+                action = ui.push_id(editor, |ui| organize(ui, pid, board)).inner;
+            });
+            (output, action)
+        };
+        let (output, _) = draw(1, vec![]);
+        let from = test_input::label(&output, tr("Game"));
+        let to = test_input::label(&output, tr("Drag here to remove"));
+        let [hover, press, drag, release] = test_input::drag(from, to, button);
+        assert!(draw(1, vec![hover, press]).1.is_none());
+        assert!(draw(1, vec![drag]).1.is_none());
+        let editor = if switched { 2 } else { 1 };
+        let pause = if interrupted {
+            vec![Event::WindowFocused(false), Event::WindowFocused(true)]
+        } else {
+            vec![]
+        };
+        assert!(draw(editor, pause).1.is_none());
+        let (_, action) = draw(editor, vec![release]);
+        let expected = (!switched && !interrupted && button == PointerButton::Primary).then_some(
+            Edit::Place {
+                id: 1,
+                enabled: false,
+                before: None,
+            },
+        );
+        assert_eq!(
+            action, expected,
+            "{button:?} switched={switched} interrupted={interrupted}"
+        );
     }
 }

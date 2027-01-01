@@ -12,6 +12,7 @@ impl LiveEffects {
             }
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn has_ambient(&self) -> bool {
         self.previews
             .values()

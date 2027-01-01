@@ -172,11 +172,13 @@ impl Zone {
                 ..next
             };
             verify(l)?;
-            if let Err(e) = cmd::EFFECT.write_on(l, tx(id), data.len() as u8, &data) {
+            let mut possible = false;
+            if let Err(e) = cmd::EFFECT.write_tracked_on(l, tx(id), &data, &mut possible) {
                 // The controller may have applied the request before losing
-                // the reply. Only adopt it if both live registers agree.
-                if l.read_light_raw(id, 0)
-                    .is_ok_and(|(v, level)| expected.matches_device(&v) && level == old_raw)
+                // the reply. A refusal cannot claim another editor's color.
+                if possible
+                    && l.read_light_raw(id, 0)
+                        .is_ok_and(|(v, level)| expected.matches_device(&v) && level == old_raw)
                 {
                     self.last = expected;
                 }
@@ -195,9 +197,13 @@ impl Zone {
                 );
             }
             verify(l)?;
-            if let Err(e) = cmd::BRIGHTNESS.write_on(l, tx(id), 3, &[0, id, raw]) {
-                if l.read_light_raw(id, 0)
-                    .is_ok_and(|(v, level)| next.matches_device(&v) && level == raw)
+            let mut possible = false;
+            if let Err(e) =
+                cmd::BRIGHTNESS.write_tracked_on(l, tx(id), &[0, id, raw], &mut possible)
+            {
+                if possible
+                    && l.read_light_raw(id, 0)
+                        .is_ok_and(|(v, level)| next.matches_device(&v) && level == raw)
                 {
                     self.last = next;
                     self.last_raw = raw;

@@ -202,7 +202,15 @@ impl Drawer<'_> {
                 let o = r.min;
                 ui.painter().rect_filled(rect(o, 1., 1., 290., 35.), 3, BG);
                 if !app.desk.navigator.searching {
-                    let title = input_line(ui, self.title, 13., 210., INK);
+                    let mut job = text::LayoutJob::simple(
+                        self.title.into(),
+                        FontId::proportional(13.),
+                        INK,
+                        210.,
+                    );
+                    job.halign = Align::Center;
+                    job.wrap.max_rows = 2;
+                    let title = ui.painter().layout_job(job);
                     if title.elided {
                         ui.interact(
                             rect(o, 39., 0., 214., 35.),
@@ -211,8 +219,8 @@ impl Drawer<'_> {
                         )
                         .on_hover_text(self.title);
                     }
-                    ui.painter()
-                        .galley(o + vec2(146., 18.) - title.size() * 0.5, title, INK);
+                    let y = 18. - title.size().y * 0.5;
+                    ui.painter().galley(o + vec2(146., y), title, INK);
                     text(
                         ui,
                         o + vec2(273., 18.),
@@ -430,12 +438,11 @@ pub(super) fn repeat_controls(ui: &mut Ui, b: &mut Binding, local: bool, pulse: 
     if !b.kind.is_turbo() {
         return;
     }
-    ui.add(
-        DragValue::new(&mut b.count)
-            .range(1..=if local { 30 } else { 50 })
-            .clamp_existing_to_range(false)
-            .suffix(format!(" {}", tr("/ sec"))),
-    );
+    ui.add(numeric_drag(
+        &mut b.count,
+        1..=if local { 30 } else { 50 },
+        |field| field.suffix(format!(" {}", tr("/ sec"))),
+    ));
     let ms = b.repeat_period_ms();
     if !local && ms * u16::from(b.count) != 1000 && b.count > 0 {
         caption(
@@ -460,6 +467,18 @@ pub(super) struct MapPick<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn turbo_rate_only_changes_on_a_primary_drag() {
+        let binding = Binding {
+            kind: ActionKind::TurboMouse,
+            count: 10,
+            ..Binding::default()
+        };
+        crate::ui::test_input::assert_primary_field(binding, "10", |ui, draft| {
+            repeat_controls(ui, draft, false, false)
+        });
+    }
+
     #[test]
     fn hardware_cycle_is_kept_on_application_button_but_not_a_wheel_pulse() {
         assert!(mouse_kind(128, ActionKind::Profile));

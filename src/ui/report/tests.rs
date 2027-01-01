@@ -109,9 +109,7 @@ fn inventory_failures_empty_scans_unknowns_and_stopped_workers_are_distinct() {
 
 #[test]
 fn dock_sleep_history_waits_for_the_original_radio_directory_after_wake() {
-    let mut app = App::workspace(&Context::default());
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(&Context::default());
     let unit = connect(&mut app, DOCK, 4);
     app.pid = DOCK;
     app.online = true;
@@ -339,7 +337,7 @@ fn dedicated_cable_receiver_and_paired_mouse_keep_the_dock_separate() {
     app.hardware.paired_routes.insert(DOCK);
     let dock_edit = Job::Edit(
         DOCK,
-        crate::device::EditTarget::Live(2),
+        crate::device::EditTarget::Dock(2),
         Section::Lights,
         Box::new(Profile {
             target: Target::Dock,
@@ -683,6 +681,7 @@ fn dedicated_switch_must_reach_the_verified_slot_and_private_fields_never_leave_
         target: target.clone(),
         from: app.snap.active_key(),
         mouse: true,
+        temporary: false,
         resume_only: false,
         rule: None,
     });
@@ -1250,9 +1249,7 @@ fn clipboard_distinguishes_write_progress_without_exposing_requested_or_actual_v
     use crate::catalog::WriteEvidence;
     let ctx = Context::default();
     let dir = tempfile::tempdir().unwrap();
-    let mut app = App::workspace(&ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(&ctx);
     app.test_desktop(&dir);
     let pid = 0x0228;
     connect(&mut app, pid, 91);
@@ -1610,9 +1607,7 @@ fn turn_transitions_have_a_verified_slot_and_ordinary_buttons_stay_live() {
         let dir = tempfile::tempdir().unwrap();
         unsynapsed_engine::simulation::with_library_root(dir.path(), || {
             let ctx = context();
-            let mut app = App::workspace(&ctx);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&ctx);
             app.test_desktop(&dir);
             let unit = Unit::new(master, b"private receiver", 15);
             let mut inventory = Inventory {

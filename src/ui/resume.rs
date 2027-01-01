@@ -48,6 +48,13 @@ pub(super) fn stamp(data: &impl Serialize) -> Option<[u8; 32]> {
 }
 
 impl Choice {
+    fn can_reopen(&self, pid: u16) -> bool {
+        let Source::Stored(slot) = &self.source else {
+            return true;
+        };
+        crate::catalog::onboard::can_reselect(pid, slot)
+    }
+
     fn references(&self, model: u16, name: &str) -> bool {
         self.model == model && self.name == name
     }
@@ -83,12 +90,16 @@ impl Choice {
     }
     fn mouse(ticket: &Local) -> Option<Self> {
         let p = &ticket.profile;
-        // Ordinary live keys and DPI are independent of the underlying bank.
-        // An explicit onboard macro number or a saved action is not.
-        let depends_on_slot = p
-            .maps
-            .values()
-            .any(|b| b.kind == ActionKind::SavedSetting || b.kind.is_macro() && b.value != 0);
+        // A numeric macro ID and name cannot verify its current event stream.
+        // A deliberate activation can still select those assignments.
+        if p.maps.values().any(|b| b.kind.is_macro() && b.value != 0) {
+            return None;
+        }
+        // Saved actions depend on the bank underneath the live overlay.
+        let depends_on_slot = p.maps.values().any(|b| b.kind == ActionKind::SavedSetting);
+        if depends_on_slot && !ticket.from.identifies_bank() {
+            return None;
+        }
         Some(Self {
             model: WIRED,
             name: p.name.clone(),
@@ -185,6 +196,7 @@ impl App {
         let Some(unit) = self.hardware.arrival(pid) else {
             return;
         };
+        let choice = choice.filter(|c| c.can_reopen(pid));
         let key = key(pid, unit);
         if self.active_profiles().get(&key) == choice.as_ref() {
             return;
@@ -487,7 +499,7 @@ impl App {
         }
     }
     fn resume_choice(&mut self, pid: u16, mouse: bool, choice: Choice) -> bool {
-        if crate::catalog::restore::firmware_profiles(choice.model) {
+        if crate::catalog::restore::firmware_profiles(choice.model) || !choice.can_reopen(pid) {
             return false;
         }
         let name = &choice.name;
@@ -631,7 +643,8 @@ impl App {
                 .active_profiles()
                 .get(&key(s.pid, unit))
                 .is_some_and(|c| {
-                    c.references(s.model, &s.name)
+                    c.can_reopen(s.pid)
+                        && c.references(s.model, &s.name)
                         && matches!(&c.source, Source::Stored(slot) if slot == &s.slot)
                 })
         {

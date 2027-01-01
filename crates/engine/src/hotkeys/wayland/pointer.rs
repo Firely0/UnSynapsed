@@ -1,7 +1,7 @@
 //! Absolute RemoteDesktop motion is relative to the one selected display.
 //! Use its logical extent, never PipeWire video pixels or a monitor index.
 //! Never open a stream, read frames or request a persistent grant.
-//! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html
+//! <https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html>
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +28,8 @@ impl Position {
 impl Display {
     pub(super) async fn select(portal: &mut Portal, remote: &Path) -> Result<()> {
         let options = Options::from([
-            ("types", Value::from(1u32)),
-            ("multiple", Value::from(false)),
+            ("types", Variant::from(1u32)),
+            ("multiple", Variant::from(false)),
         ]);
         portal
             .request(
@@ -130,11 +130,8 @@ impl Access {
         };
         let [x, y] = d.coordinates(x, y);
         let wire = self.wire()?;
-        let bus = zbus::blocking::Connection::from(wire.bus.clone());
-        bus.call_method(
-            Some(wire.owner.as_str()),
-            ROOT,
-            Some(REMOTE),
+        wire.send(
+            REMOTE,
             "NotifyPointerMotionAbsolute",
             &(&wire.remote, Options::new(), d.node, x, y),
         )?;
@@ -148,20 +145,20 @@ mod tests {
 
     fn offer(node: u32, source: u32, size: (i32, i32), count: usize) -> Option<Display> {
         let props = Fields::from([
-            ("size".into(), Value::from(size).try_to_owned().ok()?),
+            ("size".into(), Variant::from(size).try_to_owned().ok()?),
             (
                 "source_type".into(),
-                Value::from(source).try_to_owned().ok()?,
+                Variant::from(source).try_to_owned().ok()?,
             ),
             (
                 "position".into(),
-                Value::from((-1920i32, 6i32)).try_to_owned().ok()?,
+                Variant::from((-1920i32, 6i32)).try_to_owned().ok()?,
             ),
         ]);
         let streams = vec![(node, props); count];
         Display::parse(&mut Fields::from([(
             "streams".into(),
-            Value::from(streams).try_to_owned().ok()?,
+            Variant::from(streams).try_to_owned().ok()?,
         )]))
     }
 

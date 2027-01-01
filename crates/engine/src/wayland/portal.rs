@@ -1,8 +1,8 @@
 //! The portal identifies a native app by its desktop file. Registration
 //! belongs to this peer and must precede the first portal method on it.
-//! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.host.portal.Registry.html
+//! <https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.host.portal.Registry.html>
 use std::collections::HashMap;
-use zbus::{Connection, Error, zvariant::Value};
+use zbus::{Connection, Error, Variant};
 
 pub const APP_ID: &str = "io.github.remesis.UnSynapsed";
 pub(crate) const SETUP: &str = "This desktop needs an app ID. Go to Settings > Devices > Wayland, add the portal entry and retry.";
@@ -11,7 +11,7 @@ pub(crate) async fn register(bus: &Connection) -> bool {
     // Older portals lack Registry. Sandboxed apps and some desktop
     // launchers already have an ID. Let the portal use its own identity
     // in those cases. Neither path grants access to any resource.
-    let options = HashMap::<&str, Value<'_>>::new();
+    let options = HashMap::<&str, Variant<'_>>::new();
     bus.call_method(
         Some("org.freedesktop.portal.Desktop"),
         "/org/freedesktop/portal/desktop",

@@ -1,7 +1,7 @@
 //! Installed, paired virtual devices. One direction per cable. Endpoint
 //! identities and labels stay in memory for this session only.
-//! https://vb-audio.com/Cable/
-//! https://github.com/ExistentialAudio/BlackHole
+//! <https://vb-audio.com/Cable/>
+//! <https://github.com/ExistentialAudio/BlackHole>
 use super::*;
 use crate::catalog::levels::{Channel, Flow};
 

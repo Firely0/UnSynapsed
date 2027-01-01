@@ -9,6 +9,8 @@ use std::{
 struct State {
     target: Cell<u8>,
     active: Cell<u8>,
+    refuse: Cell<bool>,
+    status: Cell<Option<u8>>,
     changes: RefCell<Vec<u8>>,
     bad_slot: Cell<bool>,
     fail_next: Cell<bool>,
@@ -38,7 +40,22 @@ impl Transport for Stub {
         self.reply[88] = self.reply[2..88].iter().fold(0, |a, b| a ^ b);
         Ok(())
     }
+    fn send_observed(&mut self, req: &[u8; 90], written: &Cell<bool>) -> Result<()> {
+        if req[7] == 0x37 && self.state.refuse.replace(false) {
+            // A different editor selected the very same map.
+            self.state.target.set(3);
+            bail!("Selection was not sent");
+        }
+        written.set(true);
+        self.send(req)
+    }
+
     fn recv(&mut self) -> Result<[u8; 90]> {
+        if self.reply[7] == 0x37
+            && let Some(status) = self.state.status.take()
+        {
+            self.reply[0] = status;
+        }
         if self.reply[7] == 0x37 && self.state.fail_next.replace(false) {
             bail!("Lost ACK")
         }
@@ -112,6 +129,35 @@ fn restores_on_lost_ack_and_inner_failure_but_never_retargets_another_editor() -
     assert_eq!(*s.changes.borrow(), [3, 1, 3, 1, 3]);
     Ok(())
 }
+#[test]
+fn a_matching_address_does_not_prove_a_refused_selection_was_ours() -> Result<()> {
+    for status in [Some(3), Some(5), Some(4), None] {
+        let (mut link, s) = device();
+        let address = Address::read(&mut link, 2)?;
+        s.status.set(status);
+        s.refuse.set(status.is_none());
+        let error = with_target(&mut link, address, true, |_| -> Result<()> {
+            panic!("Cannot edit without a confirmed address");
+        })
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::link::DeviceStatus>()
+                .and_then(|e| e.code_for(link.pid)),
+            status
+        );
+        // A timeout can leave our temporary selection active. A refusal cannot.
+        let expected: &[u8] = match status {
+            Some(4) => &[3, 1],
+            Some(_) => &[3],
+            None => &[],
+        };
+        assert_eq!(&*s.changes.borrow(), expected, "{status:?}");
+        assert_eq!(s.target.get(), if status == Some(4) { 1 } else { 3 });
+    }
+    Ok(())
+}
+
 #[test]
 fn unknown_maps_wrong_slots_and_stale_review_are_rejected() -> Result<()> {
     let (mut l, s) = device();

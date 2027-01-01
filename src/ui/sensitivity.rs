@@ -280,10 +280,8 @@ fn axis(
         let response = ui
             .interact(r, ui.id().with(("dpi-slider", id)), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
-        if (response.is_pointer_button_down_on()
-            || response.clicked_by(PointerButton::Primary)
-            || response.dragged())
-            && let Some(pos) = response.interact_pointer_pos()
+        if primary_pointer(&response)
+            && let Some(pos) = edit_position(&response)
         {
             *value = ruler.dpi_at(remap_clamp(pos.x, span.clone(), 0.0..=1.0));
         } else if let Some(n) = focus::adjust(
@@ -304,19 +302,11 @@ fn axis(
     input.spacing_mut().button_padding = vec2(2., 1.);
     input.visuals_mut().widgets.inactive.weak_bg_fill = PANEL;
     input.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-    let mut read_only = *value;
-    let edit_value = if editable {
-        &mut *value
-    } else {
-        &mut read_only
-    };
     let edit = input.add_sized(
         vec2(48., 24.),
-        DragValue::new(edit_value)
-            .range(ruler.min..=ruler.max)
-            .clamp_existing_to_range(false)
-            .update_while_editing(false)
-            .speed(ruler.input_step),
+        numeric_drag(value, ruler.min..=ruler.max, |field| {
+            field.update_while_editing(false).speed(ruler.input_step)
+        }),
     );
     if editable && edit.changed() {
         *value = ruler.quantize(*value as f32, ruler.input_step);

@@ -12,7 +12,7 @@ Remove serial numbers, usernames, and personal paths from screenshots and logs. 
 
 ## Improve a translation
 
-You can suggest a correction in an issue without building the app. Include the language, screen, current wording and suggested text. For clipped text, include a cropped screenshot and display scale.
+You can suggest a correction in an issue without building the app. Include the language, screen, current wording and suggested text. For clipped text, include the window size and display scale. A screenshot of the whole app window helps us reproduce it.
 
 For a wording fix, change just the value on the right in [your language's JSON file](locales/). For example, `"Settings": "設定"` maps the English label to Japanese. Keep numbered fields like `{0}` and line breaks intact. Run `cargo test --locked -p unsynapsed` from the repository root.
 
@@ -20,7 +20,9 @@ Adding or changing English UI text? Update every language in the same pull reque
 
 ## Change the code
 
-Follow the [build instructions](docs/guide.md#building). Keep changes focused, preserve offline use, and add a regression test for any bug you fix.
+Follow the [build instructions](docs/guide.md#building). Keep changes focused and preserve offline use. For a bug fix, add a regression test where feasible. If the failure depends on a setup you can’t reproduce, test the parts you can simulate and describe what still needs checking.
+
+While editing, test just the affected [crate](docs/guide.md#building), for example `cargo test --locked -p unsynapsed-engine`. Before submitting code, run the workspace checks.
 
 ```sh
 cargo fmt --all -- --check
@@ -29,7 +31,7 @@ cargo test --locked
 cargo check --locked --config profile.dev.package.unsynapsed.debug-assertions=false
 ```
 
-For a faster edit cycle, name the [crate](docs/guide.md#building) you are changing, for example `cargo test --locked -p unsynapsed-engine`.
+Before removing a workaround, check why it was added. Cover the original case and the new one. Keep code moves separate from behavior changes so reviewers can compare them easily.
 
 Keep synthetic device and profile data in a temporary directory. Test library overrides apply to the current thread. Pass an explicit temporary path to any worker that needs the same files.
 
@@ -41,8 +43,9 @@ For [macro imports](docs/guide.md#supported-macro-sources), use a small syntheti
 
 ### Shared features
 
-- Check the feature on each eligible connection. Reuse the [shared UI labels](AGENTS.md#feature-disclosures-and-welcome) to explain when a feature requires the running app or a particular operating system. Welcome should use the same checks as the device page. Test both the available and unavailable cases.
-- Keep previews read-only and keep temporary overrides separate from saved profiles and device memory. Test recovery after a timeout and after replacing a device with the same model.
+- Check which models and connections share the change. Use simulated replies to cover distinct protocols. Where possible, include a second supported device and a nearby unsupported variant. Reuse the [shared UI labels](AGENTS.md#feature-disclosures-and-welcome) to explain when a feature requires the running app or a particular operating system. Welcome should use the same checks as the device page. Test both the available and unavailable cases.
+- Keep previews read-only and temporary overrides separate from saved profiles and device memory. Test a completed edit and a canceled one. Try switching profiles during an edit or reconnecting a device of the same model before a reply.
+- Test a blocked request, a refused write and a lost reply separately. A blocked request sends no write. A refusal must leave matching changes from other apps alone. After a timeout, check the actual value before attempting recovery.
 - For a remap, say what the button normally sends, which app had focus, whether the original action also ran and what happened on release or a change of focus.
 - For [local API](docs/local-api.md) changes, keep the [schema](docs/local-api.openapi.json), documentation and tests in sync. Use existing cached readings, preserve unknown values and keep access optional, authenticated and read-only.
 
@@ -54,13 +57,21 @@ Before a live write, back up your settings and check how to restore them. Read t
 
 ## Open a pull request
 
-Describe the change, how you tested it, and what remains unverified. Distinguish simulated results from physical device tests. Include a screenshot for visible UI changes.
+Describe the change, which existing behavior you checked, how you tested it and what remains unverified. Distinguish simulated results from physical device tests.
+
+For visible UI changes, attach **Before** (base branch) and **After** (your change) screenshots to the [PR description](docs/pull_request_template.md). Capture the entire app window, edge to edge. Use the default **1280 × 910** window at 100% display scale when practical.
+
+Keep the view, sample data, language, scroll position, window size and scale the same in both shots. For a [layout fix](locales/README.md#check-a-layout-change), use the settings that reproduce the problem, even if they differ from the defaults. Include the OS, language, window size and scale in the description.
+
+One pair per distinct layout is enough, even when many devices or languages share it. A new screen only needs **After**. If you can’t capture a view, explain why and give steps to reproduce it.
 
 Keep private captures, vendor software, signing keys, and generated builds out of commits. Contributions use the project's [MIT license](LICENSE).
 
 ## Checks and test builds
 
-For documentation alone, run `git diff --check`. [Native checks](.github/workflows/ci.yml) use a quick diff check for recognized docs, including `locales/README.md`. Translation JSON, bundled assets and the embedded flag license are part of the app and run the code checks.
+For documentation alone, check links and examples. Run `git diff --check` for unstaged edits and `git diff --cached --check` for staged edits. [Native checks](.github/workflows/ci.yml) use a quick diff check for recognized docs, including `locales/README.md`. Translation JSON, bundled assets and the embedded flag license are part of the app and run the code checks.
+
+The Linux job also checks the manifest and changelog tools with `python3 -IB -m unittest discover -s tools` and the catalog site with `python3 -B -m unittest website.test_build`. Both suites use offline fixtures.
 
 Draft code PRs run the Linux checks. Mark a PR ready for review to run Windows, Linux and macOS. A new push replaces older automatic checks on the same PR.
 

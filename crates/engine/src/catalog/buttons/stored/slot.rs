@@ -190,9 +190,7 @@ impl Session {
         // An unrelated slot's name must not delay or invalidate a live edit.
         let (slot, driver) = onboard::active_key(link, id)?;
         ensure!(
-            !driver
-                && !slot.label.trim().is_empty()
-                && (id == 1 || slot.identity.is_some_and(|v| v != [0; 16])),
+            !driver && !slot.label.trim().is_empty() && slot.identifies_bank(),
             "Select a named standalone slot first"
         );
         let device = device(link)?;

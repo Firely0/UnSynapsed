@@ -37,8 +37,11 @@ fn bindings(keys: &Routes, map: &Keymap, state: &State) -> BTreeSet<Chord> {
 
 fn edge(state: &State, bound: &BTreeSet<Chord>, usage: u8, down: bool, events: &Events) {
     let key = Chord { usage, mods: 0 };
-    let at = Instant::now();
-    if !state.closed.load(Ordering::SeqCst) && bound.contains(&key) && state.update(key, down, at) {
+    let at = PressTime::now();
+    if !state.closed.load(Ordering::SeqCst)
+        && bound.contains(&key)
+        && state.update(key, down, at.instant())
+    {
         events.notify_at(key, at);
     }
 }
@@ -183,7 +186,7 @@ mod tests {
         assert_eq!(sent.len(), 2);
         let press = sent[1];
         assert_eq!(press.key, f(104));
-        assert!(s.pressed(press.key, Some((press.key, press.at))));
+        assert!(s.pressed(press.key, Some((press.key, press.at.instant()))));
         s.closed.store(true, Ordering::SeqCst);
         edge(&s, &bound, 104, false, &events);
         edge(&s, &bound, 104, true, &events);

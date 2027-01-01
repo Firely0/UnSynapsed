@@ -81,6 +81,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Test offline catalog and release tools
+        if: runner.os == 'Linux'
+        run: |
+          python3 -IB -m unittest discover -s tools
+          python3 -B -m unittest website.test_build
       - run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check

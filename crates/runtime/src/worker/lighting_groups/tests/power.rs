@@ -10,6 +10,7 @@ fn awake() -> Result<Session> {
         usb: vec![DOCK],
         arrivals: [(DOCK, Unit::new(DOCK, b"dock", 1))].into(),
         observed_slot: Some(1),
+        observed_key: Some(Slot::named(1, "Default")),
         ..Default::default()
     };
     s.reconcile_device_lighting();

@@ -23,6 +23,7 @@ pub(super) struct State {
     pub(super) identity: u8,
     reject_default_name: bool,
     lose_ack: bool,
+    pub(super) set_status: Option<(u8, u8)>,
     pub(super) fail_lighting: Option<(u8, u8)>,
     pub(super) replace_profile: Option<(u8, u8)>,
     pub(super) writes: Vec<Vec<u8>>,
@@ -98,6 +99,14 @@ impl Transport for Device {
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
         let mut b = self.request;
+        // Leave the matching value in the simulator, as if a competing
+        // editor selected it just as our own SET was refused.
+        if let Some((op, status)) = self.state.borrow().set_status
+            && b[6..8] == [15, op]
+        {
+            b[0] = status;
+            return Ok(b);
+        }
         let s = self.state.borrow();
         let zone = if self.lights.pid == 0xa4 { 10 } else { 5 };
         let data = match (b[6], b[7]) {
@@ -164,6 +173,7 @@ pub(super) fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         identity: 7,
         reject_default_name: false,
         lose_ack: false,
+        set_status: None,
         fail_lighting: None,
         replace_profile: None,
         writes: Vec::new(),
@@ -223,11 +233,33 @@ fn deathstalker_studio_keeps_the_parameter_and_restores_only_live_lighting() -> 
 }
 
 #[test]
+fn a_rejected_zone_edit_does_not_own_a_matching_effect_or_brightness() -> Result<()> {
+    for op in [2, 4] {
+        let (mut player, state) = deathstalker(&[0])?;
+        state.borrow_mut().set_status = Some((op, 5));
+        let error = player.frame().unwrap_err();
+        assert!(error.is::<crate::link::DeviceStatus>());
+        let zone = &player.zones[&5];
+        assert_eq!(zone.last.level, zone.saved.level);
+        assert_eq!(zone.last.color == zone.saved.color, op == 2);
+        // A refused brightness SET leaves the previous effect change
+        // owned, but the new external level prevents a safe restore.
+        assert_eq!(player.restore().is_err(), op == 4);
+        let mut expected = vec![vec![15, 2, 0, 5, 3, 0, 0, 0]];
+        if op == 4 {
+            expected.push(vec![15, 4, 0, 5, 84]);
+        }
+        assert_eq!(state.borrow().writes, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn chroma_studio_probe_rejects_a_replaced_profile_without_writes() -> Result<()> {
     let (player, state) = deathstalker(&[0])?;
     let pid = player.link.pid;
     let mut bank = Bank::default();
-    bank.0.insert(Output::Product(pid), player);
+    bank.players.insert(Output::Product(pid), player);
     let routes = radio::Routes::new();
     assert_eq!(bank.probe(pid, &routes)?.lighting_map(), Some((1, true)));
     state.borrow_mut().identity += 1;
@@ -295,7 +327,7 @@ fn deathstalker_reactive_uses_the_advertised_preset_and_restores_both_values() -
     let p = Player::prepare(l, &routes, &panel, &group, program, None)?;
     assert!(p.stream.is_none());
     let mut bank = Bank::default();
-    bank.0.insert(Output::Product(0x295), p);
+    bank.players.insert(Output::Product(0x295), p);
     assert!(!bank.animated());
     assert_eq!(bank.sample_keys(), None);
     assert!(state.borrow().writes.is_empty());
@@ -1009,7 +1041,7 @@ fn committed_restart_restores_the_huntsman_before_the_next_startup_probe() -> Re
         assert_eq!(state.borrow().writes.len(), before);
         state.borrow_mut().lose_ack = lost_ack;
         let mut bank = Bank::default();
-        bank.0.insert(Output::Product(pid), player);
+        bank.players.insert(Output::Product(pid), player);
         with_recovery_deadline(Instant::now() + Duration::from_secs(5), || {
             bank.stop(None, None, None)
         })?;
@@ -1097,10 +1129,10 @@ fn shutdown_release_refuses_changed_or_expired_keyboard_receipts() -> Result<()>
                 _ => unreachable!(),
             }
             let mut bank = Bank::default();
-            bank.0.insert(Output::Product(pid), player);
+            bank.players.insert(Output::Product(pid), player);
             let result = with_recovery_deadline(deadline, || bank.stop(None, None, None));
             assert_eq!(state.borrow().writes.len(), before, "{change}");
-            assert!(bank.0.is_empty());
+            assert!(bank.players.is_empty());
             assert_eq!(result.is_ok(), change == "disabled", "{change}");
             Ok(())
         })?;
@@ -1234,6 +1266,32 @@ fn keyboards_play_the_selected_us_key_at_the_verified_wire_address() -> Result<(
 }
 
 #[test]
+fn a_compact_custom_echo_can_settle_a_timeout_but_not_a_rejected_activation() -> Result<()> {
+    for status in [3, 4, 5] {
+        let (mut player, state) = keyboard_player(0x022a, 6, 22, 0x62)?;
+        state.borrow_mut().set_status = Some((2, status));
+        let result = player.frame();
+        state.borrow_mut().set_status = None;
+        if status == 4 {
+            result?;
+            player.restore()?;
+            let writes = &state.borrow().writes;
+            assert_eq!(writes.iter().filter(|w| w[1] == 3).count(), 6);
+            assert_eq!(writes.iter().filter(|w| w[1] == 2).count(), 2);
+            assert_eq!(
+                writes[writes.len() - 2],
+                [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]
+            );
+        } else {
+            assert!(result.unwrap_err().is::<crate::link::DeviceStatus>());
+            player.restore()?;
+            assert_eq!(state.borrow().writes, [vec![15, 2, 0, 0, 8, 0, 0, 0]]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn tkl_and_tartarus_confirm_custom_before_rows_and_restore_after_a_dropped_row() -> Result<()> {
     for (pid, rows, cols, key) in [(0x0298, 6, 17, 0x61), (0x022b, 4, 6, 0x41)] {
         let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
@@ -1268,7 +1326,7 @@ fn tartarus_can_reinspect_its_own_short_custom_echo_but_never_adopt_another_stre
     let output = Output::Product(0x022b);
     let routes = radio::Routes::new();
     assert!(Panel::capture(&mut player.link, &routes).is_err());
-    bank.0.insert(output, player);
+    bank.players.insert(output, player);
     let panel = bank.probe(0x022b, &routes)?;
     assert_eq!(panel.lighting_map(), Some((0, true)));
     assert_eq!(panel.slot(), None);
@@ -1286,7 +1344,7 @@ fn live_key_frames_yield_on_disconnect_opt_out_or_another_controller() -> Result
             player.verified -= Duration::from_secs(2);
             let original = state.borrow().writes.clone();
             let mut bank = Bank::default();
-            bank.0.insert(Output::Product(pid), player);
+            bank.players.insert(Output::Product(pid), player);
             match reason {
                 "disconnect" => bank.retain(&[]),
                 "opt-out" => bank.relinquish(),
@@ -1395,17 +1453,18 @@ fn only_direct_quick_matrices_share_the_shorter_quiet_period() -> Result<()> {
                 elapsed as u32
             );
         }
-        bank.0.insert(target, player);
+        bank.players.insert(target, player);
         assert_eq!(bank.fast_matrix(), eligible, "{pid:04X}");
         assert_eq!(
             bank.frame_interval(),
             Rate::new(if pid == 0x028d { 30 } else { 15 }).interval()
         );
     }
-    bank.0.remove(&Output::Product(PRODUCTS[&0x02d7].model));
+    bank.players
+        .remove(&Output::Product(PRODUCTS[&0x02d7].model));
     assert!(bank.fast_matrix());
     let (ambient, _) = ambient_keyboard()?;
-    bank.0
+    bank.players
         .insert(Output::Product(PRODUCTS[&ambient.link.pid].model), ambient);
     assert!(!bank.fast_matrix());
     for (pid, rows, cols, key, eligible) in [
@@ -1571,7 +1630,7 @@ fn output_grant_is_required_and_revocation_restores_the_checked_backlight() -> R
         let player = session.during(prepare)?;
         assert!(state.borrow().writes.is_empty());
         let mut bank = Bank::default();
-        bank.0.insert(target, player);
+        bank.players.insert(target, player);
         let rows = || {
             state
                 .borrow()
@@ -1618,7 +1677,7 @@ fn output_grant_is_required_and_revocation_restores_the_checked_backlight() -> R
         }
         let error = bank.tick().unwrap_err();
         assert_eq!(error.root_cause().to_string(), reason);
-        assert!(bank.0.is_empty());
+        assert!(bank.players.is_empty());
         assert_eq!(rows(), frames);
         let last = state.borrow();
         let restored = last.writes.iter().rev().find(|row| row[1] == 2).unwrap();
@@ -1772,7 +1831,7 @@ fn same_native_group_keeps_one_wake_when_transfer_times_diverge() -> Result<()> 
     player.frame_in(&mut batch)?;
     let mut bank = Bank::default();
     let target = Output::Product(player.link.pid);
-    bank.0.insert(target, player);
+    bank.players.insert(target, player);
 
     let mut link = LiveEffects::lit_mock()?;
     let mut live = LiveEffects::default();
@@ -1803,10 +1862,10 @@ fn same_native_group_keeps_one_wake_when_transfer_times_diverge() -> Result<()> 
     assert_eq!(live.frame_deadlines(late, &bank, early), (late, late));
 
     // Coincident timestamps do not couple two independent captures.
-    bank.0.get_mut(&target).unwrap().token += 1;
+    bank.players.get_mut(&target).unwrap().token += 1;
     assert_eq!(live.frame_deadlines(early, &bank, late), (early, late));
     live.stop_preview(&mut link, Some(token))?;
-    bank.0.remove(&target).unwrap().restore()
+    bank.players.remove(&target).unwrap().restore()
 }
 
 #[test]
@@ -1820,14 +1879,15 @@ fn a_matrix_uses_its_selected_refresh_rate_without_speeding_up_other_effects() -
     let fast = Rate::new(30);
     t.layers[0].projection.as_mut().unwrap().rate = fast;
     let mut bank = Bank::default();
-    bank.0.insert(Output::Product(player.link.pid), player);
+    bank.players
+        .insert(Output::Product(player.link.pid), player);
     assert_eq!(bank.frame_interval(), fast.interval());
     for other in [Rate::TWO.interval(), FRAME] {
         for periods in [[other, fast.interval()], [fast.interval(), other]] {
             assert_eq!(FrameDeadline::interval(periods.into_iter()), FRAME);
         }
     }
-    let mut program = bank.0.values().next().unwrap().program.clone();
+    let mut program = bank.players.values().next().unwrap().program.clone();
     let Program::Layers(t) = &mut program else {
         unreachable!()
     };
@@ -1854,9 +1914,9 @@ fn only_a_measured_native_scene_waits_for_the_read_deadline() -> Result<()> {
     let mut bank = Bank::default();
     let target = Output::Product(player.link.pid);
     let start = Instant::now();
-    bank.0.insert(target, player);
+    bank.players.insert(target, player);
     assert_eq!(bank.frame_deadline(start).at, start);
-    let p = bank.0.get_mut(&target).unwrap();
+    let p = bank.players.get_mut(&target).unwrap();
     let mut batch = ambient::Batch::synthetic(p.token, AREA, Grid([[41; 3]; TILES]));
     assert!(p.ambient.refresh(&mut p.program, p.token, &mut batch)?);
     let due = bank.frame_deadline(start).at;
@@ -1875,11 +1935,11 @@ fn only_a_measured_native_scene_waits_for_the_read_deadline() -> Result<()> {
     let (mut other, _) = deathstalker(&[0])?;
     other.program = Program::Layers(Default::default());
     let second = Output::Product(other.link.pid);
-    bank.0.insert(second, other);
+    bank.players.insert(second, other);
     assert_eq!(bank.frame_deadline(floor).at, floor);
-    bank.0.remove(&second);
+    bank.players.remove(&second);
     assert_eq!(bank.frame_deadline(floor).at, due);
-    bank.0.get_mut(&target).unwrap().ambient.interrupt();
+    bank.players.get_mut(&target).unwrap().ambient.interrupt();
     assert_eq!(bank.frame_deadline(floor).at, floor);
     assert!(state.borrow().writes.is_empty());
     Ok(())
@@ -1914,12 +1974,12 @@ fn brightness_rollback_after_a_failed_sample_keeps_only_the_last_verified_colors
     let start = state.borrow().writes.len();
     assert!(start > 0);
     let mut bank = Bank::default();
-    bank.0.insert(target, player);
+    bank.players.insert(target, player);
     // No sample is available during this adjustment. A second capture
     // during rollback would fail too and report an unverified level.
     let e = dim(&mut bank, pid, None).unwrap_err();
     assert_eq!(e.to_string(), "Could not read the selected screen region.");
-    let mut player = bank.0.remove(&target).unwrap();
+    let mut player = bank.players.remove(&target).unwrap();
     assert_eq!(player.program, previous);
     let mut later = ambient::Batch::synthetic(player.token, AREA, Grid([[207; 3]; TILES]));
     player.frame_in(&mut later)?;
@@ -1937,7 +1997,7 @@ fn a_stale_dial_request_is_harmless_but_a_changed_lighting_key_ends_capture() ->
         let pid = player.link.pid;
         let target = Output::Product(pid);
         let mut bank = Bank::default();
-        bank.0.insert(target, player);
+        bank.players.insert(target, player);
         if !stale {
             state.borrow_mut().slot = 2;
         }
@@ -1945,7 +2005,7 @@ fn a_stale_dial_request_is_harmless_but_a_changed_lighting_key_ends_capture() ->
         assert!(dim(&mut bank, pid, Some(wanted)).is_err());
         assert!(state.borrow().writes.is_empty());
         state.borrow_mut().slot = 1;
-        let mut p = bank.0.remove(&target).unwrap();
+        let mut p = bank.players.remove(&target).unwrap();
         let mut batch = ambient::Batch::synthetic(p.token, AREA, Grid([[41; 3]; TILES]));
         let ready = p.ambient.refresh(&mut p.program, p.token, &mut batch);
         if stale {
@@ -2264,7 +2324,7 @@ fn battery_effect_follows_one_live_mouse_then_restores_without_a_brightness_writ
     bank.dock_levels(&devices, &[], &routes, &levels);
     bank.prepare_dock(pid, &mut program)?;
     let player = Player::prepare(link, &routes, &panel, &group, program, None)?;
-    bank.0.insert(target, player);
+    bank.players.insert(target, player);
     bank.tick()?;
     bank.tick()?;
     levels.insert(0x7b, (45, crate::catalog::Charge::Known(true)));
@@ -2274,7 +2334,7 @@ fn battery_effect_follows_one_live_mouse_then_restores_without_a_brightness_writ
     devices.insert(0x7b, Unit::new(0x7b, b"mouse", 1));
     bank.dock_levels(&devices, &[], &routes, &levels);
     assert!(bank.tick().is_err());
-    assert!(bank.0.is_empty());
+    assert!(bank.players.is_empty());
     assert_eq!(
         state.borrow().writes,
         [

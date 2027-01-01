@@ -332,8 +332,11 @@ impl Service {
     }
 
     fn fresh(&self, h: &impl Host) -> Result<View> {
+        self.checked_view(h.panel()?.normalize()?)
+    }
+
+    fn checked_view(&self, current: Panel) -> Result<View> {
         let mut v = self.panel.clone().context("Read the display first")?;
-        let current = h.panel()?.normalize()?;
         ensure!(
             v.panel.same_screen(&current) && v.panel.rate == current.rate,
             "Display settings changed. Read controls again."
@@ -549,7 +552,16 @@ impl Service {
             } else {
                 self.restore?
             };
-            let result = self.fresh(h).and_then(|v| self.rate(h, v, target));
+            let current = h.panel().and_then(Panel::normalize);
+            if current.is_err() && source == Some(Source::Plugged) {
+                // Plugging in can briefly remove the output. Retain the
+                // battery rate we own until the original panel returns.
+                self.arm_revert(v.clone(), target);
+                return None;
+            }
+            let result = current
+                .and_then(|panel| self.checked_view(panel))
+                .and_then(|v| self.rate(h, v, target));
             if result.is_err() {
                 if self.recovery.is_none() {
                     *self = Self::default()

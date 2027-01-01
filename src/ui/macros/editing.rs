@@ -379,18 +379,16 @@ impl App {
         });
         match settings.mode {
             Timing::Fixed => {
-                ui.add(
-                    DragValue::new(&mut settings.fixed_ms)
-                        .range(1..=60000)
-                        .suffix(" ms"),
-                );
+                ui.add(numeric_drag(&mut settings.fixed_ms, 1..=60000, |field| {
+                    field.suffix(" ms")
+                }));
             }
             Timing::Random => {
                 ui.horizontal_wrapped(|ui| {
                     let [lo, hi] = &mut settings.random;
-                    ui.add(DragValue::new(lo).range(0..=5000).suffix(" ms"));
+                    ui.add(numeric_drag(lo, 0..=5000, |field| field.suffix(" ms")));
                     ui.label(tr("to"));
-                    ui.add(DragValue::new(hi).range(0..=5000).suffix(" ms"));
+                    ui.add(numeric_drag(hi, 0..=5000, |field| field.suffix(" ms")));
                 });
                 caption(
                     ui,
@@ -408,11 +406,9 @@ impl App {
                 );
             }
             Timing::Scale => {
-                ui.add(
-                    DragValue::new(&mut settings.percent)
-                        .range(1..=1000)
-                        .suffix(tr("% of original")),
-                );
+                ui.add(numeric_drag(&mut settings.percent, 1..=1000, |field| {
+                    field.suffix(tr("% of original"))
+                }));
             }
             Timing::Remove => {
                 caption(ui, tr("Remove only delay events from this selection."));

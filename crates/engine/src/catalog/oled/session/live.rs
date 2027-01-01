@@ -2,6 +2,7 @@
 //! No background writer is started by a read, import or profile change.
 use super::*;
 use crate::catalog::oled::stats::{Program, Readings};
+use crate::catalog::units::{self, Scope, Unit};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -122,20 +123,35 @@ impl Feed {
 }
 #[derive(Default)]
 pub struct Shows {
-    systems: BTreeMap<u16, Feed>,
-    meters: BTreeMap<u16, visualizer::Stream>,
+    systems: BTreeMap<Unit, Feed>,
+    meters: BTreeMap<Unit, visualizer::Stream>,
 }
+
+// An inspection releases the stream's port. Reopening must use the same
+// physical arrival, even if another display has identical content.
+fn tick_display(
+    unit: Unit,
+    arrivals: &BTreeMap<u16, Unit>,
+    tick: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if arrivals.get(&unit.pid) != Some(&unit) {
+        return Ok(false);
+    }
+    Scope::Device(unit).run(tick)?;
+    Ok(true)
+}
+
 impl Shows {
     pub fn status(&self) -> Vec<u16> {
         self.systems
             .keys()
             .chain(self.meters.keys())
-            .copied()
+            .map(|unit| unit.pid)
             .collect()
     }
     pub fn stop(&mut self, pid: u16) {
-        self.systems.remove(&pid);
-        self.meters.remove(&pid);
+        self.systems.retain(|unit, _| unit.pid != pid);
+        self.meters.retain(|unit, _| unit.pid != pid);
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.systems
@@ -144,42 +160,42 @@ impl Shows {
             .chain(self.meters.values().map(|f| f.next))
             .min()
     }
-    pub fn tick(&mut self, now: Instant, connected: &[u16], mut error: impl FnMut(String)) {
-        self.meters.retain(|pid, f| {
-            if !connected.contains(pid) {
-                return false;
-            }
-            if let Err(e) = f.tick(now) {
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        arrivals: &BTreeMap<u16, Unit>,
+        mut error: impl FnMut(String),
+    ) {
+        self.meters.retain(|&unit, f| {
+            tick_display(unit, arrivals, || f.tick(now)).unwrap_or_else(|e| {
                 error(format!("Live Audio Meter stopped. {e:#}"));
-                return false;
-            }
-            true
+                false
+            })
         });
-        self.systems.retain(|pid, f| {
-            if !connected.contains(pid) {
-                return false;
-            }
-            if let Err(e) = f.tick(now) {
+        self.systems.retain(|&unit, f| {
+            tick_display(unit, arrivals, || f.tick(now)).unwrap_or_else(|e| {
                 error(format!("Live system information stopped. {e:#}"));
-                return false;
-            }
-            true
+                false
+            })
         });
     }
     pub fn run(&mut self, request: Request) -> Result<View> {
         let pid = request.pid;
+        let unit = units::selected()
+            .filter(|unit| unit.pid == pid && !unit.bluetooth)
+            .context("The display is disconnected.")?;
         let meter = match &request.edit {
             Some((_, Edit::Audio(plan))) => Some(plan.clone()),
             _ => None,
         };
-        if let Some(feed) = self.meters.get_mut(&pid) {
+        if let Some(feed) = self.meters.get_mut(&unit) {
             feed.port = None;
         }
         let play = match &request.edit {
             Some((_, Edit::System(plan))) => Some(plan.clone()),
             _ => None,
         };
-        if let Some(feed) = self.systems.get_mut(&pid) {
+        if let Some(feed) = self.systems.get_mut(&unit) {
             feed.port = None;
         }
         let mut port = Screen::open(pid)?;
@@ -189,7 +205,7 @@ impl Shows {
             if plan.live() {
                 let state = result.audio.context("Could not verify the audio display")?;
                 self.meters
-                    .insert(pid, visualizer::Stream::start(plan, state, port));
+                    .insert(unit, visualizer::Stream::start(plan, state, port));
             }
         } else if let Some(plan) = play {
             self.stop(pid);
@@ -205,13 +221,13 @@ impl Shows {
                 next: now + Duration::from_secs(1),
                 check: now,
             };
-            self.systems.insert(pid, feed);
+            self.systems.insert(unit, feed);
         } else {
             if result.active != 6 {
-                self.systems.remove(&pid);
+                self.systems.remove(&unit);
             }
             if result.active != 5 {
-                self.meters.remove(&pid);
+                self.meters.remove(&unit);
             }
         }
         Ok(result)

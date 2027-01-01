@@ -13,6 +13,59 @@ pub(super) fn keeps_reading((was_blocked, old): (bool, u64), (blocked, new): (bo
 }
 
 impl Session {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn apply_desktop_lighting(
+        &mut self,
+        power: power_events::Pending,
+        transition: bool,
+        send: &impl Fn(Reply),
+    ) {
+        let caps = power.capabilities;
+        let blocked = power.sleeping || power.shutting_down;
+        let resumed = !blocked && transition;
+        #[cfg(windows)]
+        if resumed {
+            self.revalidate_lighting_owners_on_wake();
+        }
+        // Losing a listener may restore a sleep-only rule.
+        // Keep that work out of pairing and behind the same
+        // ownership check as an ordinary resume.
+        if let Err(e) = self
+            .adaptive
+            .set_desktop_capabilities(caps, &mut self.panels)
+        {
+            send(Reply::Error(format!("{e:#}")));
+        }
+        if self.lighting.needs_sleep() && (transition || !(caps.sleep || caps.shutdown)) {
+            let event = if !(caps.sleep || caps.shutdown) {
+                PowerEvent::Unavailable
+            } else if blocked {
+                PowerEvent::Sleep
+            } else {
+                PowerEvent::Wake
+            };
+            self.managed_lighting(|s| {
+                let dock = s.arrival(DOCK);
+                dedicated_lighting(
+                    &mut s.lighting,
+                    s.link.as_mut(),
+                    &mut s.live,
+                    &mut s.games,
+                    Some((event, dock)),
+                    send,
+                );
+            });
+        }
+        if let Err(e) = self.adaptive.desktop_power_event(
+            &mut self.panels,
+            power.sleeping,
+            power.shutting_down,
+            resumed,
+        ) {
+            send(Reply::Error(format!("{e:#}")));
+        }
+    }
+
     /// Only called during a system transition. Explicit stops and permission
     /// changes still take priority. A group edit must pass for every output.
     pub(super) fn interrupts_sleep(&self, job: &Job) -> bool {
@@ -89,7 +142,7 @@ impl Session {
             }),
             // A brightness shortcut or reconnect can cover independent
             // settings. Check each output at its own dispatch point.
-            Job::GlobalBrightness(_) | Job::RestoreSettings(_) | Job::ReviewOnboard(_) => false,
+            Job::GlobalBrightness(..) | Job::RestoreSettings(_) | Job::ReviewOnboard(_) => false,
             // Smart Dimming changes a stored motion preference only.
             Job::Change(c) if c.control == crate::catalog::Control::SmartDimming => false,
             #[cfg(windows)]

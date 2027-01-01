@@ -495,7 +495,9 @@ fn chroma(app: &App, ui: &mut Ui, v: &mut Option<Action>) {
                         l.speed = n as u8 + 1;
                     }
                 }
-                ui.add(Slider::new(&mut l.level, 1..=100).suffix("%"));
+                ui.add(numeric_slider(&mut l.level, 1..=100, |field| {
+                    field.suffix("%")
+                }));
             }
             ui.checkbox(sync, tr("Apply to other Chroma-enabled devices"));
         }
@@ -738,6 +740,22 @@ mod tests {
                 .fits(Kind::Chroma, 0)
             );
         }
+    }
+
+    #[test]
+    fn stand_brightness_only_changes_on_a_primary_drag() {
+        let app = App::workspace(&Context::default());
+        let action = Action::Quick {
+            light: Light {
+                effect: 4,
+                level: 60,
+                ..Default::default()
+            },
+            sync: false,
+        };
+        crate::ui::test_input::assert_primary_field(Some(action), "60", |ui, draft| {
+            chroma(&app, ui, draft)
+        });
     }
 
     #[test]

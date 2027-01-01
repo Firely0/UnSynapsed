@@ -1,5 +1,5 @@
 //! Local interpretations of the public WYVRN lighting vocabulary.
-//! https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/
+//! <https://doc.wyvrn.com/docs/wyvrn-sdk/wyvrn-effects-library/>
 //! No vendor clips or game-specific assets are loaded. A user's own clip
 //! for the same name and canvas takes precedence.
 use super::{Frame, Kind};

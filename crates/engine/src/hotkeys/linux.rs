@@ -110,7 +110,7 @@ impl Owner {
         let mut errors = Errors::new();
         let mut registered = BTreeMap::new();
         let masks = locks(&conn)?;
-        let started = Instant::now();
+        let started = PressTime::now();
         let range = conn.setup().min_keycode..=conn.setup().max_keycode;
         for k in keys {
             let Some(code) = crate::keycodes::code(k.usage)
@@ -157,7 +157,7 @@ impl Owner {
                     ) {
                         // Server timestamps and Instant have different origins. Count
                         // the full wait and previous drain against the UI lifetime.
-                        let at = std::mem::replace(&mut since, Instant::now());
+                        let at = std::mem::replace(&mut since, PressTime::now());
                         while let Some(event) = conn.poll_for_event()? {
                             match event {
                                 Event::KeyRelease(e) => edges.up(e.detail, e.time),
@@ -293,7 +293,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(Press {
             key,
-            at: Instant::now(),
+            at: PressTime::now(),
             window: Some(1),
         })
         .unwrap();

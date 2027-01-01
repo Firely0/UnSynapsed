@@ -365,8 +365,8 @@ mod tests {
                         .unwrap()
                         .signature = vec![2];
                 }
-                12 => app.close_audio_inputs(false),
-                13 => app.close_audio_inputs(true),
+                12 => app.close_live_inputs(false),
+                13 => app.close_live_inputs(true),
                 _ => {}
             }
             crate::ui::offscreen_frame(

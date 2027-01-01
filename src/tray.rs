@@ -1,9 +1,27 @@
+use eframe::egui::{Context, Id};
+
+// A second launch or an explicit Show can arrive while startup is still
+// waiting for the tray host. That request takes precedence over auto-hide.
+fn request_show(ctx: &Context) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("tray-show-requested"), ()));
+}
+
+pub(crate) fn show_requested(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<()>(Id::new("tray-show-requested")).is_some())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HideReason {
+    Startup,
+    Close,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Open,
     StopAppMic,
     Stored(crate::model::Slot),
-    Local(String),
+    Local { name: String, revision: [u8; 32] },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +41,14 @@ pub(crate) struct Item {
 }
 
 impl Item {
+    // Battery text and checkmarks can change while the menu is open.
+    // A stored slot's alias is part of the choice, even in a new language.
+    pub fn same_choice(&self, other: &Self) -> bool {
+        self.same_device(other)
+            && self.action == other.action
+            && (!matches!(self.action, Action::Stored(_)) || self.title == other.title)
+    }
+
     pub fn same_device(&self, other: &Self) -> bool {
         self.action != Action::StopAppMic
             && other.action != Action::StopAppMic

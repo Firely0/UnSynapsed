@@ -1,6 +1,62 @@
 use super::*;
 use crate::catalog::advanced::{Curve, Dynamic, MODES, Points};
 
+pub(super) fn sensitivity(
+    ui: &mut Ui,
+    pid: u16,
+    max: u16,
+    value: &mut Value,
+    options: &mut StageOptions,
+    header: Option<CardHeaderSwitch>,
+) {
+    let prior = *value;
+    sensitivity::catalog(ui, pid, max, value, options, header);
+    // The editor only draws active rows. An untouched hidden row
+    // in a hardware report must not trigger a stage-table write.
+    if let (
+        Value::Stages {
+            active: a,
+            count: n,
+            dpi: x,
+        },
+        Value::Stages {
+            active: b,
+            count: m,
+            dpi: y,
+        },
+    ) = (prior, *value)
+        && (a, n) == (b, m)
+        && x.get(..n as usize) == y.get(..m as usize)
+    {
+        *value = prior;
+    }
+}
+
+pub(super) fn surface_tracking(ui: &mut Ui, pid: u16, level: &mut Option<u8>) {
+    let mut manual = level.is_some();
+    let id = ui.id().with(("lift-off", pid));
+    preset_choices(ui, &mut manual, &[false, true], |manual| {
+        tr(if manual {
+            "Manual Calibration"
+        } else {
+            "Automatic"
+        })
+        .into()
+    });
+    match (manual, *level) {
+        (true, None) => *level = Some(ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(3)),
+        (false, Some(n)) => {
+            ui.data_mut(|d| d.insert_temp(id, n));
+            *level = None;
+        }
+        _ => {}
+    }
+    if let Some(n) = level {
+        ui.label(tr("Lift-off range"));
+        card_slider(ui, "lift-off-range", n, 1..=10, true);
+    }
+}
+
 pub(super) fn rotation(
     ui: &mut Ui,
     on: &mut bool,
@@ -263,9 +319,7 @@ fn dynamic_curve(ui: &mut Ui, v: &mut Dynamic, editable: bool) {
                 if held { 6. } else { 4. },
                 if held { INK } else { color },
             );
-            if response.dragged()
-                && let Some(pointer) = response.interact_pointer_pos()
-            {
+            if let Some(pointer) = primary_drag_position(&response) {
                 let sx = (pointer.x - graph.left()) / graph.width() * 7. * dx;
                 let sy = (graph.bottom() - pointer.y) / graph.height() * 6. * dy;
                 if let Ok(after) = Points::new(moved(
@@ -323,6 +377,18 @@ fn dynamic_curve(ui: &mut Ui, v: &mut Dynamic, editable: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_primary_drag_moves_a_dynamic_sensitivity_point() {
+        let v = Dynamic {
+            enabled: true,
+            mode: 3,
+            custom: Curve::Points(Points::preset(0)),
+        };
+        crate::ui::test_input::assert_primary_drag(v, 4., vec2(25., -20.), |ui, v| {
+            dynamic_curve(ui, v, true)
+        });
+    }
+
     #[test]
     fn drawing_dynamic_presets_preserves_the_original_curve() {
         for width in [420., 900.] {

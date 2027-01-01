@@ -23,7 +23,10 @@ fn power_dimming_and_integer_limits_are_independent() {
         Edit::Brightness(3).body(&light).unwrap(),
         r#"{"dimming":{"brightness":3}}"#
     );
-    assert!(Edit::Brightness(50).matches(&light));
+    assert!(
+        Edit::Brightness(50)
+            .confirmed(&fixture(r#","dimming":{"brightness":49}"#).unwrap(), &light)
+    );
     for invalid in [0, 1, 2, 50, 101] {
         assert!(Edit::Brightness(invalid).body(&light).is_err());
     }
@@ -143,6 +146,63 @@ fn streaming_key_is_optional_and_exact() {
         let e = response(&raw).err().unwrap();
         assert!(!e.to_string().contains(&raw));
     }
+}
+
+#[test]
+fn a_small_white_adjustment_waits_for_a_new_reading_without_repeating_the_write() -> Result<()> {
+    let white = |mirek| {
+        fixture(&format!(
+            r#","color_temperature":{{"mirek_valid":true,"mirek":{mirek},"mirek_schema":{{"mirek_minimum":160,"mirek_maximum":450}}}}"#
+        ))
+    };
+    let before = white(300)?;
+    let edit = Edit::Temperature(301);
+    let mut stale = before.clone();
+    stale.name = "Renamed".into();
+    assert!(!edit.confirmed(&before, &stale));
+    assert!(edit.confirmed(&before, &white(302)?));
+    let after = white(301)?;
+    let mut reads = [before.clone(), stale, after.clone()].into_iter();
+    let mut writes = 0;
+    let confirmed = change(
+        &before,
+        edit,
+        || Ok(reads.next().unwrap()),
+        |_| {
+            writes += 1;
+            Ok(vec![Changed {
+                rid: ID.into(),
+                rtype: "light".into(),
+            }])
+        },
+    )?;
+    assert_eq!(writes, 1);
+    assert_eq!(confirmed, after);
+    Ok(())
+}
+
+#[test]
+fn xy_tolerance_requires_a_new_color_or_a_confirmed_switch_out_of_white() -> Result<()> {
+    let white = fixture(
+        r#","color_temperature":{"mirek_valid":true,"mirek":300,"mirek_schema":{"mirek_minimum":160,"mirek_maximum":450}},"color":{"xy":{"x":0.48,"y":0.4}}"#,
+    )?;
+    let color =
+        fixture(r#","color_temperature":{"mirek_valid":false},"color":{"xy":{"x":0.48,"y":0.4}}"#)?;
+    let plain = fixture(r#","color":{"xy":{"x":0.48,"y":0.4}}"#)?;
+    let same_xy = Edit::Color(color.color.unwrap().xy);
+    assert!(same_xy.body(&white).is_ok());
+    assert!(same_xy.body(&plain).is_err());
+    assert!(!same_xy.confirmed(&white, &white));
+    assert!(!same_xy.confirmed(&white, &plain));
+    assert!(same_xy.confirmed(&white, &color));
+    let nearby = Edit::Color(Xy { x: 0.481, y: 0.4 });
+    let changed = fixture(r#","color":{"xy":{"x":0.4812,"y":0.4}}"#)?;
+    assert!(nearby.body(&plain).is_ok());
+    assert!(!nearby.confirmed(&plain, &plain));
+    assert!(nearby.confirmed(&plain, &changed));
+    let invalid = fixture(r#","color":{"xy":{"x":0.48,"y":0.0}}"#)?;
+    assert!(!Edit::Color(Xy { x: 0.48, y: 0.001 }).confirmed(&plain, &invalid));
+    Ok(())
 }
 
 #[test]

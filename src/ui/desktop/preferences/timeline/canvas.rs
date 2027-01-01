@@ -1237,8 +1237,13 @@ impl Canvas {
                 zoom = self.zoom;
             }
         }
-        if panning && response.dragged() {
-            self.pan += response.drag_delta();
+        let primary = primary_pointer(&response);
+        let dragging = primary && response.dragged();
+        if primary
+            && let Some(delta) = drag_step(&response)
+            && panning
+        {
+            self.pan += delta;
             self.drawing = None;
         }
         let k = base * zoom;
@@ -1264,16 +1269,16 @@ impl Canvas {
         art.outline(&p, view);
         let rects = display_cells(b.layout, view);
         let hit_at = |pt: Pos2| hit_cell(&rects, &art, pt, view);
-        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let pointer = edit_position(&response);
         let hot = response.hover_pos().and_then(hit_at);
         let centering =
             self.center && t.layers[active].kind.has_center() && t.layers[active].pixels.is_some();
-        if !centering || ui.input(|i| i.key_pressed(Key::Escape)) {
+        if !centering || ui.input(edit_cancelled) {
             self.center = false;
         }
-        if centering && !panning {
-            if let Some(point) = response.interact_pointer_pos()
-                && (response.clicked() || response.dragged())
+        if centering && !panning && primary {
+            if let Some(point) = pointer
+                && (response.clicked() || dragging || response.drag_stopped())
             {
                 let offset = view.local(point);
                 if t.layers[active].motion.canvas_center.is_some() {
@@ -1312,9 +1317,9 @@ impl Canvas {
                 hover.insert(c.id);
             }
         }
-        if response.hovered() || response.dragged() {
+        if response.hovered() || dragging {
             ui.ctx().set_cursor_icon(if panning {
-                if response.dragged() {
+                if dragging {
                     CursorIcon::Grabbing
                 } else {
                     CursorIcon::Grab
@@ -1323,8 +1328,7 @@ impl Canvas {
                 CursorIcon::Crosshair
             });
         }
-        let start = response.drag_started_by(PointerButton::Primary)
-            || response.clicked_by(PointerButton::Primary);
+        let start = primary && (response.drag_started() || response.clicked());
         let layer = &mut t.layers[active];
         if enabled
             && start
@@ -1349,6 +1353,7 @@ impl Canvas {
             });
         }
         if enabled
+            && primary
             && let Some(stroke) = &mut self.drawing
             && let Some(pt) = pointer
         {
@@ -1383,7 +1388,7 @@ impl Canvas {
                 b.set(layer, stroke.op.apply(&stroke.initial, &stroke.hits));
             }
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        if !primary || !ui.input(|i| i.pointer.primary_down()) {
             self.drawing = None;
         }
         let selected = b.selection(layer);

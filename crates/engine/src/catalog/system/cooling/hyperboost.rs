@@ -160,7 +160,7 @@ pub(super) struct Boost {
     pad: Pad,
     policy: Policy,
     previous: Setting,
-    touched: [bool; 4],
+    writes: FanWrites,
     temperatures: Option<Reader>,
 }
 
@@ -242,7 +242,7 @@ impl Boost {
             pad,
             policy,
             previous,
-            touched: [false; 4],
+            writes: FanWrites::default(),
             temperatures: None,
         })
     }
@@ -273,7 +273,7 @@ impl Boost {
             power,
             self.previous,
             target,
-            &mut self.touched,
+            &mut self.writes,
             |blade| {
                 pad.check()?;
                 ensure!(
@@ -333,7 +333,7 @@ impl Boost {
     }
 
     fn exit_mode(&self, blade: &mut Link, power: Power) -> Result<()> {
-        if !self.touched.contains(&true) {
+        if !self.writes.mode.contains(&true) {
             return Ok(());
         }
         let ids = read_ids(blade)?;
@@ -352,22 +352,48 @@ impl Boost {
         // A pair may latch only after the second fan command. If entry
         // was interrupted, only complete settings that we recognize.
         let mut restore = Vec::new();
-        for id in ids.into_iter().filter(|id| *id != 0) {
+        let mut other_preset = false;
+        for (id, touched) in ids
+            .into_iter()
+            .zip(self.writes.mode)
+            .filter(|(id, _)| *id != 0)
+        {
             let state = read_mode(blade, id)?;
-            if state == (MODE, false) {
+            if state.0 == MODE {
+                // A mirrored change is indistinguishable from an outside
+                // selection on a fan whose SET was refused or never sent.
+                ensure!(touched && !state.1, "Fan mode changed externally");
                 restore.push(id);
-            } else if state != (self.previous.code, false) && state != (target.code, false) {
-                ensure!(state.0 != MODE, "Fan mode changed externally");
-                // Another controller took ownership. Never override it.
+            } else if state != (target.code, false) {
+                other_preset = true;
             }
         }
-        for id in restore {
+        for &id in &restore {
+            ensure_power(blade, power, target)?;
+            if !self.writes.separate {
+                // Switching one selector can change both. Preserve a new
+                // preset even if it arrived during the adapter check.
+                ensure!(!other_preset, "Fan mode changed externally");
+                for peer in ids.into_iter().filter(|&p| p != 0 && p != id) {
+                    let now = read_mode(blade, peer)?;
+                    ensure!(
+                        now == (target.code, false)
+                            || (now == (MODE, false) && restore.contains(&peer)),
+                        "Fan mode changed externally"
+                    );
+                }
+            }
             match read_mode(blade, id)? {
                 (MODE, false) => {
-                    ensure_power(blade, power, target)?;
                     // A lost acknowledgement may still have lowered power.
                     // A paired EC can wait for both selectors before latching.
-                    if send_mode(blade, id, target.code, false).is_err() {
+                    let mut sent = false;
+                    if let Err(error) = send_mode(blade, id, (target.code, false), &mut sent) {
+                        // A refused selector cannot be retried through a mirror.
+                        // Other independent fans should still leave boost.
+                        if !sent && !self.writes.separate {
+                            return Err(error);
+                        }
                         settle(200);
                         ensure!(
                             matches!(read_mode(blade,id)?, (code, false)
@@ -408,6 +434,11 @@ impl Boost {
                 let _ = self.pad.set(policy::MAX_RPM);
             }
             bail!("Check that the Blade has left HyperBoost.");
+        }
+        if self.pad.needs_restore() {
+            // A refused attach can coincide with a different owner
+            // registering this same pad. Leave its cooling target alone.
+            self.pad.available(blade)?;
         }
         let pad = self.pad.restore();
         detached?;

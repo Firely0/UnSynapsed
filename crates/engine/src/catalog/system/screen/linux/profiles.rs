@@ -1,32 +1,30 @@
 use super::*;
+use crate::dbus::property;
 use std::collections::HashMap;
-use zbus::{
-    blocking::{Connection, Proxy},
-    zvariant::OwnedObjectPath as Path,
-};
+use zbus::{Connection, OwnedObjectPath as Path, Proxy};
 
 const COLOR: &str = "org.freedesktop.ColorManager";
 const DEVICE: &str = "org.freedesktop.ColorManager.Device";
 
-fn open() -> Result<Connection> {
-    Ok(
-        zbus::blocking::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")?
-            .method_timeout(Duration::from_millis(800))
-            .build()?,
+async fn open() -> Result<Connection> {
+    Ok(crate::dbus::connect(
+        zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket"),
+        Duration::from_millis(800),
     )
+    .await?)
 }
-fn find<'a>(bus: &'a Connection, output: &str, embedded: bool) -> Result<Proxy<'a>> {
-    let manager = Proxy::new(bus, COLOR, "/org/freedesktop/ColorManager", COLOR)?;
-    let devices: Vec<Path> = manager.call("GetDevicesByKind", &("display",))?;
+async fn find<'a>(bus: &'a Connection, output: &str, embedded: bool) -> Result<Proxy<'a>> {
+    let manager = Proxy::new(bus, COLOR, "/org/freedesktop/ColorManager", COLOR).await?;
+    let devices: Vec<Path> = manager.call("GetDevicesByKind", &("display",)).await?;
     let mut found = None;
     for path in devices {
-        let device = Proxy::new(bus, COLOR, path, DEVICE)?;
-        if device.get_property::<bool>("Embedded")? != embedded
-            || !device.get_property::<bool>("Enabled")?
+        let device = Proxy::new(bus, COLOR, path, DEVICE).await?;
+        if property::<bool>(&device, "Embedded").await? != embedded
+            || !property::<bool>(&device, "Enabled").await?
         {
             continue;
         }
-        let data: HashMap<String, String> = device.get_property("Metadata")?;
+        let data: HashMap<String, String> = property(&device, "Metadata").await?;
         if data.get("XRANDR_name").is_none_or(|n| n != output) {
             continue;
         }
@@ -36,8 +34,8 @@ fn find<'a>(bus: &'a Connection, output: &str, embedded: bool) -> Result<Proxy<'
     found.context("No color device for this screen")
 }
 
-fn list(bus: &Connection, d: &Proxy<'_>) -> Result<Vec<(String, Path)>> {
-    let items: Vec<Path> = d.get_property("Profiles")?;
+async fn list(bus: &Connection, d: &Proxy<'_>) -> Result<Vec<(String, Path)>> {
+    let items: Vec<Path> = property(d, "Profiles").await?;
     ensure!(
         !items.is_empty() && items.len() <= 64,
         "No active display profiles"
@@ -49,8 +47,9 @@ fn list(bus: &Connection, d: &Proxy<'_>) -> Result<Vec<(String, Path)>> {
             COLOR,
             path.clone(),
             "org.freedesktop.ColorManager.Profile",
-        )?;
-        let name: String = p.get_property("Filename")?;
+        )
+        .await?;
+        let name: String = property(&p, "Filename").await?;
         ensure!(
             !name.is_empty() && !result.iter().any(|(n, _)| n == &name),
             "Unidentified or ambiguous color profile"
@@ -60,10 +59,12 @@ fn list(bus: &Connection, d: &Proxy<'_>) -> Result<Vec<(String, Path)>> {
     Ok(result)
 }
 pub(super) fn read(output: &str, embedded: bool) -> Result<Profiles> {
-    let bus = open()?;
-    let d = find(&bus, output, embedded)?;
-    let items = list(&bus, &d)?;
-    describe(&items)
+    zbus::block_on(async {
+        let bus = open().await?;
+        let d = find(&bus, output, embedded).await?;
+        let items = list(&bus, &d).await?;
+        describe(&items)
+    })
 }
 
 // colord puts the active profile first. Record it before sorting the menu
@@ -83,18 +84,20 @@ fn describe(items: &[(String, Path)]) -> Result<Profiles> {
 }
 
 pub(super) fn select(output: &str, name: &str, embedded: bool, current: &Panel) -> Result<()> {
-    let bus = open()?;
-    let d = find(&bus, output, embedded)?;
-    let items = list(&bus, &d)?;
-    ensure!(
-        current.colors.as_ref().ok() == Some(&describe(&items)?),
-        "Display configuration changed"
-    );
-    let (_, p) = items
-        .into_iter()
-        .find(|(n, _)| n == name)
-        .context("Display profile is no longer available")?;
-    Ok(d.call("MakeProfileDefault", &(p,))?)
+    zbus::block_on(async {
+        let bus = open().await?;
+        let d = find(&bus, output, embedded).await?;
+        let items = list(&bus, &d).await?;
+        ensure!(
+            current.colors.as_ref().ok() == Some(&describe(&items)?),
+            "Display configuration changed"
+        );
+        let (_, p) = items
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .context("Display profile is no longer available")?;
+        Ok(d.call("MakeProfileDefault", &(p,)).await?)
+    })
 }
 
 #[test]

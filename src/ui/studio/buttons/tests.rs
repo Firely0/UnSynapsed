@@ -8,8 +8,8 @@ const SOURCE: u16 = 0x26c;
 const OUT: Output = Output::Dock;
 const PERMISSION: &str = "Use these controls for this playback only";
 
-fn setup(ctx: &Context) -> (App, Program) {
-    let mut app = App::workspace(ctx);
+fn setup(ctx: &Context) -> (App, Program, crate::worker::script::Script) {
+    let (mut app, script) = App::scripted(ctx);
     let unit = Unit::new(SOURCE, b"source", 1);
     app.hardware.connected.push(SOURCE);
     app.hardware.arrivals.insert(SOURCE, unit);
@@ -35,6 +35,7 @@ fn setup(ctx: &Context) -> (App, Program) {
             layers: vec![layer],
             ..Default::default()
         }),
+        script,
     )
 }
 
@@ -101,7 +102,7 @@ fn source_consent_remains_visible_and_off_until_checked_in_every_language() {
         language.activate();
         let ctx = Context::default();
         crate::ui::style::configure(&ctx);
-        let (mut app, program) = setup(&ctx);
+        let (mut app, program, _script) = setup(&ctx);
         draw(&mut app, &ctx, &program, vec![]);
         let (ready, at) = draw(&mut app, &ctx, &program, vec![]);
         if ready || !at.is_some_and(|pos| approve(&mut app, &ctx, &program, pos)) {
@@ -114,9 +115,41 @@ fn source_consent_remains_visible_and_off_until_checked_in_every_language() {
 }
 
 #[test]
+fn close_revokes_queued_button_playback_before_the_next_focus_poll() {
+    for (hide, exit) in [(true, false), (false, false), (true, true)] {
+        let ctx = Context::default();
+        let (mut app, program, script) = setup(&ctx);
+        app.tray = Some(crate::tray::Tray::mock(&ctx, hide, exit));
+        app.online = true;
+        app.pid = DOCK;
+        app.snap.slot = 1;
+        app.hardware.connected.push(DOCK);
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"dock", 1));
+        draw(&mut app, &ctx, &program, vec![]);
+        let (_, at) = draw(&mut app, &ctx, &program, vec![]);
+        assert!(approve(&mut app, &ctx, &program, at.unwrap()));
+        let plan = Plan::resolve(&app, &program, &[OUT]);
+        plan.start(&mut app, &ctx, "Reactive", &program, vec![OUT], true);
+        let Some((_, Job::Scene(group, _), _)) = script.next_request() else {
+            panic!("expected a queued scene")
+        };
+        assert!(group.check_buttons(|_| true).is_ok());
+        if exit {
+            app.poll_tray(&ctx);
+        } else {
+            app.close_window(&ctx);
+        }
+        assert_eq!(app.exit_after_io, exit || !hide);
+        assert!(group.check_buttons(|_| true).is_err());
+    }
+}
+
+#[test]
 fn source_grant_drops_on_blur_replug_or_even_a_same_name_layer_edit() {
     let ctx = Context::default();
-    let (mut app, mut program) = setup(&ctx);
+    let (mut app, mut program, _script) = setup(&ctx);
     let check = |app: &mut App, program: &Program| {
         draw(app, &ctx, program, vec![]);
         let (ready, pos) = draw(app, &ctx, program, vec![]);
@@ -178,7 +211,7 @@ fn mapped_sources_have_no_nonkeys_or_lighting_only_cells() {
 #[test]
 fn mouse_link_approval_needs_a_current_managed_usb_source_and_button_list() {
     let ctx = Context::default();
-    let (mut app, mut program) = setup(&ctx);
+    let (mut app, mut program, _script) = setup(&ctx);
     let source = Unit::new(0x008a, b"direct", 4);
     let radio = Unit::new(0x00b9, b"radio", 7);
     for unit in [source, radio] {

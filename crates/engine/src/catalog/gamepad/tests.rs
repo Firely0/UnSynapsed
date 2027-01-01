@@ -2,7 +2,7 @@ use super::*;
 mod controller_led;
 use crate::{
     catalog::{Change, PRODUCTS, Readback},
-    link::Transport,
+    link::{DeviceStatus, Transport},
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -88,6 +88,10 @@ pub(super) struct State {
     regions: Option<Vec<u8>>,
     strip: Option<u8>,
     wrong_motor: bool,
+    change_after_analog_read: bool,
+    refuse_op: Option<u8>,
+    reject_op: Option<(u8, u8)>,
+    external: Option<Vec<u8>>,
 }
 
 struct Device {
@@ -97,6 +101,19 @@ struct Device {
 }
 
 impl Transport for Device {
+    fn send_observed(&mut self, packet: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+        if packet[6] == 12 && self.state.borrow().refuse_op == Some(packet[7]) {
+            // Our request never reached the device, but a concurrent editor
+            // applied exactly the same value. Only that editor owns it.
+            let mut state = self.state.borrow_mut();
+            state.refuse_op = None;
+            state.external = Some(packet[5..8 + usize::from(packet[5])].into());
+            bail!("Controller write declined before sending")
+        }
+        written.set(packet[7] < 128);
+        self.send(packet)
+    }
+
     fn send(&mut self, packet: &[u8; 90]) -> Result<()> {
         wire::encode(layout(self.pid).unwrap(), 0, packet)?;
         self.last = *packet;
@@ -162,7 +179,7 @@ impl Transport for Device {
                 .lighting_reads
                 .push(reply[5..8 + usize::from(reply[5])].to_vec());
         }
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
         let slot = state.active;
         if reply[7] >= 0x80 {
             let body = match reply[5..11] {
@@ -233,7 +250,7 @@ impl Transport for Device {
             // following get echoes the selected hardware zone, not zero.
             let body = if reply[6] != 15
                 && !state.bad_readback
-                && let Some(write) = state.writes.iter().rev().find(|w| {
+                && let Some(write) = state.writes.iter().rev().chain(&state.external).find(|w| {
                     w[1] == reply[6]
                         && w[2] | 128 == reply[7]
                         && (!matches!(reply[7], 0x85 | 0x86 | 0x82 | 0x92 | 0x93 | 0x95 | 0x96)
@@ -245,9 +262,18 @@ impl Transport for Device {
             };
             reply[5] = body.len() as u8;
             reply[8..8 + body.len()].copy_from_slice(body);
+            if reply[6..8] == [12, 0x93] && std::mem::take(&mut state.change_after_analog_read) {
+                state.external = Some(vec![4, 12, 0x13, slot, reply[9], 8, 55]);
+            }
         }
         reply[0] = if reply[6..8] == [0, 0x93] {
             state.dock_status.unwrap_or(5)
+        } else if let Some((op, status)) = state.reject_op
+            && reply[6..8] == [12, op]
+        {
+            // Like the refusing transport, model a concurrent matching edit.
+            state.reject_op = None;
+            status
         } else {
             2
         };
@@ -880,6 +906,193 @@ fn trigger_rejects_invalid_ranges_wrong_sides_and_unconfirmed_slot_changes() -> 
     assert_eq!(s.read_slot(&mut l, 3)?, s.starting_value());
     Ok(())
 }
+#[test]
+fn trigger_preflight_does_not_undo_a_matching_external_change() -> Result<()> {
+    let (mut link, state) = device(0xa74);
+    let setting = Setting {
+        field: Field::Actuation(Side::Right),
+        slot: Some(1),
+        peer: peer(&mut link)?,
+        alternate: None,
+    };
+    let target = Value::Trigger(Trigger::Analog { start: 8, end: 55 });
+    state.borrow_mut().change_after_analog_read = true;
+    assert!(setting.write(&mut link, target).is_err());
+    assert!(state.borrow().writes.is_empty());
+    assert_eq!(setting.read(&mut link)?, target);
+    Ok(())
+}
+
+#[test]
+fn a_trigger_mode_switch_must_recheck_the_original_bank() -> Result<()> {
+    let (mut link, state) = device(0xa74);
+    let setting = Setting {
+        field: Field::Actuation(Side::Right),
+        slot: Some(1),
+        peer: peer(&mut link)?,
+        alternate: None,
+    };
+    state.borrow_mut().change_after_analog_read = true;
+    let target = Value::Trigger(Trigger::Digital {
+        point: 84,
+        rapid: true,
+    });
+    assert!(setting.write(&mut link, target).is_err());
+    assert!(state.borrow().writes.is_empty());
+    assert_eq!(
+        setting.read(&mut link)?,
+        Value::Trigger(Trigger::Analog { start: 8, end: 55 })
+    );
+    Ok(())
+}
+
+fn controller_edits() -> [(u8, Field, Value); 5] {
+    let analog = Value::Trigger(Trigger::Analog { start: 8, end: 55 });
+    let digital = Value::Trigger(Trigger::Digital {
+        point: 84,
+        rapid: true,
+    });
+    [
+        (0x13, Field::Actuation(Side::Right), analog),
+        (0x15, Field::Actuation(Side::Right), digital),
+        (0x16, Field::Actuation(Side::Right), digital),
+        (5, Field::PreventDouble, Value::Toggle(true)),
+        (6, Field::Motors, Value::Motors([1; 4])),
+    ]
+}
+
+#[test]
+fn controller_rejection_is_not_a_lost_acknowledgement() -> Result<()> {
+    for status in [3, 4, 5] {
+        for (op, field, value) in controller_edits() {
+            let (mut link, state) = device(0xa74);
+            let setting = Setting {
+                field,
+                slot: Some(1),
+                peer: peer(&mut link)?,
+                alternate: None,
+            };
+            state.borrow_mut().reject_op = Some((op, status));
+            let (result, evidence) = crate::link::observe_edit(|| setting.write(&mut link, value));
+            let err = result.unwrap_err();
+            let s = state.borrow();
+            assert!(s.reject_op.is_none());
+            assert_eq!(
+                err.downcast_ref::<DeviceStatus>()
+                    .and_then(|s| s.code_for(link.pid)),
+                Some(status),
+                "op {op:#x}, {err:#}"
+            );
+            // Writing the digital bank selects digital mode first. A refusal
+            // leaves the other editor's bank and that mode untouched.
+            let expected: &[u8] = match (op, status) {
+                (0x16, 4) => &[0x15, 0x16, 0x16, 0x15],
+                (0x16, _) => {
+                    assert!(
+                        format!("{err:#}").contains("Trigger was edited by another controller")
+                    );
+                    &[0x15, 0x16]
+                }
+                (_, 4) => &[op, op],
+                _ => &[op],
+            };
+            if status == 4 {
+                assert!(evidence == crate::link::EditWrite::Acknowledged);
+            } else {
+                assert!(evidence == crate::link::EditWrite::Attempted);
+            }
+            assert_eq!(s.writes.iter().map(|w| w[2]).collect::<Vec<_>>(), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_change_during_recovery_preserves_the_original_device_status() -> Result<()> {
+    for (op, field, value, warning) in [
+        (
+            6,
+            Field::Motors,
+            Value::Motors([1; 4]),
+            "Check vibration motors [5]",
+        ),
+        (
+            5,
+            Field::PreventDouble,
+            Value::Toggle(true),
+            "Could not restore both thumbsticks",
+        ),
+    ] {
+        let (mut link, state) = device(0xa78);
+        let setting = Setting {
+            field,
+            slot: Some(1),
+            peer: peer(&mut link)?,
+            alternate: None,
+        };
+        state.borrow_mut().replace_after = Some(1);
+        state.borrow_mut().reject_op = Some((op, 4));
+        let err = setting.write(&mut link, value).unwrap_err();
+        assert!(format!("{err:#}").contains(warning), "{err:#}");
+        let status = err.downcast_ref::<DeviceStatus>().expect("missing timeout");
+        assert_eq!(status.code_for(link.pid), Some(4));
+        assert_eq!(status.code_for(0xa79), None);
+        assert_eq!(state.borrow().writes.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_peer_change_after_both_stick_writes_identifies_both_unrestored_sides() -> Result<()> {
+    let (mut link, state) = device(0xa78);
+    let setting = Setting {
+        field: Field::PreventDouble,
+        slot: Some(1),
+        peer: peer(&mut link)?,
+        alternate: None,
+    };
+    state.borrow_mut().replace_after = Some(2);
+    let error = setting.write(&mut link, Value::Toggle(true)).unwrap_err();
+    let reason = "Controller or active profile changed. Read controls again";
+    assert!(
+        format!("{error:#}").contains(&format!(
+            "Right Thumbstick: {reason}\nLeft Thumbstick: {reason}"
+        )),
+        "{error:#}"
+    );
+    assert_eq!(state.borrow().writes.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn controller_recovery_only_restores_reports_that_reached_the_transport() -> Result<()> {
+    for (op, field, value) in controller_edits() {
+        let (mut link, state) = device(0xa74);
+        let setting = Setting {
+            field,
+            slot: Some(1),
+            peer: peer(&mut link)?,
+            alternate: None,
+        };
+        state.borrow_mut().refuse_op = Some(op);
+        let (result, evidence) = crate::link::observe_edit(|| setting.write(&mut link, value));
+        let err = result.unwrap_err();
+        assert!(!err.is::<DeviceStatus>(), "{err:#}");
+        let state = state.borrow();
+        assert!(state.refuse_op.is_none());
+        if op == 0x16 {
+            // We selected digital mode before the other editor changed its
+            // bank. Stop and report the conflict without overwriting either.
+            assert_eq!(state.writes, [[3, 12, 0x15, 1, 2, 1]]);
+            assert!(err.to_string().contains("recovery incomplete"));
+        } else {
+            assert!(state.writes.is_empty(), "op {op:#x}");
+            assert!(evidence == crate::link::EditWrite::NotSent);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn trigger_mode_and_bank_recover_when_a_write_reply_is_lost() -> Result<()> {
     for lost in [0x15, 0x16, 0x13] {

@@ -144,7 +144,7 @@ impl App {
         self.shortcuts.camera = active;
     }
 
-    pub(super) fn run_camera_shortcut(&mut self, key: Chord, action: Action, at: Instant) {
+    pub(super) fn run_camera_shortcut(&mut self, key: Chord, action: Action, at: PressTime) {
         if !self.scene_ready()
             || !self.shortcuts.waiting.is_empty()
             || at.elapsed() >= crate::hotkeys::TRIGGER_LIFETIME
@@ -162,7 +162,7 @@ impl App {
                 .shortcuts
                 .camera
                 .get(&key)
-                .is_some_and(|r| r.unit == unit && r.action == action && r.since <= at)
+                .is_some_and(|r| r.unit == unit && r.action == action && r.since <= at.instant())
             && let Some(request) = action.request(unit, &action.profile, bank)
         {
             self.send(Job::CameraView {
@@ -274,12 +274,12 @@ mod tests {
             let keys = app.active_shortcuts().0;
             assert_eq!(keys, BTreeSet::from([key]));
             app.refresh_camera_shortcuts(&keys, true);
-            app.run_camera_shortcut(key, action.clone(), Instant::now());
+            app.run_camera_shortcut(key, action.clone(), PressTime::now());
             app.refresh_camera_shortcuts(&keys, false);
-            app.run_camera_shortcut(key, action.clone(), early);
+            app.run_camera_shortcut(key, action.clone(), early.into());
             assert!(script.next_request().is_none());
-            app.run_camera_shortcut(key, action.clone(), Instant::now());
-            app.run_camera_shortcut(key, action, Instant::now());
+            app.run_camera_shortcut(key, action.clone(), PressTime::now());
+            app.run_camera_shortcut(key, action, PressTime::now());
             let Some((id, Job::CameraView { action, .. }, arrival)) = script.next_request() else {
                 panic!("expected a single view request")
             };

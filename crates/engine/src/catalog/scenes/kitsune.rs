@@ -115,12 +115,13 @@ fn select(l: &mut Link, color: Value) -> Result<()> {
         );
         data
     };
-    let sent = l.request(0, 15, 2, 6, &data);
-    if selector(l)? != color {
-        sent?;
-        bail!("Lighting changed during verification")
-    }
-    Ok(())
+    verified_set(l, 0, (15, 2), &data, |l| {
+        ensure!(
+            selector(l)? == color,
+            "Lighting changed during verification"
+        );
+        Ok(())
+    })
 }
 
 pub(super) fn present(l: &mut Link, zones: &mut BTreeMap<u8, Zone>, image: &[u8]) -> Result<()> {

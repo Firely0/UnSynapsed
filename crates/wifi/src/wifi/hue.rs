@@ -122,9 +122,23 @@ struct Envelope<T> {
     errors: Vec<serde::de::IgnoredAny>,
     data: Vec<T>,
 }
+
+// A definite refusal must not be treated as a lost reply to Start.
+#[derive(Debug)]
+struct Refused(&'static str);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Refused {}
+
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>> {
     let response: Envelope<T> = serde_json::from_slice(bytes)
         .map_err(|_| anyhow::anyhow!("Invalid Hue resource response"))?;
+    if !response.errors.is_empty() && response.data.is_empty() {
+        bail!(Refused("Hue reported a resource error"));
+    }
     ensure!(response.errors.is_empty(), "Hue reported a resource error");
     Ok(response.data)
 }
@@ -217,24 +231,27 @@ impl Edit {
             {
                 format!(r#"{{"color_temperature":{{"mirek":{n}}}}}"#)
             }
-            Self::Color(p) if light.on && light.color.is_some_and(|c| c.accepts(p)) => {
+            Self::Color(p)
+                if light.on && light.xy_changed(p) && light.color.is_some_and(|c| c.accepts(p)) =>
+            {
                 serde_json::json!({"color":{"xy":{"x":p.x,"y":p.y}}}).to_string()
             }
             _ => bail!("Invalid or unchanged Hue setting"),
         })
     }
-    fn matches(self, light: &Light) -> bool {
+    fn confirmed(self, before: &Light, light: &Light) -> bool {
         match self {
             Self::Power(on) => light.on == on,
             Self::Brightness(n) => light.on && light.brightness == Some(n),
             Self::Temperature(n) => {
+                let previous = before.temperature.and_then(Temperature::current);
                 light.on
                     && light
                         .temperature
                         .and_then(Temperature::current)
-                        .is_some_and(|v| v.abs_diff(n) <= 1)
+                        .is_some_and(|v| Some(v) != previous && v.abs_diff(n) <= 1)
             }
-            Self::Color(p) => light.on && light.color.is_some_and(|c| c.xy.dist2(p) < 0.000004),
+            Self::Color(p) => light.on && light.confirms_color(before, p),
         }
     }
 }
@@ -355,12 +372,12 @@ fn change(
         matches!(reply.as_slice(), [item] if item.rtype == "light" && item.rid == light.id),
         "Unexpected Hue write response. Refresh"
     );
-    // A bridge can report the old brightness during a fade. Retry reads
-    // only, and never issue the same write again on an ambiguous response.
+    // An early read during a fade can still be the old value, even within
+    // the rounding tolerance. Retry only reads, never the write.
     for delay in [100, 250, 450] {
         thread::sleep(Duration::from_millis(delay));
         let current = read().context("Hue light may have changed. Refresh")?;
-        if edit.matches(&current) {
+        if edit.confirmed(light, &current) {
             return Ok(current);
         }
     }

@@ -86,6 +86,25 @@ fn two_low_batteries_share_one_cooldown_while_the_window_is_hidden() {
 }
 
 #[test]
+fn a_slot_switch_cancels_pending_dpi_even_when_profile_notices_are_muted() {
+    let mut q = Queue::default();
+    let mut apps = [editor(1)];
+    apps[0].test_notice_preferences(Options {
+        enabled: true,
+        profiles: false,
+        ..Default::default()
+    });
+    apps[0].snap.slot = 1;
+    next(&mut q, &mut apps, 0);
+    apps[0].notify_dpi(DONGLE, 1, [800; 2]);
+    apps[0].notify_dpi(DONGLE, 1, [1600; 2]);
+    apps[0].snap.slot = 2;
+    // The slot name and next sensor sample are still in flight.
+    apps[0].snap.named_slot = None;
+    assert_eq!(next(&mut q, &mut apps, 300), None);
+}
+
+#[test]
 fn separate_dpi_bursts_coalesce_and_the_oldest_ready_editor_goes_first() {
     let mut q = Queue::default();
     let mut apps = [editor(1), editor(2)];

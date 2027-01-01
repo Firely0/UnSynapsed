@@ -48,13 +48,22 @@ impl SensorLink {
     }
 
     fn write_field(self, l: &mut Link, op: u8, bytes: &[u8]) -> Result<()> {
+        self.write_tracked(l, op, bytes, || {})
+    }
+
+    fn write_tracked(
+        self,
+        l: &mut Link,
+        op: u8,
+        bytes: &[u8],
+        record: impl FnOnce(),
+    ) -> Result<()> {
         let mut data = SENSOR.to_vec();
         data.extend_from_slice(bytes);
         if matches!(op, 12 | 13) {
             data.resize(18, 0);
         }
-        l.request(self.tx, PROXIMITY, op, data.len() as u8, &data)?;
-        Ok(())
+        l.set_tracked(self.tx, (PROXIMITY, op), &data, record)
     }
 
     pub(in crate::catalog::calibration) fn change_surface(
@@ -140,8 +149,7 @@ impl SensorLink {
                     c.current(self, l)? == c.before,
                     "Calibration settings changed. Read controls again."
                 );
-                attempted = i + 1;
-                self.write_field(l, c.op, &c.after)?;
+                self.write_tracked(l, c.op, &c.after, || attempted = i + 1)?;
                 ensure!(c.current(self, l)? == c.after, "Tracking readback mismatch");
             }
             ensure!(
@@ -174,7 +182,7 @@ impl SensorLink {
                 Ok(())
             })();
             if let Err(reason) = rollback {
-                bail!("{err:#}. Could not verify restoration. {reason:#}")
+                return Err(err.context(format!("Could not verify restoration. {reason:#}")));
             }
             return Err(err);
         }
@@ -210,8 +218,8 @@ pub(in crate::catalog::calibration) struct Sampling {
     stage: Stage,
 }
 
-// Record each attempted SET before sending it. A missing acknowledgement
-// does not tell us whether that step reached the sensor.
+// Advance for a confirmed or possibly accepted SET. A refusal leaves
+// recovery at the previous stage, even if another app selected the same mode.
 enum Stage {
     Ready,
     Enabling,
@@ -259,15 +267,13 @@ impl Sampling {
             "The original sensor setting changed"
         );
         ensure!(!canceled(), "Calibration canceled");
-        self.stage = Stage::Enabling;
-        s.write_field(l, 3, &[1])?;
+        s.write_tracked(l, 3, &[1], || self.stage = Stage::Enabling)?;
         ensure!(
             s.enabled(l)? && s.mode(l)? == self.mode && s.parameters(l, 5)? == self.config,
             "The original sensor setting changed"
         );
         ensure!(!canceled(), "Calibration canceled");
-        self.stage = Stage::Switching;
-        s.write_field(l, 11, &[5, 0])?;
+        s.write_tracked(l, 11, &[5, 0], || self.stage = Stage::Switching)?;
         ensure!(
             s.mode(l)? == [5, 0] && s.enabled(l)? && s.parameters(l, 5)? == self.config,
             "The original sensor setting changed"

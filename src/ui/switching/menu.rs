@@ -108,10 +108,17 @@ impl App {
                     ..row.clone()
                 });
             }
-            let mut local = |name: &String| {
+            // A native popup keeps its own copy while the editor and
+            // library can change. Pin the row to the profile it displayed,
+            // including the cached revisions of its referenced macros.
+            let mut local = |name: &String, revision: Option<[u8; 32]>| {
+                let Some(revision) = revision else { return };
                 items.push(Item {
                     title: trf!("{0} · Local", name),
-                    action: Action::Local(name.clone()),
+                    action: Action::Local {
+                        name: name.clone(),
+                        revision,
+                    },
                     checked: live == Some(name),
                     ..row.clone()
                 });
@@ -130,18 +137,41 @@ impl App {
                         && (mouse || !v.lights.is_empty())
                         && (!mouse || !self.library.onboard.values().any(|s| s == &v.name))
                 }) {
-                    local(&profile.name);
+                    let macros: Vec<_> = profile
+                        .local_names()
+                        .map(|name| self.tray_macro_revision(name))
+                        .collect();
+                    local(&profile.name, resume::stamp(&(profile, &active, macros)));
                 }
             } else if !p.dedicated()
                 && self.local_controls(p)
                 && let Some(set) = self.library.products.get(&p.model)
             {
-                for name in set
-                    .entries
-                    .keys()
-                    .filter(|n| self.catalog_selection(p, n).is_none())
-                {
-                    local(name);
+                for (name, layers) in &set.entries {
+                    if self.catalog_selection(p, name).is_some() {
+                        continue;
+                    }
+                    let macros: Vec<_> = layers
+                        .iter()
+                        .flat_map(|layer| layer.values())
+                        .filter(|a| a.binding.kind.is_macro())
+                        .filter_map(|a| a.name.as_ref())
+                        .map(|name| self.tray_macro_revision(name))
+                        .collect();
+                    local(
+                        name,
+                        resume::stamp(&(
+                            layers,
+                            set.preferences.get(name),
+                            set.settings.get(name),
+                            set.stage_options.get(name),
+                            self.local_approvals().get(&pid),
+                            self.hardware.plates.get(&pid),
+                            self.active_catalog_slot(pid),
+                            &active,
+                            macros,
+                        )),
+                    );
                 }
             }
         }
@@ -149,10 +179,7 @@ impl App {
     }
 
     pub(in crate::ui) fn show_tray_prompt(&self) {
-        if (self.navigation_blocked()
-            || self.confirmation.is_some()
-            || self.desk.message.is_some()
-            || self.assignment_pending())
+        if (self.modal_input_blocked() || self.assignment_pending())
             && let Some(tray) = &self.tray
         {
             tray.show();
@@ -160,19 +187,16 @@ impl App {
     }
 
     pub(in crate::ui) fn current_tray_item(&self, choice: &crate::tray::Item) -> bool {
-        // Check a stored row's alias as well as its slot. Changing language
-        // with a native menu open can require reopening that menu.
-        self.tray_items().iter().any(|r| {
-            r.same_device(choice)
-                && r.action == choice.action
-                && (!matches!(r.action, crate::tray::Action::Stored(_)) || r.title == choice.title)
-        })
+        self.tray_items().iter().any(|r| r.same_choice(choice))
     }
 
     pub(in crate::ui) fn choose_tray_item(&mut self, choice: crate::tray::Item) {
         use crate::tray::Action;
         if choice.action == Action::StopAppMic {
             self.close_app_mic(false);
+            return;
+        }
+        if self.modal_input_blocked() {
             return;
         }
         if !self.current_tray_item(&choice) {
@@ -192,19 +216,8 @@ impl App {
             || self.edits_pending()
             || self.switching_busy()
             || self.assignment_pending()
-            || self.confirmation.is_some()
-            || self.onboard.is_some()
-            || self.macro_update_open()
-            || self.import_modal()
-            || self.recorder.is_some()
-            || self.profile_removal.is_some()
-            || self.profile_name.is_some()
             || self.pair.busy()
-            || self.updates.modal()
-            || self.welcome.is_some()
             || self.load_error.is_some()
-            || self.closing
-            || self.exit_after_io
         {
             self.info("Finish the current edit or device operation before switching profiles.");
             return;
@@ -222,7 +235,7 @@ impl App {
                     self.begin_switch(s);
                 }
             }
-            Action::Local(name) if matches!(pid, WIRED | DONGLE | DOCK) => {
+            Action::Local { name, .. } if matches!(pid, WIRED | DONGLE | DOCK) => {
                 let target = if pid == DOCK {
                     Target::Dock
                 } else {
@@ -237,7 +250,7 @@ impl App {
                     self.choose_profile_item(target, Some(i), false);
                 }
             }
-            Action::Local(name) => self.select_catalog_profile(&PRODUCTS[&pid], &name),
+            Action::Local { name, .. } => self.select_catalog_profile(&PRODUCTS[&pid], &name),
             Action::Open | Action::StopAppMic => unreachable!(),
         }
         self.switching.tray_request = self.pending;
@@ -250,9 +263,7 @@ mod tests {
     use crate::tray::Action;
 
     fn dock_with_local_mouse() -> (App, crate::worker::script::Script) {
-        let mut a = App::workspace(&Context::default());
-        let (worker, script) = Worker::scripted();
-        a.worker = worker;
+        let (mut a, script) = App::scripted(&Context::default());
         a.online = true;
         a.pid = DOCK;
         a.snap.slot = 1;
@@ -291,11 +302,15 @@ mod tests {
         let items = app.tray_items();
         let mouse = items
             .iter()
-            .find(|i| i.pid == WIRED && i.action == Action::Local("Work".into()))
+            .find(|i| {
+                i.pid == WIRED && matches!(&i.action, Action::Local { name, .. } if name == "Work")
+            })
             .unwrap();
         let dock = items
             .iter()
-            .find(|i| i.pid == DOCK && i.action == mouse.action)
+            .find(|i| {
+                i.pid == DOCK && matches!(&i.action, Action::Local { name, .. } if name == "Work")
+            })
             .unwrap();
         assert_eq!(mouse.connection, DOCK);
         assert!(!dock.same_device(mouse));
@@ -305,7 +320,7 @@ mod tests {
         assert!(
             !items
                 .iter()
-                .any(|i| i.action == Action::Local("Play".into()))
+                .any(|i| matches!(&i.action, Action::Local { name, .. } if name == "Play"))
         );
         let page = app.page;
         app.choose_profile_item(Target::Mouse, Some(0), true);
@@ -327,7 +342,7 @@ mod tests {
     }
     #[test]
     fn tray_skips_local_profiles_when_selection_can_only_load_an_editor() {
-        let mut app = App::workspace(&Context::default());
+        let (mut app, _script) = App::scripted(&Context::default());
         let p = &PRODUCTS[&0x203];
         app.hardware.discovered(Ok(vec![p.pid]));
         app.hardware.arrivals.insert(
@@ -351,16 +366,16 @@ mod tests {
         assert!(
             !app.tray_items()
                 .iter()
-                .any(|item| matches!(item.action, Action::Local(_)))
+                .any(|item| matches!(item.action, Action::Local { .. }))
         );
     }
     #[test]
     fn stale_menu_or_changed_keys_cannot_authorize_a_switch() {
-        let (mut app, _script) = dock_with_local_mouse();
+        let (mut app, script) = dock_with_local_mouse();
         let mouse = app
             .tray_items()
             .into_iter()
-            .find(|i| i.pid == WIRED && matches!(i.action, Action::Local(_)))
+            .find(|i| i.pid == WIRED && matches!(i.action, Action::Local { .. }))
             .unwrap();
         let ticket = app.local_mouse_request("Work").unwrap();
         app.library.profiles[0]
@@ -369,16 +384,101 @@ mod tests {
         app.send(Job::Activate(Box::new(ticket), true));
         assert!(app.pending.is_none() && app.desk.message.is_some());
         app.desk.message = None;
+        app.choose_tray_item(mouse.clone());
+        assert!(app.pending.is_none() && app.desk.message.is_some());
+        assert!(script.next_request().is_none());
+        app.desk.message = None;
+        app.library.profiles[0].maps.clear();
+        assert!(app.current_tray_item(&mouse));
         app.pid = WIRED;
         app.choose_tray_item(mouse);
         assert!(app.pending.is_none() && app.desk.message.is_some());
     }
 
     #[test]
+    fn tray_mouse_rows_follow_nested_onboard_only_macros() {
+        let (mut app, script) = dock_with_local_mouse();
+        let work = &mut app.library.profiles[0];
+        work.maps.insert(
+            52,
+            Binding {
+                value: 0,
+                ..Binding::new(ActionKind::MacroRepeat)
+            },
+        );
+        work.macro_names.insert(52, "Move".into());
+        app.library.macros = vec![
+            Sequence {
+                name: "Move".into(),
+                steps: vec![Step::Macro("Delta".into())],
+            },
+            Sequence {
+                name: "Delta".into(),
+                steps: vec![Step::MouseDelta(100, 0)],
+            },
+        ];
+        let ticket = app.local_mouse_request("Work").unwrap();
+        let row = app
+            .tray_items()
+            .into_iter()
+            .find(|i| i.pid == WIRED && matches!(i.action, Action::Local { .. }))
+            .unwrap();
+        assert!(app.current_tray_item(&row));
+        assert!(!app.allows_desktop_macro("Move"));
+        app.library.macros.push(Sequence {
+            name: "Unrelated".into(),
+            steps: vec![Step::MouseDelta(5, 0)],
+        });
+        app.macro_library_changed();
+        assert!(app.current_tray_item(&row));
+        app.library.macros[1].steps = vec![Step::MouseDelta(200, 0)];
+        app.macro_library_changed();
+        assert!(app.local_mouse_request("Work").is_ok());
+        assert!(!app.current_activation(&ticket));
+        assert!(!app.current_tray_item(&row));
+        app.choose_tray_item(row);
+        assert!(script.next_request().is_none());
+    }
+
+    #[test]
+    fn a_tray_row_expires_when_the_catalog_profile_macro_changes() {
+        let (mut app, _script) = App::scripted(&Context::default());
+        let p = &PRODUCTS[&0xc4];
+        app.hardware.discovered(Ok(vec![p.pid]));
+        app.hardware
+            .arrivals
+            .insert(p.pid, crate::catalog::units::Unit::new(p.pid, b"mouse", 1));
+        app.library.macros.push(Sequence {
+            name: "Tap".into(),
+            steps: vec![Step::Down(4), Step::Up(4)],
+        });
+        let set = app.library.products.entry(p.model).or_default();
+        set.entries.get_mut(&set.selected).unwrap()[0].insert(
+            "Button4".into(),
+            crate::product::Assignment {
+                binding: Binding {
+                    value: 0,
+                    ..Binding::new(ActionKind::MacroRepeat)
+                },
+                name: Some("Tap".into()),
+            },
+        );
+        let row = app
+            .tray_items()
+            .into_iter()
+            .find(|i| matches!(i.action, Action::Local { .. }))
+            .unwrap();
+        assert!(app.current_tray_item(&row));
+        app.library.macros[0].steps = vec![Step::Down(5), Step::Up(5)];
+        app.macro_library_changed();
+        assert!(!app.current_tray_item(&row));
+    }
+
+    #[test]
     fn an_observed_disconnect_expires_a_tray_item_even_with_a_stable_paired_id() {
         use crate::catalog::units::Unit;
         let pid = NAGA_BLE;
-        let mut app = App::workspace(&Context::default());
+        let (mut app, _script) = App::scripted(&Context::default());
         let scan = crate::worker::Inventory {
             usb: vec![pid],
             arrivals: [(pid, Unit::paired(pid, b"paired"))].into(),
@@ -403,7 +503,9 @@ mod tests {
         let mouse = app
             .tray_items()
             .into_iter()
-            .find(|i| i.pid == WIRED && i.action == Action::Local("Work".into()))
+            .find(|i| {
+                i.pid == WIRED && matches!(&i.action, Action::Local { name, .. } if name == "Work")
+            })
             .unwrap();
         assert_eq!(mouse.child.unwrap().0, DONGLE);
         for slots in [

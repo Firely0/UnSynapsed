@@ -3,6 +3,7 @@
 //! reads other controls or the UI's next inventory refresh fails.
 use super::{
     profile::{Control as FanControl, Curve, Plan, Temperatures},
+    recovery::{auto_warning, return_auto},
     sensors::Reader,
     *,
 };
@@ -36,6 +37,7 @@ pub struct Rule {
     status: Status,
     last: Instant,
     monitor: bool,
+    separate: bool,
     boost: Option<Box<hyperboost::Boost>>,
 }
 
@@ -105,7 +107,7 @@ impl Rule {
         };
         if let Err(err) = startup {
             if let Err(restore) = rule.release() {
-                bail!("{err:#}. {restore:#}")
+                return Err(err.context(format!("{restore:#}")));
             }
             return Err(err);
         }
@@ -133,6 +135,7 @@ impl Rule {
             },
             last: Instant::now(),
             monitor: false,
+            separate: false,
             boost: None,
         }
     }
@@ -144,8 +147,13 @@ impl Rule {
         let mut next = old;
         edit(&mut next);
         if old != next {
-            change_with(&mut self.link, self.power, old, next)?;
-            self.status.setting = self.read()?;
+            // Keep the exact verified result. A new read can fail after a
+            // successful write or adopt another controller's newer target.
+            let (setting, separate) = change_with(&mut self.link, self.power, old, next)?;
+            if !old.fixed() && setting.fixed() {
+                self.separate = separate;
+            }
+            self.status.setting = setting;
         }
         Ok(())
     }
@@ -258,14 +266,17 @@ impl Rule {
         if desired == old {
             return Ok(());
         }
-        let mut touched = [false; 4];
-        if let Err(e) = apply_fans(&mut self.link, self.power, old, desired, &mut touched) {
+        let mut writes = FanWrites::default();
+        if let Err(e) = apply_fans(&mut self.link, self.power, old, desired, &mut writes) {
             // A stopped curve cannot safely coast at either temperature's
             // target. Release the last confirmed and interrupted sample.
-            if let Err(release) = self.release_owned(desired, touched) {
-                bail!("{e:#}. {release:#}");
+            if let Err(release) = self.release_owned(desired, writes) {
+                return Err(e.context(format!("{release:#}")));
             }
             return Err(e.context("Check the fan controller"));
+        }
+        if !old.fixed() {
+            self.separate = writes.separate;
         }
         self.status.setting = desired;
         Ok(())
@@ -275,9 +286,9 @@ impl Rule {
             self.monitor = false;
             return boost.release(&mut self.link, self.power);
         }
-        self.release_owned(self.status.setting, [false; 4])
+        self.release_owned(self.status.setting, FanWrites::default())
     }
-    fn release_owned(&mut self, requested: Setting, touched: [bool; 4]) -> Result<()> {
+    fn release_owned(&mut self, requested: Setting, mut writes: FanWrites) -> Result<()> {
         if !self.monitor {
             return Ok(());
         }
@@ -289,9 +300,15 @@ impl Rule {
             read_ids(l)? == prior.fans.map(|x| x.id),
             "The fan list changed. Check cooling manually."
         );
-        let failed = return_auto(l, requested, |l, i, fan| {
+        let separate = if prior.fixed() {
+            self.separate
+        } else {
+            writes.separate
+        };
+        writes.observe_manual(l, requested);
+        let failed = return_auto(l, requested, prior.code, separate, |l, i, fan| {
             let previous = prior.fans[i].target;
-            if previous == 0 && !touched[i] {
+            if previous == 0 && !writes.mode[i] {
                 return Ok(None);
             }
             let mut state = read_mode(l, fan.id)?;
@@ -302,11 +319,8 @@ impl Rule {
             if state != (prior.code, true) {
                 return Ok(None);
             }
-            if previous != 0 {
-                let current = read_byte(l, 0x81, fan.id)?;
-                if current != previous && !(touched[i] && current == fan.target) {
-                    return Ok(None);
-                }
+            if !writes.owns_target(l, i, previous, fan)? {
+                return Ok(None);
             }
             let code = match (self.power)() {
                 Ok(b) if b != prior.battery => definition_for_power(l.pid, b)?,
@@ -314,11 +328,21 @@ impl Rule {
             };
             Ok(Some(code))
         });
-        ensure!(
-            failed.is_empty(),
-            "Check fan control immediately. Auto could not be confirmed for {}",
-            failed.join(", ")
-        );
+        // On unplug the EC can move the whole pair to its battery preset
+        // before we request Auto. A different preset still blocks a SET.
+        // Accept the handoff only after verifying every selector together.
+        if !failed.is_empty()
+            && prior.fixed()
+            && !separate
+            && read_with(l, self.power).is_ok_and(|now| {
+                now.battery != prior.battery
+                    && !now.fixed()
+                    && now.fans.map(|f| f.id) == prior.fans.map(|f| f.id)
+            })
+        {
+            return Ok(());
+        }
+        ensure!(failed.is_empty(), auto_warning(&failed));
         Ok(())
     }
     pub fn stop(mut self) -> Result<()> {
@@ -340,10 +364,18 @@ impl Rule {
         if battery != self.status.setting.battery {
             self.release()?;
             let next = self.read()?;
+            // Release leaves external targets alone. Never reclaim them as
+            // the baseline for the next bank, even on the same preset.
             ensure!(
-                next.code == self.status.setting.code
-                    || next.name() == "Balanced"
-                    || next.name() == "Battery Saver",
+                next.battery == battery
+                    && next.fans.map(|f| f.id) == self.status.setting.fans.map(|f| f.id),
+                CHANGED
+            );
+            ensure!(
+                !next.fixed()
+                    && (next.code == self.status.setting.code
+                        || next.name() == "Balanced"
+                        || next.name() == "Battery Saver"),
                 "An external power preset is active"
             );
             self.status.setting = next;

@@ -53,7 +53,7 @@ impl Format {
 
 pub(super) fn stage(
     path: &Path,
-    before: Library,
+    before: Destination,
     model: &'static Model,
     profiles: bool,
     macros: bool,

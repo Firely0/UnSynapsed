@@ -14,9 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::{
-    blocking::{Connection as Bus, Proxy},
-    fdo::ManagedObjects,
-    zvariant::{OwnedObjectPath as Path, OwnedValue, Value as Variant},
+    Connection as Bus, OwnedObjectPath as Path, OwnedVariant, Proxy, Variant, fdo::ManagedObjects,
 };
 
 const BLUEZ: &str = "org.bluez";
@@ -26,7 +24,7 @@ const CHARACTERISTIC: &str = "org.bluez.GattCharacteristic1";
 #[path = "bluez/input.rs"]
 mod input;
 pub(crate) use input::InputPeer;
-type Props = HashMap<String, OwnedValue>;
+type Props = HashMap<String, OwnedVariant>;
 pub(super) struct Tree(ManagedObjects);
 fn flag(p: &Props, name: &str) -> bool {
     p.get(name).and_then(|v| bool::try_from(v).ok()) == Some(true)
@@ -44,8 +42,10 @@ fn usable(p: &Props) -> bool {
 impl Tree {
     fn read(bus: &Bus) -> Result<Self> {
         deadline::check()?;
-        let manager = Proxy::new(bus, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager")?;
-        Ok(Self(manager.call("GetManagedObjects", &())?))
+        zbus::block_on(async {
+            let manager = Proxy::new(bus, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager").await?;
+            Ok(Self(manager.call("GetManagedObjects", &()).await?))
+        })
     }
     fn objects<'a>(&'a self, kind: &'static str) -> impl Iterator<Item = (&'a Path, &'a Props)> {
         self.0.iter().filter_map(move |(path, interfaces)| {
@@ -155,20 +155,23 @@ impl Target {
 
     fn status(&self) -> Result<bool> {
         deadline::check()?;
-        let p = Proxy::new(
-            &self.bus,
-            BLUEZ,
-            self.key.as_str(),
-            "org.freedesktop.DBus.Properties",
-        )?;
-        match p.call::<_, _, Props>("GetAll", &(DEVICE,)) {
+        let reply = zbus::block_on(async {
+            let p = Proxy::new(
+                &self.bus,
+                BLUEZ,
+                self.key.as_str(),
+                "org.freedesktop.DBus.Properties",
+            )
+            .await?;
+            p.call::<_, _, Props>("GetAll", &(DEVICE,)).await
+        });
+        match reply {
             Ok(props) => Ok(usable(&props)),
             // A removed BlueZ object can no longer implement GetAll.
-            Err(zbus::Error::MethodError(name, ..))
+            Err(zbus::Error::FDO(err))
                 if matches!(
-                    name.as_str(),
-                    "org.freedesktop.DBus.Error.UnknownObject"
-                        | "org.freedesktop.DBus.Error.UnknownMethod"
+                    *err,
+                    zbus::fdo::Error::UnknownObject(_) | zbus::fdo::Error::UnknownMethod(_)
                 ) =>
             {
                 Ok(false)
@@ -179,10 +182,11 @@ impl Target {
 }
 
 fn system_bus() -> Result<Bus> {
-    zbus::blocking::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")?
-        .method_timeout(Duration::from_secs(3))
-        .build()
-        .context("Open the system bus for Bluetooth")
+    zbus::block_on(crate::dbus::connect(
+        zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket"),
+        Duration::from_secs(3),
+    ))
+    .context("Open the system bus for Bluetooth")
 }
 pub(super) fn candidates(wanted: Option<Family>) -> Result<Vec<Target>> {
     let bus = system_bus()?;
@@ -207,15 +211,26 @@ fn flags(props: &Props) -> Result<Vec<String>> {
 fn has(flags: &[String], property: &str) -> bool {
     flags.iter().any(|f| f == property)
 }
-fn characteristic<'a>(bus: &'a Bus, key: &'a Path) -> Result<Proxy<'a>> {
-    Ok(Proxy::new(bus, BLUEZ, key.as_str(), CHARACTERISTIC)?)
+fn characteristic<
+    B: serde::Serialize + zbus::DynamicType,
+    R: serde::de::DeserializeOwned + zbus::Type,
+>(
+    bus: &Bus,
+    key: &Path,
+    method: &str,
+    body: &B,
+) -> zbus::Result<R> {
+    zbus::block_on(async {
+        let proxy = Proxy::new(bus, BLUEZ, key.as_str(), CHARACTERISTIC).await?;
+        proxy.call(method, body).await
+    })
 }
 fn options() -> HashMap<&'static str, Variant<'static>> {
     HashMap::new()
 }
 fn identity(bus: &Bus, pnp: &Path, family: Family) -> Result<u16> {
     deadline::check()?;
-    let b: Vec<u8> = characteristic(bus, pnp)?.call("ReadValue", &(options(),))?;
+    let b: Vec<u8> = characteristic(bus, pnp, "ReadValue", &(options(),))?;
     parse_pnp(&b, family)
 }
 
@@ -264,9 +279,9 @@ impl Connection {
             (identity(bus, pn, family)?, Some(pn.clone()))
         };
         deadline::check()?;
-        let (fd, mtu): (zbus::zvariant::OwnedFd, u16) = characteristic(bus, rx)?
-            .call("AcquireNotify", &(options(),))
-            .context("Could not open a private BlueZ notification stream")?;
+        let (fd, mtu): (zbus::OwnedFd, u16) =
+            characteristic(bus, rx, "AcquireNotify", &(options(),))
+                .context("Could not open a private BlueZ notification stream")?;
         ensure!(mtu >= 23, "Invalid Bluetooth MTU");
         let rx = UnixDatagram::from(OwnedFd::from(fd));
         // D-Bus may pass a nonblocking SOCK_SEQPACKET descriptor. Poll it
@@ -389,7 +404,7 @@ impl Channel for Connection {
         let mode = if self.command { "command" } else { "request" };
         let opts = HashMap::from([("type", Variant::from(mode))]);
         deadline::check()?;
-        characteristic(&self.bus, &self.tx)?.call::<_, _, ()>("WriteValue", &(data, opts))?;
+        characteristic::<_, ()>(&self.bus, &self.tx, "WriteValue", &(data, opts))?;
         Ok(())
     }
     fn next_packet(&self) -> Result<Vec<u8>> {
@@ -401,8 +416,11 @@ impl Channel for Connection {
 }
 impl Connection {
     pub(super) fn pod_identity(&self, _input: pod::InputId) -> Result<pod::InputId> {
-        let dev = Proxy::new(&self.bus, BLUEZ, self.device.as_str(), DEVICE)?;
-        pod::InputId::address(&dev.get_property::<String>("Address")?)
+        let address = zbus::block_on(async {
+            let dev = Proxy::new(&self.bus, BLUEZ, self.device.as_str(), DEVICE).await?;
+            crate::dbus::property::<String>(&dev, "Address").await
+        })?;
+        pod::InputId::address(&address)
     }
 }
 

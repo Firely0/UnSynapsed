@@ -298,6 +298,8 @@ On supported catalog pages, open **?** to review **Restore profile settings on r
 3. To edit live settings, exit other controllers and choose **Read controls**. Click a control or release a slider to send the change. **Load saved value** previews a stored setting. Use **Write preview to device** to send it. Expand **Saved model preferences** to inspect imported fields that share a panel with hardware controls. A saved value for this connection takes precedence over the model preference. Calibration, write-only controls and replacement of custom lighting can require confirmation. Writing DPI stages or dynamic Chroma zones requires a valid device read. Each connection exposes its own subset of polling, sensor, power, scrolling, gaming mode, lighting and receiver options.
 4. On a compatible mouse, opening a button requests its current assignment. **Save** updates the local profile and writes the button after checking it again. When activating a local profile, supported mice can use a DPI clutch assignment within their sensor limit. Holding the clutch temporarily changes sensitivity. With no verified reading, **Save locally** changes only the profile. Use **Read button** to retry. A live mouse assignment requires a matching onboard macro. To upload missing macros or store keyboard assignments, use the memory chip.
 
+Press **Esc** before releasing a live slider to cancel the drag. If you switch windows during a drag, check the value when you return. Start a new drag to send a change.
+
 Quick Effects uses the device’s built-in effects when available. If a device accepts custom frames and has a verified LED layout, Studio can play additional linked effects. Look for **Software-based** next to the playback and frame rate controls. Stop playback to restore the previous native effect. Optional startup playback applies only to the saved connection and profile. Effects that need live screen, audio or input data require a manual start.
 
 Under **Lighting → Quick Effects**, supported **Breathing** and **Starlight** effects can use two colors. Clear **Random color** and select **Color 2**. Choose the colored square to open the picker, or use **Tab** to focus the hex value and **Enter** to open the swatches. Type a six-digit hex color and choose **Set** to apply it.
@@ -799,7 +801,7 @@ UnSynapsed uses the compositor’s local connection to identify the focused proc
 4. Under **Lighting**, choose a saved profile or Studio scene for each device. You can link lighting on its own, including on supported docks. A new input selection suggests its matching profile lighting when available. Choose **None** to leave that device’s lighting alone. Existing links keep their lighting choices.
 5. Save the link. Under **Local input profiles**, review the mappings and skipped inputs by device. A keyboard shortcut that cannot be identified independently can be skipped while the mouse mappings remain available. Choose **Enable automatically** for one link or enable all available links. For a temporary test, check **This session only** before enabling.
 
-Alt+Tab or click another window to switch. An unlinked window gets your normal inputs. Automatic links resume when UnSynapsed starts, including in the tray. **Pause local profile switching** pauses linked input profiles and local profile shortcuts across restarts. **Disable** forgets an individual approval and keeps its program link.
+Alt+Tab or click another window to switch. An unlinked window gets your normal inputs. On X11, switching can pause when the window manager and keyboard focus point to different apps. Click inside the intended window to restore focus. Automatic links resume when UnSynapsed starts, including in the tray. **Pause local profile switching** pauses linked input profiles and local profile shortcuts across restarts. **Disable** forgets an individual approval and keeps its program link.
 
 To end a manual session, choose **Stop** on the device page. To pause automatic playback for that device, choose **Stop playback**.
 
@@ -1094,6 +1096,8 @@ An unknown button action could reference a slot that appears free. Upload stops 
 **Delete** reads the onboard macro before displaying the confirmation. Check its name, slot and assignment warning. The app reads the metadata and event bytes again after confirmation and stops if the macro or connection changed. Some firmware reports a stale layer, so the number of affected assignments can be unknown. Deleting an onboard macro leaves the local library intact. If a previously confirmed assignment count changes or becomes unavailable, refresh and review the deletion again.
 
 ### Interrupted onboard writes
+
+Exit other device managers before saving profiles or macros. A slot can change while UnSynapsed reads the list. If the list changes, refresh and check the destination again. If creation was interrupted, inspect the slot before retrying, even if it was empty when you started.
 
 An upload can finish on the mouse even if the last acknowledgment is lost. UnSynapsed checks the stored content and metadata before deciding whether the upload succeeded. If a reply is lost mid-upload, the last attempted chunk must be completely present or unwritten. Automatic cleanup requires a confirmed partial copy with no button references across all profiles and layers. If ownership, contents or assignments are uncertain, UnSynapsed leaves the slot alone and reports its ID. Refresh and inspect that slot before retrying. Save your local draft before writing to the mouse.
 
@@ -1729,7 +1733,7 @@ An explicit update check can also show an unsigned preview of the GitHub release
 
 **Check for updates** contacts GitHub only when you click it. The request does not send your installed version, hardware details, profiles or macros. UnSynapsed compares versions locally and verifies the signed manifest before offering an update. **Not now** dismisses the prompt without downloading an executable.
 
-Save device edits first. **Yes, install and restart** downloads the matching portable executable, checks the signed size and SHA-256 digest, closes the app normally and restarts it. The replacement must complete its first frame before it acknowledges startup. If startup fails, the updater tries to restore and reopen the previous executable. The updater leaves settings and companion files alone.
+Save device edits first. **Yes, install and restart** downloads the matching portable executable, checks the signed size and SHA-256 digest, closes the app normally and restarts it. The replacement must complete its first frame before it acknowledges startup. If startup fails, the updater tries to restore and reopen the previous executable. If another process changed either executable while the new version was starting, the updater stops the rollback and keeps the recovery files. It leaves settings and companion files alone.
 
 The portable app needs its original filename and a writable folder. The updater replaces only the executable or the complete AppImage, preserving your installation format. Use a full archive when companion files outside the executable change.
 
@@ -1772,7 +1776,7 @@ These are host transfer measurements. They do not measure the LEDs' refresh rate
 
 #### Run a diagnostic
 
-The report suggests a command you can run separately. Exit UnSynapsed from the tray before running a hardware check. Review any terminal output before sharing it.
+The report suggests a command you can run separately. Use `UnSynapsed --help` to list commands. Unknown options, invalid argument counts and failed inventory scans return a nonzero exit status. Exit UnSynapsed from the tray before running a hardware check. Review any terminal output before sharing it.
 
 On Windows, the portable executable opens as a desktop application. PowerShell can return the prompt before diagnostics finish. Use a pipeline when you need to wait for output.
 
@@ -1806,6 +1810,8 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --import-profiles [DB]` | Imports supported profiles and referenced macros into the local library and checks the result. |
 | `UnSynapsed --check-macros [PATH...]` | Checks the [selected sources](#supported-macro-sources) and onboard encoding without changing files or opening a device. A local-only macro can import successfully and still fail this stricter check. With no paths, reads the local Synapse 4 store on Windows. |
 | `UnSynapsed --import-macros [PATH...]` | Merges the same sources into the shared local library and verifies the saved copy. |
+
+If a shortcut, profile or another macro still refers to a missing macro, UnSynapsed reserves that name during import. This keeps the old action from triggering a new macro. If the command can’t read desktop settings, you can still import profiles that add no macros. Resolve the settings error before adding macros.
 
 ## Validation and limits
 

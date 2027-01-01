@@ -62,7 +62,14 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank, live:
         }
     }
 }
-fn fans(ui: &mut Ui, pid: u16, m: &Mode, battery: bool, limits: Option<Limits>, tune: &mut Tuning) {
+fn fans(
+    ui: &mut Ui,
+    pid: u16,
+    m: &Mode,
+    battery: bool,
+    limits: Option<Limits>,
+    tune: &mut Tuning,
+) -> bool {
     if battery || !m.fixed {
         ui.label(tr("Auto (Default)"));
         let manual = cooling::modes(pid)
@@ -77,7 +84,7 @@ fn fans(ui: &mut Ui, pid: u16, m: &Mode, battery: bool, limits: Option<Limits>, 
                 manual.join(", ")
             ),
         );
-        return;
+        return false;
     }
     let bounds = limits.unwrap_or(m.reference);
     let factory = profile::factory(pid, m.code(false));
@@ -138,7 +145,7 @@ fn fans(ui: &mut Ui, pid: u16, m: &Mode, battery: bool, limits: Option<Limits>, 
         }
         Fan::Curve => {
             if let Some(c) = &mut tune.curve {
-                graph::edit(ui, pid, m.code(false), limits, c);
+                let removed = graph::edit(ui, pid, m.code(false), limits, c);
                 caption(
                     ui,
                     tr(
@@ -166,6 +173,7 @@ fn fans(ui: &mut Ui, pid: u16, m: &Mode, battery: bool, limits: Option<Limits>, 
                         "Curve editing is available offline. Live monitoring requires Windows or Linux.",
                     ),
                 );
+                return removed;
             }
         }
     }
@@ -177,6 +185,7 @@ fn fans(ui: &mut Ui, pid: u16, m: &Mode, battery: bool, limits: Option<Limits>, 
             ),
         );
     }
+    false
 }
 
 fn one(pid: u16, previous: Setting, battery: bool, before: &Plan, after: &Plan) -> Option<Change> {
@@ -377,7 +386,7 @@ impl App {
         }
         let live = live.filter(|_| !stale);
         let value = controller.as_ref().map(|s| s.setting).or(live);
-        let mut plan = compatible_plan(pid, form, value);
+        let plan = compatible_plan(pid, form, value);
         let actual = supply.or_else(|| {
             value.map(|v| {
                 if v.battery {
@@ -467,7 +476,10 @@ impl App {
                 caption(ui, tr(reason));
             }
         }
-        let before = plan.clone();
+        let edit = ui.id().with(("thermal", id, battery));
+        let baseline = (plan, value);
+        let before = hardware::held_preview(ui, edit, &baseline).unwrap_or(baseline);
+        let mut plan = before.0.clone();
         let bank = plan.at(battery);
         if full {
             ui.add_space(6.);
@@ -484,6 +496,7 @@ impl App {
                 );
             }
         }
+        let mut removed = false;
         if !full || !profile::graph(pid) {
             if full {
                 ui.add_space(12.);
@@ -494,9 +507,11 @@ impl App {
                     .filter(|v| v.battery == battery && v.code == m.code(battery))
                     .and_then(|v| v.limits);
                 let mut tune = bank.tuning();
-                ui.push_id(("tuning", m.code(false), battery), |ui| {
-                    fans(ui, pid, m, battery, limits, &mut tune)
-                });
+                removed = ui
+                    .push_id(("tuning", m.code(false), battery), |ui| {
+                        fans(ui, pid, m, battery, limits, &mut tune)
+                    })
+                    .inner;
                 if tune != bank.tuning() {
                     bank.settings.insert(bank.mode, tune);
                 }
@@ -519,23 +534,24 @@ impl App {
             }
         }
         let key = profile::key();
-        if before != plan {
-            if let Err(e) = plan.validate(pid) {
-                caption(ui, notice(e.to_string()));
-                return;
-            }
-            form.set(key.clone(), Preference::Cooling(Box::new(plan.clone())));
-        }
-        if let Some(old) =
-            hardware::completed_edit(ui, ui.id().with(("thermal", id)), before, plan.clone())
-            && old != plan
-            && self.save_completed_preferences(p, form, std::slice::from_ref(&key))
-            && controller.is_none()
-            && let Some(v) = live
-            && self.pending.is_none()
-            && let Some(change) = one(pid, v, battery, &old, &plan)
+        if before.0 != plan
+            && let Err(e) = plan.validate(pid)
         {
-            self.confirmation = Some(Job::Change(change));
+            caption(ui, notice(e.to_string()));
+            return;
+        }
+        let completed = hardware::completed_edit(ui, edit, before, (plan.clone(), value));
+        if removed || completed.is_some() {
+            form.set(key.clone(), Preference::Cooling(Box::new(plan.clone())));
+            if self.save_completed_preferences(p, form, std::slice::from_ref(&key))
+                && let Some((old, _)) = completed
+                && controller.is_none()
+                && let Some(v) = live
+                && self.pending.is_none()
+                && let Some(change) = one(pid, v, battery, &old, &plan)
+            {
+                self.confirmation = Some(Job::Change(change));
+            }
         }
         if controller.is_none()
             && let Some(v) = live
@@ -720,6 +736,60 @@ impl App {
             self.open_section(idx);
         }
     }
+}
+
+#[test]
+fn a_cancelled_fixed_speed_cannot_be_saved_by_the_next_fan_mode() {
+    use crate::ui::test_input::{button, frame, key};
+    let dir = tempfile::tempdir().unwrap();
+    unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+        let ctx = Context::default();
+        let (mut app, script) = App::scripted(&ctx);
+        app.test_desktop(&dir);
+        let p = &crate::catalog::PRODUCTS[&0x02e0];
+        let g = Group {
+            name: "Fan Control",
+            hardware: None,
+            fields: Vec::new(),
+            model_fields: Vec::new(),
+        };
+        let mut plan = Plan::default();
+        let tune = plan.plugged.settings.entry(0).or_default();
+        tune.control = Fan::Fixed;
+        tune.fixed = Some(4300);
+        let mut form = Form::default();
+        form.saved
+            .insert(profile::key(), Preference::Cooling(Box::new(plan.clone())));
+        let mut draw = |events| {
+            frame(&ctx, 600., events, |ui| {
+                app.cooling_card(ui, p, &g, &mut form)
+            })
+        };
+        let at = draw(vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() == 6. && r.rect.width() > 150. => {
+                    Some(r.rect.right_center() - vec2(12., 0.))
+                }
+                _ => None,
+            })
+            .expect("fixed speed slider");
+        draw(vec![
+            Event::PointerMoved(at),
+            button(at, PointerButton::Primary, true),
+        ]);
+        draw(vec![key(Key::Escape)]);
+        draw(vec![button(at, PointerButton::Primary, false)]);
+        super::tests::click_label(&mut draw, "Auto (Default)");
+        let book = &app.library.products[&p.model];
+        plan.plugged.settings.get_mut(&0).unwrap().control = Fan::Auto;
+        assert_eq!(
+            book.preferences[&book.selected][&profile::key()],
+            Preference::Cooling(Box::new(plan))
+        );
+        assert!(form.draft.is_empty() && script.next_request().is_none());
+    });
 }
 
 #[test]

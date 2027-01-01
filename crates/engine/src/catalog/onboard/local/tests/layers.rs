@@ -851,7 +851,7 @@ fn an_end_stop_from_a_shortcut_or_keypad_preserves_the_clutch_and_indicator() ->
                 sample(&mut player, false, true)?;
                 observe(end);
                 if shortcut {
-                    assert!(session.step_keymap(&lib, unit, Instant::now(), step));
+                    assert!(session.step_keymap(&lib, unit, PressTime::now(), step));
                     ctl.advance_keymap(&session.rules, &mut player)?;
                 } else {
                     sample(&mut player, true, true)?;
@@ -920,15 +920,20 @@ fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Resul
         assert!(!session.can_step(unit));
         ctl.armed.store(1 << i, Ordering::Release);
         ctl.playing.store(true, Ordering::Release);
-        assert!(!session.step_keymap(&lib, unit, Instant::now(), Next));
+        assert!(!session.step_keymap(&lib, unit, PressTime::now(), Next));
         ctl.steps.as_ref().unwrap().activate();
         assert!(session.keymap_unit_current(Some(unit)));
         assert!(!session.keymap_unit_current(None));
         assert!(!session.keymap_unit_current(Some(Unit::new(pid, b"keypad", 11))));
         assert_eq!(session.keymap(), Some(1));
-        assert!(!session.step_keymap(&lib, unit, Instant::now() - Duration::from_secs(1), Next));
-        assert!(!session.step_keymap(&lib, Unit::new(pid, b"keypad", 11), Instant::now(), Next));
-        assert!(!session.step_keymap(&lib, unit, Instant::now(), Hold(4)));
+        assert!(!session.step_keymap(
+            &lib,
+            unit,
+            (Instant::now() - Duration::from_secs(1)).into(),
+            Next
+        ));
+        assert!(!session.step_keymap(&lib, Unit::new(pid, b"keypad", 11), PressTime::now(), Next));
+        assert!(!session.step_keymap(&lib, unit, PressTime::now(), Hold(4)));
         let mut edited = lib.clone();
         edited
             .products
@@ -936,7 +941,7 @@ fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Resul
             .unwrap()
             .entries
             .remove("Middle");
-        assert!(!session.step_keymap(&edited, unit, Instant::now(), Next));
+        assert!(!session.step_keymap(&edited, unit, PressTime::now(), Next));
         let out = Log::default();
         let mut p = Player::new(&out, session.rules.len());
         let key = &session.rules[i].program;
@@ -951,7 +956,7 @@ fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Resul
             if a == CycleDown {
                 p.event(i, key, true)?;
             }
-            assert!(session.step_keymap(&lib, unit, Instant::now(), a));
+            assert!(session.step_keymap(&lib, unit, PressTime::now(), a));
             ctl.advance_keymap(&session.rules, &mut p)?;
             assert_eq!(session.keymap(), Some(want));
             if let Some(w) = &watch {
@@ -967,12 +972,23 @@ fn shortcuts_step_the_armed_bank_only_and_release_the_original_output() -> Resul
             *out.0.borrow(),
             [(5, true), (5, false), (12, true), (12, false)]
         );
+        // The worker can resume long after the UI accepted a step.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(session.step_keymap(&lib, unit, PressTime::now(), CycleDown));
+            ctl.steps
+                .as_ref()
+                .unwrap()
+                .suspend_queue(Duration::from_secs(5));
+            ctl.advance_keymap(&session.rules, &mut p)?;
+            assert_eq!(session.keymap(), Some(1));
+        }
         for _ in 0..2 {
-            assert!(session.step_keymap(&lib, unit, Instant::now(), Next));
+            assert!(session.step_keymap(&lib, unit, PressTime::now(), Next));
         }
         ctl.advance_keymap(&session.rules, &mut p)?;
         assert_eq!(session.keymap(), Some(8));
-        assert!(session.step_keymap(&lib, unit, Instant::now(), CycleUp));
+        assert!(session.step_keymap(&lib, unit, PressTime::now(), CycleUp));
         ctl.cancel.store(true, Ordering::Release);
         if let Some(w) = &watch {
             assert_eq!(w.map(), None);

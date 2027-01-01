@@ -658,10 +658,9 @@ impl App {
         if let Some((d, _)) = defaults {
             bank.tracking.get_or_insert(d);
         }
-        let profile_name = profile.map_or("Default", |ps| ps.selected.as_str());
         // A hotplug or profile change invalidates an unfinished gesture and
         // any pending capture. Dropping the old handle requests cancellation.
-        let owner = Id::new((pid, &profile_name, self.hardware.arrival(pid), offline));
+        let owner = self.card_scope(p).with(offline);
         let editor = &mut self.product.surfaces;
         if editor.owner != Some(owner) {
             *editor = Editor {
@@ -707,7 +706,7 @@ impl App {
             || self.product.surfaces.calibrating.is_some()
             || self.pending.is_some()
             || self.confirmation.is_some();
-        scroll_page(ui, (owner, "mat-calibration"), |ui| {
+        let content = |ui: &mut Ui| {
             Frame::new()
                 .inner_margin(Margin::symmetric(20, 5))
                 .show(ui, |ui| {
@@ -794,7 +793,10 @@ impl App {
                         );
                     });
                 });
-        });
+        };
+        // The scroll area's ID only scopes scrolling. Held sliders and
+        // pending clicks must also be bound to the original mouse and bank.
+        ui.push_id(owner, |ui| scroll_page(ui, "mat-calibration", content));
         if let Some(a) = self.product.surfaces.pick(ui.ctx(), spec, &bank) {
             action = Some(a)
         }
@@ -1085,6 +1087,53 @@ mod tests {
             );
         }
         old.activate();
+    }
+
+    #[test]
+    fn changing_the_mouse_or_slot_cancels_a_held_lift_slider() {
+        use crate::catalog::units::Unit;
+        let pid = 0xa3;
+        let p = &PRODUCTS[&pid];
+        let spec = surfaces::spec(p.model).unwrap();
+        for target in ["same", "arrival", "slot"] {
+            let ctx = Context::default();
+            let (mut app, script) = App::scripted(&ctx);
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, b"mouse", 1));
+            app.hardware.connected.push(pid);
+            app.hardware.selected = Some(pid);
+            app.hardware.inventory_current = true;
+            app.switching.observed.insert(pid, 1);
+            let draw = |app: &mut App, events| {
+                crate::ui::test_input::frame(&ctx, 1030., events, |ui| {
+                    app.surface_page(ui, p, spec)
+                })
+            };
+            let pos = label(&draw(&mut app, vec![]), "10").unwrap() + vec2(0., 25.);
+            let [hover, press, drag, _] =
+                crate::ui::test_input::drag(pos, pos - vec2(30., 0.), PointerButton::Primary);
+            draw(&mut app, vec![hover, press]);
+            assert!(app.product.surfaces.drag.is_some());
+            match target {
+                "arrival" => {
+                    app.hardware
+                        .arrivals
+                        .insert(pid, Unit::new(pid, b"mouse", 2));
+                }
+                "slot" => {
+                    app.switching.observed.insert(pid, 2);
+                }
+                _ => {}
+            }
+            draw(&mut app, vec![drag]);
+            assert_eq!(
+                app.product.surfaces.drag.is_some(),
+                target == "same",
+                "{target}"
+            );
+            assert!(script.next_request().is_none());
+        }
     }
 
     #[test]

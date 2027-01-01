@@ -415,9 +415,7 @@ fn reset_clears_both_layers_and_preserves_keymap_membership_and_slots() {
 
 #[test]
 fn linked_games_action_keeps_the_named_profile_and_the_unit_that_opened_the_menu() {
-    let mut app = App::workspace(&Context::default());
-    let (worker, _script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, _script) = App::scripted(&Context::default());
     app.open_product(NAGA_V2);
     let set = app.library.products.entry(NAGA_V2).or_default();
     set.entries.insert("Work".into(), Default::default());

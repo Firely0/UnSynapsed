@@ -1,9 +1,9 @@
 //! Verified same-device or single-application playback. Probe while
 //! audible. A separate destination is a monitor unless the caller
 //! explicitly redirects one player. No volume or default-device writes.
-//! https://developer.apple.com/documentation/coreaudio/catapmutebehavior
-//! https://developer.apple.com/documentation/coreaudio/audiohardwareprocess
-//! https://developer.apple.com/documentation/coreaudio/audiohardwaretap
+//! <https://developer.apple.com/documentation/coreaudio/catapmutebehavior>
+//! <https://developer.apple.com/documentation/coreaudio/audiohardwareprocess>
+//! <https://developer.apple.com/documentation/coreaudio/audiohardwaretap>
 use super::super::{Mix, Mode, Render, Sink};
 use super::*;
 use crossbeam_queue::ArrayQueue;

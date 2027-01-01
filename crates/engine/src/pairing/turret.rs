@@ -79,6 +79,14 @@ impl crate::link::Transport for Child {
         self.send_observed(report, &std::cell::Cell::new(false))
     }
     fn send_observed(&mut self, report: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+        self.send_guarded(report, written, None)
+    }
+    fn send_guarded(
+        &mut self,
+        report: &[u8; 90],
+        written: &std::cell::Cell<bool>,
+        check: Option<crate::link::WriteCheck<'_>>,
+    ) -> Result<()> {
         let receiver = &mut self.receiver;
         let pid = self.pid;
         let endpoint = channel(receiver.pid, pid).context("Unsupported connection")?;
@@ -91,7 +99,7 @@ impl crate::link::Transport for Child {
             probe(receiver, pid).context("Wake the paired device and refresh.")?;
             crate::catalog::scenes::require_transport_management(pid)?;
         }
-        receiver.io.send_observed(report, written)
+        receiver.io.send_guarded(report, written, check)
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
         self.receiver.io.recv()

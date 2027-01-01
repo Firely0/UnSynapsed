@@ -108,25 +108,28 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
             area.bottom() - area.height() * f32::from(n) / 100.,
         )
     };
-    let pos = response
-        .interact_pointer_pos()
-        .or_else(|| response.hover_pos());
-    let selected = pos
-        .filter(|p| area.expand(6.).contains(*p))
-        .map(|p| (((p.x - area.left()) / area.width()) * (count - 1) as f32).round() as usize)
-        .filter(|&i| i < count);
-    let key = ui.id().with("point");
-    if response.is_pointer_button_down_on() && !response.dragged() {
-        ui.data_mut(|d| d.insert_temp(key, selected));
+    let pos = edit_position(&response).or_else(|| response.hover_pos());
+    let nearest = |p: Pos2| {
+        if !area.expand(6.).contains(p) {
+            return None;
+        }
+        let point = (((p.x - area.left()) / area.width()) * (count - 1) as f32).round() as usize;
+        (point < count).then_some(point)
+    };
+    let key = response.id.with("point");
+    let primary = primary_pointer(&response);
+    let dragging = primary && (response.dragged() || response.drag_stopped());
+    if primary && let Some(origin) = edit_press(&response) {
+        ui.data_mut(|d| d.insert_temp(key, nearest(origin)));
     }
-    let highlight = if response.dragged() {
+    let highlight = if dragging {
         ui.data(|d| d.get_temp::<Option<usize>>(key))
             .flatten()
-            .or(selected)
+            .or_else(|| pos.and_then(nearest))
     } else {
-        selected
+        pos.and_then(nearest)
     };
-    if (response.clicked() || response.dragged())
+    if (dragging || primary && response.clicked())
         && let Some(i) = highlight.filter(|&i| i < count - 1)
         && let Some(p) = pos
     {
@@ -186,4 +189,24 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
         ui,
         tr("Drag a point vertically to adjust speed. The last point stays at 100%."),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooling_curves_only_accept_primary_drag() {
+        for part in [Part::Fan, Part::Pump] {
+            let mut original = Setting::new(part, Mode::Advanced);
+            original.curve[0] = 30;
+            original.curve[1] = 55;
+            crate::ui::test_input::assert_primary_drag(
+                original,
+                5.,
+                vec2(0., -22.),
+                |ui, setting| modes(ui, part, setting),
+            );
+        }
+    }
 }

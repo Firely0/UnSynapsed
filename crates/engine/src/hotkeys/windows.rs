@@ -116,7 +116,7 @@ impl Owner {
                                 && let Some(at) =
                                     posted_at(Instant::now(), GetTickCount(), msg.time)
                             {
-                                events.notify_at(key, at);
+                                events.notify_at(key, at.into());
                             }
                         }
                     }
@@ -182,13 +182,13 @@ mod tests {
         };
         tx.send(Press {
             key,
-            at: at - ms(100),
+            at: (at - ms(100)).into(),
             window: Some(1),
         })
         .unwrap();
         assert!(registry.poll_press().is_none());
         let delayed = posted_at(now, 1000, 500).unwrap();
-        tx.send(Press::new(key, delayed)).unwrap();
+        tx.send(Press::new(key, delayed.into())).unwrap();
         assert!(matches!(
             registry.poll_or_stop(Some((key, now - ms(900)))),
             Some(Dispatch::Stop)
@@ -221,7 +221,7 @@ mod tests {
         let (send, receive) = mpsc::sync_channel(1);
         send.send(Press {
             key,
-            at: Instant::now(),
+            at: PressTime::now(),
             window: Some(1),
         })
         .unwrap();

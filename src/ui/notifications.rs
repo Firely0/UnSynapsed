@@ -79,15 +79,25 @@ impl State {
     }
     fn slot(&mut self, pid: u16, id: u8, name: &str) {
         if self.slots.insert(pid, id).is_some_and(|old| old != id) {
-            self.pending.remove(&(Some(pid), Kind::Dpi));
             self.queue(pid, Kind::Profile, trf!("Profile · {0}", name));
         }
     }
-    fn dpi(&mut self, pid: u16, slot: u8, dpi: [u16; 2]) {
+    // The active slot can change before the next sensor sample, even when
+    // profile notices are disabled or the new slot name is not yet known.
+    fn dpi_slot(&mut self, pid: u16, slot: u8) {
         if self
             .sensitivity
-            .insert(pid, (slot, dpi))
-            .is_some_and(|(s, old)| s == slot && old != dpi)
+            .get(&pid)
+            .is_some_and(|&(old, _)| old != slot)
+        {
+            self.pending.remove(&(Some(pid), Kind::Dpi));
+            self.sensitivity.remove(&pid);
+        }
+    }
+    fn dpi(&mut self, pid: u16, slot: u8, dpi: [u16; 2]) {
+        self.dpi_slot(pid, slot);
+        if let Some((_, old)) = self.sensitivity.insert(pid, (slot, dpi))
+            && old != dpi
         {
             let [x, y] = dpi;
             let text = if x == y {
@@ -108,6 +118,9 @@ impl State {
         let Some((old, was_charging)) = self.power.insert(pid, (level, charging)) else {
             return;
         };
+        if (old <= 10 && (charging || level > 10)) || (old == 100 && level < 100) {
+            self.pending.remove(&(Some(pid), Kind::Battery));
+        }
         if charging && level == 100 && old < 100 {
             self.queue(pid, Kind::Battery, tr("Fully charged").into());
         } else if !charging && level <= 10 && (old > 10 || was_charging) {
@@ -209,6 +222,9 @@ impl App {
             self.notices.power.clear();
         }
         if self.online && self.notices.sources.contains_key(&self.pid) {
+            if self.snap.slot != 0 {
+                self.notices.dpi_slot(self.pid, self.snap.slot);
+            }
             if options.profiles
                 && let Some(key) = self.snap.active_key()
             {
@@ -233,8 +249,12 @@ impl App {
             if !self.notices.sources.contains_key(&pid) {
                 continue;
             }
+            let slot = self.switching.observed.get(&pid).copied();
+            if let Some(slot) = slot {
+                self.notices.dpi_slot(pid, slot);
+            }
             if options.profiles
-                && let Some(&slot) = self.switching.observed.get(&pid)
+                && let Some(slot) = slot
             {
                 let fallback = trf!("Slot {0}", slot);
                 let name = self
@@ -301,6 +321,30 @@ mod tests {
         n.battery(9, 8, crate::catalog::Charge::Known(false));
         assert!(n.pending.is_empty());
     }
+    #[test]
+    fn dpi_changes_from_the_previous_slot_expire_even_without_profile_notices() {
+        let mut n = State::default();
+        n.dpi(9, 1, [800; 2]);
+        n.dpi(9, 1, [1600; 2]);
+        n.dpi(9, 2, [3200; 2]);
+        assert!(n.ready(Instant::now() + DELAY).is_none());
+        n.dpi(9, 2, [1200; 2]);
+        assert_eq!(n.ready(Instant::now() + DELAY).unwrap().1, "1200 DPI");
+    }
+
+    #[test]
+    fn cancelled_battery_crossings_expire_before_delivery() {
+        use crate::catalog::Charge;
+        let mut n = State::default();
+        n.battery(1, 11, Charge::Known(false));
+        n.battery(1, 10, Charge::Known(false));
+        n.battery(1, 10, Charge::Known(true));
+        n.battery(2, 99, Charge::Known(true));
+        n.battery(2, 100, Charge::Known(true));
+        n.battery(2, 99, Charge::Known(true));
+        assert!(n.ready(Instant::now() + DELAY).is_none());
+    }
+
     #[test]
     fn scene_switches_share_a_single_app_notice_and_survive_one_device_leaving() {
         let mut n = State::default();

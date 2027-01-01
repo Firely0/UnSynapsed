@@ -13,7 +13,7 @@ pub(super) struct Editor<'a> {
 impl Editor<'_> {
     pub fn draw(&mut self, ui: &mut Ui, saved: &BTreeMap<String, Timeline>) {
         let c = self.controls;
-        if !ui.input(|i| i.focused) {
+        if !lighting::begin_edit(ui, "room") {
             *self.preview = None;
             self.room.rules_preview = None;
         }
@@ -113,12 +113,9 @@ impl Editor<'_> {
                 });
             }
         });
-        if lighting::ready(ui)
+        if let Some(s) = lighting::take_preview(ui, self.preview)
             && self.job.is_none()
-            && let Some(s) = self
-                .preview
-                .take()
-                .filter(|&s| lighting::changed(s, pid, c))
+            && lighting::changed(s, pid, c)
         {
             *self.job = Some(Action::Set(s));
         }
@@ -284,9 +281,7 @@ impl Editor<'_> {
             if old != opts {
                 self.room.rules_preview = Some(opts);
             }
-            if lighting::ready(ui)
-                && let Some(v) = self.room.rules_preview.take()
-            {
+            if let Some(v) = lighting::take_preview(ui, &mut self.room.rules_preview) {
                 *self.options = v;
             }
             caption(
@@ -371,6 +366,172 @@ fn mixed_room_playback_requires_the_review_button_and_an_owned_light() {
     };
     assert_eq!(show.timeline().layers, [saved["Desk"].layers[1].clone()]);
     assert!(show.track().unwrap().matches("Desk"));
+}
+
+#[cfg(test)]
+fn light_edit(
+    ui: &mut Ui,
+    setup: bool,
+    draft: &mut Option<Setting>,
+    room: &mut Room,
+) -> Option<Action> {
+    let light: Light =
+        serde_json::from_str(r#"{"pid":781,"ip":"192.168.8.12","mac":[2,3,4,5,6,7]}"#).unwrap();
+    let controls = Controls {
+        kind: Some(0),
+        power: Some(true),
+        white: Some(40),
+        limits: [100, 100],
+        ..Default::default()
+    };
+    if setup {
+        return lighting::edit(ui, light.pid, &controls, draft).map(Action::Set);
+    }
+    let mut job = None;
+    Editor {
+        controls: &controls,
+        light,
+        preview: draft,
+        room,
+        advanced: false,
+        options: &mut Options::default(),
+        job: &mut job,
+    }
+    .draw(ui, &BTreeMap::new());
+    job
+}
+
+#[test]
+fn light_editors_discard_gestures_that_lose_focus() {
+    use crate::ui::test_input;
+    for setup in [true, false] {
+        for power in [true, false] {
+            for loss in [None, Some(1), Some(2), Some(3)] {
+                let ctx = Context::default();
+                let mut draft = None;
+                let mut room = Room::default();
+                let sent = std::cell::Cell::new(0);
+                let mut frame = |focused, events| {
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            events,
+                            focused,
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920., 800.))),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let job = light_edit(ui, setup, &mut draft, &mut room);
+                            sent.set(sent.get() + usize::from(job.is_some()));
+                        },
+                    )
+                };
+                let out = frame(true, vec![]);
+                let (from, delta) = if power {
+                    (
+                        test_input::label(&out, tr(if setup { "Turn off" } else { "Power" })),
+                        Vec2::ZERO,
+                    )
+                } else {
+                    (test_input::handle(&out, 8.), vec2(52., 0.))
+                };
+                let events = test_input::drag(from, from + delta, PointerButton::Primary);
+                for (index, event) in events.into_iter().enumerate() {
+                    frame(Some(index) != loss, vec![event]);
+                }
+                frame(true, vec![]);
+                assert_eq!(
+                    sent.get(),
+                    usize::from(loss.is_none()),
+                    "setup={setup}, power={power}, loss={loss:?}"
+                );
+                // A fresh gesture after cancellation must still work.
+                sent.set(0);
+                for event in test_input::drag(from, from + delta, PointerButton::Primary) {
+                    frame(true, vec![event]);
+                }
+                assert_eq!(sent.get(), 1, "fresh gesture, setup={setup}, power={power}");
+                assert!(draft.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn light_editors_drop_interrupted_brightness_before_release() {
+    use crate::ui::test_input;
+    for setup in [false, true] {
+        let ctx = Context::default();
+        let mut draft = None;
+        let mut room = Room::default();
+        let mut draw = |events| {
+            test_input::frame(&ctx, 920., events, |ui| {
+                assert!(light_edit(ui, setup, &mut draft, &mut room).is_none());
+            })
+        };
+        let from = test_input::handle(&draw(vec![]), 8.);
+        let to = from + vec2(52., 0.);
+        for events in test_input::interruptions(to) {
+            let [hover, press, drag, release] = test_input::drag(from, to, PointerButton::Primary);
+            draw(vec![hover, press]);
+            draw(vec![drag]);
+            draw(events);
+            draw(vec![release]);
+            draw(vec![]);
+        }
+        assert!(draft.is_none());
+    }
+}
+
+#[test]
+fn disabled_light_editors_cannot_replay_an_old_brightness_drag() {
+    for setup in [false, true] {
+        let ctx = Context::default();
+        let mut draft = None;
+        let mut room = Room::default();
+        crate::ui::test_input::frame(&ctx, 920., vec![], |ui| {
+            assert!(light_edit(ui, setup, &mut draft, &mut room).is_none());
+        });
+        draft = Some(Setting::White(65));
+        for busy in [true, false] {
+            crate::ui::test_input::frame(&ctx, 920., vec![], |ui| {
+                if busy {
+                    ui.disable();
+                }
+                assert!(
+                    light_edit(ui, setup, &mut draft, &mut room).is_none(),
+                    "setup={setup}, disabled={busy}"
+                );
+            });
+        }
+        assert!(draft.is_none());
+    }
+}
+
+#[test]
+fn hidden_light_editors_cannot_replay_a_release_from_another_page() {
+    use crate::ui::test_input;
+    for setup in [false, true] {
+        let ctx = Context::default();
+        let mut draft = None;
+        let mut room = Room::default();
+        let mut draw = |ui: &mut Ui| {
+            assert!(
+                light_edit(ui, setup, &mut draft, &mut room).is_none(),
+                "setup={setup}"
+            );
+        };
+        let out = test_input::frame(&ctx, 920., vec![], &mut draw);
+        let start = test_input::handle(&out, 8.);
+        let [hover, press, move_to, release] =
+            test_input::drag(start, start + vec2(65., 0.), PointerButton::Primary);
+        for event in [hover, press, move_to] {
+            test_input::frame(&ctx, 920., vec![event], &mut draw);
+        }
+        test_input::frame(&ctx, 920., vec![release], |_| {});
+        test_input::frame(&ctx, 920., vec![], &mut draw);
+        assert!(draft.is_none());
+    }
 }
 
 #[test]
@@ -494,12 +655,11 @@ pub(super) fn bends(
                 let mut len = layout.lengths()[idx];
                 ui.horizontal_wrapped(|ui| {
                     ui.label(trf!("Section {0}", idx + 1));
-                    let response = ui.add(
-                        DragValue::new(&mut len)
-                            .range(1..=max)
+                    let response = ui.add(numeric_drag(&mut len, 1..=max, |field| {
+                        field
                             .suffix(format!(" {}", tr("LEDs")))
-                            .update_while_editing(false),
-                    );
+                            .update_while_editing(false)
+                    }));
                     if response.changed() {
                         layout.set(idx, n, len);
                     }

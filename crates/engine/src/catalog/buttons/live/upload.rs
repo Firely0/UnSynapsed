@@ -11,7 +11,7 @@ use crate::catalog::{
 struct Before {
     mouse: [u8; 16],
     inventory: onboard::Inventory,
-    buttons: Vec<(LiveReading, Option<[u8; 32]>)>,
+    buttons: Vec<(LiveReading, Option<crate::device::MacroStamp>)>,
     dpi: Option<Value>,
 }
 
@@ -167,20 +167,23 @@ impl Activation {
         mut link: Link,
         profiles: &mut BTreeMap<u16, Applied>,
     ) -> Result<Option<Self>> {
-        if self.prepare(&mut link).context(Step::Macro)? {
+        let Some(review) = self.prepare(&mut link).context(Step::Macro)? else {
             return Ok(Some(self));
-        }
+        };
         Request {
             plan: self.plan,
             focus: None,
         }
-        .apply_on(link, profiles)?;
+        .apply_reviewed(link, profiles, Some(&review))?;
         Ok(None)
     }
 
     /// The first pass either reuses verified copies or returns a read-only
     /// review. A stale confirmation cannot cause another prompt or upload.
-    pub(crate) fn prepare(&mut self, link: &mut Link) -> Result<bool> {
+    pub(in crate::catalog) fn prepare(
+        &mut self,
+        link: &mut Link,
+    ) -> Result<Option<onboard::MacroPlan>> {
         ensure!(
             !self.unit.bluetooth
                 && self.unit.pid == link.pid
@@ -193,10 +196,10 @@ impl Activation {
         let macros = self.plan.review_macros(link)?;
         let Some((before, reviewed)) = self.review.take() else {
             if macros.missing().next().is_none() {
-                return Ok(false);
+                return Ok(Some(macros));
             }
             self.review = Some((Before::read(link, &self.plan)?, macros));
-            return Ok(true);
+            return Ok(None);
         };
         ensure!(
             std::mem::take(&mut self.approved) && reviewed == macros,
@@ -206,11 +209,12 @@ impl Activation {
         let ids = macros.resolve_checked(link, &before.inventory, |link| {
             before.check(link, &self.plan)
         })?;
+        let verified = self.plan.review_macros(link)?;
         ensure!(
-            self.plan.review_macros(link)?.matches(&ids),
+            verified.matches(&ids),
             "The upload did not match the approved macro."
         );
         before.check(link, &self.plan)?;
-        Ok(false)
+        Ok(Some(verified))
     }
 }

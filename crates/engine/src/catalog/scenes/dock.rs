@@ -125,19 +125,19 @@ impl Bank {
         routes: &radio::Routes,
         battery: &BTreeMap<u16, crate::catalog::Battery>,
     ) {
-        self.2.clear();
+        self.dock_readings.clear();
         for dock in [CHROMA, DOCK_PRO] {
             if let Some(reading) = source(dock, arrivals, separate, routes, battery) {
-                self.2.insert(dock, reading);
+                self.dock_readings.insert(dock, reading);
             }
         }
-        for player in self.0.values_mut() {
+        for player in self.players.values_mut() {
             if let Program::Catalog(profile) = &mut player.program
                 && let Some(watch) = &mut profile.battery
             {
                 // The next checked frame restores the previous effect if
                 // this arrival disappeared or the source became ambiguous.
-                watch.update(self.2.get(&player.link.pid).copied());
+                watch.update(self.dock_readings.get(&player.link.pid).copied());
             }
         }
     }
@@ -146,7 +146,7 @@ impl Bank {
         if let Program::Catalog(profile) = program
             && let Some(watch) = &mut profile.battery
         {
-            watch.update(self.2.get(&pid).copied());
+            watch.update(self.dock_readings.get(&pid).copied());
             watch.color()?;
         }
         Ok(())

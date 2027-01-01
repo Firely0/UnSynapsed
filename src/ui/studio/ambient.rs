@@ -223,7 +223,7 @@ impl State {
 fn adjust_tone(ui: &mut Ui, tone: &mut Tuning) {
     // Advanced labels have their own line. Size each rail for the value
     // independently rather than shrinking every following control.
-    fn adjust_value(ui: &mut Ui, label: &str, slider: Slider<'_>) -> Response {
+    fn adjust_value(ui: &mut Ui, label: &str, slider: impl Widget) -> Response {
         let caption = ui.label(tr(label));
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = ui
@@ -238,13 +238,17 @@ fn adjust_tone(ui: &mut Ui, tone: &mut Tuning) {
         ("Brightness", &mut tone.brightness),
         ("Saturation", &mut tone.saturation),
     ] {
-        adjust_value(ui, label, Slider::new(field, 0..=200).suffix("%"));
+        adjust_value(
+            ui,
+            label,
+            numeric_slider(field, 0..=200, |field| field.suffix("%")),
+        );
     }
     let mut gamma = f32::from(tone.gamma) / 100.;
     if adjust_value(
         ui,
         "Gamma",
-        Slider::new(&mut gamma, 0.5..=2.5).fixed_decimals(2),
+        numeric_slider(&mut gamma, 0.5..=2.5, |field| field.fixed_decimals(2)),
     )
     .changed()
     {
@@ -253,7 +257,9 @@ fn adjust_tone(ui: &mut Ui, tone: &mut Tuning) {
     adjust_value(
         ui,
         "Smoothing",
-        Slider::new(&mut tone.smoothing_ms, 0..=2000).suffix(" ms"),
+        numeric_slider(&mut tone.smoothing_ms, 0..=2000, |field| {
+            field.suffix(" ms")
+        }),
     );
     ui.checkbox(&mut tone.linear, tr("Average tile colors in linear light"));
     let mut threshold = tone.black.is_some();
@@ -264,7 +270,11 @@ fn adjust_tone(ui: &mut Ui, tone: &mut Tuning) {
         tone.black = threshold.then_some(8);
     }
     if let Some(level) = &mut tone.black {
-        adjust_value(ui, "Black threshold", Slider::new(level, 0..=64));
+        adjust_value(
+            ui,
+            "Black threshold",
+            numeric_slider(level, 0..=64, |field| field),
+        );
     }
     if ui.button(tr("Reset")).clicked() {
         *tone = Tuning::default();
@@ -302,12 +312,9 @@ fn limited_rate(ui: &mut Ui, label: &str, selected: Option<Rate>, max: u8) -> Op
     let changed = ui
         .scope(|ui| {
             ui.spacing_mut().slider_width = rail;
-            ui.add(
-                Slider::new(&mut fps, FPS_MIN..=max)
-                    .clamping(SliderClamping::Edits)
-                    .text(tr(label))
-                    .suffix(" fps"),
-            )
+            ui.add(numeric_slider(&mut fps, FPS_MIN..=max, |field| {
+                field.text(tr(label)).suffix(" fps")
+            }))
             .changed()
         })
         .inner;
@@ -430,7 +437,9 @@ impl Controls {
                         }
                     });
                 ui.label(tr("Opacity"));
-                ui.add(DragValue::new(&mut self.opacity).range(1..=100).suffix("%"));
+                ui.add(numeric_drag(&mut self.opacity, 1..=100, |field| {
+                    field.suffix("%")
+                }));
             });
             caption(
                 ui,
@@ -610,11 +619,9 @@ impl Controls {
         let changed = ui
             .scope(|ui| {
                 ui.spacing_mut().slider_width = slider_rail(ui, "Blend", "100%");
-                ui.add(
-                    Slider::new(&mut blend, 0..=100)
-                        .suffix("%")
-                        .text(tr("Blend")),
-                )
+                ui.add(numeric_slider(&mut blend, 0..=100, |field| {
+                    field.suffix("%").text(tr("Blend"))
+                }))
                 .on_hover_text(tr("Higher values smooth color changes over a longer time."))
                 .changed()
             })

@@ -66,7 +66,13 @@ fn blade_key_keeps_power_and_idle_rules_without_restoring_stored_brightness() ->
                 expected: None,
                 identity: None,
             };
-            s.before_lighting_change(&Job::Backlight(key))?;
+            s.before_lighting_change(&Job::Backlight(
+                key,
+                ShortcutPress {
+                    at: DevicePress::Key(PressTime::now()),
+                    generation: 0,
+                },
+            ))?;
             // A following rule must use its verified editor, never open a fresh link.
             on_unit(Some(arrival), || {
                 with_control_links(Vec::new(), || {

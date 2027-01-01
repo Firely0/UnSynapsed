@@ -2,7 +2,7 @@
 //! an 8-byte mouse endpoint and a 16-byte keyboard-protocol endpoint on
 //! interface 1. OpenRazer's razer_raw_event default case rewrites the latter's
 //! report 04 to keyboard report 01 before hidraw sees it.
-//! https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c#L6475-L6530
+//! <https://github.com/openrazer/openrazer/blob/master/driver/razermouse_driver.c#L6475-L6530>
 //! Never consume ordinary keyboard reports as a substitute.
 use super::{linux_input, reports};
 use crate::catalog::units::{self, Unit};

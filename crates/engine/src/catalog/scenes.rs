@@ -68,6 +68,29 @@ mod diagnostics;
 pub use diagnostics::frame_debug;
 use diagnostics::frame_stats;
 
+// A matching read can settle a lost SET acknowledgement. It cannot grant
+// ownership of another controller's change after an explicit refusal.
+// Only run the verification (including any partial setup bookkeeping)
+// when the device could have accepted this command.
+pub(super) fn verified_set(
+    link: &mut Link,
+    tx: u8,
+    command: (u8, u8),
+    data: &[u8],
+    verify: impl FnOnce(&mut Link) -> Result<()>,
+) -> Result<()> {
+    let mut possible = false;
+    let ack = link.set_tracked(tx, command, data, || possible = true);
+    if !possible {
+        return ack;
+    }
+    let result = verify(link);
+    if result.is_err() {
+        ack?;
+    }
+    result
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Region {
     tx: u8,
@@ -249,7 +272,7 @@ pub(super) fn set_argb_native(
     ports: strips::Ports,
     mask: u16,
     next: Value,
-    attempted: &mut bool,
+    progress: &mut crate::link::EditWrite,
     guard: impl FnOnce(&mut Link) -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -287,10 +310,12 @@ pub(super) fn set_argb_native(
         "ARGB lighting changed"
     );
     let data = super::presets::data(0, 0, next)?;
-    *attempted = true;
-    let ack = l.request(0x3f, 15, 2, data.len() as u8, &data);
-    // A lost acknowledgement is not permission to retry blindly.
-    if read_shared_argb(l, 0x3f, mask)? != next {
+    let (ack, sent, possible) =
+        crate::link::track_edit(l.pid, || l.request(0x3f, 15, 2, data.len() as u8, &data));
+    *progress = sent;
+    // Only a potentially accepted SET can use readback after a lost
+    // acknowledgement. A rejected edit cannot claim a matching color.
+    if !possible || read_shared_argb(l, 0x3f, mask)? != next {
         ack?;
         bail!("ARGB controller did not confirm the native effect");
     }
@@ -425,11 +450,13 @@ fn reset_static_on(l: &mut Link, routes: &radio::Routes) -> Result<()> {
             "ARGB wiring changed"
         );
         let data = super::presets::data(0, 0, static_color)?;
-        let ack = l.request(r.tx, 15, 2, data.len() as u8, &data);
-        if read_shared_argb(l, r.tx, r.mask)? != static_color {
-            ack?;
-            bail!("ARGB controller did not confirm recovery");
-        }
+        verified_set(l, r.tx, (15, 2), &data, |l| {
+            ensure!(
+                read_shared_argb(l, r.tx, r.mask)? == static_color,
+                "ARGB controller did not confirm recovery"
+            );
+            Ok(())
+        })?;
     } else {
         for (&id, r) in &panel.zones {
             r.verify_legacy(l)?;
@@ -442,8 +469,9 @@ fn reset_static_on(l: &mut Link, routes: &radio::Routes) -> Result<()> {
                 continue;
             }
             key.check(l, true)?;
-            let ack = r.color().write_at(l, 0, old, static_color);
-            if r.read(l)?.color != static_color {
+            let (ack, _, possible) =
+                crate::link::track_edit(l.pid, || r.color().write_at(l, 0, old, static_color));
+            if !possible || r.read(l)?.color != static_color {
                 ack?;
                 bail!("Device did not confirm native lighting recovery");
             }
@@ -968,7 +996,12 @@ impl Zone {
         );
         self.follow_level(current);
         key.check(l, true)?;
-        let ack = r.color().write_at(l, 0, current.color, self.saved.color);
+        let (ack, _, possible) = crate::link::track_edit(l.pid, || {
+            r.color().write_at(l, 0, current.color, self.saved.color)
+        });
+        if !possible {
+            return ack;
+        }
         let actual = r.read(l)?;
         if actual.color != self.saved.color {
             ack?;
@@ -1014,7 +1047,11 @@ impl Zone {
             let before = std::mem::replace(part, next);
             r.verify_legacy(l)?;
             key.check(l, transition)?;
-            let ack = control.write_at(l, 0, before, next);
+            let (ack, _, possible) =
+                crate::link::track_edit(l.pid, || control.write_at(l, 0, before, next));
+            if !possible {
+                return ack;
+            }
             // A lost acknowledgement can still be a confirmed write.
             // Only a complete echo authorizes a later restore.
             match r.read(l) {
@@ -1771,13 +1808,9 @@ impl Player {
                     .map(|z| (z.region.color(), z.last.color))
                     .collect();
                 let key = &self.key;
-                super::quick_lighting::global_wave_set(
-                    &mut self.link,
-                    original,
-                    &expected,
-                    &mut false,
-                    |l| key.check(l, true),
-                )?;
+                super::quick_lighting::global_wave_set(&mut self.link, original, &expected, |l| {
+                    key.check(l, true)
+                })?;
             }
             for z in self.zones.values() {
                 let actual = z.region.read(&mut self.link)?;
@@ -1860,11 +1893,13 @@ impl Player {
                 );
             }
             let data = super::presets::data(0, 0, original)?;
-            let ack = self.link.request(region.tx, 15, 2, data.len() as u8, &data);
-            if read_shared_argb(&mut self.link, region.tx, mask)? != original {
-                ack?;
-                bail!("ARGB controller did not confirm restoration");
-            }
+            verified_set(&mut self.link, region.tx, (15, 2), &data, |l| {
+                ensure!(
+                    read_shared_argb(l, region.tx, mask)? == original,
+                    "ARGB controller did not confirm restoration"
+                );
+                Ok(())
+            })?;
         }
         for z in self.zones.values() {
             ensure!(
@@ -1889,18 +1924,18 @@ impl Player {
     }
 }
 #[derive(Default)]
-pub struct Bank(
-    BTreeMap<Output, Player>,
-    Option<Box<cooler::Cooler>>,
-    BTreeMap<u16, dock::Reading>,
-    Option<Box<headset_lighting::Player>>,
-);
+pub struct Bank {
+    players: BTreeMap<Output, Player>,
+    cooler: Option<Box<cooler::Cooler>>,
+    dock_readings: BTreeMap<u16, dock::Reading>,
+    headset: Option<Box<headset_lighting::Player>>,
+}
 impl Bank {
     // Manual only. Keep the paired editor receipt out of Panel and Group
     // so no profile, startup rule, game or imported scene can start GATT.
     fn check_headset(&self, pid: u16) -> Result<()> {
         ensure!(
-            self.3.is_none() && !self.0.contains_key(&Output::Product(pid)),
+            self.headset.is_none() && !self.players.contains_key(&Output::Product(pid)),
             "Another lighting session is active"
         );
         Ok(())
@@ -1913,7 +1948,7 @@ impl Bank {
         let pid = review.unit().pid;
         self.check_headset(pid)?;
         let (player, sample) = headset_lighting::Player::sample(editor, review)?;
-        self.3 = Some(Box::new(player));
+        self.headset = Some(Box::new(player));
         Ok(sample)
     }
     pub fn start_headset(
@@ -1926,20 +1961,20 @@ impl Bank {
         let pid = sample.unit().pid;
         self.check_headset(pid)?;
         let player = headset_lighting::Player::start(editor, sample, token, scene)?;
-        self.3 = Some(Box::new(player));
+        self.headset = Some(Box::new(player));
         Ok(())
     }
     pub fn headset_playing(&self, unit: Unit) -> bool {
-        self.3.as_ref().is_some_and(|p| p.unit() == unit)
+        self.headset.as_ref().is_some_and(|p| p.unit() == unit)
     }
     pub fn has_headset(&self) -> bool {
-        self.3.is_some()
+        self.headset.is_some()
     }
     pub fn stop_headset(&mut self) -> Result<()> {
-        self.3.take().map_or(Ok(()), |player| player.stop())
+        self.headset.take().map_or(Ok(()), |player| player.stop())
     }
     fn check_headset_timer(&mut self) -> Result<()> {
-        if let Some(player) = self.3.take_if(|player| player.release_due()) {
+        if let Some(player) = self.headset.take_if(|player| player.release_due()) {
             player.finish_timer()?;
         }
         Ok(())
@@ -1947,7 +1982,10 @@ impl Bank {
     /// Do not stream during suspend or resume an old manual opt-in. The
     /// original subscription must still verify before any wake-time restore.
     pub fn headset_power(&mut self, blocked: bool, generation: u64) -> Result<()> {
-        if let Some(player) = self.3.take_if(|p| p.ends_on_wake(blocked, generation)) {
+        if let Some(player) = self
+            .headset
+            .take_if(|p| p.ends_on_wake(blocked, generation))
+        {
             return player.stop();
         }
         // The timer must also advance when other requests keep the
@@ -1956,13 +1994,13 @@ impl Bank {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(in crate::catalog) fn test_headset(&mut self, p: headset_lighting::Player) {
-        self.3 = Some(Box::new(p));
+        self.headset = Some(Box::new(p));
     }
 
     // Only verified USB ARGB quick animations with unscaled hardware levels
     // can accept an in-place edit. Other scenes retain normal handoff rules.
     pub fn argb_live_levels(&self, edits: &[super::Change]) -> bool {
-        !edits.is_empty() && self.0.values().any(|p| {
+        !edits.is_empty() && self.players.values().any(|p| {
             p.link.pid == strips::USB && p.shared_argb_ports.is_some()
                 && p.stream.is_some() && p.game.is_none() && p.scale == 100
                 && matches!(&p.program, Program::Layers(t) if crate::studio::quick::argb_animation_fps(t).is_some())
@@ -1983,7 +2021,7 @@ impl Bank {
             "No matching live ARGB session"
         );
         let p = self
-            .0
+            .players
             .values_mut()
             .find(|p| p.link.pid == strips::USB && p.shared_argb_ports.is_some())
             .context("Missing ARGB session")?;
@@ -2037,11 +2075,11 @@ impl Bank {
 
     fn probe_current(&mut self, pid: u16, routes: &radio::Routes) -> Result<Panel> {
         if pid == hanbo::PID
-            && let Some(cooler) = &self.1
+            && let Some(cooler) = &self.cooler
         {
             return cooler.probe();
         }
-        let Some(player) = self.0.values_mut().find(|p| p.link.pid == pid) else {
+        let Some(player) = self.players.values_mut().find(|p| p.link.pid == pid) else {
             return Panel::probe(pid, routes);
         };
         // The user can open Studio after a game entered custom mode. Check
@@ -2078,7 +2116,7 @@ impl Bank {
 
     pub fn relinquish(&mut self) {
         for p in self
-            .0
+            .players
             .values()
             .filter(|p| frame_debug(p.link.pid) && p.stream.is_some())
         {
@@ -2087,40 +2125,40 @@ impl Bank {
                 p.link.pid, p.token
             );
         }
-        self.0.clear();
-        self.3 = None;
-        if let Some(mut cooler) = self.1.take() {
+        self.players.clear();
+        self.headset = None;
+        if let Some(mut cooler) = self.cooler.take() {
             cooler.relinquish();
         }
     }
     /// Stop sampling before a game or dimmer is released. Either cleanup
     /// can fail before the player is removed, or render another frame.
     pub fn interrupt_ambient(&mut self, token: u64, only: Option<Output>) {
-        for (&target, p) in &mut self.0 {
+        for (&target, p) in &mut self.players {
             if p.token == token && only.is_none_or(|t| t == target) {
                 p.ambient.interrupt();
             }
         }
     }
     pub fn interrupt_all_ambient(&mut self) {
-        for player in self.0.values_mut() {
+        for player in self.players.values_mut() {
             player.ambient.interrupt();
         }
     }
     pub fn active_pids(&self) -> impl Iterator<Item = u16> + '_ {
-        self.0
+        self.players
             .values()
             .map(|p| p.link.pid)
-            .chain(self.1.iter().map(|_| hanbo::PID))
-            .chain(self.3.iter().map(|p| p.unit().pid))
+            .chain(self.cooler.iter().map(|_| hanbo::PID))
+            .chain(self.headset.iter().map(|p| p.unit().pid))
     }
     pub fn tokens(&self) -> impl Iterator<Item = (Output, u64)> + '_ {
-        self.0
+        self.players
             .iter()
             .map(|(t, p)| (*t, p.token))
-            .chain(self.1.iter().map(|c| (cooler::TARGET, c.token)))
+            .chain(self.cooler.iter().map(|c| (cooler::TARGET, c.token)))
             .chain(
-                self.3
+                self.headset
                     .iter()
                     .map(|p| (Output::Product(p.unit().pid), p.token)),
             )
@@ -2130,14 +2168,14 @@ impl Bank {
     /// Ambient asks for its selected rate; a game, stream or profile program
     /// keeps the default interval.
     pub fn frame_interval(&self) -> Duration {
-        let cooler = self.1.as_ref().map(|c| {
+        let cooler = self.cooler.as_ref().map(|c| {
             if c.game.is_some() {
                 crate::live_effects::FRAME
             } else {
                 c.program.frame_interval()
             }
         });
-        let players = self.0.values().filter_map(|p| {
+        let players = self.players.values().filter_map(|p| {
             // A matrix stream can itself be the Ambient player.
             // Only a game override replaces its timeline.
             if p.game.is_some() {
@@ -2160,7 +2198,7 @@ impl Bank {
                 None
             }
         });
-        let paired = (self.3.is_some()).then_some(headset_lighting::INTERVAL);
+        let paired = (self.headset.is_some()).then_some(headset_lighting::INTERVAL);
         FrameDeadline::interval(cooler.into_iter().chain(players).chain(paired))
     }
 
@@ -2169,10 +2207,10 @@ impl Bank {
     /// overrun, without adding another nearly full frame to every transfer.
     /// This does not change row spacing or any profile or ownership checks.
     pub fn fast_matrix(&self) -> bool {
-        self.1.is_none()
-            && self.3.is_none()
-            && !self.0.is_empty()
-            && self.0.values().all(|p| {
+        self.cooler.is_none()
+            && self.headset.is_none()
+            && !self.players.is_empty()
+            && self.players.values().all(|p| {
                 p.direct_quick() && p.program.frame_interval() < crate::live_effects::FRAME
             })
     }
@@ -2181,12 +2219,12 @@ impl Bank {
     /// after the previous tick's *start* can be just too early and lose a
     /// whole frame. Never shorten USB quiet time or delay another effect.
     pub(crate) fn frame_deadline(&self, earliest: Instant) -> FrameDeadline {
-        if self.1.is_some() {
+        if self.cooler.is_some() {
             return FrameDeadline::ordinary(earliest);
         }
         FrameDeadline::native(
             earliest,
-            self.0.values().map(|player| {
+            self.players.values().map(|player| {
                 if player.game.is_some() || player.nommo.is_some() || player.kraken.is_some() {
                     return None;
                 }
@@ -2198,9 +2236,9 @@ impl Bank {
         )
     }
     pub fn animated(&self) -> bool {
-        self.1.is_some()
-            || self.3.is_some()
-            || self.0.values().any(|p| {
+        self.cooler.is_some()
+            || self.headset.is_some()
+            || self.players.values().any(|p| {
                 p.game.is_some()
                     || p.nommo.is_some()
                     || p.kraken.is_some()
@@ -2209,8 +2247,8 @@ impl Bank {
             })
     }
     pub fn retain(&mut self, ids: &[u16]) {
-        self.3.take_if(|p| !ids.contains(&p.unit().pid));
-        self.0.retain(|_, p| {
+        self.headset.take_if(|p| !ids.contains(&p.unit().pid));
+        self.players.retain(|_, p| {
             let keep = ids.contains(&p.link.pid);
             if !keep && frame_debug(p.link.pid) && p.stream.is_some() {
                 eprintln!(
@@ -2221,7 +2259,7 @@ impl Bank {
             keep
         });
         if !ids.contains(&hanbo::PID)
-            && let Some(mut cooler) = self.1.take()
+            && let Some(mut cooler) = self.cooler.take()
         {
             // The old handle no longer authorizes a custom-mode reset on drop.
             cooler.relinquish();
@@ -2229,7 +2267,7 @@ impl Bank {
     }
     pub fn overlay(&self, pid: u16, session: &mut Session, rows: &mut Readings) {
         let Some(p) = self
-            .0
+            .players
             .values()
             .find(|p| p.link.pid == pid && p.key.id() == session.2)
         else {
@@ -2278,7 +2316,7 @@ impl Bank {
         if group.targets.len() == 1
             && let Some((&target, program)) = group.targets.iter().next()
             && let Output::Product(model) = target
-            && let Some(player) = self.0.get_mut(&target)
+            && let Some(player) = self.players.get_mut(&target)
             && player.can_retune_frame_quick(target, program)
         {
             let panel = group.panels.get(&model).context("Inspect lighting first")?;
@@ -2304,11 +2342,11 @@ impl Bank {
             let scope = Scope::Device(unit);
             if target == cooler::TARGET {
                 lights = Some(Box::new(scope.run(|| {
-                    cooler::Cooler::prepare(self.1.as_deref(), panel, group, program)
+                    cooler::Cooler::prepare(self.cooler.as_deref(), panel, group, program)
                 })?));
                 continue;
             }
-            let prior = self.0.get(&target);
+            let prior = self.players.get(&target);
             ensure!(
                 PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
                     && prior.map(|p| p.token) == group.replacing.get(&target).copied()
@@ -2332,7 +2370,7 @@ impl Bank {
         for (t, mut player) in next {
             require_management()?;
             let attempt = (|| {
-                if let Some(mut old) = self.0.remove(&t) {
+                if let Some(mut old) = self.players.remove(&t) {
                     old.zones.retain(|id, _| !player.zones.contains_key(id));
                     if player.nommo.is_some() {
                         // prepare transferred the checked mode and release duty.
@@ -2369,12 +2407,12 @@ impl Bank {
                     player.zones.keys().collect::<Vec<_>>()
                 );
             }
-            self.0.insert(t, player);
+            self.players.insert(t, player);
         }
         if let Some(mut scene) = lights {
             require_management()?;
-            if let Err(err) = scene.activate(self.1.as_deref_mut()) {
-                let before = self.1.take().map(|mut v| v.stop()).transpose();
+            if let Err(err) = scene.activate(self.cooler.as_deref_mut()) {
+                let before = self.cooler.take().map(|mut v| v.stop()).transpose();
                 let failed = scene.stop();
                 let rest = self.stop(Some(group.token), None, None);
                 if failed.is_err() || before.is_err() || rest.is_err() {
@@ -2382,7 +2420,7 @@ impl Bank {
                 }
                 return Err(err);
             }
-            self.1 = Some(scene);
+            self.cooler = Some(scene);
         }
         Ok(())
     }
@@ -2395,11 +2433,11 @@ impl Bank {
         let mut error = None;
         if target.is_none_or(|t| t == cooler::TARGET)
             && pid.is_none_or(|n| n == hanbo::PID)
-            && let Some(mut l) = self.1.take_if(|p| token.is_none_or(|t| p.token == t))
+            && let Some(mut l) = self.cooler.take_if(|p| token.is_none_or(|t| p.token == t))
         {
             error = l.stop().err();
         }
-        for (t, p) in self.0.extract_if(.., |t, p| {
+        for (t, p) in self.players.extract_if(.., |t, p| {
             target.is_none_or(|o| o == *t)
                 && token.is_none_or(|id| p.token == id)
                 && pid.is_none_or(|id| p.link.pid == id)
@@ -2414,7 +2452,7 @@ impl Bank {
                 error = Some(e.context(format!("Stopped lighting for {}", t.name())));
             }
         }
-        if let Some(p) = self.3.take_if(|p| {
+        if let Some(p) = self.headset.take_if(|p| {
             let id = p.unit().pid;
             target.is_none_or(|o| o == Output::Product(id))
                 && token.is_none_or(|t| p.token == t)
@@ -2429,18 +2467,18 @@ impl Bank {
         self.tick_in(&mut AmbientBatch::default())
     }
     pub fn tick_in(&mut self, batch: &mut AmbientBatch) -> Result<()> {
-        let solo = self.1.is_none() && self.3.is_none() && self.0.len() == 1;
+        let solo = self.cooler.is_none() && self.headset.is_none() && self.players.len() == 1;
         let mut error = None;
         let mut restore_failure = None;
-        if let Some(l) = self.1.as_mut()
+        if let Some(l) = self.cooler.as_mut()
             && let Err(e) = l.frame()
         {
             error = Some(e.context("Stopped cooler lighting"));
             restore_failure = l.stop().err();
-            self.1 = None;
+            self.cooler = None;
         }
         let early = self.next_check(Instant::now());
-        for (_, p) in self.0.extract_if(.., |t, p| {
+        for (_, p) in self.players.extract_if(.., |t, p| {
             match p.frame_at(
                 batch,
                 solo,
@@ -2489,7 +2527,7 @@ impl Bank {
         if let Err(failure) = self.check_headset_timer() {
             restore_failure = Some(failure);
         }
-        if let Some(player) = self.3.as_mut()
+        if let Some(player) = self.headset.as_mut()
             && let Err(e) = player.frame()
         {
             error = Some(e);
@@ -2503,6 +2541,34 @@ impl Bank {
 
 #[cfg(test)]
 mod mode_tests;
+
+// Another controller makes exactly the requested change while the device
+// rejects our command. Keep the simulated hardware state, but replace our
+// first matching SET acknowledgement with a definitive refusal.
+#[cfg(test)]
+pub(super) fn matching_refusal(link: Link, command: [u8; 2]) -> Link {
+    use crate::link::Transport;
+    struct Refuse(Box<dyn Transport>, Option<[u8; 2]>);
+    impl Transport for Refuse {
+        fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+            self.0.send(data)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            let mut reply = self.0.recv()?;
+            if self.1 == Some([reply[6], reply[7]]) {
+                reply[0] = 3;
+                self.1 = None;
+            }
+            Ok(reply)
+        }
+    }
+    assert!(command[1] < 128 && link.io.paired_receiver().is_none());
+    Link {
+        pid: link.pid,
+        io: Box::new(Refuse(link.io, Some(command))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2590,12 +2656,12 @@ mod tests {
         assert_eq!(original, now);
         let mut bank = Bank::default();
         let t = Output::Product(panel.pid);
-        bank.0.insert(t, p);
+        bank.players.insert(t, p);
         bank.stop(Some(1), None, None)?;
         bank.stop(Some(7), Some(Output::Mouse), None)?;
         assert_eq!(bank.tokens().collect::<Vec<_>>(), [(t, 7)]);
         bank.stop(Some(7), Some(t), None)?;
-        assert!(bank.0.is_empty());
+        assert!(bank.players.is_empty());
         Ok(())
     }
     #[test]
@@ -2728,10 +2794,11 @@ mod tests {
 
     #[test]
     fn shared_argb_wave_is_captured_and_restored_once_for_all_ports() -> Result<()> {
-        use crate::link::Transport;
+        use crate::link::{EditWrite, Transport};
         use std::{cell::RefCell, rc::Rc};
         struct State {
             effect: Vec<u8>,
+            status: Option<u8>,
             writes: Vec<Vec<u8>>,
             reads: Vec<(u8, u8, u8)>,
         }
@@ -2764,6 +2831,7 @@ mod tests {
                         assert_eq!(&data[..2], &[0, 0]);
                         state.writes.push(data.clone());
                         state.effect = data;
+                        r[0] = state.status.take().unwrap_or(2);
                         vec![]
                     }
                     _ => panic!("unexpected ARGB packet {:?}", &b[5..11]),
@@ -2781,6 +2849,7 @@ mod tests {
         let wave = vec![0, 0, 4, 1, 40, 0];
         let state = Rc::new(RefCell::new(State {
             effect: wave.clone(),
+            status: None,
             writes: vec![],
             reads: vec![],
         }));
@@ -2927,50 +2996,53 @@ mod tests {
         );
         state.borrow_mut().effect = custom.clone();
         player.restore_shared_argb()?;
-        assert_eq!(state.borrow().writes, [custom, wave.clone()]);
+        assert_eq!(state.borrow().writes, [custom.clone(), wave.clone()]);
         assert_eq!(state.borrow().effect, wave);
         assert_eq!(panel.argb_native_mask(), Some(0x103));
         let solid = Value::Effect(1, [0, 255, 0]);
         assert!(panel.argb_native_plan(solid).is_some());
         assert!(panel.argb_native_plan(saved[&26].color).is_none());
         let ports = panel.map.as_ref().unwrap().ports.unwrap();
-        let mut attempted = false;
+        let mut progress = EditWrite::NotSent;
         assert!(
             set_argb_native(
                 &mut player.link,
                 ports,
                 0x10b,
                 solid,
-                &mut attempted,
+                &mut progress,
                 |_| Ok(())
             )
             .is_err()
         );
-        assert!(!attempted);
-        set_argb_native(
-            &mut player.link,
-            ports,
-            0x103,
-            solid,
-            &mut attempted,
-            |_| Ok(()),
-        )?;
-        assert!(attempted);
+        assert!(progress == EditWrite::NotSent);
+        set_argb_native(&mut player.link, ports, 0x103, solid, &mut progress, |_| {
+            Ok(())
+        })?;
+        assert!(progress == EditWrite::Acknowledged);
         assert_eq!(
             state.borrow().effect,
             super::super::presets::data(0, 0, solid)?
         );
+        // The simulated register reaches the same color even if a
+        // second controller set it. Only a timeout can use that readback.
+        for status in [3, 4, 5] {
+            state.borrow_mut().effect = wave.clone();
+            state.borrow_mut().status = Some(status);
+            progress = EditWrite::NotSent;
+            let result =
+                set_argb_native(&mut player.link, ports, 0x103, solid, &mut progress, |_| {
+                    Ok(())
+                });
+            assert!(progress == EditWrite::Attempted);
+            assert_eq!(result.is_ok(), status == 4);
+        }
         let count = state.borrow().writes.len();
-        attempted = false;
-        set_argb_native(
-            &mut player.link,
-            ports,
-            0x103,
-            solid,
-            &mut attempted,
-            |_| Ok(()),
-        )?;
-        assert!(!attempted);
+        progress = EditWrite::NotSent;
+        set_argb_native(&mut player.link, ports, 0x103, solid, &mut progress, |_| {
+            Ok(())
+        })?;
+        assert!(progress == EditWrite::NotSent);
         assert_eq!(state.borrow().writes.len(), count);
         state.borrow_mut().effect = vec![0, 0, 8, 0, 0, 0];
         assert!(
@@ -2979,12 +3051,12 @@ mod tests {
                 ports,
                 0x103,
                 solid,
-                &mut attempted,
+                &mut progress,
                 |_| Ok(())
             )
             .is_err()
         );
-        assert!(!attempted);
+        assert!(progress == EditWrite::NotSent);
         assert_eq!(state.borrow().writes.len(), count);
         // Explicit recovery may exit orphaned Custom mode. Normal native
         // edits above must continue to reject that same mode.
@@ -2994,6 +3066,24 @@ mod tests {
             state.borrow().effect,
             super::super::presets::data(0, 0, Value::Effect(1, [255; 3]))?
         );
+        for status in [3, 4, 5] {
+            for reset in [false, true] {
+                let count = state.borrow().writes.len();
+                state.borrow_mut().effect = custom.clone();
+                state.borrow_mut().status = Some(status);
+                let result = if reset {
+                    reset_static_on(&mut player.link, &Default::default())
+                } else {
+                    player.restore_shared_argb()
+                };
+                assert_eq!(
+                    result.is_ok(),
+                    status == 4,
+                    "reset={reset}, status={status}"
+                );
+                assert_eq!(state.borrow().writes.len(), count + 1);
+            }
+        }
         Ok(())
     }
 
@@ -3154,7 +3244,7 @@ mod frame_quick_tests {
             game: None,
         };
         let mut bank = Bank::default();
-        bank.0.insert(target, player);
+        bank.players.insert(target, player);
         let group = Group {
             pid,
             slot: 0,
@@ -3168,9 +3258,9 @@ mod frame_quick_tests {
         let arrivals = [(pid, unit)].into();
         let wrong_arrival = [(pid, Unit::new(pid, b"quick-frame", 2))].into();
         assert!(bank.start(&group, &routes, &wrong_arrival).is_err());
-        assert_eq!(bank.0[&target].token, 7);
+        assert_eq!(bank.players[&target].token, 7);
         bank.start(&group, &routes, &arrivals)?;
-        let p = &bank.0[&target];
+        let p = &bank.players[&target];
         assert_eq!(p.token, 8);
         assert_eq!(p.start, start);
         assert_eq!(p.program, edited);
@@ -3181,9 +3271,9 @@ mod frame_quick_tests {
         restart.token = 9;
         restart.replacing.insert(target, 8);
         bank.start(&restart, &routes, &arrivals)?;
-        assert_eq!(bank.0[&target].start, restart.start);
+        assert_eq!(bank.players[&target].start, restart.start);
         assert!(
-            bank.0[&target]
+            bank.players[&target]
                 .zones
                 .values()
                 .all(|z| z.saved == saved && z.last == last)

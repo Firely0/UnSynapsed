@@ -142,6 +142,8 @@ impl Scope {
 // assignments, macro bytes, user text or complete profiles are kept here.
 enum Operation {
     Inspect,
+    Wheel,
+    Oled,
     ReadButton,
     ProfileTransfer,
     ProfileSelection,
@@ -165,6 +167,16 @@ pub(super) struct Request {
     scope: Scope,
     operation: Operation,
     saved: bool,
+}
+
+impl Request {
+    fn current(&self, app: &App) -> bool {
+        if self.operation.attachment_only() {
+            self.scope.connected_to_same_unit(app)
+        } else {
+            self.scope.current(app)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +269,8 @@ impl State {
         if let Some(request) = &pending {
             let supersedes = match request.operation {
                 Operation::Restore
+                | Operation::Wheel
+                | Operation::Oled
                 | Operation::ReadButton
                 | Operation::ProfileSelection
                 | Operation::MouseMacro => false,
@@ -296,7 +310,10 @@ impl Operation {
         if matches!(self, Self::LightingController) {
             return true;
         }
-        matches!(self, Self::Inspect | Self::Switch)
+        matches!(
+            self,
+            Self::Inspect | Self::Switch | Self::Wheel | Self::Oled
+        )
     }
 
     fn failure(&self, write: Option<WriteEvidence>) -> Outcome {
@@ -471,6 +488,8 @@ impl App {
         };
         let (pid, operation) = match job {
             Job::Inspect(pid) => (*pid, Inspect),
+            Job::Wheel(pid, _) => (*pid, Wheel),
+            Job::Oled(request) => (request.pid, Oled),
             // A controller handoff belongs to the USB attachment, independent
             // of the active profile. Discard late replies after replacement.
             #[cfg(windows)]
@@ -687,12 +706,7 @@ impl App {
         if !self.saves.expired
             && let Some(request) = &self.saves.pending
         {
-            self.saves.expired = self.stopped
-                || if request.operation.attachment_only() {
-                    !request.scope.connected_to_same_unit(self)
-                } else {
-                    !request.scope.current(self)
-                };
+            self.saves.expired = self.stopped || !request.current(self);
         }
         self.saves.expired
     }
@@ -734,6 +748,8 @@ impl App {
                 event.reply,
                 OnboardReview(..)
                     | OnboardStored(..)
+                    | Wheel(..)
+                    | Oled(..)
                     | Memory(..)
                     | Imported(..)
                     | DeleteReady(..)
@@ -756,15 +772,25 @@ impl App {
             };
         }
         let wrong_slot = self.wrong_mouse_slot(&event.reply);
-        let Some(Request {
+        let Some(request) = self.saves.pending.take() else {
+            return Ordinary;
+        };
+        let expired = self.saves.expired || !request.current(self);
+        let Request {
             scope,
             operation,
             saved,
-        }) = self.saves.pending.take()
-        else {
-            return Ordinary;
-        };
+        } = request;
         let pid = scope.pid();
+        // Retire the waiting message even when we drop the reply. Keep
+        // feedback from a newly selected panel or a replacement device.
+        if expired
+            && matches!(scope.editor, Editor::Catalog(_))
+            && self.hardware.selected == Some(pid)
+            && self.hardware.message == "Waiting for the device…"
+        {
+            self.hardware.message = "The device or profile changed. Read controls again.".into();
+        }
         if self.saves.expired
             && matches!(scope.editor, Editor::Dedicated { .. })
             && matches!(
@@ -781,7 +807,7 @@ impl App {
         }
         // These operations discover a bank or apply to the whole attachment.
         if operation.attachment_only() {
-            if !self.saves.expired && scope.connected_to_same_unit(self) {
+            if !expired {
                 return Ordinary;
             }
             if matches!(operation, Operation::Switch) {
@@ -795,10 +821,13 @@ impl App {
                 && matches!(scope.editor, Editor::Catalog(_))
             {
                 self.hardware.discard_read(pid);
+            } else if matches!(operation, Operation::Oled) {
+                self.hardware.oled_progress = None;
+                self.hardware.oled_profile = None;
             }
             return Discard;
         }
-        if self.saves.expired || !scope.current(self) {
+        if expired {
             if matches!(operation, Operation::MouseMacro) {
                 self.editor.loading = false;
                 return Discard;
@@ -821,17 +850,11 @@ impl App {
             if matches!(scope.editor, Editor::Dedicated { .. }) {
                 return Discard;
             }
+            // Rate changes can fail with a preflight Error before Polling.
             // Keep the error path for a failed upload or stored assignment.
-            // Never clear a panel which already belongs to the new unit.
-            if (panel || profile || matches!(event.reply, Button(..)))
-                && self.hardware.selected == Some(pid)
-                && self.hardware.message == "Waiting for the device…"
-            {
-                self.hardware.message =
-                    "The device or profile changed. Read controls again.".into();
-            }
             return if panel
                 || profile
+                || matches!((&operation, &event.reply), (Operation::Rate(..), Error(_)))
                 || matches!(
                     &event.reply,
                     Button(..)

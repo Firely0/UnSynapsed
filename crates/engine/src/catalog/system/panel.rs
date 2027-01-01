@@ -363,7 +363,11 @@ pub(super) fn battery_warning(link: &mut Link) -> bool {
 }
 
 fn mini_led(link: &mut Link) -> Result<bool> {
-    Ok(byte(link, 0x8f)? & 2 != 0)
+    // Only the three documented SKU flags are evidence of a panel
+    // capability. An unknown layout must not enable a system-wide write.
+    let flags = byte(link, 0x8f)?;
+    ensure!(flags <= 7, "Unavailable system setting");
+    Ok(flags & 2 != 0)
 }
 fn read_resolution(link: &mut Link) -> Result<Setting> {
     // Only the 2025 18-inch model explicitly bypasses the SKU capability

@@ -69,7 +69,7 @@ mod tests {
     fn notification(key: Chord, at: Instant) -> Press {
         Press {
             key,
-            at,
+            at: at.into(),
             window: None,
             #[cfg(target_os = "macos")]
             mouse_app: None,

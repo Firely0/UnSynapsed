@@ -227,9 +227,7 @@ mod tests {
     #[test]
     fn confirmation_rechecks_the_macro_destination_before_submission() {
         for replaced in [true, false] {
-            let mut app = App::workspace(&Context::default());
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&Context::default());
             app.pid = WIRED;
             app.online = true;
             app.hardware.connected.push(WIRED);
@@ -270,9 +268,7 @@ mod tests {
     #[test]
     fn a_late_onboard_macro_read_cannot_replace_the_new_editors_draft() {
         for replaced in [true, false] {
-            let mut app = App::workspace(&Context::default());
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&Context::default());
             app.online = true;
             app.pid = WIRED;
             app.hardware.connected.push(WIRED);
@@ -326,10 +322,8 @@ mod tests {
                 (WIRED, true),
                 (DOCK, true),
             ] {
-                let mut app = App::workspace(&Context::default());
+                let (mut app, script) = App::scripted(&Context::default());
                 app.test_desktop(&dir);
-                let (worker, script) = Worker::scripted();
-                app.worker = worker;
                 app.online = matches!(pid, WIRED | DOCK);
                 if app.online {
                     app.pid = pid;

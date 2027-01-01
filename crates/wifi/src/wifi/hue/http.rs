@@ -16,10 +16,12 @@ pub(super) fn exchange(
     path: &str,
     body: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    send(stream, ip, key, path, body)?;
-    response(stream)
+    submit(stream, ip, key, path, body)?;
+    finish(stream)
 }
-fn send(
+// After write_all the complete request may have reached the bridge,
+// even if flush or the response fails.
+pub(super) fn submit(
     stream: &mut impl Write,
     ip: Ipv4Addr,
     key: Option<&str>,
@@ -51,8 +53,12 @@ fn send(
     }
     write!(request, "\r\n{body}")?;
     stream.write_all(&request)?;
-    stream.flush()?;
     Ok(())
+}
+
+pub(super) fn finish(stream: &mut (impl Read + Write)) -> Result<Zeroizing<Vec<u8>>> {
+    stream.flush()?;
+    response(stream)
 }
 
 fn until(stream: &mut impl Read, end: &[u8], max: usize) -> Result<Vec<u8>> {
@@ -76,7 +82,10 @@ fn parse<'a>(header: &'a [u8], headers: &mut [httparse::Header<'a>]) -> Result<u
     );
     match parsed.code {
         Some(200 | 201) => (),
-        Some(401 | 403) => bail!("Hue access denied. Pair with the bridge again"),
+        Some(401 | 403) => bail!(super::Refused(
+            "Hue access denied. Pair with the bridge again"
+        )),
+        Some(400..=499) => bail!(super::Refused("Hue did not accept the request")),
         _ => bail!("Hue did not accept the request"),
     }
     Ok(parsed.headers.len())
@@ -89,7 +98,8 @@ pub(super) fn application(
     ip: Ipv4Addr,
     key: &str,
 ) -> Result<String> {
-    send(stream, ip, Some(key), "/auth/v1", None)?;
+    submit(stream, ip, Some(key), "/auth/v1", None)?;
+    stream.flush()?;
     let header = until(stream, b"\r\n\r\n", 16 * 1024)?;
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let n = parse(&header, &mut headers)?;

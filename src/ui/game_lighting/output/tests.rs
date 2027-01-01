@@ -27,9 +27,7 @@ fn list() -> List {
 pub(super) fn setup() -> (App, Context, Script) {
     let ctx = Context::default();
     crate::ui::style::configure(&ctx);
-    let mut app = App::workspace(&ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(&ctx);
     app.page = Screen::LightingSettings;
     app.devices.game_lighting = false;
     (app, ctx, script)

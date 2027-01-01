@@ -6,7 +6,7 @@ use super::{
     inputs::{self, Route},
     keypad, output, pod, reports, stick, wheel,
 };
-use crate::hotkeys::{Chord, DeviceHold, Registry};
+use crate::hotkeys::{Chord, DeviceHold, PressTime, Registry};
 use crate::{bindings::Sequence, game_keys::depth::Mappings, model::Library, product::Assignment};
 use anyhow::{Context, Result, ensure};
 pub use automatic::Automatic;
@@ -441,9 +441,9 @@ impl ShiftLinks {
             started: Instant::now(),
         }
     }
-    fn press(&self, registry: &Registry, key: Chord, at: Instant) {
+    fn press(&self, registry: &Registry, key: Chord, at: PressTime) {
         if self.allowed.contains(&key)
-            && at >= self.started
+            && at.instant() >= self.started
             && let Some(hold) = registry.device_hold(key, at)
             && let Ok(mut holds) = self.holds.lock()
         {
@@ -624,7 +624,7 @@ impl Session {
                 l.allowed == *keys && l.mouse.as_ref() == mouse
             })
     }
-    pub fn hold_shift(&self, registry: &Registry, key: Chord, at: Instant) {
+    pub fn hold_shift(&self, registry: &Registry, key: Chord, at: PressTime) {
         if self.playing()
             && let Some(links) = &self.state.links
         {

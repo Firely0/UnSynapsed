@@ -120,21 +120,24 @@ impl Desktop {
             let service = self.service();
             let changes = MatchRule::builder()
                 .msg_type(Type::Signal)
-                .sender("org.freedesktop.DBus")?
-                .interface("org.freedesktop.DBus")?
-                .member("NameOwnerChanged")?
-                .arg(0, service)?
-                .build();
-            let changes = MessageStream::for_match_rule(changes, &bus, Some(4)).await?;
+                .sender("org.freedesktop.DBus")
+                .interface("org.freedesktop.DBus")
+                .member("NameOwnerChanged")
+                .arg(0, service)
+                .build()?;
+            let changes =
+                MessageStream::for_match_rule(changes, &bus, std::num::NonZeroUsize::new(4))
+                    .await?;
             let owner = self.owner(&dbus, peer).await?;
             let rule = MatchRule::builder()
                 .msg_type(Type::MethodCall)
-                .sender(owner.as_str())?
-                .path(PATH)?
-                .interface(IFACE)?
-                .member("Report")?
-                .build();
-            let messages = MessageStream::for_match_rule(rule, &bus, Some(16)).await?;
+                .sender(owner.as_str())
+                .path(PATH)
+                .interface(IFACE)
+                .member("Report")
+                .build()?;
+            let messages =
+                MessageStream::for_match_rule(rule, &bus, std::num::NonZeroUsize::new(16)).await?;
             bus.request_name(CLIENT).await?;
             Ok::<_, anyhow::Error>((bus, peer, owner, messages, changes))
         })

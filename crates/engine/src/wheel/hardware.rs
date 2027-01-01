@@ -1,7 +1,7 @@
 //! Naga V2 Pro, class 0x15. Profile selector 1 is the active settings
 //! area. Never iterate other onboard slots or issue the stage-reset opcode.
 use super::*;
-use crate::foreground;
+use crate::{catalog::onboard, foreground, link::commands::WHEEL_BROWSER, model::Slot};
 use anyhow::bail;
 #[cfg(test)]
 mod tests;
@@ -15,7 +15,7 @@ const CUSTOM_ID: u8 = 0x86;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub wheel: Wheel,
-    pub slot: u8,
+    pub slot: Slot,
     pub accel: Option<bool>,
     pub custom: bool,
     pub browser: bool,
@@ -220,14 +220,27 @@ impl Generator {
         }
         Ok(())
     }
-    fn write(&self, l: &mut Link, w: &Wheel) -> Result<()> {
-        l.set(CLASS, 9, BYTES, &metadata(w))?;
-        l.set(CLASS, 3, BYTES, &self.settings)?;
+    fn write(&self, l: &mut Link, slot: &Slot, w: &Wheel) -> Result<()> {
+        set_active(l, slot, CLASS, 9, BYTES, &metadata(w))?;
+        set_active(l, slot, CLASS, 3, BYTES, &self.settings)?;
         for block in &self.chunks {
-            l.set(CLASS, 4, BYTES, block)?;
+            set_active(l, slot, CLASS, 4, BYTES, block)?;
         }
         self.verify(l)
     }
+}
+// The wire selector remains 1 when the user changes the onboard slot.
+// Check the active profile immediately before every dependent write.
+fn check_active(l: &mut Link, slot: &Slot) -> Result<()> {
+    ensure!(
+        onboard::wheel_key(l)? == *slot,
+        "Profile changed during wheel verification"
+    );
+    Ok(())
+}
+fn set_active(l: &mut Link, slot: &Slot, class: u8, op: u8, len: u8, data: &[u8]) -> Result<()> {
+    check_active(l, slot)?;
+    l.set(class, op, len, data)
 }
 fn accel(l: &mut Link) -> Result<bool> {
     match l.get(2, 0x16, 2, &[PROFILE])?.as_slice() {
@@ -236,17 +249,19 @@ fn accel(l: &mut Link) -> Result<bool> {
     }
 }
 fn read(l: &mut Link) -> Result<Snapshot> {
-    let slot = l.slot()?;
+    let slot = onboard::wheel_key(l)?;
     let mut wheel = decode_stages(&l.get(CLASS, 7, 9, &[PROFILE])?)?;
     let custom = l
         .get(CLASS, 9, BYTES, &[PROFILE])
         .and_then(|data| decode_metadata(&data, &mut wheel))
         .is_ok();
+    let accel = accel(l).ok();
+    check_active(l, &slot)?;
     Ok(Snapshot {
         slot,
         wheel,
         custom,
-        accel: accel(l).ok(),
+        accel,
         browser: false,
     })
 }
@@ -285,27 +300,24 @@ fn apply(l: &mut Link, edit: &Change) -> Result<Snapshot> {
         Generator::new(&now.wheel)
             .verify(l)
             .context("Unrecognized existing haptics. No changes made")?;
-        ensure!(
-            l.slot()? == now.slot,
-            "Profile changed during wheel verification"
-        );
+        check_active(l, &now.slot)?;
     }
     if edit.replaces_custom() {
         let data = Generator::new(w);
         data.preflight(l)?;
-        data.write(l, w)?;
+        data.write(l, &now.slot, w)?;
     }
     let wanted = stages(w);
     let previous = stages(&now.wheel);
     if previous[2..] != wanted[2..] {
-        l.set(CLASS, 7, 9, &wanted)?;
+        set_active(l, &now.slot, CLASS, 7, 9, &wanted)?;
     } else if previous[1] != wanted[1] {
-        l.set(CLASS, 0, 2, &wanted[..2])?;
+        set_active(l, &now.slot, CLASS, 0, 2, &wanted[..2])?;
     }
     if let Some(old) = now.accel
         && edit.accel != old
     {
-        l.set(2, 0x16, 2, &[PROFILE, edit.accel as u8])?;
+        set_active(l, &now.slot, 2, 0x16, 2, &[PROFILE, edit.accel as u8])?;
     }
     let after = read(l)?;
     ensure!(
@@ -321,7 +333,7 @@ fn apply(l: &mut Link, edit: &Change) -> Result<Snapshot> {
     Ok(after)
 }
 fn browser(l: &mut Link) -> Result<bool> {
-    match l.get(CLASS, 8, 1, &[])?.as_slice() {
+    match WHEEL_BROWSER.read(l, 1, &[])?.as_slice() {
         [v @ 0..=1] => Ok(*v == 1),
         _ => bail!("Invalid browser mode"),
     }
@@ -331,19 +343,43 @@ pub struct Browser {
     apps: Vec<String>,
     initial: bool,
     last: bool,
+    pending: Option<bool>,
     #[cfg(target_os = "windows")]
     lines: Option<super::lines::Lines>,
 }
+
+// Keep the original error (including its typed device status) when cleanup
+// also fails. Restoring Windows scrolling and wheel mode are independent.
+fn with_recovery(error: anyhow::Error, recovery: Result<()>) -> anyhow::Error {
+    match recovery {
+        Ok(()) => error,
+        Err(restore) => error.context(format!("Could not restore settings. {restore:#}")),
+    }
+}
+
 impl Browser {
     pub fn pid(&self) -> u16 {
         self.link.pid
     }
-    pub fn tick(&mut self) -> Result<()> {
-        let (_, process) = foreground::active().context("Cannot detect foreground application")?;
-        let active = self
-            .apps
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&process));
+    /// A failed tick retires the monitor and attempts recovery exactly once.
+    pub fn tick(self) -> Result<Self> {
+        let active = foreground::active().map(|(_, process)| {
+            self.apps
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&process))
+        });
+        self.update(active)
+    }
+    fn update(mut self, active: Option<bool>) -> Result<Self> {
+        let result = active
+            .context("Cannot detect foreground application")
+            .and_then(|active| self.apply(active));
+        match result {
+            Ok(()) => Ok(self),
+            Err(error) => Err(with_recovery(error, self.stop())),
+        }
+    }
+    fn apply(&mut self, active: bool) -> Result<()> {
         self.set(active)?;
         #[cfg(target_os = "windows")]
         if let Some(lines) = &mut self.lines {
@@ -356,12 +392,42 @@ impl Browser {
         Ok(())
     }
     pub fn stop(mut self) -> Result<()> {
-        let result = self.set(self.initial);
+        let result = self.restore();
         #[cfg(target_os = "windows")]
         if let Some(lines) = &mut self.lines {
-            lines.leave()?;
+            let scroll = lines.leave();
+            return match result {
+                Ok(()) => scroll,
+                Err(error) => Err(with_recovery(error, scroll)),
+            };
         }
         result
+    }
+    fn restore(&mut self) -> Result<()> {
+        self.check_pending()?;
+        match self.set(self.initial) {
+            // A direct stop (including shutdown) has no later tick to
+            // resolve a lost acknowledgement. Only read the mode back.
+            Err(error) if self.pending.is_some() => self.check_pending().map_err(|_| error),
+            result => result,
+        }
+    }
+    fn check_pending(&mut self) -> Result<()> {
+        if let Some(wanted) = self.pending.take() {
+            // A lost reply can follow a committed transition. If the
+            // failed SET was itself a restore, verify without replaying it.
+            self.last = browser(&mut self.link)?;
+            if self.last != wanted {
+                // An uncertain SET can settle after one stale observation.
+                // Retry the read only, including when this was a restore.
+                self.last = browser(&mut self.link)?;
+            }
+            ensure!(
+                wanted != self.initial || self.last == self.initial,
+                "Browser mode readback differs"
+            );
+        }
+        Ok(())
     }
     fn set(&mut self, wanted: bool) -> Result<()> {
         if wanted != self.last {
@@ -369,12 +435,24 @@ impl Browser {
                 browser(&mut self.link)? == self.last,
                 "Another program changed browser mode"
             );
-            self.link.set(CLASS, 8, 1, &[wanted as u8])?;
+            let mut pending = false;
+            let result = WHEEL_BROWSER.write_tracked_on(
+                &mut self.link,
+                crate::model::MOUSE,
+                &[wanted as u8],
+                &mut pending,
+            );
+            // A failed restore gets readback only, never a second SET.
+            if wanted == self.initial || pending {
+                self.pending = Some(wanted);
+            }
+            result?;
             ensure!(
                 browser(&mut self.link)? == wanted,
                 "Browser mode readback differs"
             );
             self.last = wanted;
+            self.pending = None;
         }
         Ok(())
     }
@@ -406,19 +484,16 @@ pub fn execute(
         }
         if edit.browser {
             let initial = browser(&mut l)?;
-            let mut b = Browser {
+            let b = Browser {
                 link: l,
                 apps: edit.wanted.apps,
                 initial,
                 last: initial,
+                pending: None,
                 #[cfg(target_os = "windows")]
                 lines: edit.high_resolution.then(super::lines::Lines::default),
             };
-            if let Err(e) = b.tick() {
-                let _ = b.stop();
-                return Err(e);
-            }
-            *monitor = Some(b);
+            *monitor = Some(b.tick()?);
         }
         after
     } else {

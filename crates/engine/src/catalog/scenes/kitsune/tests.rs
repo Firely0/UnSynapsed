@@ -309,6 +309,19 @@ fn kitsune_refuses_ambiguous_strips_unrestorable_effects_and_unclaimed_lights() 
 }
 
 #[test]
+fn refused_strip_selector_never_starts_a_row_or_resets_the_strip() -> Result<()> {
+    let h = strip();
+    let g = group(&h)?;
+    let mut bank = Bank::default();
+    let result = with_control_links(vec![matching_refusal(link(&h), [15, 2])], || {
+        bank.start(&g, &radio::Routes::new(), &[(PID, unit())].into())
+    });
+    assert!(result.is_err());
+    assert_eq!(h.borrow().writes.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn kitsune_checks_activation_before_the_first_range_and_recovers_a_broken_tail() -> Result<()> {
     for ignored in [true, false] {
         let h = strip();

@@ -640,14 +640,11 @@ impl Editor {
                     "Audio Meter" => {
                         let mut gain = self.number_value("Color boost", 100);
                         if ui
-                            .add(
-                                Slider::new(
-                                    &mut gain,
-                                    1..=i32::from(crate::studio::MAX_AUDIO_GAIN),
-                                )
-                                .text(tr("Color boost"))
-                                .suffix("%"),
-                            )
+                            .add(numeric_slider(
+                                &mut gain,
+                                1..=i32::from(crate::studio::MAX_AUDIO_GAIN),
+                                |field| field.text(tr("Color boost")).suffix("%"),
+                            ))
                             .changed()
                         {
                             self.0.insert("Color boost", Preference::Number(gain));

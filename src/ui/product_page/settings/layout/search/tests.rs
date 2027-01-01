@@ -47,9 +47,7 @@ fn translated_matcher_scrolls_to_the_actual_card_without_any_edits_or_writes() {
     Language::German.labels(|| {
         let p = &PRODUCTS[&0x0046];
         let ctx = Context::default();
-        let mut app = App::workspace(&ctx);
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&ctx);
         let library = app.library.clone();
         let target = Hit::find(p, "  Empfindlichkeit abgleichen  ").unwrap();
         assert_eq!(Some(target), Hit::find(p, "sensitivity MATCHER"));

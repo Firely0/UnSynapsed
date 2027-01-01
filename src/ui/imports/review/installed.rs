@@ -237,6 +237,24 @@ mod tests {
 
     const PID: u16 = 167;
 
+    fn two_profiles(names: [&str; 2]) -> Vec<serde_json::Value> {
+        let mut docs = vec![
+            json!({"path":"/account/devices/167/profiles/","common":{"itemsMap":{"a":true,"b":true}}}),
+            doc(
+                "/account/devices/167/deviceMetadatas/private",
+                json!({"activeProfileGuid":"b"}),
+            ),
+        ];
+        for (id, name) in ["a", "b"].into_iter().zip(names) {
+            let mut profile = example();
+            profile["guid"] = json!(id);
+            profile["name"] = json!(name);
+            profile["sidePanelMappings"]["12ButtonSide"][0]["macroGroup"]["guid"] = json!(id);
+            docs.push(doc(&format!("/account/devices/167/profiles/{id}"), profile));
+        }
+        docs
+    }
+
     fn preview(existing: bool, both: bool) -> Result<Change> {
         let mut before = Library::default();
         if existing {
@@ -245,27 +263,14 @@ mod tests {
                 steps: vec![Delay(7)],
             });
         }
-        let mut docs = vec![
-            json!({"path":"/account/devices/167/profiles/","common":{"itemsMap":{"a":true,"b":true}}}),
-            doc(
-                "/account/devices/167/deviceMetadatas/private",
-                json!({"activeProfileGuid":"b"}),
-            ),
-        ];
-        for (id, name) in [("a", "Discard"), ("b", "Keep")] {
-            let mut profile = example();
-            profile["guid"] = json!(id);
-            profile["name"] = json!(name);
-            profile["sidePanelMappings"]["12ButtonSide"][0]["macroGroup"]["guid"] = json!(id);
-            docs.push(doc(&format!("/account/devices/167/profiles/{id}"), profile));
-        }
+        let docs = two_profiles(["Discard", "Keep"]);
         let macros = vec![
             json!({"name":"Copy","guid":"a","appEngine":{"events":[{"type":"delay","ms":7}]}}),
             json!({"name":"Copy","guid":"b","appEngine":{"events":[{"type":"delay","ms":9}]}}),
             json!({"name":"Unrelated","guid":"c","appEngine":{"events":[{"type":"delay","ms":17}]}}),
         ];
         Change::read(
-            before,
+            before.into(),
             route(WIRED).model,
             Data::Database {
                 snapshot: installed(docs, macros, vec![]),
@@ -334,7 +339,7 @@ mod tests {
             json!({"name":"Unrelated","guid":"c","appEngine":{"events":[{"type":"delay","ms":17}]}}),
         ];
         let mut change = Change::read(
-            Library::default(),
+            Library::default().into(),
             route(WIRED).model,
             Data::Database {
                 snapshot: installed(docs, macros, vec![]),
@@ -371,9 +376,9 @@ mod tests {
         assert_eq!(change.rows.len(), 1);
         click(&mut change, "Reuse “Saved”");
         let mut change = change.refresh()?;
-        assert_eq!(change.applied.0["Copy"], "Saved");
+        assert_eq!(change.applied.aliases["Copy"], "Saved");
         click(&mut change, "Discard");
-        assert!(change.choices.0.is_empty() && change.applied.0.is_empty());
+        assert!(change.choices.aliases.is_empty() && change.applied.aliases.is_empty());
         assert!(change.pending() && !change.can_save() && change.can_refresh());
         assert!(change.apply_selection().is_err());
         let mut change = change.refresh_dialog()?;
@@ -394,6 +399,57 @@ mod tests {
         assert_eq!(change.rows.len(), 1);
         assert!(!change.after.products[&PID].entries.contains_key("Discard"));
         assert!(change.after.macros.iter().any(|m| m.name == "Unrelated"));
+        Ok(())
+    }
+
+    #[test]
+    fn reviewing_an_older_import_keeps_both_profile_assignments() -> Result<()> {
+        use crate::bindings::Step::Macro;
+        let docs = two_profiles(["First", "Literal"]);
+        let macros = vec![
+            json!({"name":"Child","guid":"child","appEngine":{"events":[{"type":"delay","ms":2}]}}),
+            json!({"name":"Caller","guid":"a","appEngine":{"events":[{"type":"macro","flag":0,"guid":"child"}]}}),
+            json!({"name":"Saved","guid":"saved","appEngine":{"events":[{"type":"delay","ms":2}]}}),
+            json!({"name":"Caller (2)","guid":"b","appEngine":{"events":[{"type":"macro","flag":0,"guid":"saved"}]}}),
+        ];
+        let mut snapshot = installed(docs, macros, vec![]);
+        let seq = |name: &str, action| Sequence {
+            name: name.into(),
+            steps: vec![action],
+        };
+        let before = Library {
+            macros: vec![
+                seq("Child", Delay(1)),
+                seq("Saved", Delay(2)),
+                seq("Caller", Delay(3)),
+                seq("Caller (2)", Macro("Saved".into())),
+            ],
+            ..Default::default()
+        };
+        let old = Choices::reusing([("Child (2)".into(), "Saved".into())].into());
+        let (saved, _) = snapshot.preview(None, &before, Some(PID), true, false, &old)?;
+        let profiles = &saved.products[&PID].entries;
+        for (name, target) in [("First", "Caller (2)"), ("Literal", "Caller (2) (2)")] {
+            assert_eq!(
+                profiles[name][0]["side-3-KEY_2"].name.as_deref(),
+                Some(target)
+            );
+        }
+        let mut change = Change::read(
+            saved.clone().into(),
+            route(WIRED).model,
+            Data::Database {
+                snapshot,
+                product: Some(PID),
+                profiles: true,
+                macros: false,
+            },
+            None,
+        )?;
+        click(&mut change, "Reuse “Saved”");
+        let change = change.refresh()?;
+        assert_eq!(change.after.macros, saved.macros);
+        assert_eq!(change.after.products, saved.products);
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 //! The GenericEvent sample gives each surface a continuous RGB track and
 //! most of them a list of other surfaces to interrupt. Group those by side,
 //! keeping Mud independent. Only direct, built-in RGB events use this rule.
-//! https://github.com/WyvrnOfficial/hapsSamples/blob/2a8e30facc58cf4993fdc79e0c74fb686ba8a2e3/HapticFolders/GenericEvent/Wyvrn.config#L3108-L4020
+//! <https://github.com/WyvrnOfficial/hapsSamples/blob/2a8e30facc58cf4993fdc79e0c74fb686ba8a2e3/HapticFolders/GenericEvent/Wyvrn.config#L3108-L4020>
 use super::{Events, Frame, Kind, Library, MAX_LOOPS, Pattern, Track, playback::Mode};
 use crate::studio::Rgb;
 use std::{sync::Arc, time::Instant};

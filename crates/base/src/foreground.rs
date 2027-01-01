@@ -12,6 +12,7 @@ pub struct FullscreenObservation {
     pub executable: Option<PathBuf>,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 impl FullscreenObservation {
     fn raw(self) -> (bool, String) {
         (self.full, self.name)
@@ -325,6 +326,7 @@ fn only_native_local_x11_exposes_foreground_identity() {
 
 #[cfg(target_os = "linux")]
 pub mod x11 {
+    mod focus;
     use std::cell::{Cell, RefCell};
     use x11rb::{
         connection::Connection,
@@ -344,6 +346,7 @@ pub mod x11 {
         pub conn: RustConnection,
         pub root: Window,
         atoms: Cell<Option<Atoms>>,
+        focus: focus::Names,
     }
 
     thread_local! {
@@ -373,6 +376,7 @@ pub mod x11 {
                     conn,
                     root,
                     atoms: Cell::new(None),
+                    focus: focus::Names::default(),
                 });
             }
             match read(slot.as_ref()?) {
@@ -412,6 +416,10 @@ pub mod x11 {
 
     pub fn active() -> Option<(bool, String)> {
         observation(false).map(super::FullscreenObservation::raw)
+    }
+
+    pub(super) fn identity() -> Option<u64> {
+        query(focus::identity)
     }
 
     pub(super) fn observation(with_path: bool) -> Option<super::FullscreenObservation> {
@@ -576,26 +584,7 @@ fn identity() -> Option<u64> {
     if LINUX_SESSION.wayland {
         return wayland::input()?.id;
     }
-    use x11rb::protocol::xproto::*;
-    x11::query(|d| {
-        let atom = d
-            .conn
-            .intern_atom(true, b"_NET_ACTIVE_WINDOW")?
-            .reply()?
-            .atom;
-        if atom == 0 {
-            return Ok(None);
-        }
-        let value = d
-            .conn
-            .get_property(false, d.root, atom, AtomEnum::WINDOW, 0, 1)?
-            .reply()?;
-        Ok(value
-            .value32()
-            .and_then(|mut ids| ids.next())
-            .filter(|id| *id != 0)
-            .map(u64::from))
-    })
+    x11::identity()
 }
 #[cfg(target_os = "macos")]
 fn identity() -> Option<u64> {

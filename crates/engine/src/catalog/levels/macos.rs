@@ -364,7 +364,7 @@ pub(super) fn cable_ports() -> Result<Vec<surround::cable::Port>> {
 
 /// kAudioHardwarePropertyProcessObjectList is absent on older systems.
 /// Only inspect the given direction of kAudioProcessPropertyDevices.
-/// https://developer.apple.com/documentation/coreaudio/kaudioprocesspropertydevices
+/// <https://developer.apple.com/documentation/coreaudio/kaudioprocesspropertydevices>
 pub(super) fn clients(uid: &str, flow: Flow) -> Result<Vec<String>> {
     let mut matches = devices()?
         .into_iter()

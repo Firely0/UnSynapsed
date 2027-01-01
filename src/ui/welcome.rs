@@ -2,7 +2,7 @@
 use super::*;
 use crate::synapse;
 use anyhow::{Result, ensure};
-use imports::{Change as Review, Pending, SetupRead};
+use imports::{Change as Review, Destination, Pending, SetupRead};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 mod source;
@@ -110,8 +110,7 @@ impl Welcome {
         self.suggest_scope(None);
     }
 
-    fn read(&mut self, lib: &Library, model: &'static Model) {
-        let before = lib.clone();
+    fn read(&mut self, before: Destination, model: &'static Model) {
         let manual = self.source();
         let installed = self.selected.as_ref().map(|s| s.paths.clone());
         let (profiles, macros) = (self.profiles, self.macros);
@@ -871,7 +870,7 @@ impl App {
                 return;
             }
             Action::Read => {
-                dialog.read(&self.library, route(self.pid).model);
+                dialog.read(self.import_destination(), route(self.pid).model);
                 ctx.request_repaint();
             }
             Action::Refresh => {
@@ -1192,7 +1191,7 @@ mod tests {
         assert!(
             stage(
                 &path,
-                Library::default(),
+                Library::default().into(),
                 route(WIRED).model,
                 false,
                 true,
@@ -1248,7 +1247,7 @@ mod tests {
         };
         let ctx = Context::default();
         let before = Library::default();
-        setup.read(&before, route(WIRED).model);
+        setup.read(before.clone().into(), route(WIRED).model);
         let start = std::time::Instant::now();
         while setup.pending.is_some() {
             ensure!(
@@ -1319,7 +1318,7 @@ mod tests {
         }
         let SetupRead::Preview(preview) = stage(
             dir.path(),
-            Library::default(),
+            Library::default().into(),
             route(WIRED).model,
             true,
             true,
@@ -1332,7 +1331,7 @@ mod tests {
         assert!(
             stage(
                 dir.path(),
-                Library::default(),
+                Library::default().into(),
                 route(WIRED).model,
                 true,
                 false,

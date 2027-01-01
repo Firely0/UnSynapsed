@@ -12,6 +12,8 @@ pub mod bindings;
 pub mod brightness;
 pub mod catalog;
 pub mod chroma;
+#[cfg(target_os = "linux")]
+mod dbus;
 pub mod desktop;
 pub mod device;
 pub mod equalizer;

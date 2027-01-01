@@ -121,14 +121,10 @@ impl App {
         &mut self,
         local: Local,
         source: Initiator,
-        at: std::time::Instant,
+        at: PressTime,
         target: Option<&playback::Target>,
     ) -> Result<()> {
-        ensure!(
-            at.elapsed() <= Duration::from_millis(250),
-            "The target application changed."
-        );
-        let devices = controls::Devices::for_press(self, at);
+        let devices = controls::Devices::for_press(self, at.instant());
         let window = self.local_switch_window(&local, target, &devices)?;
         ensure!(
             matches!(source.link().map(|l| &l.action), Some(Destination::Local(v)) if **v == local),
@@ -143,6 +139,10 @@ impl App {
         } else {
             None
         };
+        ensure!(
+            at.elapsed() <= crate::hotkeys::TRIGGER_LIFETIME,
+            "The target application changed."
+        );
         self.begin_local_shortcut(local, source, window)?;
         if let Some((output, name, scene)) = scene {
             self.start_scene(name, [(output, scene)].into(), false);

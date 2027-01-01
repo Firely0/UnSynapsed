@@ -318,6 +318,9 @@ impl App {
     pub(in crate::ui) fn profile_renamed(&mut self, group: Group, old: &str, name: &str) {
         match group {
             Group::Dedicated(target) => {
+                if target == Target::Mouse {
+                    self.remembered.rename_local_mouse(old, name);
+                }
                 let draft = if target == Target::Dock {
                     &mut self.desk.dock
                 } else {

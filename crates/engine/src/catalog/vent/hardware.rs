@@ -12,7 +12,7 @@ const CORE_FAN: u8 = 6;
 const PAD_TX: u8 = 2;
 const LEGACY_PAD_TX: u8 = 0x1f;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Reading {
     Pad {
         software: bool,
@@ -191,11 +191,13 @@ impl Reading {
                     firmware: f,
                     software: s,
                 } => other == if manual { f } else { s },
+                // If we wrote the only target we saw, a new target on the
+                // other selector is an additional, unapproved change.
                 Self::Pad {
                     software: owner,
                     mode,
                     step,
-                } if owner != manual => other == [mode, step],
+                } => owner != manual && other == [mode, step],
                 _ => true,
             }
     }
@@ -338,32 +340,64 @@ fn pad_read(l: &mut Link, bound: Option<u8>) -> Result<(u8, Reading)> {
     // UI fixed/curve speeds are sent to selector 1. Firmware presets and
     // Off use 0. Some revisions return one shared setting for both GETs.
     let first = pad_setting(l, tx, 0)?;
-    if let Reading::Pad {
-        software: false,
-        mode,
-        step,
+    let Reading::Pad {
+        software: false, ..
     } = first
-        && let Ok(Reading::Pad {
-            software: true,
-            mode: fixed @ 0..=2,
-            step: speed,
-        }) = pad_setting(l, tx, 1)
-    {
-        // A delayed transition on a single bank can look like two banks.
-        // Only keep both when a second primary read agrees with the first.
-        let current = pad_setting(l, tx, 0)?;
-        if first != current {
-            return Ok((tx, current));
-        }
-        return Ok((
-            tx,
-            Reading::PadTargets {
-                firmware: [mode, step],
-                software: [fixed, speed],
+    else {
+        return Ok((tx, first));
+    };
+    let second = match pad_setting(l, tx, 1) {
+        Ok(
+            software @ Reading::Pad {
+                software: true,
+                mode: fixed @ 0..=2,
+                step: speed,
             },
-        ));
-    }
-    Ok((tx, first))
+        ) => {
+            // A delayed shared setting now matches the software query.
+            // Otherwise preserve both banks, even when the first preset
+            // report still referred to the previous mode.
+            let current = pad_setting(l, tx, 0)?;
+            if current == software {
+                return Ok((tx, current));
+            }
+            let Reading::Pad {
+                software: false,
+                mode,
+                step,
+            } = current
+            else {
+                bail!("Cooling pad speed changed outside UnSynapsed.");
+            };
+            ensure!(
+                pad_setting(l, tx, 1)? == software
+                    && (first == current || pad_setting(l, tx, 0)? == current),
+                "Cooling pad speed changed outside UnSynapsed."
+            );
+            return Ok((
+                tx,
+                Reading::PadTargets {
+                    firmware: [mode, step],
+                    software: [fixed, speed],
+                },
+            ));
+        }
+        Ok(
+            other @ Reading::Pad {
+                software: false, ..
+            },
+        ) => other,
+        // The software query is optional. A missing or unusable reply
+        // cannot corroborate the first GET, so sample the primary again.
+        _ => pad_setting(l, tx, 0)?,
+    };
+    // Two firmware replies refer to the same bank. If they disagree,
+    // accept the transition only after the primary confirms it.
+    ensure!(
+        first == second || second == pad_setting(l, tx, 0)?,
+        "Cooling pad speed changed outside UnSynapsed."
+    );
+    Ok((tx, second))
 }
 
 pub(super) fn pad_setting(l: &mut Link, tx: u8, owner: u8) -> Result<Reading> {
@@ -467,12 +501,18 @@ impl Driver {
     }
     // A key press is a single verified change, never a curve lease.
     // Keep the approved transaction even if a later read loses power.
-    pub(super) fn advance(l: &mut Link, tx: u8, old: Reading, plan: Program) -> Result<Reading> {
+    pub(super) fn advance(
+        l: &mut Link,
+        tx: u8,
+        old: Reading,
+        plan: Program,
+        awake: &dyn Fn() -> bool,
+    ) -> Result<Reading> {
         plan.validate(PAD)?;
         let target = old.target(&plan, None)?;
         let mut driver = Self::new(1, old);
         driver.pad_tx = Some(tx);
-        driver.write(l, target)?;
+        driver.write(l, target, Some(awake))?;
         ensure!(
             target.same(driver.current),
             "Cooling pad speed changed outside UnSynapsed."
@@ -499,11 +539,27 @@ impl Driver {
         self.current = v;
         Ok(())
     }
+    // A software setting can come from just one primary GET. Repeat that
+    // GET before it can authorize a different speed or end recovery.
+    fn recheck_manual_pad(&self, l: &mut Link, observed: Reading) -> Result<Reading> {
+        if matches!(observed, Reading::Pad { software: true, .. }) {
+            let tx = self.pad_tx.context("Check the cooling pad first")?;
+            pad_setting(l, tx, 0)
+        } else {
+            Ok(observed)
+        }
+    }
     pub fn apply(&mut self, l: &mut Link, p: &Program, n: Option<u16>) -> Result<Reading> {
         ensure!(self.start.allows(p.mode), "Cannot restore this fan setting");
         let target = self.start.target(p, n)?;
         self.check(l)?;
-        self.write(l, target)?;
+        if !self.current.same(target) {
+            ensure!(
+                self.recheck_manual_pad(l, self.current)? == self.current,
+                "Cooling pad speed changed outside UnSynapsed."
+            );
+        }
+        self.write(l, target, None)?;
         Ok(self.current)
     }
     // Some controllers acknowledge a command before the new setting
@@ -530,7 +586,30 @@ impl Driver {
         }
         Ok(observed)
     }
-    fn write(&mut self, l: &mut Link, target: Reading) -> Result<()> {
+    fn submit(
+        &mut self,
+        l: &mut Link,
+        tx: u8,
+        op: u8,
+        payload: &[u8],
+        target: Reading,
+    ) -> Result<()> {
+        // A refused SET cannot claim a matching change made elsewhere.
+        // Keep ownership of any earlier confirmed mode on this channel.
+        l.set_tracked(tx, (CLASS, op), payload, || {
+            self.pending = Some(target);
+            self.changed = !matches!(
+                self.start,
+                Reading::PadUnknown(_) | Reading::PadTargets { .. }
+            );
+        })
+    }
+    fn write(
+        &mut self,
+        l: &mut Link,
+        target: Reading,
+        shortcut_awake: Option<&dyn Fn() -> bool>,
+    ) -> Result<()> {
         // A controller can expose the Off preset even while a software
         // target is running. Honor an explicit Off request once. Curves
         // cannot issue Off and the verification path never replays a SET.
@@ -550,11 +629,17 @@ impl Driver {
                 ensure!(mode >= 3 || step >= 10, "Invalid cooling pad target");
                 let tx = self.pad_tx.context("Check the cooling pad first")?;
                 pad_power(l, Some(tx))?;
+                // USB reads can span a suspend and resume with the same
+                // pair attached. Recheck the shortcut without another scan.
+                if let Some(awake) = shortcut_awake {
+                    ensure!(
+                        awake(),
+                        "The cooling pad shortcut expired. Check the pad again."
+                    );
+                }
                 let payload = [software as u8, mode, if mode < 3 { step } else { 0 }];
-                self.pending = Some(target);
-                self.changed = matches!(self.start, Reading::Pad { .. });
-                if let Err(error) = l.request(tx, CLASS, 0x10, 3, &payload) {
-                    if self.changed {
+                if let Err(error) = self.submit(l, tx, 0x10, &payload, target) {
+                    if self.changed || self.pending.is_none() {
                         // The session will read back before restoring a known setting.
                         return Err(error);
                     }
@@ -588,15 +673,14 @@ impl Driver {
                     "Chassis speed is outside the reported range"
                 );
                 if manual != was {
-                    self.changed = true;
                     // A lost reply here cannot mean we already sent the speed.
-                    self.pending = Some(Reading::Core {
+                    let mode = Reading::Core {
                         manual,
                         low,
                         high,
                         rpm: previous_rpm,
-                    });
-                    l.request(0, CLASS, 2, 6, &[0, CORE_FAN, u8::from(manual)])?;
+                    };
+                    self.submit(l, 0, 2, &[0, CORE_FAN, u8::from(manual), 0, 0, 0], mode)?;
                     let v = self.after_write(l)?;
                     ensure!(
                         matches!(
@@ -610,10 +694,8 @@ impl Driver {
                     self.pending = None;
                 }
                 if manual && !self.current.same(target) {
-                    self.changed = true;
-                    self.pending = Some(target);
                     let [hi, lo] = rpm.to_be_bytes();
-                    l.request(0, CLASS, 1, 6, &[0, CORE_FAN, hi, lo])?;
+                    self.submit(l, 0, 1, &[0, CORE_FAN, hi, lo, 0, 0], target)?;
                 }
             }
             (
@@ -630,13 +712,12 @@ impl Driver {
                     "Invalid fan target"
                 );
                 if mode != was {
-                    self.changed = true;
-                    self.pending = Some(Reading::Pwm {
+                    let pending = Reading::Pwm {
                         port,
                         mode,
                         duty: previous_duty,
-                    });
-                    l.request(port, CLASS, 2, 4, &[1, id, mode, 0])?;
+                    };
+                    self.submit(l, port, 2, &[1, id, mode, 0], pending)?;
                     // Allow the mode transition to settle before requesting
                     // a manual duty cycle on this port.
                     if !crate::TEST_SUPPORT {
@@ -651,9 +732,7 @@ impl Driver {
                     self.pending = None;
                 }
                 if mode == 4 && !self.current.same(target) {
-                    self.changed = true;
-                    self.pending = Some(target);
-                    l.request(port, CLASS, 13, 3, &[1, id, duty])?;
+                    self.submit(l, port, 13, &[1, id, duty], target)?;
                 }
             }
             _ => bail!("Fan connection changed"),
@@ -674,7 +753,12 @@ impl Driver {
         if !self.changed {
             return Ok(());
         }
-        let observed = self.observe(l)?;
+        // A timed-out SET can still commit after the first GET. Wait for
+        // the pending transition just as we do for an acknowledged write.
+        let mut observed = self.after_write(l)?;
+        if self.start.same(observed) {
+            observed = self.recheck_manual_pad(l, observed)?;
+        }
         if !self.start.same(observed) {
             ensure!(
                 self.current.same(observed)
@@ -685,7 +769,12 @@ impl Driver {
                 self.port
             );
             self.current = observed;
-            self.write(l, self.start)?;
+            if l.pid == PAD {
+                // One stale manual report can match a pending command even
+                // after the user has selected another setting on the pad.
+                self.check(l)?;
+            }
+            self.write(l, self.start, None)?;
         }
         self.changed = false;
         Ok(())

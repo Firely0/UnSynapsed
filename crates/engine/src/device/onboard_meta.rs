@@ -6,6 +6,7 @@ const HEADER_LEN: usize = 250;
 const CHUNK: usize = 64;
 const NAME_START: usize = 16;
 const NAME_END: usize = NAME_START + 100;
+const KEY_LEN: usize = NAME_END.next_multiple_of(CHUNK);
 
 fn profile_ids(max: u8, count: u8, data: &[u8]) -> Result<Vec<u8>> {
     // This firmware reports [capacity, id, ...] even with a single profile.
@@ -50,8 +51,10 @@ pub(crate) fn new_header(name: &str) -> Result<[u8; HEADER_LEN]> {
     Ok(data)
 }
 
-pub(crate) fn profile_name(header: &[u8; HEADER_LEN]) -> Result<String> {
-    let bytes = &header[NAME_START..NAME_END];
+pub(crate) fn profile_name(header: &[u8]) -> Result<String> {
+    let bytes = header
+        .get(NAME_START..NAME_END)
+        .context("Short onboard profile metadata")?;
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let name = std::str::from_utf8(&bytes[..end]).context("Invalid onboard profile name")?;
     ensure!(
@@ -61,17 +64,29 @@ pub(crate) fn profile_name(header: &[u8; HEADER_LEN]) -> Result<String> {
     Ok(name.to_owned())
 }
 
+fn header_key(id: u8, data: &[u8]) -> Result<Slot> {
+    Ok(Slot {
+        id,
+        label: profile_name(data)?,
+        identity: Some(data[..16].try_into()?),
+    })
+}
+
 impl Link {
     pub fn mouse_key(&mut self, id: u8) -> Result<Slot> {
         if id == 1 {
             return Ok(Slot::named(id, "Default"));
         }
-        let data = self.onboard_header(id)?;
-        Ok(Slot {
-            id,
-            label: profile_name(&data)?,
-            identity: Some(data[..16].try_into()?),
-        })
+        ensure!((2..=5).contains(&id), "Invalid named profile slot");
+        header_key(id, &self.read_profile_identity(MOUSE, id)?)
+    }
+
+    pub(super) fn verify_mouse_key(&mut self, key: &Slot) -> Result<()> {
+        ensure!(
+            self.mouse_key(key.id)? == *key,
+            "Onboard profile was replaced. Refresh the mouse"
+        );
+        Ok(())
     }
 
     pub fn onboard_ids(&mut self) -> Result<Vec<u8>> {
@@ -84,13 +99,19 @@ impl Link {
         profile_ids(max, count, &self.get(5, 1, 80, &[])?)
     }
 
-    pub(crate) fn onboard_header(&mut self, slot: u8) -> Result<[u8; HEADER_LEN]> {
-        ensure!((2..=5).contains(&slot), "Invalid named profile slot");
-        self.read_profile_header(MOUSE, slot)
+    // The GUID and the entire UTF-8 name fit in the first two pages.
+    // Always request both full pages, even for a short name.
+    pub(crate) fn read_profile_identity(&mut self, tx: u8, slot: u8) -> Result<[u8; KEY_LEN]> {
+        self.read_profile_pages(tx, slot)
     }
 
+    // Installation must verify the owner and mapping cache bytes too.
     pub(crate) fn read_profile_header(&mut self, tx: u8, slot: u8) -> Result<[u8; HEADER_LEN]> {
-        let mut header = [0; HEADER_LEN];
+        self.read_profile_pages(tx, slot)
+    }
+
+    fn read_profile_pages<const N: usize>(&mut self, tx: u8, slot: u8) -> Result<[u8; N]> {
+        let mut header = [0; N];
         for (i, bytes) in header.chunks_mut(CHUNK).enumerate() {
             let [hi, lo] = ((i * CHUNK) as u16).to_be_bytes();
             let len = 5 + bytes.len();
@@ -107,10 +128,7 @@ impl Link {
     }
 
     pub(crate) fn onboard_name(&mut self, slot: u8) -> Result<String> {
-        if slot == 1 {
-            return Ok("Default".to_owned());
-        }
-        profile_name(&self.onboard_header(slot)?)
+        Ok(self.mouse_key(slot)?.label)
     }
 
     fn check_profile_target(&mut self, active: u8) -> Result<()> {
@@ -119,7 +137,7 @@ impl Link {
         Ok(())
     }
 
-    pub(crate) fn create_onboard(&mut self, slot: u8, name: &str, active: u8) -> Result<()> {
+    pub(crate) fn create_onboard(&mut self, slot: u8, name: &str, active: u8) -> Result<Slot> {
         ensure!((2..=5).contains(&slot), "Choose an empty slot from 2 to 5");
         let header = new_header(name)?;
         self.check_profile_target(active)?;
@@ -140,12 +158,18 @@ impl Link {
         })?;
         ids.push(slot);
         ids.sort_unstable();
-        let write = (|| -> Result<()> {
+        let write = (|| -> Result<Slot> {
             self.confirm(
                 |link| Ok(link.onboard_ids()? == ids),
                 "Onboard profile allocation",
             )?;
             for (i, bytes) in header.chunks(CHUNK).enumerate() {
+                if i != 0 {
+                    ensure!(
+                        self.onboard_ids()? == ids,
+                        "Onboard profile inventory changed"
+                    );
+                }
                 self.check_profile_target(active)?;
                 let mut packet = vec![slot];
                 packet.extend(((i * CHUNK) as u16).to_be_bytes());
@@ -159,10 +183,10 @@ impl Link {
                 "Onboard profile inventory changed"
             );
             ensure!(
-                self.onboard_header(slot)? == header,
+                self.read_profile_header(MOUSE, slot)? == header,
                 "Onboard profile metadata did not match"
             );
-            Ok(())
+            header_key(slot, &header)
         })();
         write.with_context(|| {
             format!("Onboard slot {slot} may be incomplete. Inspect it before retrying")
@@ -176,13 +200,13 @@ impl Link {
         Ok(mode)
     }
 
-    pub(crate) fn set_onboard_mode(&mut self, mode: u8) -> Result<()> {
+    pub(super) fn set_onboard_mode(&mut self, mode: u8, active: u8, key: &Slot) -> Result<()> {
         ensure!(matches!(mode, 0 | 3), "Unsupported mouse mode");
-        self.verify()?;
-        let active = self.slot()?;
+        self.check_profile_target(active)?;
         if self.onboard_mode()? == mode {
             return Ok(());
         }
+        self.verify_mouse_key(key)?;
         self.check_profile_target(active)?;
         self.set(0, 4, 2, &[mode, 0])?;
         self.confirm(|link| Ok(link.onboard_mode()? == mode), "Mouse mode")?;
@@ -225,14 +249,15 @@ mod tests {
         assert!(new_header(" ").is_err());
     }
 
-    struct Mouse {
+    struct Mouse<F> {
         reply: [u8; 90],
         mode: u8,
         lose_ack: bool,
         metadata: Option<Vec<u8>>,
+        page: F,
     }
 
-    impl Transport for Mouse {
+    impl<F: FnMut(&mut [u8; 90])> Transport for Mouse<F> {
         fn send(&mut self, data: &[u8; 90]) -> Result<()> {
             let body = &data[8..8 + usize::from(data[5])];
             let response = match (data[6], data[7]) {
@@ -282,6 +307,9 @@ mod tests {
             self.reply[0] = 2;
             self.reply[5] = response.len() as u8;
             self.reply[8..8 + response.len()].copy_from_slice(&response);
+            if data[6..8] == [5, 0x88] {
+                (self.page)(&mut self.reply);
+            }
             self.reply[88] = self.reply[2..88].iter().fold(0, |x, y| x ^ y);
             Ok(())
         }
@@ -291,15 +319,84 @@ mod tests {
     }
 
     fn mouse(lose_ack: bool) -> Link {
+        scripted(lose_ack, None, |_| {})
+    }
+
+    fn scripted(
+        lose_ack: bool,
+        metadata: Option<Vec<u8>>,
+        page: impl FnMut(&mut [u8; 90]) + 'static,
+    ) -> Link {
         Link {
             pid: WIRED,
             io: Box::new(Mouse {
                 reply: [0; 90],
                 mode: 3,
                 lose_ack,
-                metadata: None,
+                metadata,
+                page,
             }),
         }
+    }
+
+    #[test]
+    fn identity_reads_two_complete_pages_even_when_the_name_crosses_the_boundary() -> Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+        let name = format!("{}猫{}猫", "a".repeat(47), "b".repeat(46));
+        let header = new_header(&name)?;
+        let pages = Rc::<RefCell<Vec<_>>>::default();
+        let log = pages.clone();
+        let mut link = scripted(false, Some(header.to_vec()), move |r| {
+            log.borrow_mut().push((r[10], r[5]));
+        });
+        assert_eq!(link.mouse_key(1)?, Slot::named(1, "Default"));
+        assert!(link.mouse_key(0).is_err());
+        assert!(link.mouse_key(6).is_err());
+        assert!(pages.borrow().is_empty());
+        let mut key = link.mouse_key(3)?;
+        assert_eq!(key.label, name);
+        assert_eq!(key.identity.unwrap(), header[..16]);
+        assert_eq!(*pages.borrow(), [(0, 69), (64, 69)]);
+        key.label.replace_range(96.., "犬");
+        assert!(link.verify_mouse_key(&key).is_err());
+        assert_eq!(&pages.borrow()[2..], [(0, 69), (64, 69)]);
+        Ok(())
+    }
+
+    #[test]
+    fn neither_identity_page_can_be_short_misdirected_or_refused() -> Result<()> {
+        let header = new_header("Work")?;
+        for offset in [0, 64] {
+            for field in [0, 5, 8, 9, 10] {
+                let mut link = scripted(false, Some(header.to_vec()), move |r| {
+                    if r[10] == offset {
+                        // Status 3, one missing byte, wrong slot or wrong offset.
+                        r[field] ^= 1;
+                    }
+                });
+                assert!(link.mouse_key(3).is_err(), "{offset} {field}");
+            }
+        }
+        assert!(profile_name(&header[..NAME_END - 1]).is_err());
+        let mut bad = new_header(&"x".repeat(99))?;
+        bad[NAME_END - 2] = 0xff;
+        assert!(
+            scripted(false, Some(bad.to_vec()), |_| {})
+                .mouse_key(3)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installation_rejects_a_mismatch_in_the_last_metadata_byte() {
+        let mut link = scripted(false, None, |r| {
+            if r[10] == 192 {
+                r[8 + usize::from(r[5]) - 1] ^= 1;
+            }
+        });
+        let error = link.create_onboard(3, "Work", 1).unwrap_err();
+        assert!(format!("{error:#}").contains("metadata did not match"));
     }
 
     #[test]
@@ -308,7 +405,9 @@ mod tests {
         assert!(link.create_onboard(1, "No", 1).is_err());
         assert!(link.create_onboard(3, "No", 2).is_err());
         assert_eq!(link.onboard_name(1).unwrap(), "Default");
-        link.create_onboard(3, "Été", 1).unwrap();
+        let key = link.create_onboard(3, "Été", 1).unwrap();
+        assert!(key.identifies_bank());
+        assert_eq!(link.mouse_key(3).unwrap(), key);
         assert_eq!(link.onboard_name(3).unwrap(), "Été");
         assert!(link.create_onboard(3, "Replace", 1).is_err());
         assert_eq!(link.onboard_name(3).unwrap(), "Été");
@@ -319,9 +418,10 @@ mod tests {
         let mut link = mouse(true);
         assert!(link.create_onboard(3, "New", 1).is_err());
         assert_eq!(link.onboard_ids().unwrap(), [1, 3]);
-        assert!(link.set_onboard_mode(1).is_err());
-        link.set_onboard_mode(0).unwrap();
-        link.set_onboard_mode(0).unwrap();
+        let default = Slot::named(1, "Default");
+        assert!(link.set_onboard_mode(1, 1, &default).is_err());
+        link.set_onboard_mode(0, 1, &default).unwrap();
+        link.set_onboard_mode(0, 1, &default).unwrap();
         assert_eq!(link.onboard_mode().unwrap(), 0);
     }
 }

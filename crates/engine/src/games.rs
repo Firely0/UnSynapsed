@@ -375,6 +375,12 @@ pub struct Monitor {
     pub running: Vec<String>,
 }
 
+// Match the name-only rules in Game::matches_focus and Game::unique_key.
+// Unicode folding would merge distinct links such as Ärena and ärena.
+fn process_key(filename: &str) -> String {
+    filename.to_ascii_lowercase()
+}
+
 impl Monitor {
     fn observe(&mut self, found: BTreeSet<String>) {
         self.running
@@ -436,7 +442,7 @@ impl Monitor {
         let mut watch: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for key in &self.watch {
             watch
-                .entry(games[key].filename(key).to_lowercase())
+                .entry(process_key(games[key].filename(key)))
                 .or_default()
                 .push(key.clone());
         }
@@ -447,7 +453,7 @@ impl Monitor {
         std::thread::spawn(move || {
             let mut found = BTreeSet::new();
             let ok = list(|name, _pid, path| {
-                let Some(keys) = watch.get(&name.to_lowercase()) else {
+                let Some(keys) = watch.get(&process_key(name)) else {
                     return;
                 };
                 #[cfg(windows)]
@@ -515,6 +521,18 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Game>(&bytes).unwrap(), g);
         g.scenes.insert(Output::Product(0xa4), "Another".into());
         assert!(!g.valid("demo.exe"));
+    }
+
+    #[test]
+    fn background_names_match_foreground_and_link_collision_rules() {
+        let game = Game::default();
+        let name = "Ärena.exe";
+        let games = Games::from([(name.into(), game.clone())]);
+        for (running, matches) in [("ÄRENA.EXE", true), ("ärena.exe", false)] {
+            assert_eq!(game.unique_key(running, &games).is_err(), matches);
+            assert_eq!(game.matches_focus(name, Path::new(running)), matches);
+            assert_eq!(process_key(name) == process_key(running), matches);
+        }
     }
 
     #[test]

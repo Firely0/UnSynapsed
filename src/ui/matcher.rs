@@ -141,11 +141,9 @@ impl Comparison {
         if self.method == Method::Known {
             ui.horizontal(|ui| {
                 ui.label(tr("Reference mouse"));
-                ui.add(
-                    DragValue::new(&mut self.known)
-                        .range(MIN_DPI..=d.max)
-                        .suffix(" DPI"),
-                );
+                ui.add(numeric_drag(&mut self.known, MIN_DPI..=d.max, |field| {
+                    field.suffix(" DPI")
+                }));
             });
             return Some(ruler.snap(self.known.into()));
         }
@@ -396,11 +394,9 @@ impl Survey {
         ui.horizontal(|ui| {
             ui.label(tr("Distance marked on your desk"));
             if ui
-                .add(
-                    DragValue::new(&mut self.distance_mm)
-                        .range(1..=100)
-                        .suffix(" mm"),
-                )
+                .add(numeric_drag(&mut self.distance_mm, 1..=100, |field| {
+                    field.suffix(" mm")
+                }))
                 .changed()
             {
                 self.clear();

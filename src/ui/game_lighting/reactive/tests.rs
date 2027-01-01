@@ -6,16 +6,14 @@ use crate::{
         reactive::Player,
         testing::{send, with_reactive_client},
     },
-    worker::{Worker, script::Script},
+    worker::script::Script,
 };
 
 const BOARD: u16 = 0x026c;
 const POINTER: u16 = 0x008a;
 
 fn setup(ctx: &Context, feed: &Feed, id: u64) -> (App, Script) {
-    let mut app = App::workspace(ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(ctx);
     let _ = app.worker.chroma.set(feed.clone());
     app.hardware.inventory_current = true;
     app.devices.game_lighting = true;

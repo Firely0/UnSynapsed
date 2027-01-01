@@ -57,9 +57,9 @@ impl Job {
         match self {
             #[cfg(windows)]
             Self::LightingOwner(..) => true,
-            Self::GlobalBrightness(_)
+            Self::GlobalBrightness(..)
             | Self::DockLight(_, Some(_))
-            | Self::Backlight(_)
+            | Self::Backlight(..)
             | Self::Scene(..)
             | Self::TestHeadsetColors(..)
             | Self::PlayHeadset { .. }
@@ -692,7 +692,7 @@ impl Session {
         }
         #[cfg(windows)]
         match job {
-            Job::Backlight(r) => self.require_lighting_route(r.pid, None)?,
+            Job::Backlight(r, _) => self.require_lighting_route(r.pid, None)?,
             Job::LightingRule(r) if r.target.is_some() => self.require_app_lighting(r.pid)?,
             Job::Emote(Some(_)) => self.require_app_lighting(crate::catalog::emote::PID)?,
             Job::Switchblade(unit, _) => self.require_app_lighting(unit.pid)?,
@@ -743,7 +743,7 @@ impl Session {
             }
         } else if matches!(
             job,
-            Job::QuickLighting(_) | Job::Change(_) | Job::LightingRule(_) | Job::Backlight(_)
+            Job::QuickLighting(_) | Job::Change(_) | Job::LightingRule(_) | Job::Backlight(..)
         ) && job.writes_lighting()
             && let Some(pid) = job.lighting_pid(self.link.as_ref().map(|l| l.pid))
             && let Some(unit) = self.lighting_unit(pid)
@@ -783,7 +783,7 @@ impl Session {
                 self.adaptive.stop(Some(r.pid), &mut self.panels)?;
                 return self.panels.stop(None, None, Some(r.pid));
             }
-            Job::Backlight(r) => {
+            Job::Backlight(r, _) => {
                 self.global.forget(r.pid);
                 // A following Blade verifies the key on its retained
                 // editor. Do not disarm the lid and idle rules here.
@@ -1019,13 +1019,32 @@ impl Session {
 }
 
 impl Session {
+    #[cfg(test)]
     pub(super) fn global_brightness(
         &mut self,
         request: crate::brightness::Request,
     ) -> crate::brightness::Report {
+        self.global_brightness_if(request, || true)
+    }
+
+    pub(super) fn global_brightness_if(
+        &mut self,
+        request: crate::brightness::Request,
+        current: impl Fn() -> bool + 'static,
+    ) -> crate::brightness::Report {
         use crate::brightness::Report;
         use crate::catalog::PRODUCTS;
         use anyhow::ensure;
+        let current = std::rc::Rc::new(current);
+        // Each output has its own first transfer. Never spend the check on
+        // restoring a game, or repeat it during readback and recovery.
+        let guard = || {
+            let current = current.clone();
+            move || {
+                ensure!(current(), "The request expired. Confirm again.");
+                Ok(())
+            }
+        };
         let mut report = Report::default();
         if let Some((pid, expected, unit)) = request.targets.dedicated {
             let Some(connection) = ROUTES.iter().find(|r| r.id == pid) else {
@@ -1040,20 +1059,27 @@ impl Session {
                     continue;
                 }
                 let result = (|| {
+                    ensure!(current(), "The request expired. Confirm again.");
                     self.dedicated_lighting_source(pid, Some(unit))?;
                     ensure!(!self.lighting.sleeping(target), lighting_power::PAUSED);
                     let l = self.link.as_mut().context("Mouse disconnected")?;
                     let mut scope = request.scope(connection.pid, unit, Some(expected));
                     self.live.brightness_slot(l, &mut scope)?;
+                    ensure!(current(), "The request expired. Confirm again.");
                     self.games.stop_target(target);
                     self.live.stop_game(l, target)?;
-                    if let Some(n) =
-                        self.live
-                            .brightness(l, target, self.power.0, scope, &mut self.global)?
-                    {
-                        return Ok(n);
-                    }
-                    self.lighting.brightness(l, target, scope, &mut self.global)
+                    crate::link::with_shortcut_write(pid, guard(), || {
+                        if let Some(n) = self.live.brightness(
+                            l,
+                            target,
+                            self.power.0,
+                            scope,
+                            &mut self.global,
+                        )? {
+                            return Ok(n);
+                        }
+                        self.lighting.brightness(l, target, scope, &mut self.global)
+                    })
                 })();
                 report.record(
                     if target == Target::Mouse {
@@ -1071,6 +1097,7 @@ impl Session {
                 continue;
             }
             let result = (|| {
+                ensure!(current(), "The request expired. Confirm again.");
                 ensure!(scenes::adaptive::candidate(pid), "No live lighting channel");
                 let scope = self.catalog_lighting_scope(pid, Some(unit))?;
                 ensure!(
@@ -1083,12 +1110,14 @@ impl Session {
                 );
                 self.yield_game_pid(pid)?;
                 scope.run(|| {
-                    self.adaptive.brightness(
-                        &mut self.panels,
-                        &self.radios,
-                        &mut self.global,
-                        request.scope(pid, unit, slot),
-                    )
+                    crate::link::with_shortcut_write(pid, guard(), || {
+                        self.adaptive.brightness(
+                            &mut self.panels,
+                            &self.radios,
+                            &mut self.global,
+                            request.scope(pid, unit, slot),
+                        )
+                    })
                 })
             })();
             if result.is_ok() {
@@ -1401,7 +1430,11 @@ mod tests {
         for target in [Target::Mouse, Target::Dock] {
             let job = Job::Edit(
                 DOCK,
-                EditTarget::Live(group.slot),
+                if target == Target::Dock {
+                    EditTarget::Dock(group.slot)
+                } else {
+                    EditTarget::Live(Slot::named(group.slot, "Default"))
+                },
                 Area::Lights,
                 Box::new(Profile {
                     target,

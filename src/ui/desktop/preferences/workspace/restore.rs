@@ -107,13 +107,7 @@ impl Contents {
             library: &self.library,
             scenes: &prefs.scenes,
             studio: &prefs.timelines,
-            macro_links: prefs
-                .global
-                .iter()
-                .filter_map(|link| link.macro_name())
-                .chain(prefs.stand.macro_names())
-                .map(str::to_owned)
-                .collect(),
+            macro_links: prefs.macro_links(),
             profile_linked: &|id, name| prefs.profile_linked(id, name),
             scene_linked: &|name| prefs.scene_linked(name) || prefs.suggested_scene(name),
         };

@@ -120,9 +120,7 @@ impl Edit {
             anyhow::anyhow!("Refresh the mouse to identify the active onboard profile.")
         })?;
         anyhow::ensure!(
-            target.slot() != 0
-                && target.slot() == snap.slot
-                && !matches!(target, EditTarget::Stored(key) | EditTarget::Overlay(key) if snap.active_key().as_ref() != Some(key)),
+            target.matches_snapshot(snap),
             "Refresh the device before changing this setting."
         );
         let mut p = snap.editor(self.after.target);
@@ -490,19 +488,22 @@ impl App {
         ));
     }
 
-    // On mouse edits belong to the active hardware profile, including slots
-    // created on another computer. A separate local draft has no such link.
+    // A selected, unlinked draft uses live controls but its sensor and
+    // lighting edits still depend on the precise active mouse bank.
     fn edit_target(&self, target: Target) -> Option<EditTarget> {
-        if target == Target::Mouse && self.live_mouse() {
-            return self.snap.active_key().map(EditTarget::Overlay);
+        match target {
+            Target::Dock => return Some(EditTarget::Dock(self.snap.slot)),
+            Target::V2 => return None,
+            Target::Mouse => {}
         }
-        if target == Target::Mouse
-            && (self.editing_profile(target).is_none() || self.linked_mouse())
-        {
-            self.snap.active_key().map(EditTarget::Stored)
+        let key = self.snap.active_key()?;
+        Some(if self.live_mouse() {
+            EditTarget::Overlay(key)
+        } else if self.editing_profile(target).is_none() || self.linked_mouse() {
+            EditTarget::Stored(key)
         } else {
-            Some(EditTarget::Live(self.snap.slot))
-        }
+            EditTarget::Live(key)
+        })
     }
 
     pub(super) fn current_assignment(&self, request: &Assignment) -> bool {

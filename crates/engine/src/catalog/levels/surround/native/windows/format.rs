@@ -1,5 +1,5 @@
 //! Decode only interleaved PCM with an explicit, supported speaker map.
-//! https://learn.microsoft.com/windows-hardware/drivers/audio/channel-mask
+//! <https://learn.microsoft.com/windows-hardware/drivers/audio/channel-mask>
 use super::{STOPPED, Tap};
 use ::windows::Win32::Media::{
     Audio::{WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE},

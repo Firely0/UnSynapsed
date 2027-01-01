@@ -259,16 +259,16 @@ mod tests {
             assert_eq!(saved.macros.len(), 3);
             assert_eq!(merge_preview(&saved, read_group(&paths)?)?.0, saved);
             assert!(read_group(&paths[1..2]).is_err());
-            let mut copy = before.clone();
+            let Err(error) =
+                crate::synapse::merge_complete(&before, read_group(&paths)?, &Default::default())
+            else {
+                panic!("a partial import cannot be saved without review");
+            };
             assert!(
-                crate::synapse::merge(
-                    &mut copy,
-                    crate::model::default_route().model,
-                    read_group(&paths)?
-                )
-                .is_err()
+                error
+                    .to_string()
+                    .contains("Some macros could not be imported")
             );
-            assert_eq!(copy, before);
         }
         Ok(())
     }

@@ -508,7 +508,7 @@ impl Packet {
         };
         read(l, self.op, slot, &keys)
     }
-    fn send(&self, l: &mut Link, slot: u8, data: &[u8]) -> Result<()> {
+    fn send(&self, l: &mut Link, slot: u8, data: &[u8], record: impl FnOnce()) -> Result<()> {
         let (class, payload) = if gaming::packet(self.op) {
             (
                 0,
@@ -517,13 +517,7 @@ impl Packet {
         } else {
             (2, data)
         };
-        l.request(
-            tx(l, slot)?,
-            class,
-            self.op,
-            payload.len().try_into()?,
-            payload,
-        )?;
+        l.set_tracked(tx(l, slot)?, (class, self.op), payload, record)?;
         ensure!(
             self.current(l, slot)? == data,
             "Switch settings did not match after saving"
@@ -634,7 +628,7 @@ impl Plan {
         self.pid == other.pid && self.requested == other.requested
     }
     pub fn commit(&self, l: &mut Link, check: impl FnMut(&mut Link) -> Result<()>) -> Result<()> {
-        self.commit_tracked(l, check, || Ok(()), CommitIntent::Edit)
+        self.commit_tracked(l, check, || Ok(()), || {}, CommitIntent::Edit)
     }
     // Only a packet handed to the transport creates an uncertain write.
     // A stale read before that point must never make an unrelated byte
@@ -643,7 +637,8 @@ impl Plan {
         &self,
         l: &mut Link,
         mut check: impl FnMut(&mut Link) -> Result<()>,
-        mut sending: impl FnMut() -> Result<()>,
+        mut before_send: impl FnMut() -> Result<()>,
+        mut record: impl FnMut(),
         intent: CommitIntent,
     ) -> Result<()> {
         ensure!(l.pid == self.pid, "Different device for actuation settings");
@@ -657,9 +652,11 @@ impl Plan {
                 );
                 if packet.prior != packet.next {
                     check(l)?;
-                    sending()?;
-                    attempted.push(packet);
-                    packet.send(l, self.slot, &packet.next)?;
+                    before_send()?;
+                    packet.send(l, self.slot, &packet.next, || {
+                        attempted.push(packet);
+                        record();
+                    })?;
                 }
             }
             if !attempted.is_empty() {
@@ -691,16 +688,17 @@ impl Plan {
                     }
                     ensure!(now == packet.next, "Switch changed externally");
                     check(l)?;
-                    packet.send(l, self.slot, &packet.prior)
+                    packet.send(l, self.slot, &packet.prior, || {})
                 })();
                 if rollback.is_err() {
                     failed += 1;
                 }
             }
-            ensure!(
-                failed == 0,
-                "{e:#}. Could not restore {failed} actuation reports. Read the device again."
-            );
+            if failed > 0 {
+                return Err(e.context(format!(
+                    "Could not restore {failed} actuation reports. Read the device again"
+                )));
+            }
             return Err(e);
         }
         Ok(())

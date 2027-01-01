@@ -48,7 +48,7 @@ fn wayland_inputs_match_the_current_adapter_and_device_together() {
     let adapter = "/org/bluez/hci0";
     let unit = Unit::paired(0xe9, device.as_bytes());
     let mut props = ManagedObjects::new();
-    let string = |text: &str| OwnedValue::try_from(Variant::from(text.to_string())).unwrap();
+    let string = |text: &str| OwnedVariant::try_from(Variant::from(text.to_string())).unwrap();
     obj(
         &mut props,
         adapter,
@@ -64,7 +64,8 @@ fn wayland_inputs_match_the_current_adapter_and_device_together() {
                 ("Address".into(), string("11:22:33:44:55:66")),
                 (
                     "Adapter".into(),
-                    OwnedValue::try_from(Variant::from(Path::try_from(adapter).unwrap())).unwrap(),
+                    OwnedVariant::try_from(Variant::from(Path::try_from(adapter).unwrap()))
+                        .unwrap(),
                 ),
                 ("Connected".into(), connected.into()),
                 ("Paired".into(), true.into()),
@@ -83,7 +84,7 @@ fn wayland_inputs_match_the_current_adapter_and_device_together() {
             ("UUID".into(), string(&uuid(Family::Rz30.ids()[0]))),
             (
                 "Device".into(),
-                OwnedValue::try_from(Variant::from(Path::try_from(device).unwrap())).unwrap(),
+                OwnedVariant::try_from(Variant::from(Path::try_from(device).unwrap())).unwrap(),
             ),
         ]),
     );
@@ -172,11 +173,11 @@ fn service(objects: &mut ManagedObjects, path: &str, device: &str) {
         HashMap::from([
             (
                 "Device".to_string(),
-                OwnedValue::try_from(Variant::from(Path::try_from(device).unwrap())).unwrap(),
+                OwnedVariant::try_from(Variant::from(Path::try_from(device).unwrap())).unwrap(),
             ),
             (
                 "UUID".to_string(),
-                OwnedValue::try_from(Variant::from(uuid(Family::Pod.ids()[0]))).unwrap(),
+                OwnedVariant::try_from(Variant::from(uuid(Family::Pod.ids()[0]))).unwrap(),
             ),
         ]),
     );
@@ -286,11 +287,11 @@ fn retaining_a_numbered_editor_requires_its_own_acquired_notification_stream() -
         HashMap::from([
             (
                 "Service".to_string(),
-                OwnedValue::try_from(Variant::from(Path::try_from(path).unwrap())).unwrap(),
+                OwnedVariant::try_from(Variant::from(Path::try_from(path).unwrap())).unwrap(),
             ),
             (
                 "UUID".to_string(),
-                OwnedValue::try_from(Variant::from(uuid(Family::Pod.ids()[2]))).unwrap(),
+                OwnedVariant::try_from(Variant::from(uuid(Family::Pod.ids()[2]))).unwrap(),
             ),
             ("NotifyAcquired".to_string(), acquired.into()),
         ])

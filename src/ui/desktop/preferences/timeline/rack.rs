@@ -270,7 +270,9 @@ fn row(
     if body.clicked() && item.folder && !rack.closed.remove(name) {
         rack.closed.insert(name.to_owned());
     }
-    body.dnd_set_drag_payload(item);
+    if primary_pointer(&body) {
+        body.dnd_set_drag_payload(item);
+    }
     if let Some(drag) = body.dnd_hover_payload::<Entry>()
         && *drag != item
     {
@@ -281,7 +283,7 @@ fn row(
         if r.top() < clip.top() + 8. || r.bottom() > clip.bottom() - 8. {
             ui.scroll_to_rect(r.expand(16.), None);
         }
-        if body.dnd_release_payload::<Entry>().is_some() {
+        if primary_drop(ui) && body.dnd_release_payload::<Entry>().is_some() {
             action = Some(Action::Drop(*drag, below));
         }
     }
@@ -620,6 +622,31 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn layer_list_drops_only_follow_a_continuous_primary_drag() {
+        use crate::ui::test_input;
+        for button in [PointerButton::Primary, PointerButton::Secondary] {
+            let ctx = Context::default();
+            let mut e = Editor::default();
+            e.draft.layers[0].name = "First".into();
+            let mut copy = e.draft.layers[0].clone();
+            copy.name = "Second".into();
+            e.draft.layers.push(copy);
+            let mut draw =
+                |events| test_input::frame(&ctx, 420., events, |ui| e.layer_panel(ui, 600.));
+            let frame = draw(vec![]);
+            let from = test_input::label(&frame, "First");
+            let to = test_input::label(&frame, "Second") + vec2(0., 8.);
+            for event in test_input::drag(from, to, button) {
+                draw(vec![event]);
+            }
+            assert_eq!(
+                e.draft.layers[0].name == "Second",
+                button == PointerButton::Primary
+            );
+        }
+    }
+
     #[test]
     fn group_operations_keep_selected_layer_and_valid_timing() {
         let mut e = Editor::default();

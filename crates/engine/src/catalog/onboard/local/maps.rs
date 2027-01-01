@@ -16,7 +16,7 @@ pub(super) struct Steps {
     pub(super) unit: Unit,
     active: OnceLock<Instant>,
     pub(super) wake: OnceLock<crate::wake::Wake>,
-    pending: Mutex<VecDeque<(Instant, Action)>>,
+    pending: Mutex<VecDeque<(PressTime, Action)>>,
 }
 impl Steps {
     pub(super) fn new(unit: Unit) -> Self {
@@ -30,11 +30,20 @@ impl Steps {
     pub(super) fn activate(&self) {
         self.active.get_or_init(Instant::now);
     }
-    fn timely(&self, at: Instant) -> bool {
-        self.active.get().is_some_and(|&start| start <= at)
-            && Instant::now()
-                .checked_duration_since(at)
-                .is_some_and(|age| age < Duration::from_millis(500))
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn suspend_queue(&self, duration: Duration) {
+        for (at, _) in self.pending.lock().unwrap().iter_mut() {
+            *at = at.before_suspend(duration);
+        }
+    }
+
+    fn timely(&self, at: PressTime) -> bool {
+        let now = PressTime::now();
+        self.active
+            .get()
+            .is_some_and(|&start| start <= at.instant())
+            && at.instant() <= now.instant()
+            && at.age_at(now) < Duration::from_millis(500)
     }
 }
 
@@ -53,7 +62,7 @@ impl Session {
             && !self.state.cancel.load(Ordering::Acquire)
     }
 
-    pub fn step_keymap(&self, lib: &Library, unit: Unit, at: Instant, action: Action) -> bool {
+    pub fn step_keymap(&self, lib: &Library, unit: Unit, at: PressTime, action: Action) -> bool {
         let Some(q) = &self.state.steps else {
             return false;
         };

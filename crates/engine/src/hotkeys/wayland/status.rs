@@ -1,6 +1,6 @@
 //! Read-only desktop diagnostics on request. A portal version does not imply
 //! approval. File permissions do not prove that a particular switch exists.
-use super::{Connection, GLOBAL, OwnedValue, REMOTE, ROOT, SERVICE, Unit, clipboard};
+use super::{Connection, GLOBAL, OwnedVariant, REMOTE, ROOT, SERVICE, Unit, clipboard};
 use crate::catalog::units::sysfs;
 use crate::{catalog::onboard::local::physical::Review, games::wayland::FocusInfo};
 use std::{
@@ -173,7 +173,7 @@ async fn version(bus: &Connection, interface: &str) -> Option<u32> {
         )
         .await
         .ok()?;
-    let value: OwnedValue = reply.body().deserialize().ok()?;
+    let value: OwnedVariant = reply.body().deserialize().ok()?;
     u32::try_from(&value).ok().filter(|n| *n > 0)
 }
 

@@ -81,10 +81,10 @@ impl Setting {
         Ok(s.tx)
     }
 
-    fn write(self, l: &mut Link, slot: u8, value: u8) -> Result<()> {
+    fn write(self, l: &mut Link, slot: u8, value: u8, record: impl FnOnce()) -> Result<()> {
         let tx = self.tx(l, slot)?;
         self.label(l.pid, value)?;
-        l.request(tx, 2, self.op(), 2, &[slot, value])?;
+        l.set_tracked(tx, (2, self.op()), &[slot, value], record)?;
         ensure!(
             self.read(l, slot)? == value,
             "{} did not match after saving",
@@ -230,8 +230,7 @@ impl Plan {
                     c.key.title().0
                 );
                 if c.wanted != c.prior {
-                    attempted.push(c);
-                    c.key.write(l, self.slot, c.wanted)?;
+                    c.key.write(l, self.slot, c.wanted, || attempted.push(c))?;
                 }
             }
             self.switches.commit(l, &mut guard)
@@ -246,16 +245,16 @@ impl Plan {
                     let now = c.key.read(l, self.slot)?;
                     if now != c.prior {
                         ensure!(now == c.wanted, "Changed externally");
-                        c.key.write(l, self.slot, c.prior)?;
+                        c.key.write(l, self.slot, c.prior, || {})?;
                     }
                     Ok(())
                 })();
                 if let Err(e) = undo {
-                    failed.push(format!("{} ({e:#})", c.key.title().1));
+                    failed.push(format!("Could not restore {}: {e:#}", c.key.title().1));
                 }
             }
             if !failed.is_empty() {
-                bail!("{err:#}. Could not restore {}", failed.join(", "));
+                return Err(err.context(failed.join("\n")));
             }
             return Err(err);
         }

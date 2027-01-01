@@ -143,7 +143,11 @@ fn zones(ui: &mut Ui, cue: &mut Cue) {
     if cue.zones.len() > 1 {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Time between pulses (ms)"));
-            ui.add(DragValue::new(&mut cue.gap_ms).range(MIN_GAP_MS..=MAX_GAP_MS));
+            ui.add(numeric_drag(
+                &mut cue.gap_ms,
+                MIN_GAP_MS..=MAX_GAP_MS,
+                |field| field,
+            ));
         });
     }
 }
@@ -151,15 +155,17 @@ fn zones(ui: &mut Ui, cue: &mut Cue) {
 fn limits(ui: &mut Ui, cue: &mut Cue) {
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Priority"));
-        ui.add(DragValue::new(&mut cue.priority).range(0..=9));
+        ui.add(numeric_drag(&mut cue.priority, 0..=9, |field| field));
     });
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Maximum device level"));
-        ui.add(DragValue::new(&mut cue.max_level).range(1..=MAX_GAIN));
+        ui.add(numeric_drag(&mut cue.max_level, 1..=MAX_GAIN, |field| {
+            field
+        }));
     });
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Maximum zone intensity (%)"));
-        ui.add(DragValue::new(&mut cue.max_region).range(1..=100));
+        ui.add(numeric_drag(&mut cue.max_region, 1..=100, |field| field));
     });
     caption(
         ui,

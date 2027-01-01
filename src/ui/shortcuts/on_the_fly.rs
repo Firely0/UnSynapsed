@@ -10,10 +10,7 @@ use crate::catalog::sensitivity::linux::Wheel;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos::Wheel;
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Even with distinct hotkeys different workspaces would intercept the
 // same system-wide wheel. Hold the claim until native input is revoked.
@@ -44,7 +41,7 @@ pub(super) struct Gesture {
     // Fields drop in declaration order. The old native callback must
     // already pass through before a different window can acquire input.
     _owner: WheelOwner,
-    start: Instant,
+    start: PressTime,
     pending: Option<RequestId>,
 }
 impl Gesture {
@@ -82,7 +79,7 @@ impl Gesture {
             wheel: Wheel::start(key.clone(), unit, app.wake.clone())?,
             key,
             _owner: owner,
-            start: Instant::now(),
+            start: PressTime::now(),
             pending: None,
         })
     }
@@ -105,7 +102,7 @@ impl Gesture {
     }
 }
 impl App {
-    pub(super) fn start_fly(&mut self, link: Link, scope: sensitivity::Scope, at: Instant) {
+    pub(super) fn start_fly(&mut self, link: Link, scope: sensitivity::Scope, at: PressTime) {
         if unsynapsed_engine::TEST_SUPPORT
             || self.shortcuts.fly.is_some()
             || !self.scene_ready()
@@ -121,7 +118,11 @@ impl App {
         let key = WheelKey::Function(link.chord.usage);
         #[cfg(target_os = "linux")]
         let key = if crate::hotkeys::wayland::session() {
-            let Some(hold) = self.shortcuts.registry.portal_hold(link.chord, at) else {
+            let Some(hold) = self
+                .shortcuts
+                .registry
+                .portal_hold(link.chord, at.instant())
+            else {
                 return;
             };
             WheelKey::Activation(hold)

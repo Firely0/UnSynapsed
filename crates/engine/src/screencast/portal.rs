@@ -7,9 +7,8 @@ use futures_lite::{Stream, StreamExt};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{collections::HashMap, os::fd::OwnedFd, time::Duration};
 use zbus::{
-    Connection, MatchRule, Message, MessageStream, Proxy,
-    message::Type,
-    zvariant::{OwnedFd as ZbusOwnedFd, OwnedObjectPath as Path, OwnedValue, Value},
+    Connection, MatchRule, Message, MessageStream, OwnedFd as ZbusOwnedFd, OwnedObjectPath as Path,
+    OwnedVariant, Proxy, Variant, message::Type,
 };
 
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
@@ -28,8 +27,8 @@ const DISCONNECTED: &str = "Desktop portal disconnected";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(15);
 
-type Options<'a> = HashMap<&'a str, Value<'a>>;
-type Fields = HashMap<String, OwnedValue>;
+type Options<'a> = HashMap<&'a str, Variant<'a>>;
+type Fields = HashMap<String, OwnedVariant>;
 
 pub(super) fn local_bus(address: &str) -> bool {
     address.starts_with("unix:") && !address.contains(';')
@@ -53,19 +52,19 @@ fn select_sources_options<'a>(
     choice: Option<&'a Choice>,
 ) -> Options<'a> {
     let mut options = Options::from([
-        ("handle_token", Value::from(handle_token)),
-        ("types", Value::from(1u32)), // monitor only
-        ("multiple", Value::from(false)),
+        ("handle_token", Variant::from(handle_token)),
+        ("types", Variant::from(1u32)), // monitor only
+        ("multiple", Variant::from(false)),
     ]);
     if version >= 2 {
-        options.insert("cursor_mode", Value::from(1u32)); // hidden
+        options.insert("cursor_mode", Variant::from(1u32)); // hidden
     }
     if version >= 4
         && let Some(choice) = choice
     {
-        options.insert("persist_mode", Value::from(2u32));
+        options.insert("persist_mode", Variant::from(2u32));
         if let Some(restore) = choice.restore() {
-            options.insert("restore_token", Value::from(restore));
+            options.insert("restore_token", Variant::from(restore));
         }
     }
     options
@@ -122,7 +121,7 @@ fn parse_start_response(version: u32, mut fields: Fields, choice: Option<Choice>
     let replacement = if version >= 4
         && source.is_some()
         && let Some(choice) = choice
-        && let Some(Value::Str(value)) = fields.get("restore_token").map(|v| &**v)
+        && let Some(Variant::Str(value)) = fields.get("restore_token").map(|v| &**v)
         && choice.accepts(value.as_str())
     {
         Some((choice, value.as_str().to_owned()))
@@ -256,19 +255,21 @@ impl Portal {
         let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
             .context("A local session bus is required.")?;
         ensure!(local_bus(&address), "A local session bus is required.");
-        let bus = zbus::connection::Builder::address(address.as_str())?
-            .method_timeout(REMOTE_TIMEOUT)
-            .build()
-            .await?;
+        let bus = crate::dbus::connect(
+            zbus::connection::Builder::address(address.as_str()),
+            REMOTE_TIMEOUT,
+        )
+        .await?;
         let changes = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(DBUS)?
-            .interface(DBUS)?
-            .path("/org/freedesktop/DBus")?
-            .member("NameOwnerChanged")?
-            .add_arg(SERVICE)?
-            .build();
-        let owners = MessageStream::for_match_rule(changes, &bus, Some(8)).await?;
+            .sender(DBUS)
+            .interface(DBUS)
+            .path("/org/freedesktop/DBus")
+            .member("NameOwnerChanged")
+            .add_arg(SERVICE)
+            .build()?;
+        let owners =
+            MessageStream::for_match_rule(changes, &bus, std::num::NonZeroUsize::new(8)).await?;
         crate::wayland::portal::register(&bus).await;
         let version_reply = bus
             .call_method(
@@ -280,7 +281,7 @@ impl Portal {
             )
             .await
             .context("This desktop needs the ScreenCast portal")?;
-        let version_val: OwnedValue = version_reply
+        let version_val: OwnedVariant = version_reply
             .body()
             .deserialize()
             .context("This desktop needs the ScreenCast portal")?;
@@ -294,10 +295,15 @@ impl Portal {
         // Subscribe before any requests. A portal can respond before the method returns.
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(owner.as_str())?
-            .path_namespace(ROOT)?
-            .build();
-        let stream = MessageStream::for_match_rule(rule, &bus, Some(super::SIGNAL_BATCH)).await?;
+            .sender(owner.as_str())
+            .path_namespace(ROOT)
+            .build()?;
+        let stream = MessageStream::for_match_rule(
+            rule,
+            &bus,
+            std::num::NonZeroUsize::new(super::SIGNAL_BATCH),
+        )
+        .await?;
         Ok(Self {
             bus,
             owner,
@@ -313,7 +319,7 @@ impl Portal {
             .reserve(self.bus.unique_name().ok_or(PORTAL)?.as_str(), kind, token)
     }
 
-    async fn request<B: serde::Serialize + zbus::zvariant::DynamicType>(
+    async fn request<B: serde::Serialize + zbus::DynamicType>(
         &mut self,
         method: &str,
         token: &str,
@@ -359,8 +365,11 @@ impl Portal {
         let session_token = token()?;
         self.reserve("session", &session_token)?;
         let options = Options::from([
-            ("handle_token", Value::from(create.as_str())),
-            ("session_handle_token", Value::from(session_token.as_str())),
+            ("handle_token", Variant::from(create.as_str())),
+            (
+                "session_handle_token",
+                Variant::from(session_token.as_str()),
+            ),
         ]);
         let mut created = self
             .request(
@@ -372,8 +381,8 @@ impl Portal {
             .await?;
         let handle = created.remove("session_handle").ok_or(PORTAL)?;
         let path = match &*handle {
-            Value::Str(s) => s.to_string(),
-            Value::ObjectPath(p) => p.to_string(),
+            Variant::Str(s) => s.to_string(),
+            Variant::ObjectPath(p) => p.to_string(),
             _ => return Err(PORTAL),
         };
         let session = Path::try_from(path).map_err(|_| PORTAL)?;
@@ -399,7 +408,7 @@ impl Portal {
         .await?;
 
         let start = token()?;
-        let options = Options::from([("handle_token", Value::from(start.as_str()))]);
+        let options = Options::from([("handle_token", Variant::from(start.as_str()))]);
         let fields = self
             .request(
                 "Start",
@@ -479,12 +488,12 @@ mod tests {
     fn select_one_monitor_with_hidden_cursor_and_no_persistence() {
         for version in [1, 2, 4, 6] {
             let opts = select_sources_options(version, "tok_1", None);
-            assert_eq!(opts["handle_token"], Value::from("tok_1"));
-            assert_eq!(opts["types"], Value::from(1u32));
-            assert_eq!(opts["multiple"], Value::from(false));
+            assert_eq!(opts["handle_token"], Variant::from("tok_1"));
+            assert_eq!(opts["types"], Variant::from(1u32));
+            assert_eq!(opts["multiple"], Variant::from(false));
             assert_eq!(
                 opts.get("cursor_mode").cloned(),
-                (version >= 2).then(|| Value::from(1u32))
+                (version >= 2).then(|| Variant::from(1u32))
             );
             assert!(!opts.contains_key("persist_mode"));
             assert!(!opts.contains_key("restore_token"));
@@ -495,7 +504,10 @@ mod tests {
     }
 
     fn streams(items: Vec<(u32, Fields)>) -> Fields {
-        Fields::from([("streams".into(), Value::from(items).try_to_owned().unwrap())])
+        Fields::from([(
+            "streams".into(),
+            Variant::from(items).try_to_owned().unwrap(),
+        )])
     }
 
     fn response(source: Option<u32>, replacement: &str) -> Result<Fields> {
@@ -506,7 +518,7 @@ mod tests {
         let mut fields = streams(vec![(8, props)]);
         fields.insert(
             "restore_token".into(),
-            Value::from(replacement).try_to_owned()?,
+            Variant::from(replacement).try_to_owned()?,
         );
         Ok(fields)
     }
@@ -520,11 +532,11 @@ mod tests {
             let options = select_sources_options(version, "request", Some(&fresh));
             assert_eq!(
                 options.get("persist_mode").cloned(),
-                (version >= 4).then(|| Value::from(2u32))
+                (version >= 4).then(|| Variant::from(2u32))
             );
             assert!(!options.contains_key("restore_token"));
-            assert_eq!(options["types"], Value::from(1u32));
-            assert_eq!(options["multiple"], Value::from(false));
+            assert_eq!(options["types"], Variant::from(1u32));
+            assert_eq!(options["multiple"], Variant::from(false));
         }
         let grant = parse_start_response(4, response(Some(1), "first")?, Some(fresh))?;
         assert_eq!(grant.opened().await, StreamTarget::NodeId(8));
@@ -533,7 +545,7 @@ mod tests {
         assert!(!select_sources_options(3, "test", Some(&choice)).contains_key("restore_token"));
         assert_eq!(
             select_sources_options(6, "test", Some(&choice)).get("restore_token"),
-            Some(&Value::from("first"))
+            Some(&Variant::from("first"))
         );
         let grant = parse_start_response(6, response(Some(1), "second")?, Some(choice))?;
         assert_eq!(grant.opened().await, StreamTarget::Serial(4321));
@@ -557,7 +569,7 @@ mod tests {
             handles.request.as_ref().unwrap().as_str(),
             REQUEST,
             "Response",
-        )?
+        )
         .build(&(1u32, response(Some(1), "rejected")?))?;
         assert_eq!(handles.signal(&denied).err(), Some(DENIED));
         drop(pending);
@@ -573,7 +585,10 @@ mod tests {
             .is_err()
         );
         let mut multiple = streams(vec![(1, Fields::new()), (2, Fields::new())]);
-        multiple.insert("restore_token".into(), Value::from("extra").try_to_owned()?);
+        multiple.insert(
+            "restore_token".into(),
+            Variant::from("extra").try_to_owned()?,
+        );
         assert!(parse_start_response(6, multiple, Some(Choice::fixture(path)?)).is_err());
         let mut invalid = response(Some(1), "bad")?;
         invalid.insert("restore_token".into(), 12u32.into());
@@ -594,7 +609,7 @@ mod tests {
 
     #[test]
     fn start_response_prefers_serial_and_rejects_ambiguous_or_unusable_streams() -> Result<()> {
-        let with_serial = |serial: OwnedValue| {
+        let with_serial = |serial: OwnedVariant| {
             streams(vec![(
                 42,
                 Fields::from([
@@ -682,8 +697,8 @@ mod tests {
     async fn unrelated_buffered_signals_cannot_starve_cancellation() -> Result<()> {
         use futures_lite::{future::poll_once, stream};
         let mut handles = pending();
-        let noise = Message::signal("/other", REQUEST, "Response")?
-            .sender(":1.3")?
+        let noise = Message::signal("/other", REQUEST, "Response")
+            .sender(":1.3")
             .build(&(0u32, Fields::new()))?;
         let mut signals = stream::iter((0..256).map(|_| Ok(noise.clone())));
         let mut owners = stream::pending();
@@ -702,12 +717,12 @@ mod tests {
         let mut handles = pending();
         let path = handles.request.as_ref().unwrap().clone();
         let reply = |owner: &'static str, code: u32| {
-            Message::signal(path.as_str(), REQUEST, "Response")?
-                .sender(owner)?
+            Message::signal(path.as_str(), REQUEST, "Response")
+                .sender(owner)
                 .build(&(code, Fields::new()))
         };
-        let changed = Message::signal("/org/freedesktop/DBus", DBUS, "NameOwnerChanged")?
-            .sender(DBUS)?
+        let changed = Message::signal("/org/freedesktop/DBus", DBUS, "NameOwnerChanged")
+            .sender(DBUS)
             .build(&(SERVICE, ":1.3", ":1.4"))?;
         let mut owners = stream::iter([Ok(changed)]);
         let mut signals = stream::iter([Ok(reply(":1.3", 0)?)]);
@@ -732,8 +747,8 @@ mod tests {
             handles.session.as_ref().unwrap().as_str(),
             SESSION,
             "Closed",
-        )?
-        .sender(":1.3")?
+        )
+        .sender(":1.3")
         .build(&(Fields::new(),))?;
         let mut signals = stream::iter([Ok(closed)]);
         assert_eq!(
@@ -757,7 +772,7 @@ mod tests {
         ] {
             let mut handles = pending();
             let response = |path: &str| {
-                Message::signal(path, REQUEST, "Response")?.build(&(code, Fields::new()))
+                Message::signal(path, REQUEST, "Response").build(&(code, Fields::new()))
             };
             assert!(handles.signal(&response("/unrelated")?).unwrap().is_none());
             let reply = response(handles.request.as_ref().unwrap().as_str())?;
@@ -767,7 +782,7 @@ mod tests {
             assert_eq!(handles.into_close_calls().next().unwrap().0, SESSION);
         }
         let mut handles = pending();
-        let close = |path: &str| Message::signal(path, SESSION, "Closed")?.build(&(Fields::new(),));
+        let close = |path: &str| Message::signal(path, SESSION, "Closed").build(&(Fields::new(),));
         assert!(handles.signal(&close("/unrelated")?).unwrap().is_none());
         let closed = close(handles.session.as_ref().unwrap().as_str())?;
         assert_eq!(handles.signal(&closed).unwrap_err(), CLOSED);
@@ -790,8 +805,8 @@ mod tests {
             (DBUS, "org.example.Other", ":1.3", "", false),
             (":1.4", SERVICE, ":1.3", "", false),
         ] {
-            let message = Message::signal("/org/freedesktop/DBus", DBUS, "NameOwnerChanged")?
-                .sender(sender)?
+            let message = Message::signal("/org/freedesktop/DBus", DBUS, "NameOwnerChanged")
+                .sender(sender)
                 .build(&(name, old, new))?;
             assert_eq!(owner_lost(&message, ":1.3")?, lost);
         }

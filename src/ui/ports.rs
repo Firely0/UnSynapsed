@@ -32,10 +32,9 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, value: &mut Ports) {
                     .push_id(("manual-count", i), |ui| {
                         ui.add_sized(
                             [88., 24.],
-                            DragValue::new(&mut count)
-                                .range(1..=left)
-                                .suffix(format!(" {}", tr("LEDs")))
-                                .clamp_existing_to_range(false),
+                            numeric_drag(&mut count, 1..=left, |field| {
+                                field.suffix(format!(" {}", tr("LEDs")))
+                            }),
                         )
                         .changed()
                     })

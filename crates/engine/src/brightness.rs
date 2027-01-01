@@ -134,6 +134,36 @@ impl Memory {
         levels: &[(u8, u8)],
         mut update: impl FnMut(u8, u8, u8) -> Result<()>,
     ) -> Result<Vec<(u8, u8)>> {
+        // A playback edit may need to undo an in-memory program change
+        // even when rendering failed before any hardware transfer.
+        self.adjust_channels(scope, scene, levels, |id, old, next, _| {
+            (update(id, old, next), true)
+        })
+    }
+
+    /// Each live channel uses a single brightness SET. On failure only
+    /// an attempted, possibly accepted SET can authorize rollback of that
+    /// channel. Earlier successful channels still need independent checks.
+    pub(crate) fn adjust_live(
+        &mut self,
+        scope: Scope<'_>,
+        levels: &[(u8, u8)],
+        mut update: impl FnMut(u8, u8, u8, bool) -> Result<()>,
+    ) -> Result<Vec<(u8, u8)>> {
+        self.adjust_channels(scope, None, levels, |id, old, next, undo| {
+            let (result, _, possible) =
+                crate::link::track_edit(scope.pid, || update(id, old, next, undo));
+            (result, possible)
+        })
+    }
+
+    fn adjust_channels(
+        &mut self,
+        scope: Scope<'_>,
+        scene: Option<u64>,
+        levels: &[(u8, u8)],
+        mut update: impl FnMut(u8, u8, u8, bool) -> (Result<()>, bool),
+    ) -> Result<Vec<(u8, u8)>> {
         ensure!(
             !levels.is_empty() && !scope.turns.is_empty(),
             "No lighting targets"
@@ -155,21 +185,31 @@ impl Memory {
             changes.push((id, before, next));
             cache.push((key, remember));
         }
-        for (i, &(id, old, next)) in changes.iter().enumerate() {
-            if old != next
-                && let Err(error) = update(id, old, next)
-            {
-                let mut failed = 0;
-                for &(id, old, next) in changes[..=i].iter().rev() {
-                    if old != next && update(id, next, old).is_err() {
-                        failed += 1;
-                    }
+        let mut restore = changes.len();
+        let result = (|| {
+            for (i, &(id, old, next)) in changes.iter().enumerate() {
+                if old != next
+                    && let (Err(error), possible) = update(id, old, next, false)
+                {
+                    restore = i + usize::from(possible);
+                    return Err(error);
                 }
-                if failed != 0 {
-                    bail!("{error:#}. Could not verify {failed} previous brightness levels.")
-                }
-                return Err(error);
             }
+            // An idle blackout or an unchanged frame can leave the whole
+            // edit in memory. Check before committing it for a future wake.
+            crate::link::start_shortcut_write(scope.pid)
+        })();
+        if let Err(error) = result {
+            let mut failed = 0;
+            for &(id, old, next) in changes[..restore].iter().rev() {
+                if old != next && update(id, next, old, true).0.is_err() {
+                    failed += 1;
+                }
+            }
+            if failed != 0 {
+                bail!("{error:#}. Could not verify {failed} previous brightness levels.")
+            }
+            return Err(error);
         }
         for (key, value) in cache {
             if let Some(v) = value {
@@ -287,6 +327,37 @@ mod tests {
         assert!(!t.push(Down));
         assert_eq!(t.step(0, None).0, 255)
     }
+    #[test]
+    fn an_expired_dial_reverts_the_program_without_sending_a_recovery_frame() {
+        let mut turns = Turns::default();
+        turns.push(Toggle);
+        let scope = Scope {
+            pid: 809,
+            slot: None,
+            turns: &turns,
+            origin: Default::default(),
+        };
+        let mut memory = Memory::default();
+        let mut displayed = vec![];
+        let mut program = 45;
+        let result = crate::link::with_shortcut_write(
+            scope.pid,
+            || bail!("resumed"),
+            || {
+                memory.program(scope, 7, 5, program, |level| {
+                    program = level;
+                    crate::link::start_shortcut_write(scope.pid)?;
+                    displayed.push(level);
+                    Ok(())
+                })
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(program, 45);
+        assert!(displayed.is_empty());
+        assert!(memory.0.is_empty());
+    }
+
     #[test]
     fn failed_zone_restores_first_and_does_not_commit_toggle() {
         let mut m = Memory::default();

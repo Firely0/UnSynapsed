@@ -354,6 +354,42 @@ struct Switch {
     manual: i32,
     auto: i32,
 }
+impl Switch {
+    // V4L2 exposes the automatic switch and manual value as separate
+    // controls. Confirm the switch before using a newly active field.
+    fn apply(
+        &self,
+        automatic: bool,
+        mut read: impl FnMut() -> Result<i32>,
+        mut select: impl FnMut(i32) -> Result<()>,
+        write_manual: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // A successful mode write can be followed by a lost read.
+        // Retry only the read, never the SET or a conflicting value.
+        let mut current = || read().or_else(|_| read());
+        let next = if automatic { self.auto } else { self.manual };
+        let switched = next != self.value;
+        if switched {
+            select(next)?;
+            ensure!(current()? == next, "The camera did not switch mode");
+        }
+        if automatic {
+            return Ok(());
+        }
+        if let Err(error) = write_manual() {
+            if switched && current()? == self.manual {
+                select(self.value).context("Could not restore the original mode")?;
+                ensure!(
+                    current()? == self.value,
+                    "Could not restore the original mode"
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 impl Camera {
     fn exchange_xu(&self, mut packet: [u8; 8]) -> Result<[u8; 8]> {
         let xu = self.2;
@@ -394,23 +430,6 @@ impl Driver for Camera {
     }
     fn write(&self, p: Property, v: Dial) -> Result<()> {
         let mode = self.automatic(p)?;
-        ensure!(mode.is_some() == v.auto.is_some(), "Camera mode changed");
-        let mut restore = None;
-        if let Some(s) = mode {
-            let next = if v.auto == Some(true) {
-                s.auto
-            } else {
-                s.manual
-            };
-            if next != s.value {
-                self.set(s.id, next)?;
-                ensure!(self.get(s.id)? == next, "The camera did not switch mode");
-                restore = Some(s);
-            }
-            if v.auto == Some(true) {
-                return Ok(());
-            }
-        }
         let id = control_id(p);
         let change = || -> Result<()> {
             let range = self.query(id)?.range(p, v.auto)?;
@@ -420,22 +439,61 @@ impl Driver for Camera {
             );
             self.set(id, v.value)
         };
-        if let Err(e) = change() {
-            if let Some(s) = restore
-                && self.get(s.id)? == s.manual
-            {
-                self.set(s.id, s.value)
-                    .context("Could not restore the original mode")?;
+        match (mode, v.auto) {
+            (Some(mode), Some(auto)) => {
+                mode.apply(auto, || self.get(mode.id), |n| self.set(mode.id, n), change)
             }
-            return Err(e);
+            (None, None) => change(),
+            _ => anyhow::bail!("Camera mode changed"),
         }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v4l2_mode_checks_retry_only_a_lost_read_and_respect_external_changes() {
+        let run = |replies: &[Option<i32>], accept: bool| {
+            let mode = Switch {
+                id: 0x009a_0901,
+                value: 3,
+                manual: 1,
+                auto: 3,
+            };
+            let mut writes = Vec::new();
+            let mut attempts = 0;
+            let mut reads = replies.iter();
+            let result = mode.apply(
+                false,
+                || {
+                    reads
+                        .next()
+                        .expect("unexpected mode read")
+                        .context("No mode reply")
+                },
+                |value| {
+                    writes.push(value);
+                    Ok(())
+                },
+                || {
+                    attempts += 1;
+                    ensure!(accept, "Rejected");
+                    Ok(())
+                },
+            );
+            (result.is_ok(), writes, attempts)
+        };
+        assert_eq!(run(&[None, Some(1)], true), (true, vec![1], 1));
+        assert_eq!(run(&[None, None, Some(1)], true), (false, vec![1], 0));
+        assert_eq!(run(&[Some(0), Some(1)], true), (false, vec![1], 0));
+        assert_eq!(
+            run(&[Some(1), Some(1), Some(3)], false),
+            (false, vec![1, 3], 1)
+        );
+        assert_eq!(run(&[Some(1), Some(0)], false), (false, vec![1], 1));
+    }
 
     #[test]
     fn camera_defaults_use_the_live_v4l2_step_and_property_id() {

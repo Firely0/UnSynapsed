@@ -65,7 +65,11 @@ impl Plan {
         saved: &[ConfirmedButton],
         slot: Option<&Slot>,
     ) -> Option<Self> {
-        if saved.is_empty() || !Self::available(p) || super::super::mouse_dpi(p).is_none() {
+        if saved.is_empty()
+            || !crate::catalog::restore::profile_scope(p.pid, slot)
+            || !Self::available(p)
+            || super::super::mouse_dpi(p).is_none()
+        {
             return None;
         }
         let selected = set.entries.get(&set.selected)?;
@@ -110,7 +114,7 @@ impl Plan {
         // Applied::select checks the slot, other layer, plate, inventory
         // and installed macro bodies, and rolls back a partial live change.
         // No stored button write or macro allocation is possible here.
-        let changed = Applied::select(link, session.2, self, None)?;
+        let changed = Applied::select(link, session.2, self, None, None)?;
         Ok(changed.changed_buttons())
     }
 

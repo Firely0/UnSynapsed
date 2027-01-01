@@ -1,7 +1,7 @@
 //! One callback and one stable allocation for the lifetime of an AUHAL
 //! unit. No hardware configuration or callback-time buffer resizing.
-//! https://developer.apple.com/library/archive/technotes/tn2091/_index.html
-//! https://developer.apple.com/documentation/audiotoolbox/kaudiounitproperty_maximumframesperslice
+//! <https://developer.apple.com/library/archive/technotes/tn2091/_index.html>
+//! <https://developer.apple.com/documentation/audiotoolbox/kaudiounitproperty_maximumframesperslice>
 use super::{AudioUnit, Element, Scope, Shared, audio};
 use anyhow::{Context, Result, ensure};
 use objc2_audio_toolbox as au;

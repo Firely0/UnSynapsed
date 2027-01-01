@@ -504,9 +504,7 @@ mod tests {
         let mut after = before.clone();
         after.macros[0].steps = vec![Step::Down(6), Step::Up(6)];
         for plate in [false, true] {
-            let mut app = App::workspace(&Context::default());
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&Context::default());
             app.library = after.clone();
             app.editor.updates = Changes::between(&before, &after, Some("Jump"), "Jump");
             let copy = app

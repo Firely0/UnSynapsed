@@ -3,6 +3,65 @@
 use super::*;
 use crate::{catalog::units::Unit, pairing};
 
+pub(super) type Reviewed = (pairing::Review, Unit);
+
+pub(super) fn inspect(
+    reviewed: &mut Option<Reviewed>,
+    arrival: Unit,
+    receiver: u16,
+) -> Result<pairing::Inventory> {
+    // Even a failed refresh supersedes the previous inspection.
+    *reviewed = None;
+    let review = on_unit(Some(arrival), || pairing::Review::open(receiver))?;
+    let inventory = review.inventory;
+    *reviewed = Some((review, arrival));
+    Ok(inventory)
+}
+
+// Reject stale reviews before releasing held input. Both operations
+// repeat the inventory check when they actually claim the receiver.
+pub(super) fn reject_stale(
+    reviewed: &mut Option<Reviewed>,
+    req: &Request,
+    input_modes: &input_mode::Modes,
+) -> Option<Reply> {
+    let (receiver, removing) = match req.job {
+        Job::Unpair(receiver, pid) => (receiver, Some(pid)),
+        Job::Pair(receiver, _) => (receiver, None),
+        _ => return None,
+    };
+    let checked = reviewed
+        .as_mut()
+        .filter(|(_, unit)| Some(*unit) == req.arrival)
+        .context("Check the receiver again.")
+        .and_then(|(review, unit)| {
+            anyhow::ensure!(
+                !input_modes.hybrid_protected(*unit),
+                "Stop Advanced Shortcut Control before changing the receiver."
+            );
+            review.validate(receiver, removing)
+        });
+    let error = checked.err()?;
+    *reviewed = None;
+    let reason = format!("{error:#}");
+    Some(if removing.is_some() {
+        Reply::Unpaired(Err(reason))
+    } else {
+        Reply::Paired(Err(reason))
+    })
+}
+
+pub(super) fn take_review(
+    reviewed: &mut Option<Reviewed>,
+    arrival: Unit,
+) -> Result<pairing::Review> {
+    reviewed
+        .take()
+        .filter(|(_, old)| *old == arrival)
+        .map(|(review, _)| review)
+        .context("Check the receiver again.")
+}
+
 impl Session {
     pub(super) fn release_receiver(
         &mut self,

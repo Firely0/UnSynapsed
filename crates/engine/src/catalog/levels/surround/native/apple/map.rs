@@ -1,6 +1,6 @@
 //! Core Audio speaker assignments for one interleaved playback stream.
-//! https://developer.apple.com/documentation/coreaudiotypes/audiochannellayout
-//! https://developer.apple.com/documentation/coreaudiotypes/audio-channel-layout-tags
+//! <https://developer.apple.com/documentation/coreaudiotypes/audiochannellayout>
+//! <https://developer.apple.com/documentation/coreaudiotypes/audio-channel-layout-tags>
 use super::{Purpose, audio};
 use audio::{
     kAudioChannelLabel_Center as C, kAudioChannelLabel_LFEScreen as LFE,

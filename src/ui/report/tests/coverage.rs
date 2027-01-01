@@ -372,9 +372,7 @@ fn a_receiver_failure_can_be_previewed_inside_pairing_without_another_probe() {
             )
         };
         for &(pid, _) in crate::pairing::RECEIVERS {
-            let mut app = App::workspace(&ctx);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&ctx);
             app.test_desktop(&dir);
             connect(&mut app, pid, 1);
             app.pair.receiver_for(pid);
@@ -488,9 +486,7 @@ fn a_failed_legacy_audio_channel_can_be_previewed_or_retried_separately() {
     unsynapsed_engine::simulation::with_library_root(dir.path(), || {
         let ctx = context();
         let pid = 0x0501;
-        let mut app = App::workspace(&ctx);
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&ctx);
         app.test_desktop(&dir);
         connect(&mut app, pid, 1);
         let draw = |app: &mut App, events| {
@@ -585,6 +581,7 @@ fn a_failed_switch_cannot_present_the_previous_bank_as_current() {
                     mouse,
                     from: Some(from.clone()),
                     target: Slot::named(2, PRIVATE),
+                    temporary: false,
                     resume_only: false,
                     rule: None,
                 }));
@@ -631,9 +628,7 @@ fn a_failed_onboard_read_opens_the_mouse_report_from_the_macro_page() {
     let dir = tempfile::tempdir().unwrap();
     unsynapsed_engine::simulation::with_library_root(dir.path(), || {
         let ctx = context();
-        let mut app = App::workspace(&ctx);
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&ctx);
         app.test_desktop(&dir);
         connect(&mut app, WIRED, 1);
         app.online = true;

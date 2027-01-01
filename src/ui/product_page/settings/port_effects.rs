@@ -233,8 +233,14 @@ impl App {
             .flatten();
         if !items.is_empty() {
             let edit_ready = native_mask.is_none() || self.scene_ready();
-            self.local_gesture(ui, p, form, |ui, form| {
-                ui.add_enabled_ui(edit_ready, |ui| {
+            // Rewiring can leave the same tabs visible. Bind the gesture to
+            // the actual layout and disable its release along with the fields.
+            let wiring = inventory.map(|ports| (ports.physical, ports.configured));
+            ui.push_id(("port-effects", wiring, &map, native_mask), |ui| {
+                if !edit_ready {
+                    ui.disable();
+                }
+                self.local_gesture(ui, p, form, |ui, form| {
                     fields(ui, p, form, &items, monitor, native_mask)
                 });
             });
@@ -430,6 +436,77 @@ impl App {
         } else if start || auto {
             self.run_port_lighting(target, program);
         }
+    }
+}
+
+#[test]
+fn a_port_effect_drag_expires_when_its_controller_is_busy_or_rewired() {
+    use crate::catalog::{scenes::Panel, units::Unit};
+    use crate::ui::test_input::{drag, frame, handle};
+
+    for (busy, count) in [(true, 12), (false, 22), (false, 12)] {
+        let dir = tempfile::tempdir().unwrap();
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let ctx = Context::default();
+            let pid = strips::USB;
+            let p = &PRODUCTS[&pid];
+            let unit = Unit::new(pid, b"argb", 1);
+            let (mut app, script) = App::scripted(&ctx);
+            app.test_desktop(&dir);
+            app.hardware.connected.push(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            app.hardware.select(pid);
+            let read = |app: &mut App, count| {
+                let ports = strips::Ports {
+                    physical: [count, 0, 0, 0, 0, 0],
+                    configured: [0; 6],
+                };
+                app.hardware
+                    .received(pid, Ok(vec![(Control::Ports, Ok(Value::Ports(ports)))]));
+                app.studio.test_panel(pid, unit, Panel::argb_sample(ports));
+                assert!(
+                    app.prepared_panel(p.model)
+                        .unwrap()
+                        .argb_native_mask()
+                        .is_some()
+                );
+            };
+            read(&mut app, 12);
+            let mut form = Form::default();
+            let duration = port_key(None, "Duration");
+            form.saved.insert(
+                port_key(None, "Quick Effect"),
+                Preference::Choice("Starlight".into()),
+            );
+            form.saved.insert(duration.clone(), Preference::Number(2));
+            let draw = |app: &mut App, form: &mut Form, events| {
+                frame(&ctx, 480., events, |ui| app.edit_port_effects(ui, p, form))
+            };
+            let before = app.library.clone();
+            super::tests::click_label(
+                &mut |events| draw(&mut app, &mut form, events),
+                "Additional effect settings",
+            );
+            let start = handle(&draw(&mut app, &mut form, vec![]), 8.);
+            let [hover, press, moved, release] =
+                drag(start, start + vec2(180., 0.), PointerButton::Primary);
+            draw(&mut app, &mut form, vec![hover, press]);
+            let held = draw(&mut app, &mut form, vec![moved]);
+            assert!(handle(&held, 8.).x > start.x + 100.);
+            assert_eq!(app.library, before);
+            assert_eq!(form.saved[&duration], Preference::Number(2));
+            app.stopped = busy;
+            read(&mut app, count);
+            draw(&mut app, &mut form, vec![release]);
+            assert!(form.draft.is_empty() && script.next_request().is_none());
+            if busy || count != 12 {
+                assert_eq!(form.saved[&duration], Preference::Number(2));
+                assert_eq!(app.library, before);
+            } else {
+                assert_eq!(form.saved[&duration], Preference::Number(3));
+                assert_ne!(app.library, before);
+            }
+        });
     }
 }
 

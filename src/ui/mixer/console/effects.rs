@@ -119,6 +119,30 @@ fn processing_card(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui)) {
     ui.push_id(id, |ui| card(ui, body));
 }
 
+fn preset_fields<T: Copy + PartialEq, const N: usize>(
+    ui: &mut Ui,
+    presets: [(&str, T); N],
+    value: &mut T,
+    fields: impl FnOnce(&mut Ui, &mut T),
+) {
+    let labels = presets.map(|(name, _)| tr(name));
+    let selected = presets.iter().position(|(_, preset)| preset == value);
+    let scope = ui.id().with("preset-fields");
+    if let Some(index) = numeric_strip_click(ui, &labels, selected) {
+        *value = presets[index].1;
+        // Retire focused text even when two presets have the same level
+        // or AccessKit activates a choice without moving keyboard focus.
+        let fresh = scope.with(ui.ctx().cumulative_pass_nr());
+        ui.data_mut(|d| d.insert_temp(scope, fresh));
+    } else if selected.is_none() {
+        caption(ui, tr("Custom"));
+    }
+    // The Custom caption can appear mid-drag. Keep automatic field IDs
+    // independent of the number of widgets above them.
+    let id = ui.data(|d| d.get_temp(scope)).unwrap_or(scope);
+    ui.scope_builder(UiBuilder::new().id(id), |ui| fields(ui, value));
+}
+
 #[derive(Default)]
 struct Adjust {
     dragging: bool,
@@ -171,12 +195,13 @@ impl Adjust {
                 }
                 let edit = ui.add_sized(
                     [number_width, 30.],
-                    DragValue::new(value)
-                        .range(range)
-                        .speed(step)
-                        .fixed_decimals(if N::INTEGRAL { 0 } else { 1 })
-                        .suffix(unit)
-                        .update_while_editing(false),
+                    numeric_drag(value, range, |field| {
+                        field
+                            .speed(step)
+                            .fixed_decimals(if N::INTEGRAL { 0 } else { 1 })
+                            .suffix(unit)
+                            .update_while_editing(false)
+                    }),
                 );
                 self.dragging |=
                     edit.dragged() || edit.changed() && ui.input(|i| i.pointer.primary_down());
@@ -188,14 +213,10 @@ impl Adjust {
         ui.add_space(6.);
     }
     fn mic_eq(&mut self, ui: &mut Ui, eq: &mut [i8; 10]) {
-        let labels = EQ.map(|(name, _)| tr(name));
-        let selected = EQ.iter().position(|(_, curve)| curve == eq);
-        if let Some(i) = numeric_strip_click(ui, &labels, selected) {
-            *eq = EQ[i].1;
-        }
-        if !EQ.iter().any(|(_, curve)| curve == eq) {
-            caption(ui, tr("Custom"));
-        }
+        let id = ui.id().with("mic-band-entry");
+        preset_fields(ui, EQ, eq, |ui, eq| self.mic_bands(ui, id, eq));
+    }
+    fn mic_bands(&mut self, ui: &mut Ui, id: Id, eq: &mut [i8; 10]) {
         if ui.available_width() < 260. {
             for (value, hz) in eq.iter_mut().zip(HZ) {
                 self.slider(ui, &format!("{hz} Hz"), value, -12..=12, " dB");
@@ -217,7 +238,6 @@ impl Adjust {
             self.dragging |= ui.input(|i| i.pointer.primary_down());
         }
         // Keep explicit numeric entry in addition to the shared graph.
-        let id = ui.id().with("mic-band-entry");
         let mut index = ui.data_mut(|d| d.get_temp::<usize>(id)).unwrap_or(0).min(9);
         ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt(id)
@@ -231,10 +251,9 @@ impl Adjust {
             ui.push_id(index, |ui| {
                 let edit = ui.add_sized(
                     [88., 30.],
-                    DragValue::new(&mut eq[index])
-                        .range(-12..=12)
-                        .suffix(" dB")
-                        .update_while_editing(false),
+                    numeric_drag(&mut eq[index], -12..=12, |field| {
+                        field.suffix(" dB").update_while_editing(false)
+                    }),
                 );
                 self.dragging |=
                     edit.dragged() || edit.changed() && ui.input(|i| i.pointer.primary_down());
@@ -378,21 +397,14 @@ impl Adjust {
                 &mut e.reverb,
                 tr("Local echo and reverb"),
             );
-            let room = &mut e.room;
-            let labels = ROOMS.map(|(name, _)| tr(name));
-            let selected = ROOMS.iter().position(|(_, preset)| preset == room);
-            if let Some(index) = numeric_strip_click(ui, &labels, selected) {
-                *room = ROOMS[index].1;
-            }
-            if !ROOMS.iter().any(|(_, preset)| preset == room) {
-                caption(ui, tr("Custom"));
-            }
-            self.slider(ui, "Room size", &mut room.size, 0..=100, "%");
-            let mut seconds = f32::from(room.decay) / 10.;
-            self.slider(ui, "Decay time", &mut seconds, 0.1..=5., " s");
-            room.decay = (seconds * 10.).round() as u8;
-            self.slider(ui, "Gain", &mut room.gain, 0..=100, "%");
-            self.slider(ui, "Delay", &mut room.delay, 1..=500, " ms");
+            preset_fields(ui, ROOMS, &mut e.room, |ui, room| {
+                self.slider(ui, "Room size", &mut room.size, 0..=100, "%");
+                let mut seconds = f32::from(room.decay) / 10.;
+                self.slider(ui, "Decay time", &mut seconds, 0.1..=5., " s");
+                room.decay = (seconds * 10.).round() as u8;
+                self.slider(ui, "Gain", &mut room.gain, 0..=100, "%");
+                self.slider(ui, "Delay", &mut room.delay, 1..=500, " ms");
+            });
             Self::device(ui, app, "Effects", "Echo & Reverb");
         });
     }
@@ -430,6 +442,97 @@ impl Adjust {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_drag_continues_when_a_preset_becomes_custom() {
+        use crate::ui::test_input::{button, drag, frame, label};
+        let ctx = Context::default();
+        let mut eq = EQ[0].1;
+        let draw = |eq: &mut [i8; 10], events| {
+            frame(&ctx, 680., events, |ui| Adjust::default().mic_eq(ui, eq))
+        };
+        let from = label(&draw(&mut eq, vec![]), "0");
+        let end = from + vec2(32., 0.);
+        let [hover, press, moved, _] = drag(from, from + vec2(12., 0.), PointerButton::Primary);
+        draw(&mut eq, vec![hover, press]);
+        draw(&mut eq, vec![moved]);
+        let middle = eq[0];
+        assert!(middle > 0);
+        draw(&mut eq, vec![Event::PointerMoved(end)]);
+        draw(&mut eq, vec![button(end, PointerButton::Primary, false)]);
+        assert!(eq[0] > middle, "stopped at {middle} dB");
+    }
+
+    #[test]
+    fn focused_mix_values_cannot_override_a_new_preset_with_the_same_level() {
+        use crate::ui::test_input::{button, frame, key, label};
+        for (mic, access) in [(true, false), (false, false), (true, true), (false, true)] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let (mut app, script) = App::scripted(&ctx);
+            // Radio Voice and Balanced have the same fourth band.
+            // Library and Chapel both have a 150 ms delay.
+            let mut effects = Effects {
+                eq: EQ[1].1,
+                ..Default::default()
+            };
+            let mut expected = effects;
+            let (level, preset) = if mic {
+                expected.eq = EQ[2].1;
+                ("1", EQ[2].0)
+            } else {
+                expected.room = ROOMS[1].1;
+                ("150", ROOMS[1].0)
+            };
+            let mut draw = |events| {
+                frame(&ctx, 680., events, |ui| {
+                    let mut form = Adjust::default();
+                    if mic {
+                        let id = ui.id().with("mic-band-entry");
+                        ui.data_mut(|d| d.insert_temp(id, 3_usize));
+                        form.mic_eq(ui, &mut effects.eq);
+                    } else {
+                        form.voice(ui, &mut app, &mut effects);
+                    }
+                })
+            };
+            for text in [level, preset] {
+                let frame = draw(vec![]);
+                if access && text == preset {
+                    let tree = frame.platform_output.accesskit_update.unwrap();
+                    let (id, _) = tree
+                        .nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(preset))
+                        .unwrap();
+                    draw(vec![Event::AccessKitActionRequest(
+                        accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_node: *id,
+                            target_tree: accesskit::TreeId::ROOT,
+                            data: None,
+                        },
+                    )]);
+                    draw(vec![]);
+                    draw(vec![key(Key::Enter)]);
+                    continue;
+                }
+                let at = label(&frame, text);
+                draw(vec![
+                    Event::PointerMoved(at),
+                    button(at, PointerButton::Primary, true),
+                ]);
+                draw(vec![button(at, PointerButton::Primary, false)]);
+                draw(vec![]);
+                if text == level {
+                    assert!(ctx.text_edit_focused());
+                    draw(vec![Event::Text("7".into())]);
+                }
+            }
+            assert_eq!(effects, expected, "mic={mic} access={access}");
+            assert!(script.next_request().is_none());
+        }
+    }
 
     #[test]
     fn processing_switch_uses_the_same_title_case_as_other_cards() {
