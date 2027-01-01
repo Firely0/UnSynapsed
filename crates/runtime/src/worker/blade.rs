@@ -35,18 +35,20 @@ impl Session {
         &mut self,
         action: pad::Request,
         generation: u64,
-        at: Instant,
+        at: unsynapsed_engine::hotkeys::PressTime,
         power: impl Fn() -> (bool, u64),
     ) -> Result<pad::Ready> {
         anyhow::ensure!(self.pad_attached(action.pair()), "The cooling pad changed.");
         self.extra.pad_available()?;
-        // Never replay a queued key press after a long operation.
+        // Start the operation guard before releasing the shorter queue guard.
+        let started = SystemTime::now();
         anyhow::ensure!(
             !matches!(action, pad::Request::Next(_))
                 || at.elapsed() < unsynapsed_engine::hotkeys::TRIGGER_LIFETIME,
             "The cooling pad shortcut expired. Check the pad again."
         );
-        let ready = action.execute(|| power() == (false, generation))?;
+        let ready =
+            action.execute(|| uninterrupted(generation, power(), started, SystemTime::now()))?;
         ready.update(self.extra.get(PAD));
         Ok(ready)
     }
@@ -170,6 +172,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_power_change_or_clock_gap_invalidates_the_session() {
+        let now = SystemTime::now();
+        assert!(uninterrupted(9, (false, 9), now, now));
+        assert!(!uninterrupted(9, (false, 10), now, now));
+        assert!(!uninterrupted(9, (true, 9), now, now));
+        for gap in [15, 40] {
+            assert!(!uninterrupted(
+                9,
+                (false, 9),
+                now,
+                now + Duration::from_secs(gap)
+            ));
+        }
+        assert!(!uninterrupted(
+            9,
+            (false, 9),
+            now,
+            now - Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
     fn pad_shortcut_preflight_pins_both_devices_and_never_replays_stale_keys() {
         let pair = pad::Pair {
             blade: Unit::new(0x02b7, b"blade", 1),
@@ -188,7 +212,7 @@ mod tests {
             job: Job::PadShortcut {
                 action,
                 generation: 3,
-                at: Instant::now(),
+                at: unsynapsed_engine::hotkeys::PressTime::now(),
             },
         };
         assert!(host.current_request(&request));
@@ -199,7 +223,7 @@ mod tests {
         assert_eq!(request.job.arrival_pid(), Some(PAD));
         let stale = Instant::now() - unsynapsed_engine::hotkeys::TRIGGER_LIFETIME;
         assert!(
-            host.pad_shortcut(action, 3, stale, || panic!("expired"))
+            host.pad_shortcut(action, 3, stale.into(), || panic!("expired"))
                 .unwrap_err()
                 .to_string()
                 .contains("expired")
@@ -252,20 +276,6 @@ mod tests {
         assert!(job.current_power((false, 9)));
         assert!(!job.current_power((true, 9)));
         assert!(!job.current_power((false, 10)));
-        let now = SystemTime::now();
-        assert!(uninterrupted(9, (false, 9), now, now));
-        assert!(!uninterrupted(
-            9,
-            (false, 9),
-            now,
-            now + Duration::from_secs(40)
-        ));
-        assert!(!uninterrupted(
-            9,
-            (false, 9),
-            now,
-            now - Duration::from_secs(5)
-        ));
         host.lighting_disabled = true;
         assert!(
             host.with_indicators(device, true, || -> Result<()> {

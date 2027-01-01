@@ -1,7 +1,7 @@
 //! One explicitly armed game take on native Wayland. Do not grab inputs,
 //! resolve typed characters or consume a keyboard event stream. Sample
 //! only the selected keys and mouse buttons, with optional wheel detents.
-//! https://docs.kernel.org/input/event-codes.html#ev-rel
+//! <https://docs.kernel.org/input/event-codes.html#ev-rel>
 use super::*;
 use crate::{catalog::PRODUCTS, controls::State, foreground::Target};
 

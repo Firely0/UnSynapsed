@@ -2,7 +2,7 @@
 //! Keep the compositor's initial settings on the enabled heads, changing
 //! only the chosen mode. Test the whole layout before applying the same
 //! request against the same serial.
-//! https://wayland.app/protocols/wlr-output-management-unstable-v1
+//! <https://wayland.app/protocols/wlr-output-management-unstable-v1>
 use super::*;
 use wayland_client::{WEnum, event_created_child};
 use wayland_protocols_wlr::output_management::v1::client::{

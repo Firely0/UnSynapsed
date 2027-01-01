@@ -154,9 +154,7 @@ fn count_field(ui: &mut Ui, fan: bool, value: &mut u8, max: u8) {
     } else {
         ui.add_sized(
             [70., 24.],
-            DragValue::new(value)
-                .range(1..=max.max(1))
-                .clamp_existing_to_range(false),
+            numeric_drag(value, 1..=max.max(1), |field| field),
         );
     }
 }

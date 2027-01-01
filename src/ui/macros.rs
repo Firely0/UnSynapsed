@@ -1019,6 +1019,7 @@ impl App {
             if desktop::tab(
                 ui,
                 rect(pos2(x, center.y), i as f32 * (width + 16.), 86., width, 30.),
+                (Screen::Macro, i),
                 t,
                 self.editor.view == i,
             ) && self.editor.view != i

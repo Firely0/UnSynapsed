@@ -566,6 +566,8 @@ pub(super) struct Routing {
     outputs: Rows,
     maps: BTreeMap<u16, maps::Cursor>,
     held: BTreeMap<u8, Option<Output>>,
+    wheel_actions: [Option<Output>; 2],
+    residual: [i32; 2],
     owners: BTreeMap<u8, u16>,
     shifts: BTreeMap<u16, u16>,
     layered: bool,
@@ -621,17 +623,38 @@ impl Routing {
                 .map_or(*row, |bank| bank.outputs(key)),
         )
     }
-    pub(super) fn applies(&self, u: u8) -> bool {
-        // A repeated key on Wayland still belongs to the page where it
-        // went down. Changing maps cannot seize or expose that key.
-        if !self.maps.is_empty()
-            && self.maps.contains_key(&self.owner(u))
-            && let Some(held) = self.held.get(&u)
-        {
-            return held.is_some();
+    // A native override passes through on the shifted layer, even when the
+    // standard layer has an action. An absent override inherits that action.
+    fn selected(&self, key: u8, [base, alternate]: [Option<Output>; 2]) -> Option<Output> {
+        let target = if self.shifted(key) {
+            alternate.or(base)
+        } else {
+            base
+        };
+        target.filter(|t| *t != Output::Original)
+    }
+    fn active_output(&self, u: u8) -> Option<Output> {
+        // Held keys keep their original route. Partial wheel deltas and
+        // duplicate coarse reports must follow the same route as a pulse.
+        if let Some(held) = self.held.get(&u) {
+            return *held;
         }
-        self.outputs(u)
-            .is_some_and(|r| r[0].is_some() || self.shifted(u) && r[1].is_some())
+        self.outputs(u).and_then(|row| self.selected(u, row))
+    }
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn applies(&self, u: u8) -> bool {
+        self.active_output(u).is_some()
+    }
+    pub(super) fn wheel_remainder(&mut self, key: u8, horizontal: bool) -> Option<&mut i32> {
+        let axis = usize::from(horizontal);
+        let action = self.active_output(key);
+        // A fraction cannot complete a different shortcut after a layer
+        // change. An inherited action keeps its own partial turn.
+        if self.wheel_actions[axis] != action {
+            self.wheel_actions[axis] = action;
+            self.residual[axis] = 0;
+        }
+        action.map(|_| &mut self.residual[axis])
     }
     fn route(&mut self, usage: u8, down: bool) -> Option<(Change, Option<usize>)> {
         let outputs = self.outputs(usage)?;
@@ -646,13 +669,8 @@ impl Routing {
                     None,
                 ));
             }
-            let current = if self.shifted(usage) {
-                outputs[1].or(outputs[0])
-            } else {
-                outputs[0]
-            };
-            self.held
-                .insert(usage, current.filter(|target| *target != Output::Original));
+            let current = self.selected(usage, outputs);
+            self.held.insert(usage, current);
             current
         } else {
             self.held.remove(&usage).flatten()
@@ -1153,6 +1171,74 @@ mod tests {
                     Some((Change::Consume, Some(_)))
                 ));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shifted_native_dock_wheel_passes_every_fraction_of_a_detent() -> Result<()> {
+        use crate::game_keys::pointer::Button;
+        for pid in [0x0025, 0x003f, 0x0045] {
+            let p = &PRODUCTS[&pid];
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut("Default").unwrap();
+            layers[0].insert("Button4".into(), assigned(ActionKind::HyperShift, 1));
+            layers[0].insert("ScrollUp".into(), assigned(ActionKind::Shortcut, 9));
+            layers[1].insert("ScrollUp".into(), assigned(ActionKind::Mouse, 9));
+            let c = Config::physical_buttons(p, Some(&set), &[])?;
+            let (modifier, up) = (Button::Back as u8, Button::Up as u8);
+            assert_eq!(c.assignments.routing[&up][1], Some(Output::Original));
+            let mut state = State {
+                routing: Routing::configured(&c),
+                ..Default::default()
+            };
+            assert_eq!(state.scroll(false, 30, 120), Change::Consume);
+            assert_eq!(state.change(modifier, true), Change::Consume);
+            assert_eq!(state.scroll(false, 30, 120), Change::Pass);
+            assert!(!state.routing.applies(up));
+            assert_eq!(state.routing.residual, [0, 0]);
+            assert_eq!(state.change(modifier, false), Change::Consume);
+            assert!(state.routing.applies(up));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_fractions_belong_to_the_selected_action() -> Result<()> {
+        use crate::game_keys::pointer::Button;
+        for pid in [0x0025, 0x003f, 0x0045] {
+            let mut set = Profiles::default();
+            let layers = set.entries.get_mut("Default").unwrap();
+            layers[0].insert("Button4".into(), assigned(ActionKind::HyperShift, 1));
+            layers[0].insert("ScrollUp".into(), assigned(ActionKind::Shortcut, 9));
+            layers[1].insert("ScrollUp".into(), assigned(ActionKind::Shortcut, 10));
+            layers[0].insert("ScrollDown".into(), assigned(ActionKind::Shortcut, 11));
+            let c = Config::physical_buttons(&PRODUCTS[&pid], Some(&set), &[])?;
+            let [Some(Output::Program(base)), Some(Output::Program(shifted))] =
+                c.assignments.routing[&(Button::Up as u8)]
+            else {
+                panic!("expected two mapped actions")
+            };
+            assert_ne!(base, shifted);
+            let mut s = State {
+                routing: Routing::configured(&c),
+                ..Default::default()
+            };
+            // Without an output worker, a complete pulse falls back to Pass.
+            // A partial turn on Standard cannot trigger the shifted shortcut.
+            let modifier = Button::Back as u8;
+            assert_eq!(s.scroll(false, 90, 120), Change::Consume);
+            assert_eq!(s.change(modifier, true), Change::Consume);
+            assert_eq!(s.scroll(false, 30, 120), Change::Consume);
+            assert_eq!(s.scroll(false, 90, 120), Change::Pass);
+            assert_eq!(s.scroll(false, 30, 120), Change::Consume);
+            assert_eq!(s.change(modifier, false), Change::Consume);
+            assert_eq!(s.scroll(false, 90, 120), Change::Consume);
+            assert_eq!(s.scroll(false, 30, 120), Change::Pass);
+            // Down has no override, so both fractions belong to one action.
+            assert_eq!(s.scroll(false, -90, 120), Change::Consume);
+            assert_eq!(s.change(modifier, true), Change::Consume);
+            assert_eq!(s.scroll(false, -30, 120), Change::Pass);
         }
         Ok(())
     }
@@ -1820,15 +1906,15 @@ mod wheels {
             .outputs
             .insert(Button::Up as u8, [Some(Output::Program(0)), None]);
         assert_eq!(s.scroll(false, 30, 120), Change::Consume);
-        assert_eq!(s.residual, [30, 0]);
+        assert_eq!(s.routing.residual, [30, 0]);
         assert_eq!(s.scroll(true, 120, 120), Change::Pass);
-        assert_eq!(s.residual, [30, 0]);
+        assert_eq!(s.routing.residual, [30, 0]);
         assert_eq!(s.scroll(false, -30, 120), Change::Pass);
-        assert_eq!(s.residual, [0, 0]);
+        assert_eq!(s.routing.residual, [0, 0]);
         assert_eq!(s.scroll(false, 90, 120), Change::Consume);
         assert_eq!(s.scroll(false, 30, 120), Change::Pass); // Worker absent. Let the native action through.
         assert!(s.routing.held.is_empty());
-        assert_eq!(s.residual, [0, 0]);
+        assert_eq!(s.routing.residual, [0, 0]);
         Ok(())
     }
 }

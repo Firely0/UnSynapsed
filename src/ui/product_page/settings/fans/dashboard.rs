@@ -305,7 +305,7 @@ fn choice(ui: &mut Ui, label: &str, selected: bool, width: f32, enabled: bool) -
     } else {
         (TILE, INK, LINE)
     };
-    ui.add_enabled(
+    let response = ui.add_enabled(
         enabled,
         Button::new(RichText::new(label).color(fg).size(14.))
             .min_size(vec2(width, 34.))
@@ -313,8 +313,8 @@ fn choice(ui: &mut Ui, label: &str, selected: bool, width: f32, enabled: bool) -
             .stroke(Stroke::new(1., border))
             .corner_radius(6)
             .wrap(),
-    )
-    .clicked()
+    );
+    uninterrupted_click(&response)
 }
 
 fn percent(value: u16) -> u16 {
@@ -324,29 +324,31 @@ fn percent(value: u16) -> u16 {
 
 // The rail and +/- buttons always edit hardware RPM steps, even in
 // percentage view. A passive draw or units change does not quantize a target.
-fn speed_field(ui: &mut Ui, n: &mut u16, rpm: bool, lo: u16, hi: u16, width: f32) {
+fn speed_field(ui: &mut Ui, n: &mut u16, preset: usize, rpm: bool, width: f32) {
+    let (lo, hi) = vent::limits(PAD);
     let mut value = *n;
-    let field = DragValue::new(&mut value)
-        .range(lo..=hi)
-        .speed(f64::from(STEP))
-        .suffix(if rpm { " RPM" } else { "%" })
-        .update_while_editing(false);
-    let response = if rpm {
-        ui.add_sized(vec2(width, 28.), field)
-    } else {
-        ui.add_sized(
-            vec2(width, 28.),
+    let field = numeric_drag(&mut value, lo..=hi, |field| {
+        let field = field
+            .speed(f64::from(STEP))
+            .suffix(if rpm { " RPM" } else { "%" })
+            .update_while_editing(false);
+        if rpm {
+            field
+        } else {
             field
                 .custom_formatter(|n, _| percent(n as u16).to_string())
-                .custom_parser(|s| {
+                .custom_parser(move |s| {
                     let pct = s.trim().trim_end_matches('%').parse::<u16>().ok()?;
                     (percent(lo)..=100)
                         .contains(&pct)
                         .then(|| f64::from(pct) * f64::from(hi) / 100.)
-                }),
-        )
-    };
-    if response.changed() {
+                })
+        }
+    });
+    // DragValue parses focused text on blur. A unit or preset switch
+    // changes what that text means even when the raw speed is identical.
+    let edit = ui.push_id((preset, rpm), |ui| ui.add_sized(vec2(width, 28.), field));
+    if edit.inner.changed() {
         let steps = (u32::from(value.saturating_sub(lo)) + u32::from(STEP) / 2) / u32::from(STEP);
         *n = (u32::from(lo) + steps * u32::from(STEP)).min(u32::from(hi)) as u16;
     }
@@ -360,7 +362,7 @@ fn fixed_speed(ui: &mut Ui, program: &mut Program, rpm: &mut bool) {
     if program.unset[index] {
         ui.horizontal_wrapped(|ui| {
             caption(ui, tr("Missing fixed fan speed"));
-            if command(ui, trf!("Use default · {0} RPM", default)).clicked() {
+            if uninterrupted_click(&command(ui, trf!("Use default · {0} RPM", default))) {
                 *n = default;
                 program.unset[index] = false;
             }
@@ -370,13 +372,11 @@ fn fixed_speed(ui: &mut Ui, program: &mut Program, rpm: &mut bool) {
     ui.horizontal_wrapped(|ui| {
         units(ui, rpm);
         ui.label(RichText::new(trf!("{0} RPM · {1}%", *n, percent(*n))).strong());
-        if ui
-            .add_enabled(
-                *n != default,
-                Button::new(tr("Reset speed")).small().frame(false),
-            )
-            .clicked()
-        {
+        let reset = ui.add_enabled(
+            *n != default,
+            Button::new(tr("Reset speed")).small().frame(false),
+        );
+        if uninterrupted_click(&reset) {
             *n = default;
         }
     });
@@ -401,11 +401,10 @@ fn fixed_speed(ui: &mut Ui, program: &mut Program, rpm: &mut bool) {
     let inline = available >= 2. * button_width + field_width + 3. * gap + 80.;
     ui.horizontal(|ui| {
         let button = |label| Button::new(label).min_size(vec2(button_width, 28.));
-        if ui
+        let decrease = ui
             .add_enabled(*n > lo, button("−"))
-            .on_hover_text(trf!("{0} RPM", STEP))
-            .clicked()
-        {
+            .on_hover_text(trf!("{0} RPM", STEP));
+        if uninterrupted_click(&decrease) {
             *n = (*n).saturating_sub(STEP).max(lo);
         }
         let width = (available
@@ -420,33 +419,32 @@ fn fixed_speed(ui: &mut Ui, program: &mut Program, rpm: &mut bool) {
         if rail(ui, r, "fixed-fan-speed", &mut fraction, steps, enabled) {
             *n = (lo + (fraction * steps).round() as u16 * STEP).min(hi);
         }
-        if ui
+        let increase = ui
             .add_enabled(*n < hi, button("+"))
-            .on_hover_text(trf!("{0} RPM", STEP))
-            .clicked()
-        {
+            .on_hover_text(trf!("{0} RPM", STEP));
+        if uninterrupted_click(&increase) {
             *n = (*n).saturating_add(STEP).min(hi);
         }
         if inline {
-            speed_field(ui, n, *rpm, lo, hi, field_width);
+            speed_field(ui, n, index, *rpm, field_width);
         }
     });
     if !inline {
-        speed_field(ui, n, *rpm, lo, hi, field_width.min(available));
+        speed_field(ui, n, index, *rpm, field_width.min(available));
     }
 }
 
-/// Return an explicit preset/Off click even when the selected profile
-/// already shows that choice. Slider gestures are completed by the parent.
+/// Distinguish explicit preset/Off clicks from local curve deletions.
+/// Slider gestures are completed by the parent.
 pub(super) fn controls(
     ui: &mut Ui,
     program: &mut Program,
     rpm: &mut bool,
     current: Option<Reading>,
     fahrenheit: bool,
-) -> bool {
+) -> Click {
     let locked = current.is_some_and(|v| !v.allows(Mode::Curve));
-    let mut clicked = false;
+    let mut clicked = Click::None;
     let modes = vent::modes(PAD);
     let labels = modes
         .iter()
@@ -460,7 +458,9 @@ pub(super) fn controls(
         modes[i] != Mode::Curve || !locked
     }) {
         program.mode = modes[i];
-        clicked = program.mode == Mode::Off;
+        if program.mode == Mode::Off {
+            clicked = Click::Preset;
+        }
     }
     ui.add_space(6.);
     if locked {
@@ -480,7 +480,7 @@ pub(super) fn controls(
         }
         Mode::Curve => {
             if !locked {
-                curve(ui, PAD, program, rpm, Some(fahrenheit));
+                clicked = curve(ui, PAD, program, rpm, Some(fahrenheit));
             }
         }
         Mode::Auto | Mode::Fixed => {
@@ -497,7 +497,7 @@ pub(super) fn controls(
                         tr(names[i]).to_owned()
                     };
                     if choice(col, &name, i == selected, col.available_width(), true) {
-                        clicked = true;
+                        clicked = Click::Preset;
                         if fixed {
                             program.fixed = i as u8
                         } else {
@@ -524,6 +524,33 @@ pub(super) fn controls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_speed_number_requires_a_primary_drag() {
+        for button in [
+            PointerButton::Primary,
+            PointerButton::Middle,
+            PointerButton::Secondary,
+        ] {
+            let ctx = Context::default();
+            let mut speed = 2200;
+            let mut draw = |events| {
+                crate::ui::test_input::frame(&ctx, 320., events, |ui| {
+                    speed_field(ui, &mut speed, 1, true, 100.);
+                });
+            };
+            draw(vec![]);
+            for event in crate::ui::test_input::drag(pos2(28., 14.), pos2(43., 14.), button) {
+                draw(vec![event]);
+            }
+            assert_eq!(
+                speed != 2200,
+                button == PointerButton::Primary,
+                "{button:?} set {speed}"
+            );
+        }
+    }
+
     #[test]
     fn fixed_fan_speed_layout_keeps_rpm_in_both_display_units() {
         let ctx = Context::default();

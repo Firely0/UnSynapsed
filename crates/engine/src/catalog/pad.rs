@@ -116,7 +116,7 @@ impl Field {
             (Self::Priority, _, Value::Toggle(enabled)) => {
                 l.request(TX, CLASS, 0x10, 1, &[u8::from(enabled)])?;
             }
-            (Self::Level, _, Value::Brightness(raw)) => set_level(l, 0, raw)?,
+            (Self::Level, _, Value::Brightness(raw)) => set_level(l, 0, raw, || {})?,
             (Self::ChargingLevel, Value::ChargingLevels(a), Value::ChargingLevels([x, y]))
                 if x == y =>
             {
@@ -152,9 +152,8 @@ fn level(l: &mut Link, zone: u8) -> Result<u8> {
     Ok(b[2])
 }
 
-fn set_level(l: &mut Link, zone: u8, n: u8) -> Result<()> {
-    l.request(TX, CLASS, 4, 3, &[SLOT, zone, n])?;
-    Ok(())
+fn set_level(l: &mut Link, zone: u8, n: u8, record: impl FnOnce()) -> Result<()> {
+    l.set_tracked(TX, (CLASS, 4), &[SLOT, zone, n], record)
 }
 fn pair(l: &mut Link, before: [u8; 2], desired: u8) -> Result<()> {
     let mut touched = Vec::new();
@@ -164,8 +163,7 @@ fn pair(l: &mut Link, before: [u8; 2], desired: u8) -> Result<()> {
                 continue;
             }
             ensure!(level(l, zone)? == old, "Charging brightness has changed");
-            touched.push((zone, old));
-            set_level(l, zone, desired)?;
+            set_level(l, zone, desired, || touched.push((zone, old)))?;
             ensure!(
                 level(l, zone)? == desired,
                 "Charging brightness was not confirmed"
@@ -183,7 +181,7 @@ fn pair(l: &mut Link, before: [u8; 2], desired: u8) -> Result<()> {
             match level(l, zone) {
                 Ok(actual) if actual == old => continue,
                 Ok(actual) if actual == desired => {
-                    let _ = set_level(l, zone, old);
+                    let _ = set_level(l, zone, old, || {});
                     if level(l, zone).ok() == Some(old) {
                         continue;
                     }

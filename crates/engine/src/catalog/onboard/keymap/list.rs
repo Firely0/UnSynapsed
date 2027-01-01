@@ -117,7 +117,12 @@ impl Maps {
         );
         // Do not repeat a switch after a lost reply. Accept only a confirmed
         // new selection in the original, unchanged profile.
-        let sent = l.request(0, 2, 0x36, 2, &[self.slot, id]);
+        // A refused or unsent selection must never arm a restore on key release.
+        let mut attempted = false;
+        let sent = l.set_tracked(0, (2, 0x36), &[self.slot, id], || attempted = true);
+        if !attempted && let Err(e) = sent {
+            return Err(e);
+        }
         if let Err(e) = l.confirm(|l| Ok(current(l, self.slot)? == id), "Active keymap") {
             sent.context("Keymap switch unconfirmed. Refresh the list.")?;
             return Err(e);

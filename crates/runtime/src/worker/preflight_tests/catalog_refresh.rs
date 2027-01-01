@@ -1,8 +1,128 @@
 //! The second connection is the worker's fresh panel after the verified
 //! write. Identical brightness on two slots must not hide a profile switch.
 use super::*;
-use crate::catalog::{Change, Control, Value, quick_lighting::Plan};
+use crate::catalog::{Change, Control, Value, onboard, quick_lighting::Plan, units::Unit};
 use crate::simulation::{dimming_mouse, keyboard, with_control_links};
+use std::cell::Cell;
+
+fn game_switch(pid: u16, from: Slot, target: Slot) -> Job {
+    Job::Switch(profiles::Switch {
+        pid,
+        mouse: false,
+        from: Some(from),
+        target,
+        temporary: true,
+        resume_only: false,
+        overlay: None,
+        rule: None,
+    })
+}
+
+#[test]
+fn a_known_catalog_switch_is_rejected_before_releasing_newer_live_inputs() -> Result<()> {
+    let current = Slot {
+        id: 2,
+        label: "Work".into(),
+        identity: Some([4; 16]),
+    };
+    let link = dimming_mouse(current.clone(), false, |d| assert!(d[7] >= 128));
+    let pid = link.pid;
+    let unit = Unit::new(pid, b"game", 1);
+    let mut state = Session {
+        usb: vec![pid],
+        arrivals: [(pid, unit)].into(),
+        ..Default::default()
+    };
+    let panel = with_control_links(vec![link], || state.dispatch(Job::Inspect(pid)))?;
+    assert!(matches!(panel, Reply::Controls(_, Ok(_))));
+    for (from, accept) in [
+        (Slot::named(1, "Default"), false),
+        (
+            Slot {
+                identity: Some([5; 16]),
+                ..current.clone()
+            },
+            false,
+        ),
+        (Slot::named(2, "Work"), true),
+        (current, true),
+    ] {
+        let request = Request {
+            id: RequestId(9),
+            arrival: Some(unit),
+            job: game_switch(pid, from, Slot::named(1, "Default")),
+        };
+        let rejected = Cell::new(false);
+        let accepted = state.preflight(request, (false, 0), &|id, reply| {
+            assert_eq!(id, RequestId(9));
+            assert!(matches!(reply, Reply::Switched(Err(_))));
+            assert!(!rejected.replace(true));
+        });
+        assert_eq!(
+            accepted.is_some_and(|r| r.job.ends_clutch(crate::catalog::PRODUCTS[&pid].model)),
+            accept
+        );
+        assert_eq!(rejected.get(), !accept);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_physical_change_discovered_by_a_game_switch_reaches_the_editor() -> Result<()> {
+    for pid in [0x00a7, 0x028d] {
+        let unit = Unit::new(pid, b"game", 1);
+        let active = Rc::new(Cell::new(1));
+        let writes = Writes::default();
+        let link = || Link {
+            pid,
+            io: Box::new(RecordWrites(
+                two_slot_mouse(active.clone(), false).io,
+                writes.clone(),
+            )),
+        };
+        let mut state = Session {
+            usb: vec![pid],
+            arrivals: [(pid, unit)].into(),
+            ..Default::default()
+        };
+        let inv = onboard::inspect(&mut link())?;
+        let first = inv.key(1)?;
+        let second = inv.key(2)?;
+        let events = RefCell::new(Vec::new());
+        let dispatch = |state: &mut Session, job, opens| {
+            with_control_links((0..opens).map(|_| link()).collect(), || {
+                state
+                    .dispatch_editor(job, &|r| events.borrow_mut().push(r))
+                    .0
+            })
+        };
+        dispatch(&mut state, Job::Memory(onboard::Request::Inspect(pid)), 1)?;
+        active.set(2);
+        assert!(matches!(
+            dispatch(
+                &mut state,
+                game_switch(pid, first.clone(), second.clone()),
+                1
+            )?,
+            Reply::Switched(Err(_))
+        ));
+        assert!(writes.borrow().is_empty());
+        assert_eq!(state.extra.get(pid).physical_switch(), None);
+        assert!(matches!(
+            events.take().as_slice(),
+            [Reply::CatalogSlot(p, 2, Some(key))] if *p == pid && key == &second
+        ));
+        let current = game_switch(pid, Slot::named(2, &second.label), first);
+        assert!(matches!(
+            dispatch(&mut state, current, 2)?,
+            Reply::Switched(Ok(_))
+        ));
+        assert!(events.borrow().is_empty());
+        assert_eq!(active.get(), 1);
+        assert_eq!(*writes.borrow(), [[5, 4]]);
+    }
+    Ok(())
+}
 
 #[test]
 fn a_reread_profile_header_cannot_confirm_a_different_bank_at_the_same_number() -> Result<()> {

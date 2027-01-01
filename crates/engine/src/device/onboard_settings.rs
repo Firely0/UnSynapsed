@@ -2,25 +2,34 @@
 //! allocated profile, never the live selector or an implicit default slot.
 use super::*;
 
-struct Destination {
-    slot: u8,
+struct Destination<'a> {
+    key: &'a Slot,
     active: u8,
 }
 
-impl Destination {
+impl Destination<'_> {
     fn check(&self, link: &mut Link) -> Result<()> {
         link.verify()?;
         let ids = link.onboard_ids()?;
         ensure!(
-            ids.contains(&self.slot) && ids.contains(&self.active) && link.slot()? == self.active,
+            ids.contains(&self.key.id) && ids.contains(&self.active),
             "Mouse profiles changed while saving slot {}",
-            self.slot
+            self.key.id
+        );
+        link.verify_mouse_key(self.key)?;
+        ensure!(
+            link.slot()? == self.active,
+            "Mouse profiles changed while saving slot {}",
+            self.key.id
         );
         Ok(())
     }
 
     fn write(&self, link: &mut Link, command: cmd::Command, bytes: &[u8]) -> Result<()> {
-        ensure!(bytes.first() == Some(&self.slot), "Wrong profile selector");
+        ensure!(
+            bytes.first() == Some(&self.key.id),
+            "Wrong profile selector"
+        );
         self.check(link)?;
         command.write(link, bytes.len() as u8, bytes)
     }
@@ -189,12 +198,13 @@ impl Link {
 
     pub(crate) fn store_profile_settings(
         &mut self,
-        slot: u8,
+        key: &Slot,
         active: u8,
         p: &Profile,
     ) -> Result<()> {
+        let slot = key.id;
         ensure!((1..=5).contains(&slot), "Invalid onboard slot");
-        let dest = Destination { slot, active };
+        let dest = Destination { key, active };
         let new = Settings::desired(self.polling_route(), p)?;
         dest.check(self)?;
         let mut old = new.read(self, slot)?;
@@ -275,6 +285,7 @@ impl Link {
 mod tests {
     use super::*;
     use crate::link::Transport;
+    use crate::simulation::{header_page, named_bank};
 
     struct Mouse {
         reply: [u8; 90],
@@ -292,6 +303,7 @@ mod tests {
                 (5, 0x8a) => vec![5],
                 (5, 0x80) => vec![2],
                 (5, 0x81) => vec![5, 1, 3],
+                (5, 0x88) => header_page(packet, &named_bank(3)),
                 (5, 0x84) => vec![if self.changed_slot && !self.store.is_empty() {
                     3
                 } else {
@@ -397,7 +409,7 @@ mod tests {
                 ..Light::default()
             },
         );
-        link.store_profile_settings(3, 1, &p).unwrap();
+        link.store_profile_settings(&named_bank(3), 1, &p).unwrap();
         let saved = Settings::desired(link.polling_route(), &p)
             .unwrap()
             .read(&mut link, 3)
@@ -408,16 +420,32 @@ mod tests {
         assert_eq!(saved.wheel[0], 0);
         assert_eq!(saved.dim, (false, 1));
         assert!(p.lights[&4].matches_device(&saved.lights[&4]));
-        link.store_profile_settings(3, 1, &p).unwrap();
+        link.store_profile_settings(&named_bank(3), 1, &p).unwrap();
+    }
+
+    #[test]
+    fn replacing_an_inactive_bank_with_the_same_name_blocks_settings() {
+        let mut link = mouse(1, false);
+        let mut old = named_bank(3);
+        old.identity = Some([9; 16]);
+        let error = link
+            .store_profile_settings(&old, 1, &Profile::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("replaced"));
+        // The mock rejects repeated writes, including a partial earlier save.
+        link.store_profile_settings(&named_bank(3), 1, &Profile::default())
+            .unwrap();
     }
 
     #[test]
     fn missing_profile_or_switch_during_review_stops_storage() {
         let mut link = mouse(1, true);
         let p = Profile::default();
-        assert!(link.store_profile_settings(0, 1, &p).is_err());
-        assert!(link.store_profile_settings(2, 1, &p).is_err());
-        let error = link.store_profile_settings(3, 1, &p).unwrap_err();
+        assert!(link.store_profile_settings(&named_bank(0), 1, &p).is_err());
+        assert!(link.store_profile_settings(&named_bank(2), 1, &p).is_err());
+        let error = link
+            .store_profile_settings(&named_bank(3), 1, &p)
+            .unwrap_err();
         assert!(error.to_string().contains("profiles changed"));
     }
 
@@ -434,7 +462,13 @@ mod tests {
             ..Fields::default()
         };
         let check = link
-            .prepare_edit(Area::Sensor, &p, fields, DOCK, &EditTarget::Live(3))
+            .prepare_edit(
+                Area::Sensor,
+                &p,
+                fields,
+                DOCK,
+                &EditTarget::Live(named_bank(3)),
+            )
             .unwrap();
         link.apply_prepared(check, &p).unwrap();
         assert_eq!(link.read_stages(3).unwrap(), (1, p.stages));

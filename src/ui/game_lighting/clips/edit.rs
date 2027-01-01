@@ -136,13 +136,9 @@ impl Editor {
             let mut ms = clip.source_duration(*frame).unwrap().as_secs_f64() * 1000.;
             ui.label(tr("Duration"));
             if ui
-                .add(
-                    DragValue::new(&mut ms)
-                        .range(0.0..=3_600_000.0)
-                        .speed(1.)
-                        .max_decimals(3)
-                        .suffix(" ms"),
-                )
+                .add(numeric_drag(&mut ms, 0.0..=3_600_000.0, |field| {
+                    field.speed(1.).max_decimals(3).suffix(" ms")
+                }))
                 .changed()
                 && ms.is_finite()
             {

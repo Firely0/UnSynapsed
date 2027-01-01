@@ -11,18 +11,20 @@ pub(super) struct Surface {
 impl Surface {
     pub fn new(ui: &mut Ui, bounds: Rect, id: u16) -> Self {
         let response = ui.interact(bounds, ui.id().with(("regions", id)), Sense::click());
-        let pointer = if response.clicked() {
-            response.interact_pointer_pos()
+        let primary = primary_pointer(&response);
+        let clicked = response.clicked_by(PointerButton::Primary);
+        let pointer = if clicked && !primary {
+            None
+        } else if response.clicked() {
+            edit_position(&response)
         } else {
             response.hover_pos()
         };
-        if response.is_pointer_button_down_on()
-            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
-        {
+        if primary && let Some(origin) = edit_press(&response) {
             ui.ctx()
                 .data_mut(|data| data.insert_temp(response.id, origin));
         }
-        let pressed = if response.clicked() {
+        let pressed = if clicked {
             ui.ctx()
                 .data_mut(|data| data.remove_temp::<Pos2>(response.id))
         } else {
@@ -165,17 +167,7 @@ mod tests {
     #[test]
     fn seam_clicks_and_press_drag_release_use_the_actual_contour() {
         let ctx = Context::default();
-        let frame = |x: f32, pressed: Option<bool>| {
-            let pos = pos2(x, 60.);
-            let mut events = vec![Event::PointerMoved(pos)];
-            if let Some(pressed) = pressed {
-                events.push(Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                });
-            }
+        let draw = |events| {
             let mut hits = Vec::new();
             crate::ui::offscreen_frame(
                 &ctx,
@@ -212,6 +204,18 @@ mod tests {
             );
             hits
         };
+        let frame = |x: f32, pressed: Option<bool>| {
+            let pos = pos2(x, 60.);
+            let mut events = vec![Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(crate::ui::test_input::button(
+                    pos,
+                    PointerButton::Primary,
+                    pressed,
+                ));
+            }
+            draw(events)
+        };
         frame(58., None);
         assert_eq!(frame(58., None), [(false, false), (true, false)]);
         frame(58., Some(true));
@@ -220,5 +224,28 @@ mod tests {
         assert_eq!(frame(56., Some(false)), [(false, false), (true, false)]);
         frame(54., Some(true));
         assert_eq!(frame(54., Some(false)), [(true, true), (false, false)]);
+        frame(54., Some(true));
+        let release = crate::ui::test_input::button(pos2(54., 60.), PointerButton::Primary, false);
+        assert_eq!(
+            draw(vec![release, Event::PointerMoved(pos2(58., 60.))]),
+            [(true, true), (false, false)]
+        );
+        let at = pos2(54., 60.);
+        let across = crate::ui::test_input::drag(at, pos2(56., 60.), PointerButton::Primary);
+        assert_eq!(draw(across.into()), [(false, false), (true, false)]);
+        for interrupted in crate::ui::test_input::interruptions(at)
+            .into_iter()
+            .chain([vec![]])
+        {
+            frame(54., Some(true));
+            if interrupted.is_empty() {
+                crate::ui::test_input::frame(&ctx, 400., vec![], |_| {});
+            } else {
+                draw(interrupted);
+            }
+            assert!(!frame(54., Some(false)).iter().any(|h| h.1));
+        }
+        let tap = crate::ui::test_input::drag(at, at, PointerButton::Primary);
+        assert!(draw(tap.into_iter().chain([Event::PointerGone]).collect())[0].1);
     }
 }

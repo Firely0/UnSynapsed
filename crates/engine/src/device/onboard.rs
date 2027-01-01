@@ -112,7 +112,7 @@ impl Link {
         &mut self,
         approved: &OnboardReview,
         before_write: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Slot> {
         let r = &approved.request;
         let slot = r.slot;
         let p = r.prepared();
@@ -135,9 +135,13 @@ impl Link {
         // A stale confirmation must leave any active lighting session intact.
         before_write(self)?;
         ensure!(self.slot()? == active, "Active profile changed");
-        if !approved.slots.contains_key(&slot) {
-            self.create_onboard(slot, &p.name, active)?;
-        }
+        let key = match &approved.key {
+            Some(key) => {
+                self.verify_mouse_key(key)?;
+                key.clone()
+            }
+            None => self.create_onboard(slot, &p.name, active)?,
+        };
         let store = (|| -> Result<()> {
             // Newly allocated slots expose factory assignments only after
             // creation. Check both layers before editing their settings.
@@ -146,21 +150,18 @@ impl Link {
                     self.key(slot, key ^ 256)?;
                 }
             }
-            self.store_profile_settings(slot, active, &p)?;
-            self.store_profile_keys(slot, active, &p, &r.macros, &approved.missing)?;
-            ensure!(self.slot()? == active, "Active profile changed");
-            self.set_onboard_mode(0)?;
+            self.store_profile_settings(&key, active, &p)?;
+            self.store_profile_keys(&key, active, &p, &r.macros, &approved.missing)?;
+            self.set_onboard_mode(0, active, &key)?;
             ensure!(
-                self.onboard_ids()?.contains(&slot)
-                    && (slot == 1
-                        || self.onboard_name(slot)?
-                            == approved.slots.get(&slot).unwrap_or(&p.name).as_str()),
+                self.onboard_ids()?.contains(&slot),
                 "Stored profile identity changed"
             );
-            Ok(())
+            self.verify_mouse_key(&key)
         })();
         store.with_context(|| {
             format!("Slot {slot} may be partially updated. Check the mouse before retrying")
-        })
+        })?;
+        Ok(key)
     }
 }

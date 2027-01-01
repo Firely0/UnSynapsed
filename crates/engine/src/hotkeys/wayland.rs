@@ -23,9 +23,8 @@ use std::sync::{
 };
 pub use xdg::APP_ID;
 use zbus::{
-    Connection, MatchRule, Message, MessageStream,
+    Connection, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
     message::Type,
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
@@ -39,8 +38,8 @@ const GLOBAL: &str = "org.freedesktop.portal.GlobalShortcuts";
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
 const SESSION: &str = "org.freedesktop.portal.Session";
 const REQUEST: &str = "org.freedesktop.portal.Request";
-type Options<'a> = std::collections::HashMap<&'a str, Value<'a>>;
-type Fields = std::collections::HashMap<String, OwnedValue>;
+type Options<'a> = std::collections::HashMap<&'a str, Variant<'a>>;
+type Fields = std::collections::HashMap<String, OwnedVariant>;
 type Path = OwnedObjectPath;
 
 mod routes;
@@ -197,6 +196,31 @@ mod tests {
     }
 
     #[test]
+    fn queued_dpi_presses_require_fresh_global_access_but_not_playback_or_key_down() {
+        use crate::catalog::sensitivity::Trigger;
+        let state = Arc::new(State::default());
+        let lease = Arc::new(());
+        let press = |at: PressTime| {
+            let hold = Hold {
+                state: Arc::downgrade(&state),
+                chord: Chord {
+                    usage: 104,
+                    mods: 0,
+                },
+                at: at.instant(),
+            };
+            Trigger::Portal(hold, Arc::downgrade(&lease), DevicePress::Key(at))
+        };
+        let at = PressTime::now();
+        let fresh = press(at);
+        state.playback_ended.store(true, Ordering::SeqCst);
+        assert!(fresh.can_start());
+        assert!(!press(at.before_suspend(Duration::from_secs(1))).can_start());
+        state.closed.store(true, Ordering::SeqCst);
+        assert!(!fresh.can_start());
+    }
+
+    #[test]
     fn release_and_repress_between_two_worker_polls_ends_the_original_hold() {
         let state = State::default();
         let key = Chord {
@@ -233,7 +257,7 @@ mod tests {
         ] {
             let values = Fields::from([(
                 "trigger_description".into(),
-                Value::from(description).try_to_owned().unwrap(),
+                Variant::from(description).try_to_owned().unwrap(),
             )]);
             assert_eq!(
                 matching(&Keymap::default(), &keys, vec![(id.into(), values)]).len() == 1,
@@ -256,7 +280,7 @@ mod tests {
         let entry = |id: &str, value: &'static str| {
             let fields = Fields::from([(
                 "trigger_description".into(),
-                Value::from(value).try_to_owned().unwrap(),
+                Variant::from(value).try_to_owned().unwrap(),
             )]);
             (id.to_owned(), fields)
         };
@@ -398,7 +422,7 @@ mod tests {
                 kind.id(key),
                 Fields::from([(
                     "trigger_description".into(),
-                    Value::from(trigger(&map, key).unwrap())
+                    Variant::from(trigger(&map, key).unwrap())
                         .try_to_owned()
                         .unwrap(),
                 )]),
@@ -445,8 +469,8 @@ mod tests {
     #[test]
     fn portal_grants_do_not_survive_an_exit_or_restart() -> Result<()> {
         let changed = |sender: &str, name: &str, old: &str, new: &str| {
-            Message::signal("/org/freedesktop/DBus", DBUS, "NameOwnerChanged")?
-                .sender(sender)?
+            Message::signal("/org/freedesktop/DBus", DBUS, "NameOwnerChanged")
+                .sender(sender)
                 .build(&(name, old, new))
         };
         let owner = ":1.2";
@@ -475,15 +499,15 @@ mod tests {
             map: Keymap::default(),
             bound: BTreeSet::from([key]),
         };
-        let closed = |path: &'static str| Message::signal(path, SESSION, "Closed")?.build(&());
+        let closed = |path: &'static str| Message::signal(path, SESSION, "Closed").build(&());
         assert!(review.check(&closed("/remote")?).is_ok());
         assert!(review.check(&closed("/shortcuts")?).is_err());
         for (trigger, accepted) in [("F13", true), ("F14", false)] {
             let props = Fields::from([(
                 "trigger_description".into(),
-                Value::from(trigger).try_to_owned()?,
+                Variant::from(trigger).try_to_owned()?,
             )]);
-            let changed = Message::signal(ROOT, GLOBAL, "ShortcutsChanged")?
+            let changed = Message::signal(ROOT, GLOBAL, "ShortcutsChanged")
                 .build(&(&review.session, vec![(Kind::Profile.id(key), props)]))?;
             assert_eq!(review.check(&changed).is_ok(), accepted);
         }
@@ -723,6 +747,27 @@ struct Wire {
     owner: String,
     remote: Path,
 }
+
+impl Wire {
+    // Only the synchronous playback worker crosses this boundary. The portal
+    // listener and clipboard transfers already run on Tokio and await directly.
+    fn send(
+        &self,
+        interface: &str,
+        method: &str,
+        body: &(impl serde::Serialize + zbus::DynamicType),
+    ) -> zbus::Result<()> {
+        zbus::block_on(self.bus.call_method(
+            Some(self.owner.as_str()),
+            ROOT,
+            Some(interface),
+            method,
+            body,
+        ))?;
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 enum Transport {
     // The approved timeline only controls devices or audio. Keep its
@@ -816,7 +861,7 @@ impl Access {
     /// Keep the precise activation that reached the UI. A later press of
     /// the same chord cannot turn an earlier quick tap into a held macro.
     pub fn for_press(mut self, press: Press) -> Self {
-        self.activation = Some((press.key, press.at));
+        self.activation = Some((press.key, press.at.instant()));
         self.window = press.window;
         self
     }
@@ -842,11 +887,8 @@ impl Access {
     // Called on the playback worker, never on the UI or D-Bus thread.
     fn notify(&self, method: &str, code: i32, down: bool) -> Result<()> {
         let wire = self.wire()?;
-        let bus = zbus::blocking::Connection::from(wire.bus.clone());
-        bus.call_method(
-            Some(wire.owner.as_str()),
-            ROOT,
-            Some(REMOTE),
+        wire.send(
+            REMOTE,
             method,
             &(&wire.remote, Options::new(), code, u32::from(down)),
         )?;
@@ -875,11 +917,8 @@ impl Access {
                 let axis = u32::from(id >= 104);
                 let steps: i32 = if matches!(id, 9 | 104) { -1 } else { 1 };
                 let wire = self.wire()?;
-                let bus = zbus::blocking::Connection::from(wire.bus.clone());
-                bus.call_method(
-                    Some(wire.owner.as_str()),
-                    ROOT,
-                    Some(REMOTE),
+                wire.send(
+                    REMOTE,
                     "NotifyPointerAxisDiscrete",
                     &(&wire.remote, Options::new(), axis, steps),
                 )?;
@@ -948,23 +987,24 @@ impl Portal {
         // Playback can still be releasing keys after the listener stops. Keep
         // the connection's I/O on the same runtime as blocking Access calls.
         let bus = tokio::task::spawn_blocking(|| {
-            zbus::blocking::connection::Builder::session()?
-                .method_timeout(Duration::from_secs(3))
-                .build()
+            zbus::block_on(crate::dbus::connect(
+                zbus::connection::Builder::session(),
+                Duration::from_secs(3),
+            ))
         })
-        .await??
-        .into_inner();
+        .await??;
         // A restarted portal can disappear without closing either session.
         // Subscribe before activation so an early owner change cannot be lost.
         let changes = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(DBUS)?
-            .interface(DBUS)?
-            .path("/org/freedesktop/DBus")?
-            .member("NameOwnerChanged")?
-            .add_arg(SERVICE)?
-            .build();
-        let owners = MessageStream::for_match_rule(changes, &bus, Some(8)).await?;
+            .sender(DBUS)
+            .interface(DBUS)
+            .path("/org/freedesktop/DBus")
+            .member("NameOwnerChanged")
+            .add_arg(SERVICE)
+            .build()?;
+        let owners =
+            MessageStream::for_match_rule(changes, &bus, std::num::NonZeroUsize::new(8)).await?;
         xdg::register(&bus).await;
         let version = bus
             .call_method(
@@ -984,10 +1024,11 @@ impl Portal {
         // Subscribe before any requests. A portal can respond before the method returns.
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(owner.as_str())?
-            .path_namespace(ROOT)?
-            .build();
-        let stream = MessageStream::for_match_rule(rule, &bus, Some(64)).await?;
+            .sender(owner.as_str())
+            .path_namespace(ROOT)
+            .build()?;
+        let stream =
+            MessageStream::for_match_rule(rule, &bus, std::num::NonZeroUsize::new(64)).await?;
         Ok(Self {
             bus,
             owner,
@@ -1041,7 +1082,7 @@ impl Portal {
             }
         }
     }
-    async fn request<B: serde::Serialize + zbus::zvariant::DynamicType>(
+    async fn request<B: serde::Serialize + zbus::DynamicType>(
         &mut self,
         interface: &str,
         method: &str,
@@ -1064,7 +1105,7 @@ impl Portal {
             .map_err(|_| anyhow::anyhow!(xdg::TIMED_OUT))?
     }
     async fn create(&mut self, interface: &str, token: &str) -> Result<Path> {
-        let options = Options::from([("session_handle_token", Value::from(token))]);
+        let options = Options::from([("session_handle_token", Variant::from(token))]);
         let mut fields = self
             .request(interface, "CreateSession", &(options,))
             .await?;
@@ -1072,8 +1113,8 @@ impl Portal {
             .remove("session_handle")
             .context("Missing desktop session handle")?;
         let handle = match &*value {
-            Value::Str(s) => s.to_string(),
-            Value::ObjectPath(p) => p.to_string(),
+            Variant::Str(s) => s.to_string(),
+            Variant::ObjectPath(p) => p.to_string(),
             _ => bail!("Invalid desktop session handle"),
         };
         Ok(Path::try_from(handle)?)
@@ -1209,7 +1250,7 @@ async fn playback(portal: &mut Portal, state: &Arc<State>, needs: Needs) -> Resu
         text: wants_text,
         absolute: wants_display,
     } = needs;
-    let options = Options::from([("types", Value::from(requested))]);
+    let options = Options::from([("types", Variant::from(requested))]);
     portal
         .request(REMOTE, "SelectDevices", &(&remote, options))
         .await?;
@@ -1287,8 +1328,8 @@ async fn listen(keys: &Routes, events: &Events, state: &Arc<State>) -> Result<()
             (
                 key.as_str(),
                 Options::from([
-                    ("description", Value::from(label.as_str())),
-                    ("preferred_trigger", Value::from(symbol.as_str())),
+                    ("description", Variant::from(label.as_str())),
+                    ("preferred_trigger", Variant::from(symbol.as_str())),
                 ]),
             )
         })
@@ -1378,11 +1419,11 @@ async fn listen(keys: &Routes, events: &Events, state: &Arc<State>) -> Result<()
             if matches!(member, Some("Activated" | "Deactivated")) {
                 let (path, id, _, _): (Path, String, u64, Fields) = msg.body().deserialize()?;
                 // The portal timestamp has an unspecified clock origin. Use
-                // one local instant for the state transition and queued press.
-                let at = Instant::now();
+                // one local timestamp for the state transition and queued press.
+                let at = PressTime::now();
                 if portal.review.as_ref().is_some_and(|r| path == r.session)
                     && let Some(&key) = enabled.get(&id)
-                    && state.update(key, member == Some("Activated"), at)
+                    && state.update(key, member == Some("Activated"), at.instant())
                 {
                     events.notify_at(key, at);
                 }

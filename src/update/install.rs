@@ -131,10 +131,12 @@ impl Staged {
     /// No paths or commands from the release are used for installation.
     pub fn restart(mut self) -> Result<()> {
         let target = self.target.clone();
-        if let Err(error) = self.replace() {
+        if let Err(error) = self.replace_with(Self::launch) {
             eprintln!("Update stopped: {error:#}");
             // This only relaunches the original program after a successful rollback.
-            if sha256(&target)? != self.original {
+            if !target.symlink_metadata().is_ok_and(|m| m.is_file())
+                || sha256(&target).ok() != Some(self.original)
+            {
                 return Err(error);
             }
             let mut previous = restart_command(&target);
@@ -151,7 +153,7 @@ impl Staged {
         Ok(())
     }
 
-    pub(super) fn replace(&mut self) -> Result<()> {
+    fn replace_with(&mut self, launch: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         let next = self.dir.path().join("next");
         let old = self.dir.path().join("previous");
         let target = &self.target;
@@ -169,21 +171,47 @@ impl Staged {
         #[cfg(unix)]
         fs::hard_link(target, &old)?;
         self.dir.disable_cleanup(true);
-        let installed = fs::rename(&next, target);
-        if installed.is_ok() && self.launch().is_ok() {
+        let installed = fs::rename(&next, target).context("Could not install the update");
+        let expected = if installed.is_ok() {
+            self.hash
+        } else {
+            self.original
+        };
+        let Err(failure) = installed.and_then(|()| launch(self)) else {
             // The old image remains locked on Windows until this process exits.
             // Its replacement finishes cleanup after acknowledging startup.
             #[cfg(unix)]
             self.dir.disable_cleanup(false);
             return Ok(());
-        }
+        };
         // If restoring fails, the last working executable must survive TempDir::drop.
-        if let Err(e) = fs::rename(&old, target) {
-            return Err(e)
-                .with_context(|| format!("Previous executable retained at {}", old.display()));
-        }
+        self.restore(&old, expected).with_context(|| {
+            format!(
+                "{failure:#}. Update files retained at {}",
+                self.dir.path().display()
+            )
+        })?;
         self.dir.disable_cleanup(false);
-        anyhow::bail!("The new version failed to start. Restored the previous version.")
+        Err(failure).context("The update failed. Restored the previous version.")
+    }
+
+    fn restore(&self, old: &Path, expected: [u8; 32]) -> Result<()> {
+        // Startup can take 45 seconds. Recheck both files after that wait.
+        ensure!(
+            old.symlink_metadata()?.is_file() && sha256(old)? == self.original,
+            "Previous executable changed"
+        );
+        match self.target.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_file() && sha256(&self.target)? == expected,
+                "Installed executable changed during the update"
+            ),
+            // Windows moves the old image before installing the new one.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        fs::rename(old, &self.target)?;
+        Ok(())
     }
 
     fn launch(&self) -> Result<()> {
@@ -248,5 +276,108 @@ pub fn ready() -> std::io::Result<()> {
     out.flush()?;
     #[cfg(windows)]
     let _ = std::thread::Builder::new().spawn(cleanup_previous);
+    Ok(())
+}
+
+#[test]
+fn a_changed_install_or_staged_file_stops_before_replacement() -> Result<()> {
+    for installed in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let mut staged = super::test_staged(&dir);
+        let next = staged.dir.path().join("next");
+        let changed = if installed { &staged.target } else { &next };
+        fs::write(changed, b"another build")?;
+        let error = staged
+            .replace_with(|_| panic!("must not launch after a file changed"))
+            .unwrap_err();
+        let (expected, original) = if installed {
+            ("Installed executable changed", b"another build".as_slice())
+        } else {
+            ("Staged executable changed", b"old".as_slice())
+        };
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(fs::read(&staged.target)?, original);
+        assert!(!staged.dir.path().join("previous").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_confirmed_start_keeps_the_new_copy_and_retires_the_old_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut staged = super::test_staged(&dir);
+    let previous = staged.dir.path().join("previous");
+    let target = staged.target.clone();
+    let mut started = false;
+    staged.replace_with(|candidate| {
+        assert_eq!(fs::read(&candidate.target)?, b"next");
+        assert_eq!(fs::read(&previous)?, b"old");
+        started = true;
+        Ok(())
+    })?;
+    drop(staged);
+    assert!(started);
+    assert_eq!(fs::read(target)?, b"next");
+    // On Windows the new process has to finish cleanup after the old one exits.
+    assert_eq!(previous.try_exists()?, cfg!(windows));
+    Ok(())
+}
+
+#[test]
+fn failed_start_restores_the_original_even_if_the_new_file_went_missing() -> Result<()> {
+    for moved in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut staged = super::test_staged(&dir);
+        let target = staged.target.clone();
+        let error = staged
+            .replace_with(|candidate| {
+                if !moved {
+                    anyhow::bail!("simulated startup failure");
+                }
+                // Exercise the real spawn error without running a program.
+                fs::rename(&target, dir.path().join("moved"))?;
+                candidate.launch()
+            })
+            .unwrap_err();
+        drop(staged);
+        assert!(error.to_string().contains("Restored the previous version"));
+        assert_eq!(fs::read(&target)?, b"old");
+        if moved {
+            let cause = error.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(cause.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(fs::read(dir.path().join("moved"))?, b"next");
+        } else {
+            assert!(format!("{error:#}").contains("simulated startup failure"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_preserves_files_changed_while_waiting_for_startup() -> Result<()> {
+    for change_previous in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut staged = super::test_staged(&dir);
+        let previous = staged.dir.path().join("previous");
+        let target = staged.target.clone();
+        let error = staged
+            .replace_with(|_| {
+                assert_eq!(fs::read(&target)?, b"next");
+                assert_eq!(fs::read(&previous)?, b"old");
+                fs::write(if change_previous { &previous } else { &target }, b"other")?;
+                anyhow::bail!("startup failure")
+            })
+            .unwrap_err();
+        drop(staged);
+        if change_previous {
+            assert_eq!(fs::read(&target)?, b"next");
+            assert_eq!(fs::read(&previous)?, b"other");
+        } else {
+            assert_eq!(fs::read(&target)?, b"other");
+            assert_eq!(fs::read(&previous)?, b"old");
+        }
+        assert!(error.to_string().contains("retained"));
+        assert!(format!("{error:#}").contains("startup failure"));
+    }
     Ok(())
 }

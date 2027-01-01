@@ -47,15 +47,56 @@ impl Sequence {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::catalog) struct ResolvedMacro {
+    pub id: u16,
+    pub stamp: crate::device::MacroStamp,
+}
+
+impl ResolvedMacro {
+    pub fn checked_id(self, l: &mut Link) -> Result<u16> {
+        ensure!(
+            l.macro_ids()?.contains(&self.id) && l.matches_macro_stamp(self.id, self.stamp)?,
+            "The profile or macro changed. Review this assignment again."
+        );
+        Ok(self.id)
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(in crate::catalog) struct Plan {
-    existing: BTreeMap<String, u16>,
+    existing: BTreeMap<String, ResolvedMacro>,
     pending: BTreeMap<String, Sequence>,
     pub(super) retained: BTreeMap<String, Vec<u16>>,
     ids: BTreeSet<u16>,
 }
 impl Plan {
-    pub fn matches(&self, ids: &BTreeMap<String, u16>) -> bool {
+    // A manual activation just searched the directory for all requested
+    // names. Re-read the exact match here instead of unrelated headers.
+    // Review uses ascending IDs, live selection uses device order. On a
+    // changed or differently ordered directory keep the ordinary search.
+    pub fn recheck_match(
+        &self,
+        l: &mut Link,
+        ids: &[u16],
+        wanted: &Sequence,
+    ) -> Result<Option<ResolvedMacro>> {
+        if !self.ids.iter().eq(ids) {
+            return Ok(None);
+        }
+        let Some(&found) = self.existing.get(&wanted.name) else {
+            return Ok(None);
+        };
+        let candidate = l.macro_candidate(found.id)?;
+        ensure!(
+            candidate.name() == wanted.name
+                && candidate.matching_stamp(wanted)? == Some(found.stamp),
+            "The profile or macro changed. Review this assignment again."
+        );
+        Ok(Some(found))
+    }
+
+    pub fn matches(&self, ids: &BTreeMap<String, ResolvedMacro>) -> bool {
         self.pending.is_empty() && self.existing == *ids
     }
     pub fn missing(&self) -> impl Iterator<Item = &String> {
@@ -85,10 +126,14 @@ impl Plan {
         let mut existing = BTreeMap::new();
         let mut retained = BTreeMap::<String, Vec<u16>>::new();
         for &id in &ids {
-            let name = l.macro_name(id)?;
-            if let Some(seq) = wanted.get(&name) {
-                if seq.matches_onboard(&l.read_macro_body(id)?) {
-                    existing.insert(name.clone(), id);
+            if wanted.is_empty() {
+                break;
+            }
+            let candidate = l.macro_candidate(id)?;
+            if let Some(seq) = wanted.get(candidate.name()) {
+                let name = seq.name.clone();
+                if let Some(stamp) = candidate.matching_stamp(seq)? {
+                    existing.insert(name.clone(), ResolvedMacro { id, stamp });
                     wanted.remove(&name);
                 } else {
                     retained.entry(name).or_default().push(id);
@@ -124,16 +169,12 @@ impl Plan {
         Ok(limit)
     }
 
-    pub fn resolve(&self, l: &mut Link, inventory: &Inventory) -> Result<BTreeMap<String, u16>> {
-        self.resolve_checked(l, inventory, |_| Ok(()))
-    }
-
     pub fn resolve_checked(
         &self,
         l: &mut Link,
         inventory: &Inventory,
         check: impl Fn(&mut Link) -> Result<()>,
-    ) -> Result<BTreeMap<String, u16>> {
+    ) -> Result<BTreeMap<String, ResolvedMacro>> {
         let mut out = self.existing.clone();
         if !self.pending.is_empty() {
             let limit = self.capacity(l)?;
@@ -151,10 +192,6 @@ impl Plan {
             );
             for (seq, id) in self.pending.values().zip(free) {
                 inventory.recheck(l)?;
-                ensure!(
-                    l.macro_ids()?.into_iter().collect::<BTreeSet<_>>() == ids,
-                    "Macro slots changed after review"
-                );
                 let (bytes, count) = seq.encode_and_count()?;
                 let current = l.flash_space()?;
                 ensure!(
@@ -163,10 +200,16 @@ impl Plan {
                     "Available memory changed"
                 );
                 check(l)?;
+                // Checking the original buttons can read every linked macro.
+                // An ID that was free before that scan may now be occupied.
+                ensure!(
+                    l.macro_ids()?.into_iter().collect::<BTreeSet<_>>() == ids,
+                    "Macro slots changed after review"
+                );
                 inventory.check(l)?;
-                l.upload_into(id, seq, &bytes, count)?;
+                let stamp = l.upload_into(id, seq, &bytes, count)?;
                 ids.insert(id);
-                out.insert(seq.name.clone(), id);
+                out.insert(seq.name.clone(), ResolvedMacro { id, stamp });
             }
         }
         Ok(out)
@@ -181,7 +224,7 @@ pub struct ButtonUpload {
     inventory: Inventory,
     plan: Plan,
     target: buttons::Target,
-    before: [u8; 7],
+    before: buttons::UploadTarget,
     binding: crate::bindings::Binding,
 }
 impl ButtonUpload {
@@ -193,12 +236,13 @@ impl ButtonUpload {
             plan.pending.len() == 1,
             "The macro list changed. Read this button again."
         );
+        let before = target.upload_target(l, edit.old, &plan.ids)?;
         inventory.check(l)?;
         Ok(Self {
             inventory,
             plan,
             target,
-            before: edit.old,
+            before,
             binding: edit.binding.clone(),
         })
     }
@@ -214,7 +258,21 @@ impl ButtonUpload {
             *self == Self::review(l, target, edit)?,
             "Device, assignment or macro changed. Review it again."
         );
-        let ids = self.plan.resolve(l, &self.inventory)?;
+        // The reference scan can visit every key in every bank. Confirm
+        // the reviewed live assignment and active bank before allocating.
+        let ids = self.plan.resolve_checked(l, &self.inventory, |link| {
+            ensure!(
+                target.upload_target(link, edit.old, &self.plan.ids)? == self.before,
+                "Device, assignment or macro changed. Review it again."
+            );
+            self.inventory.check_identity(link, self.inventory.active)?;
+            ensure!(
+                profile_mode(link, supported(link)?)?
+                    == (self.inventory.driver, self.inventory.short_mode),
+                "Device mode changed"
+            );
+            Ok(())
+        })?;
         let seq = edit.sequence.as_ref().context("No macro selected")?;
         ensure!(
             Plan::review(l, vec![seq.name.clone()], std::slice::from_ref(seq))?.matches(&ids),

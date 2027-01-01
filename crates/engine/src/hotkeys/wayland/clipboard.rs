@@ -1,6 +1,6 @@
 //! Offer only an approved text block. No SelectionRead, clipboard history,
 //! or text sent as key sequences (in particular no synthesized Return).
-//! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Clipboard.html
+//! <https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Clipboard.html>
 use super::*;
 use std::{io::Write, os::fd::OwnedFd};
 
@@ -136,7 +136,7 @@ async fn transfer(access: &Access, serial: u32, text: Text) -> Result<()> {
             &(&wire.remote, serial),
         )
         .await?;
-    let raw: zbus::zvariant::OwnedFd = reply.body().deserialize()?;
+    let raw: zbus::OwnedFd = reply.body().deserialize()?;
     ensure!(access.active(), DENIED);
     text.send(OwnedFd::from(raw)).await
 }
@@ -207,20 +207,13 @@ impl Access {
             session.offer(text)?;
             return self.check_text();
         }
-        let options = Options::from([("mime_types", Value::from(FORMATS.to_vec()))]);
+        let options = Options::from([("mime_types", Variant::from(FORMATS.to_vec()))]);
         let wire = self.wire()?;
-        let bus = zbus::blocking::Connection::from(wire.bus.clone());
         {
             let mut current = offer.current.lock().unwrap();
             *current = Some(text);
         }
-        if let Err(error) = bus.call_method(
-            Some(wire.owner.as_str()),
-            ROOT,
-            Some(CLIP),
-            "SetSelection",
-            &(&wire.remote, options),
-        ) {
+        if let Err(error) = wire.send(CLIP, "SetSelection", &(&wire.remote, options)) {
             offer.current.lock().unwrap().take();
             return Err(error).context("Could not set the clipboard");
         }

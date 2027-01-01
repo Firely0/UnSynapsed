@@ -9,7 +9,7 @@ mod language;
 #[cfg(any(test, target_os = "macos"))]
 pub(super) mod mac_permissions;
 mod preferences;
-pub(crate) use preferences::DesktopStartup;
+pub(crate) use preferences::{DesktopStartup, ImportTarget};
 pub(super) use preferences::{WorkspaceRepair, WorkspaceSave};
 #[cfg(target_os = "linux")]
 pub(super) use preferences::{desktop_exec, personal_entry};
@@ -32,6 +32,9 @@ pub(super) struct Desktop {
     // A saved shortcut may point to a card inside a longer, scrollable page.
     reveal_card: Option<Screen>,
     pub message: Option<String>,
+    // A stopped fan rule can need immediate attention even when a different
+    // dialog, editor or muted notification owns the ordinary status text.
+    pub(super) cooling_alerts: std::collections::VecDeque<String>,
     pub(super) guide: Option<guides::Guide>,
     pub hide_notices: bool,
     prefs: preferences::State,
@@ -377,12 +380,15 @@ impl App {
         if self.report.showing() || self.audio_route.recovery_dialog(ctx) {
             return;
         }
-        let Some(message) = self.desk.message.as_ref().map(notice) else {
+        let alert = self.desk.cooling_alerts.front();
+        let Some(message) = alert.or(self.desk.message.as_ref()).map(notice) else {
             return;
         };
+        let cooling = alert.is_some();
         let bounds = ctx.content_rect();
         let mut read = false;
-        let m = Modal::new(Id::new("info")).show(ctx, |ui| {
+        let id = if cooling { "cooling-alert" } else { "info" };
+        let m = Modal::new(Id::new(id)).show(ctx, |ui| {
             ui.set_width((bounds.width() - 62.).clamp(200., 420.));
             heading(ui, crate::APP_NAME);
             ScrollArea::vertical()
@@ -395,6 +401,9 @@ impl App {
                     ui.label(message);
                     ui.add_space(5.);
                 });
+            if cooling {
+                return command(ui, tr("Close")).clicked();
+            }
             let review = self.mouse_review();
             if review.is_some()
                 || self.switch_report_prompt()
@@ -421,6 +430,12 @@ impl App {
             }
             command(ui, tr("Close")).clicked()
         });
+        if cooling {
+            if m.inner {
+                self.desk.cooling_alerts.pop_front();
+            }
+            return;
+        }
         if m.inner
             && let Some(message) = &self.desk.message
         {
@@ -436,7 +451,9 @@ impl App {
         }
     }
     pub(super) fn jump(&mut self, forward: bool) {
-        if self.defer_assignment(assignment::Leave::Back(forward)) {
+        if self.desk.destination(forward).is_none()
+            || self.defer_assignment(assignment::Leave::Back(forward))
+        {
             return;
         }
         if self.recorder.is_some() || self.editor.game_take.is_some() {
@@ -479,6 +496,7 @@ impl App {
             self.product.stop_previews();
             self.product.oled.leave();
             self.desk.reveal_card = None;
+            self.desk.arranging = false;
             self.page = location.page;
             self.restore_game_location(location.games);
             if let Some(pos) = location.device {
@@ -534,7 +552,7 @@ impl App {
         );
         if drag.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
-        } else if drag.drag_started() {
+        } else if primary_pointer(&drag) && drag.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         for i in 0..3 {
@@ -581,40 +599,47 @@ impl App {
         }
         for i in 0..2 {
             let c = o + vec2(18. + i as f32 * 40., 60.);
-            let res = hit(
-                ui,
-                Rect::from_center_size(c, Vec2::splat(30.)),
-                ("history", i),
-            );
-            let available = if i == 0 {
-                !self.desk.back.is_empty()
+            let col = if self.desk.destination(i == 1).is_some() {
+                let res = icon_button(
+                    hit(
+                        ui,
+                        Rect::from_center_size(c, Vec2::splat(30.)),
+                        ("history", i),
+                    ),
+                    if i == 0 {
+                        tr("Navigate back")
+                    } else {
+                        tr("Navigate forward")
+                    },
+                );
+                if res.clicked() {
+                    self.jump(i == 1);
+                }
+                if res.hovered() { GREEN } else { INK }
             } else {
-                !self.desk.forward.is_empty()
-            };
-            let col = if !available {
                 EDGE
-            } else if res.hovered() {
-                GREEN
-            } else {
-                INK
             };
             let dx = if i == 0 { 2.5 } else { -2.5 };
             for dy in [-5., 5.] {
                 ui.painter()
                     .line_segment([c + vec2(dx, dy), c - vec2(dx, 0.)], Stroke::new(2., col));
             }
-            if res.clicked() {
-                self.jump(i == 1);
-            }
         }
         self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
-        if hit(ui, rect(o, 83., 45., 30., 30.), "refresh")
+        let refresh = hit(
+            ui,
+            rect(o, 83., 45., 30., 30.),
+            ("refresh", self.page, self.hardware.selected),
+        );
+        let label = match self.page {
+            Screen::Macro => tr("Refresh the macro library"),
+            Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
+            _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
+        };
+        refresh.widget_info(|| WidgetInfo::labeled(WidgetType::Button, refresh.enabled(), label));
+        if refresh
             .on_hover_ui(|ui| {
-                ui.label(match self.page {
-                    Screen::Macro => tr("Refresh the macro library"),
-                    Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
-                    _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
-                });
+                ui.label(label);
                 if self.page == Screen::Dashboard && self.devices.current.is_none() {
                     ui.weak(format!(
                         "{} > {}",
@@ -692,7 +717,7 @@ impl App {
         let count = count + usize::from(!self.app_audio.is_empty());
         let width = (language.left() - center.x - 12.) * 2.;
         let width = if count > 0 {
-            let reserved = o.x + 135. + 36. * count as f32;
+            let reserved = o.x + 135. + SESSION_ICON_WIDTH * count as f32;
             width.min(((center.x - reserved) * 2.).max(32.))
         } else {
             width
@@ -707,30 +732,30 @@ impl App {
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
         let mut start = o + vec2(135., 60.);
-        let wide = title_rect.left() - start.x > 115. * count as f32;
-        if bridge {
-            if stop_session(ui, start, wide, "Chroma Link", tr("Stop lighting bridge")) {
-                self.stop_bridge();
+        // Reserve every icon before adding translated captions. Leave four
+        // points between each caption and the next icon's 14-point radius.
+        let mut room = title_rect.left() - start.x - SESSION_ICON_WIDTH * count as f32;
+        let mut stop = |id, label: &str, hint: &str| {
+            let width = (17. + text_width(ui, label, 13.) + 4. + 14.).max(115.);
+            let extra = width - SESSION_ICON_WIDTH;
+            let wide = room >= extra;
+            let clicked = stop_session(ui, start, id, wide, label, hint);
+            start.x += SESSION_ICON_WIDTH;
+            if wide {
+                start.x += extra;
+                room -= extra;
             }
-            start.x += if wide { 115. } else { 36. };
+            clicked
+        };
+        if bridge && stop("bridge", "Chroma Link", tr("Stop lighting bridge")) {
+            self.stop_bridge();
         }
-        if self.meter_active() {
-            if stop_session(
-                ui,
-                start,
-                wide && text_width(ui, tr("Audio Meter"), 13.) <= 87.,
-                tr("Audio Meter"),
-                tr("Stop Audio Meter"),
-            ) {
-                self.stop_meter();
-            }
-            start.x += if wide { 115. } else { 36. };
+        if self.meter_active() && stop("meter", tr("Audio Meter"), tr("Stop Audio Meter")) {
+            self.stop_meter();
         }
-        if self.freyja.active() {
-            if stop_session(
-                ui,
-                start,
-                wide,
+        if self.freyja.active()
+            && stop(
+                "haptics",
                 tr("Haptics"),
                 if self.freyja.game_active() {
                     tr("Stop game haptics")
@@ -739,45 +764,34 @@ impl App {
                 } else {
                     tr("Stop audio pulses and close the playback monitor")
                 },
-            ) {
-                let game = self.freyja.game_active();
-                self.freyja.stop();
-                self.hardware.message = if game {
-                    "Game haptics stopped."
-                } else {
-                    "Audio pulses stopped."
-                }
-                .into();
+            )
+        {
+            let game = self.freyja.game_active();
+            self.freyja.stop();
+            self.hardware.message = if game {
+                "Game haptics stopped."
+            } else {
+                "Audio pulses stopped."
             }
-            start.x += if wide { 115. } else { 36. };
+            .into();
         }
-        if let Some(s) = &self.mixer.session {
-            if stop_session(
-                ui,
-                start,
-                wide,
+        if let Some(s) = &self.mixer.session
+            && stop(
+                "mixer",
                 if s.started() {
                     tr("Mixer live")
                 } else {
                     tr("Opening…")
                 },
                 tr("Stop Stream Mixer and close audio inputs"),
-            ) {
-                s.stop();
-            }
-            start.x += if wide { 115. } else { 36. };
+            )
+        {
+            s.stop();
         }
-        if self.audio_route.active() {
-            if stop_session(
-                ui,
-                start,
-                wide,
-                tr("Surround"),
-                tr("Stop audio preview or routing"),
-            ) {
-                self.audio_route.stop();
-            }
-            start.x += if wide { 115. } else { 36. };
+        if self.audio_route.active()
+            && stop("route", tr("Surround"), tr("Stop audio preview or routing"))
+        {
+            self.audio_route.stop();
         }
         if let Some(s) = &self.surround {
             let label = if !s.opened() {
@@ -789,10 +803,9 @@ impl App {
             } else {
                 tr("Surround")
             };
-            if stop_session(ui, start, wide, label, tr("Stop audio preview or routing")) {
+            if stop("surround", label, tr("Stop audio preview or routing")) {
                 s.stop();
             }
-            start.x += if wide { 115. } else { 36. };
         }
         if !self.app_audio.is_empty() {
             let label = if self
@@ -807,27 +820,28 @@ impl App {
             } else {
                 tr("App audio")
             };
-            if stop_session(ui, start, wide, label, tr("Stop audio processing for apps")) {
+            if stop("apps", label, tr("Stop audio processing for apps")) {
                 for s in self.app_audio.values() {
                     s.stop();
                 }
             }
-            start.x += if wide { 115. } else { 36. };
         }
         if let Some((label, hint)) = self.keyboard_block_status()
-            && stop_session(ui, start, wide, label, &hint)
+            && stop("keyboard", label, &hint)
         {
             self.user_stop_keyboard_blocks();
         }
         for (i, s) in ["grid", "gear", "home"].into_iter().enumerate() {
             let c = o + vec2(w - 108. + i as f32 * 44., 60.);
             self.artwork.symbol(ui, s, c, [26., 18., 20.][i]);
-            if hit(
-                ui,
-                Rect::from_center_size(c, Vec2::splat(29.)),
-                ("utility", i),
+            if icon_button(
+                hit(
+                    ui,
+                    Rect::from_center_size(c, Vec2::splat(29.)),
+                    ("utility", i),
+                ),
+                tr(["Devices & Modules", "Settings", "Local profiles"][i]),
             )
-            .on_hover_text(tr(["Devices & Modules", "Settings", "Local profiles"][i]))
             .clicked()
             {
                 self.go([Screen::Devices, Screen::Settings, Screen::Profiles][i]);
@@ -940,9 +954,11 @@ impl App {
             );
             if group == Workspace::Mouse && self.supports_onboard() {
                 self.artwork.symbol(ui, "memory", o + vec2(333., 101.), 18.);
-                if hit(ui, rect(o, 320., 87., 26., 28.), "onboard")
-                    .on_hover_text(tr("Onboard profiles"))
-                    .clicked()
+                if icon_button(
+                    hit(ui, rect(o, 320., 87., 26., 28.), "onboard"),
+                    tr("Onboard profiles"),
+                )
+                .clicked()
                 {
                     self.open_onboard();
                 }
@@ -952,7 +968,7 @@ impl App {
             }
             self.artwork
                 .symbol(ui, "help", o + vec2(w - 21., 101.), 20.);
-            if hit(ui, rect(o, w - 32., 90., 22., 22.), "help").clicked() {
+            if icon_button(hit(ui, rect(o, w - 32., 90., 22., 22.), "help"), tr("Help")).clicked() {
                 let help = if group == Workspace::Dock {
                     tr(
                         "Choose a dock profile to review its lighting before writing it. Change a single control to save just that setting.",
@@ -1070,7 +1086,9 @@ impl App {
             ));
             label_at(ui, o, 50., y + 13., label);
             let toggle = hit(ui, b, ("dashboard-section", section));
-            toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            toggle.widget_info(|| {
+                WidgetInfo::selected(WidgetType::Button, toggle.enabled(), open, label)
+            });
             if toggle.clicked() {
                 let mut next = self.dashboard_layout().clone();
                 next.collapsed[section] = open;
@@ -1170,7 +1188,9 @@ impl App {
                         },
                         |l| trf!("Saved Wi-Fi light · {0}", l.suffix()),
                     );
-                    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &title));
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, response.enabled(), &title)
+                    });
                     let image = card_content(
                         ui,
                         &response,
@@ -1227,7 +1247,7 @@ impl App {
                     ][i];
                     self.artwork.symbol(ui, icon, center, 101.);
                     response.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, true, tr(MODULES[i]))
+                        WidgetInfo::labeled(WidgetType::Button, response.enabled(), tr(MODULES[i]))
                     });
                     let title = ui.painter().layout(
                         tr(MODULES[i]).to_string(),
@@ -1644,7 +1664,20 @@ impl App {
         });
     }
 }
-fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) -> bool {
+pub(super) fn icon_button(response: Response, label: &str) -> Response {
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), label));
+    response.on_hover_text(label)
+}
+
+const SESSION_ICON_WIDTH: f32 = 36.;
+fn stop_session(
+    ui: &mut Ui,
+    center: Pos2,
+    id: &'static str,
+    wide: bool,
+    label: &str,
+    hint: &str,
+) -> bool {
     let mut area = Rect::from_center_size(center, Vec2::splat(28.));
     if wide {
         let label = text(
@@ -1657,7 +1690,7 @@ fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) 
         );
         area = area.union(label);
     }
-    let button = hit(ui, area, ("session-stop", center.x.to_bits())).on_hover_text(hint);
+    let button = icon_button(hit(ui, area, ("session-stop", id)), hint);
     let color = if button.hovered() {
         Color32::WHITE
     } else {
@@ -1715,8 +1748,12 @@ fn card_content(
     }
 }
 
-pub(super) fn tab(ui: &mut Ui, b: Rect, t: &str, current: bool) -> bool {
-    let resp = hit(ui, b, ("section", t));
+pub(super) fn tab(ui: &mut Ui, b: Rect, id: impl AsIdSalt, t: &str, current: bool) -> bool {
+    // Several destinations share a caption, even within one language.
+    let resp = hit(ui, b, ("section", id));
+    resp.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, resp.enabled(), current, t)
+    });
     if current {
         ui.painter().rect_filled(b, 16, GREEN);
     }
@@ -1784,7 +1821,13 @@ fn page_tabs(
     let mut action = None;
     let mut x = start;
     for (page, title, width) in visible {
-        if tab(ui, rect(o, x, 87., width, 28.), title, current == page) {
+        if tab(
+            ui,
+            rect(o, x, 87., width, 28.),
+            page,
+            title,
+            current == page,
+        ) {
             action = Some(page);
         }
         x += width + 20.;
@@ -1794,7 +1837,11 @@ fn page_tabs(
         menu.menu_button(RichText::new("•••").size(14.), |ui| {
             ui.set_max_width(240.);
             for (page, title) in hidden {
-                if ui.selectable_label(current == page, title).clicked() {
+                if ui
+                    .push_id(page, |ui| ui.selectable_label(current == page, title))
+                    .inner
+                    .clicked()
+                {
                     action = Some(page);
                     ui.close();
                 }
@@ -1808,6 +1855,140 @@ fn page_tabs(
 mod tests {
     use super::*;
     use crate::worker::Inventory;
+
+    fn header_frame(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
+        crate::ui::offscreen_frame(
+            ctx,
+            RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 940.)),
+                events,
+                ..Default::default()
+            },
+            |ui| app.header(ui),
+        )
+    }
+
+    fn click(pos: Pos2, pressed: bool) -> Event {
+        crate::ui::test_input::button(pos, PointerButton::Primary, pressed)
+    }
+
+    #[test]
+    fn switching_pages_between_press_and_release_does_not_activate_a_different_devices_tab() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.go(Screen::Games);
+        let out = header_frame(&ctx, &mut app, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == tr("DEVICES") => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        header_frame(&ctx, &mut app, vec![Event::PointerMoved(pos)]);
+        header_frame(&ctx, &mut app, vec![click(pos, true)]);
+        app.go(Screen::Settings);
+        header_frame(&ctx, &mut app, vec![click(pos, false)]);
+        assert_eq!(app.page, Screen::Settings);
+    }
+
+    #[test]
+    fn title_drag_requires_an_uninterrupted_primary_press() {
+        use crate::ui::test_input::button;
+        for mixed in [false, true] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            let start = pos2(1080., 19.);
+            header_frame(&ctx, &mut app, vec![Event::PointerMoved(start)]);
+            if mixed {
+                header_frame(
+                    &ctx,
+                    &mut app,
+                    vec![button(start, PointerButton::Secondary, true)],
+                );
+            }
+            header_frame(&ctx, &mut app, vec![click(start, true)]);
+            let out = header_frame(
+                &ctx,
+                &mut app,
+                vec![Event::PointerMoved(start + vec2(40., 0.))],
+            );
+            assert_eq!(
+                out.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::StartDrag),
+                !mixed
+            );
+        }
+    }
+
+    #[test]
+    fn translated_session_captions_fit_before_the_next_stop_button() {
+        use crate::catalog::levels::{
+            Flow::Capture,
+            surround::{Mode, Session},
+        };
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let mut monitor = Session::simulated_monitor(0x560, Default::default());
+        monitor.mode = Mode::Sidetone;
+        app.surround = Some(monitor);
+        app.app_audio
+            .insert(Capture, Session::simulated_app_mic(0x555).into());
+        for language in Language::ALL {
+            language.labels(|| {
+                configure_fonts(&ctx);
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 600.)),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.header(ui);
+                        let area = |id: &str| {
+                            ctx.read_response(ui.id().with(("session-stop", id)))
+                                .unwrap()
+                                .rect
+                        };
+                        let first = area("surround");
+                        let next = area("apps");
+                        assert!(
+                            first.width() > 28. && first.right() < next.left(),
+                            "{language:?} {first:?} {next:?}"
+                        );
+                    },
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn releasing_stop_does_not_close_another_session_that_moved_into_its_place() {
+        use crate::catalog::levels::{Flow::Capture, surround::Session};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.surround = Some(Session::simulated_monitor(0x560, Default::default()));
+        app.app_audio
+            .insert(Capture, Session::simulated_app_mic(0x555).into());
+        let pos = pos2(135., 60.);
+        header_frame(&ctx, &mut app, vec![Event::PointerMoved(pos)]);
+        header_frame(&ctx, &mut app, vec![click(pos, true)]);
+        app.surround = None;
+        header_frame(&ctx, &mut app, vec![click(pos, false)]);
+        assert!(app.app_audio[&Capture].opened());
+        header_frame(&ctx, &mut app, vec![click(pos, true)]);
+        let out = header_frame(&ctx, &mut app, vec![click(pos, false)]);
+        assert!(!app.app_audio[&Capture].opened());
+        assert!(out.platform_output.events.iter().any(|e| {
+            let info = e.widget_info();
+            info.typ == WidgetType::Button
+                && info.label.as_deref() == Some(tr("Stop audio processing for apps"))
+        }));
+    }
 
     fn labels(ctx: &Context, app: &mut App) -> Vec<String> {
         crate::ui::offscreen_frame(

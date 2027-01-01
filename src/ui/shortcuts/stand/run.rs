@@ -149,7 +149,7 @@ impl App {
             Action::Game(id, p) => {
                 self.stand_game(&id, &p)
                     .context("The linked game changed. Review this action.")?;
-                self.launch_from_stand(ctx, t.time, p)?;
+                self.launch_from_stand(ctx, t.time.instant(), p)?;
             }
             Action::Pause => {
                 let rules = self.stand_rules();
@@ -169,26 +169,37 @@ impl App {
                     target.matches_program(game),
                     "The linked game is not in front. Pause skipped."
                 );
-                self.stand_macro(t.time, target, self.stand_origin(t.event, &t.action)?)?;
+                self.stand_macro(
+                    t.time.instant(),
+                    target,
+                    self.stand_origin(t.event, &t.action)?,
+                )?;
             }
-            Action::Macro(..) => {
-                self.stand_macro(t.time, window()?, self.stand_origin(t.event, &t.action)?)?
-            }
+            Action::Macro(..) => self.stand_macro(
+                t.time.instant(),
+                window()?,
+                self.stand_origin(t.event, &t.action)?,
+            )?,
             Action::Shortcut(chord, ref id) => {
                 let d = self
                     .stand_shortcut(chord, id)
                     .cloned()
                     .context("The shortcut changed. Select it again.")?;
                 match d {
-                    Destination::Launch(target) => self.launch_from_stand(ctx, t.time, target)?,
+                    Destination::Launch(target) => {
+                        self.launch_from_stand(ctx, t.time.instant(), target)?
+                    }
                     Destination::Macro {
                         method: Playback::Once,
                         ..
-                    } => {
-                        self.stand_macro(t.time, window()?, self.stand_origin(t.event, &t.action)?)?
-                    }
+                    } => self.stand_macro(
+                        t.time.instant(),
+                        window()?,
+                        self.stand_origin(t.event, &t.action)?,
+                    )?,
                     Destination::Local(local) => {
-                        let target = self.stand_input(window()?, t.time, EventInput::Local)?;
+                        let target =
+                            self.stand_input(window()?, t.time.instant(), EventInput::Local)?;
                         let source = Initiator::Stand(self.stand_origin(t.event, &t.action)?);
                         self.run_local_shortcut(*local, source, t.time, Some(&target))?;
                     }
@@ -199,11 +210,21 @@ impl App {
                                     self.shortcuts.playing.is_none(),
                                     "Another macro is playing."
                                 );
-                                Some(self.stand_input(window()?, t.time, EventInput::Text)?)
+                                Some(self.stand_input(
+                                    window()?,
+                                    t.time.instant(),
+                                    EventInput::Text,
+                                )?)
                             } else {
                                 None
                             };
-                        self.run_shortcut(ctx, chord, other, t.time, target.as_ref());
+                        self.run_shortcut(
+                            ctx,
+                            chord,
+                            other,
+                            DevicePress::Stand(t.time),
+                            target.as_ref(),
+                        );
                     }
                 }
             }

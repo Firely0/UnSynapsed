@@ -161,15 +161,15 @@ fn game_release_keeps_the_edition_check_even_over_a_zone_effect() -> Result<()> 
                 assert!(count >= 7);
                 let target = Output::Product(pid);
                 let mut bank = Bank::default();
-                bank.0.insert(target, p);
+                bank.players.insert(target, p);
                 if changed {
                     state.borrow_mut().variant = 129;
                     assert!(bank.end_games(&Default::default()).is_err());
-                    assert!(bank.0.is_empty());
+                    assert!(bank.players.is_empty());
                     assert_eq!(state.borrow().writes.len(), count);
                 } else {
                     bank.end_games(&Default::default())?;
-                    let p = bank.0.remove(&target).unwrap();
+                    let p = bank.players.remove(&target).unwrap();
                     assert!(p.game.is_none());
                     p.restore()?;
                     assert!(state.borrow().writes.len() > count);

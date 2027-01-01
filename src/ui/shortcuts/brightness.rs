@@ -3,7 +3,6 @@
 use super::*;
 use crate::brightness::{Request, Targets, Turns};
 use crate::catalog::scenes;
-use std::time::Instant;
 
 pub(super) fn label(action: backlight::Action) -> &'static str {
     match action {
@@ -14,7 +13,8 @@ pub(super) fn label(action: backlight::Action) -> &'static str {
 }
 
 struct Burst {
-    start: Instant,
+    deadline: DevicePress,
+    generation: u64,
     keys: BTreeMap<Chord, backlight::Action>,
     request: Request,
     lights: room::Levels,
@@ -98,7 +98,19 @@ impl App {
         }
     }
 
-    pub(super) fn queue_brightness(&mut self, key: Chord, action: backlight::Action, at: Instant) {
+    pub(super) fn queue_brightness(
+        &mut self,
+        key: Chord,
+        action: backlight::Action,
+        press: DevicePress,
+    ) {
+        if !press.fresh() {
+            return;
+        }
+        let at = press.at().instant();
+        let Some(generation) = self.shortcut_generation(at) else {
+            return;
+        };
         let targets = self.brightness_targets();
         let lights = self.light_press(key, &Destination::GlobalBrightness(action), at);
         if targets.is_empty() && lights.empty() {
@@ -106,13 +118,17 @@ impl App {
             return;
         }
         let pending = &mut self.shortcuts.levels;
-        if pending.waiting.as_ref().is_some_and(|b| {
-            b.request.targets != targets || b.start.elapsed() > Duration::from_millis(300)
-        }) {
+        if pending
+            .waiting
+            .as_ref()
+            .is_some_and(|b| b.request.targets != targets || !b.deadline.fresh())
+        {
             pending.clear();
         }
+        let deadline = press.brightness_deadline(pending.waiting.as_ref().map(|b| b.deadline));
         let b = pending.waiting.get_or_insert_with(|| Burst {
-            start: Instant::now(),
+            deadline,
+            generation,
             keys: BTreeMap::new(),
             lights: Default::default(),
             request: Request {
@@ -121,6 +137,7 @@ impl App {
             },
         });
         if b.request.turns.push(action) {
+            b.deadline = deadline;
             b.keys.insert(key, action);
             b.lights.push(key, action, lights);
         }
@@ -132,7 +149,9 @@ impl App {
         let Some(b) = self.shortcuts.levels.waiting.take() else {
             return;
         };
-        if b.start.elapsed() > Duration::from_millis(300)
+        let at = b.deadline;
+        if !at.fresh()
+            || self.input_generation() != Some(b.generation)
             || b.request.targets != self.brightness_targets()
             || !b.keys.iter().all(|(key, action)| {
                 self.global_links().iter().any(|l| {
@@ -144,11 +163,17 @@ impl App {
         {
             return;
         }
-        b.lights.flush(self, b.start);
+        b.lights.flush(self, at.at().instant());
         if b.request.targets.is_empty() {
             return;
         }
-        self.send(Job::GlobalBrightness(b.request));
+        self.send(Job::GlobalBrightness(
+            b.request,
+            ShortcutPress {
+                at,
+                generation: b.generation,
+            },
+        ));
         self.shortcuts.levels.running = self.pending.is_some();
     }
     pub(in crate::ui) fn brightness_received(&mut self) {
@@ -160,6 +185,85 @@ impl App {
 mod tests {
     use super::*;
     use crate::catalog::units::Unit;
+
+    #[test]
+    fn dial_turns_keep_the_earliest_deadline_including_a_delayed_stand_action() {
+        let now = std::time::Instant::now();
+        let turn = DevicePress::Key((now - Duration::from_millis(100)).into());
+        let first = turn.brightness_deadline(None);
+        assert_eq!(first, DevicePress::Brightness(turn.at()));
+        assert_eq!(
+            DevicePress::Key(now.into()).brightness_deadline(Some(first)),
+            first
+        );
+        let stand = DevicePress::Stand((now - Duration::from_millis(1_900)).into());
+        assert_eq!(stand.brightness_deadline(Some(first)), stand);
+        assert_eq!(turn.brightness_deadline(Some(stand)), stand);
+        let delayed = DevicePress::Stand((now - Duration::from_secs(1)).into());
+        assert!(matches!(
+            delayed.brightness_deadline(None),
+            DevicePress::Brightness(_)
+        ));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn resume_drops_only_the_old_burst_and_a_late_turn_cannot_join_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, script) = App::scripted(&Context::default());
+        app.test_desktop(&dir);
+        let pid = 0x026c;
+        let key = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        let action = backlight::Action::Up;
+        app.hardware.connected.push(pid);
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"keyboard", 1));
+        assert!(app.save_global_links(vec![Link {
+            chord: key,
+            enabled: true,
+            action: Destination::GlobalBrightness(action)
+        }]));
+        let stale = std::time::Instant::now() - Duration::from_millis(301);
+        app.run_shortcut(
+            &Context::default(),
+            key,
+            Destination::GlobalBrightness(action),
+            DevicePress::Key(stale.into()),
+            None,
+        );
+        assert!(
+            app.shortcuts.levels.waiting.is_none(),
+            "an expired turn got a new deadline"
+        );
+        let old = DevicePress::Key(PressTime::now());
+        app.queue_brightness(key, action, old);
+        assert!(app.shortcuts.levels.waiting.is_some());
+        app.hybrid_power_changed(false, 4);
+        app.flush_brightness();
+        assert!(script.next_request().is_none());
+        let fresh = DevicePress::Key(
+            (app.shortcuts.power_changed_at.unwrap() + Duration::from_millis(1)).into(),
+        );
+        app.queue_brightness(key, action, fresh);
+        app.queue_brightness(key, action, old);
+        let start = fresh.at();
+        app.flush_brightness();
+        let Some((_, Job::GlobalBrightness(request, press), _)) = script.next_request() else {
+            panic!("missing fresh burst")
+        };
+        assert_eq!(press.generation, 4);
+        assert_eq!(press.at, DevicePress::Brightness(start));
+        let (unit, slot) = request.targets.products[&pid];
+        let next = crate::brightness::Memory::default()
+            .program(request.scope(pid, unit, slot), 1, 5, 50, |_| Ok(()))
+            .unwrap();
+        assert_eq!(next, 51, "only the fresh turn should raise brightness");
+        assert!(script.next_request().is_none());
+    }
 
     #[test]
     fn brightness_burst_binds_each_observed_profile_and_shared_dock() {

@@ -171,11 +171,31 @@ impl Light {
             .is_some_and(|t| t.convert(k) != t.current())
     }
     pub fn color_changed(&self, rgb: [u8; 3]) -> bool {
+        self.color
+            .and_then(|c| c.target(rgb))
+            .is_some_and(|p| self.xy_changed(p))
+    }
+    pub(super) fn xy_changed(&self, p: Xy) -> bool {
         self.color.is_some_and(|c| {
-            c.target(rgb).is_some_and(|p| {
-                p.dist2(c.xy) > 1e-8 || self.temperature.and_then(Temperature::current).is_some()
-            })
+            p.dist2(c.xy) > 1e-8 || self.temperature.and_then(Temperature::current).is_some()
         })
+    }
+    pub(super) fn confirms_color(&self, before: &Self, target: Xy) -> bool {
+        let Some(color) = self.color else {
+            return false;
+        };
+        if !color.xy.valid()
+            || color.xy.dist2(target) >= 0.000004
+            || self.temperature.is_some_and(|t| t.mirek_valid)
+        {
+            return false;
+        }
+        // A white point can have exactly the requested xy. In that case
+        // require the bridge to report the switch out of temperature mode.
+        if before.temperature.is_some_and(|t| t.mirek_valid) {
+            return self.temperature.is_some();
+        }
+        before.color.is_some_and(|old| old.xy != color.xy)
     }
 }
 impl Bridge {

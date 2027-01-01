@@ -5,6 +5,7 @@ use crate::catalog::system::cooling::profile::{Curve, Point, Sensor};
 struct Graph {
     gpu: bool,
     selected: Option<usize>,
+    point_press: Option<(u64, Point)>,
     rpm: bool,
     fahrenheit: bool,
 }
@@ -22,14 +23,22 @@ fn speed(rpm: u16, max: u16, absolute: bool) -> String {
         format!("{}%", (f32::from(rpm) * 100. / f32::from(max)).round())
     }
 }
-pub(super) fn edit(ui: &mut Ui, pid: u16, code: u8, range: Option<Limits>, curve: &mut Curve) {
+pub(super) fn edit(
+    ui: &mut Ui,
+    pid: u16,
+    code: u8,
+    range: Option<Limits>,
+    curve: &mut Curve,
+) -> bool {
     let graph_id = ui.id().with((pid, code, "curve-view"));
     let mut state = ui
         .data(|d| d.get_temp::<Graph>(graph_id))
-        .unwrap_or_else(|| Graph {
-            gpu: curve.source == Sensor::Gpu,
-            ..Default::default()
-        });
+        .unwrap_or_default();
+    // Reloading a plan can change the active sensor while this view stays open.
+    if curve.source != Sensor::Both && state.gpu != (curve.source == Sensor::Gpu) {
+        state.gpu = curve.source == Sensor::Gpu;
+        state.selected = None;
+    }
     let gpu = state.gpu;
     let mut i = usize::from(gpu);
     ui.horizontal_wrapped(|ui| {
@@ -66,9 +75,11 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, code: u8, range: Option<Limits>, curve
         &mut curve.cpu
     };
     let offset = profile::offset(pid, code);
-    ui.push_id((code, state.gpu), |ui| {
-        chart(ui, &mut state, points, offset, range, None)
-    });
+    let removed = ui
+        .push_id((code, state.gpu), |ui| {
+            chart(ui, &mut state, points, offset, range, None)
+        })
+        .inner;
     ui.horizontal_wrapped(|ui| {
         if small(ui, tr("Reset curve")).clicked()
             && let Some(base) = profile::factory(pid, code)
@@ -107,8 +118,11 @@ pub(super) fn edit(ui: &mut Ui, pid: u16, code: u8, range: Option<Limits>, curve
         );
     }
     ui.data_mut(|d| d.insert_temp(graph_id, state));
+    removed
 }
 
+// A right-click on a point completes a local edit without a primary
+// release. Report only that action to the enclosing fan card.
 fn chart(
     ui: &mut Ui,
     state: &mut Graph,
@@ -116,7 +130,7 @@ fn chart(
     offset: u16,
     limit: Option<Limits>,
     accessory: Option<u16>,
-) {
+) -> bool {
     let width = ui.available_width().max(180.);
     let (r, response) = ui.allocate_exact_size(
         vec2(width, (width * 0.67).clamp(205., 356.)),
@@ -190,7 +204,7 @@ fn chart(
             INK,
         );
     }
-    let near = |mouse: Pos2| {
+    let near = |points: &[Point], mouse: Pos2| {
         points
             .iter()
             .enumerate()
@@ -201,15 +215,31 @@ fn chart(
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|x| x.0)
     };
-    let hover = response.hover_pos().and_then(&near);
-    if response.is_pointer_button_down_on()
-        && !response.dragged()
-        && let Some(pos) = response.interact_pointer_pos()
+    // A later hover in the release frame can already be on another point.
+    let cursor = edit_position(&response);
+    let hit = cursor.and_then(|pos| near(points, pos));
+    // egui can still report a secondary click after Escape or a hidden
+    // frame. Require the same point in this editor from press to release.
+    let frame = ui.ctx().cumulative_frame_nr();
+    let point = hit.map(|i| points[i]);
+    let pressed = ui.is_enabled()
+        && !ui.input(edit_cancelled)
+        && (ui.input(|i| i.pointer.secondary_pressed() || i.pointer.primary_pressed())
+            || state
+                .point_press
+                .is_some_and(|(last, p)| last + 1 >= frame && Some(p) == point));
+    state.point_press = point
+        .filter(|_| pressed && response.is_pointer_button_down_on())
+        .map(|p| (frame, p));
+    let primary = primary_pointer(&response);
+    if primary && response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())
     {
-        state.selected = near(pos);
+        state.selected = hit;
     }
-    if response.drag_started() {
-        state.selected = ui.input(|i| i.pointer.press_origin()).and_then(&near);
+    if primary && response.drag_started() {
+        state.selected = ui
+            .input(|i| i.pointer.press_origin())
+            .and_then(|pos| near(points, pos));
     }
     let point = |mouse: Pos2, low: Option<Point>, high: Option<Point>| -> Option<Point> {
         let a = low.map_or(min, |p| p.c + 1);
@@ -237,16 +267,20 @@ fn chart(
             gpu: cpu.saturating_sub(offset),
         })
     };
-    if response.secondary_clicked()
-        && let Some(i) = hover
+    let mut removed = false;
+    if pressed
+        && response.secondary_clicked()
+        && let Some(i) = hit
         && points.len() > 2
     {
         points.remove(i);
         state.selected = None;
-    } else if let Some(pos) = response.interact_pointer_pos() {
+        // A long touch still waits for its primary release.
+        removed = !response.long_touched();
+    } else if primary && let Some(pos) = cursor {
         if response.clicked() && area.expand(4.).contains(pos) {
-            if hover.is_some() {
-                state.selected = hover
+            if hit.is_some() {
+                state.selected = hit
             } else if points.len() < cap {
                 let idx = points.partition_point(|p| position(*p).x < pos.x);
                 if let Some(p) = point(
@@ -258,7 +292,7 @@ fn chart(
                     state.selected = Some(idx);
                 }
             }
-        } else if response.dragged()
+        } else if (response.dragged() || response.drag_stopped())
             && let Some(idx) = state.selected.filter(|&i| i < points.len())
             && let Some(p) = point(
                 pos,
@@ -269,6 +303,7 @@ fn chart(
             points[idx] = p;
         }
     }
+    let hover = response.hover_pos().and_then(|pos| near(points, pos));
     if response.dragged() || hover.is_some() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -324,6 +359,7 @@ fn chart(
     } else {
         caption(ui, trf!("{0} / {1} points", points.len(), cap));
     }
+    removed
 }
 
 pub(in crate::ui::product_page::settings) fn external(
@@ -332,7 +368,7 @@ pub(in crate::ui::product_page::settings) fn external(
     p: &mut crate::catalog::vent::Program,
     rpm: bool,
     fahrenheit: Option<bool>,
-) {
+) -> bool {
     use crate::catalog::vent;
     let id = ui.id().with(("graph", p.index_for(pid), p.source.name()));
     let mut state = ui.data(|d| d.get_temp::<Graph>(id)).unwrap_or_default();
@@ -360,7 +396,7 @@ pub(in crate::ui::product_page::settings) fn external(
             state.selected = None;
         }
     });
-    chart(ui, &mut state, &mut points, 0, None, Some(pid));
+    let removed = chart(ui, &mut state, &mut points, 0, None, Some(pid));
     if before != points {
         p.replace(pid, points.into_iter().map(|p| (p.c, p.cpu)).collect());
     }
@@ -369,4 +405,386 @@ pub(in crate::ui::product_page::settings) fn external(
         tr("Click to add a point. Drag to adjust it or right-click to remove it."),
     );
     ui.data_mut(|d| d.insert_temp(id, state));
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::vent;
+
+    fn first_two(frame: &FullOutput) -> (Pos2, Pos2) {
+        let mut handles = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+            Shape::Circle(c) if c.radius == 4.5 && c.fill == GREEN => Some(c.center),
+            _ => None,
+        });
+        (handles.next().unwrap(), handles.next().unwrap())
+    }
+
+    fn check_point_removal(pid: u16, key: String, initial: Preference, expected: Preference) {
+        for finish in [TouchPhase::Cancel, TouchPhase::End] {
+            check_removal(pid, &key, &initial, &expected, finish);
+        }
+    }
+
+    fn check_removal(
+        pid: u16,
+        key: &str,
+        initial: &Preference,
+        expected: &Preference,
+        finish: TouchPhase,
+    ) {
+        use crate::ui::test_input::{button, frame, handle, touch};
+        let dir = tempfile::tempdir().unwrap();
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let ctx = Context::default();
+            let (mut app, script) = App::scripted(&ctx);
+            app.test_desktop(&dir);
+            let p = &crate::catalog::PRODUCTS[&pid];
+            let group = Group {
+                name: "Fan Control",
+                hardware: None,
+                fields: Vec::new(),
+                model_fields: Vec::new(),
+            };
+            let mut form = Form::default();
+            form.saved.insert(key.to_owned(), initial.clone());
+            let mut draw = |app: &mut App, events| {
+                frame(&ctx, 540., events, |ui| {
+                    ui.push_id(app.card_scope(p), |ui| {
+                        if profile::graph(pid) {
+                            app.cooling_card(ui, p, &group, &mut form);
+                        } else {
+                            app.fan_card(ui, p, &mut form);
+                        }
+                    });
+                })
+            };
+            let (from, second) = first_two(&draw(&mut app, vec![]));
+            let press = || {
+                vec![
+                    Event::PointerMoved(from),
+                    button(from, PointerButton::Secondary, true),
+                ]
+            };
+            let release = || vec![button(from, PointerButton::Secondary, false)];
+            draw(&mut app, press());
+            let mut other = app.library.clone();
+            other
+                .products
+                .entry(p.model)
+                .or_default()
+                .copy_active("Other".into(), false);
+            app.commit_library(other.clone()).unwrap();
+            let revision = app.saves.revision();
+            draw(&mut app, release());
+            for interruption in [
+                crate::ui::test_input::key(Key::Escape),
+                Event::WindowFocused(false),
+            ] {
+                assert_eq!(handle(&draw(&mut app, vec![]), 4.5), from);
+                draw(&mut app, press());
+                draw(&mut app, vec![interruption]);
+                draw(&mut app, release());
+            }
+            assert_eq!(handle(&draw(&mut app, vec![]), 4.5), from);
+            // Releasing over a different point is not a deletion, even
+            // when the next hover moves straight back to the original.
+            draw(&mut app, press());
+            draw(
+                &mut app,
+                vec![
+                    button(second, PointerButton::Secondary, false),
+                    Event::PointerMoved(from),
+                ],
+            );
+            assert_eq!(app.library, other);
+            // A long touch previews the same removal until release.
+            let timeout = ctx
+                .options_mut(|o| std::mem::replace(&mut o.input_options.max_click_duration, 0.01));
+            draw(
+                &mut app,
+                vec![
+                    touch(TouchPhase::Start, from),
+                    Event::PointerMoved(from),
+                    button(from, PointerButton::Primary, true),
+                ],
+            );
+            assert_ne!(handle(&draw(&mut app, vec![]), 4.5), from);
+            assert_eq!(app.saves.revision(), revision);
+            draw(
+                &mut app,
+                vec![
+                    touch(finish, from),
+                    button(from, PointerButton::Primary, false),
+                    Event::PointerMoved(second),
+                ],
+            );
+            ctx.options_mut(|o| o.input_options.max_click_duration = timeout);
+            if finish == TouchPhase::Cancel {
+                assert_eq!(handle(&draw(&mut app, vec![]), 4.5), from);
+                draw(&mut app, press());
+                let mut end = release();
+                end.push(Event::PointerMoved(second));
+                draw(&mut app, end);
+            }
+            let next = draw(&mut app, vec![]);
+            assert_ne!(handle(&next, 4.5), from, "deleted point came back");
+            assert_eq!(&form.saved[key], expected);
+            let book = &app.library.products[&p.model];
+            assert_eq!(&book.preferences[&book.selected][key], expected);
+            assert_eq!(app.saves.revision(), revision + 1);
+            assert!(form.draft.is_empty() && app.confirmation.is_none());
+            assert!(script.next_request().is_none());
+        });
+    }
+
+    fn blade_setting(curve: Curve) -> Preference {
+        let mut plan = Plan::default();
+        let tune = plan.plugged.settings.entry(0).or_default();
+        tune.control = Fan::Curve;
+        tune.curve = Some(curve);
+        Preference::Cooling(Box::new(plan))
+    }
+
+    #[test]
+    fn right_click_saves_only_the_edited_blade_curve() {
+        let pid = 0x02c5;
+        let mut curve = profile::factory(pid, 0).unwrap().clone();
+        let initial = blade_setting(curve.clone());
+        curve.cpu.remove(0);
+        check_point_removal(pid, profile::key(), initial, blade_setting(curve));
+    }
+
+    #[test]
+    fn right_click_saves_only_the_edited_accessory_curve() {
+        for pid in [vent::CORE, vent::PAD, vent::PWM] {
+            let mut plans = vent::Plans {
+                selected: (pid == vent::PWM).then_some(1),
+                ..Default::default()
+            };
+            let mut program = vent::Program::default_for(pid);
+            program.mode = vent::Mode::Curve;
+            plans.channels.insert(1, program.clone());
+            let initial = Preference::Fans(Box::new(plans.clone()));
+            program.replace(pid, program.points(pid)[1..].to_vec());
+            plans.channels.insert(1, program);
+            check_point_removal(
+                pid,
+                vent::key(pid),
+                initial,
+                Preference::Fans(Box::new(plans)),
+            );
+        }
+    }
+
+    #[test]
+    fn reloading_a_curve_selects_its_active_sensor() {
+        let ctx = Context::default();
+        let pid = 0x2c5;
+        let mut curve = profile::factory(pid, 0).unwrap().clone();
+        for source in [Sensor::Cpu, Sensor::Gpu, Sensor::Both, Sensor::Cpu] {
+            curve.source = source;
+            let before = curve.clone();
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(540.);
+                edit(ui, pid, 0, None, &mut curve);
+            });
+            let axis = if source == Sensor::Cpu {
+                "100°C"
+            } else {
+                "30°C"
+            };
+            assert!(
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == axis)),
+                "{source:?}"
+            );
+            assert_eq!(curve, before);
+        }
+    }
+
+    #[test]
+    fn a_fan_drag_saves_the_last_position_only_on_a_clean_release() {
+        use crate::ui::test_input::{button, frame, handle, key};
+        let dir = tempfile::tempdir().unwrap();
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let ctx = Context::default();
+            let (mut app, script) = App::scripted(&ctx);
+            app.test_desktop(&dir);
+            let pid = 0x02c5;
+            let p = &crate::catalog::PRODUCTS[&pid];
+            let group = Group {
+                name: "Fan Control",
+                hardware: None,
+                fields: Vec::new(),
+                model_fields: Vec::new(),
+            };
+            let mut curve = profile::factory(pid, 0).unwrap().clone();
+            let mut form = Form::default();
+            form.saved
+                .insert(profile::key(), blade_setting(curve.clone()));
+            let mut draw = |app: &mut App, events| {
+                frame(&ctx, 540., events, |ui| {
+                    app.cooling_card(ui, p, &group, &mut form)
+                })
+            };
+            let from = handle(&draw(&mut app, vec![]), 4.5);
+            let middle = from - vec2(19., 0.);
+            let end = from - vec2(190., 0.);
+            let revision = app.saves.revision();
+            for cancel in [true, false] {
+                draw(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(from),
+                        button(from, PointerButton::Primary, true),
+                    ],
+                );
+                draw(&mut app, vec![Event::PointerMoved(middle)]);
+                if cancel {
+                    draw(&mut app, vec![key(Key::Escape)]);
+                }
+                assert_eq!(app.saves.revision(), revision);
+                draw(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(end),
+                        button(end, PointerButton::Primary, false),
+                        Event::PointerMoved(middle),
+                    ],
+                );
+                draw(&mut app, vec![]);
+                assert_eq!(app.saves.revision(), revision + u64::from(!cancel));
+            }
+            curve.cpu[0].c = *profile::axis(false).start();
+            let expected = blade_setting(curve);
+            assert_eq!(form.saved[&profile::key()], expected);
+            let book = &app.library.products[&p.model];
+            assert_eq!(book.preferences[&book.selected][&profile::key()], expected);
+            assert!(form.draft.is_empty() && app.confirmation.is_none());
+            assert!(script.next_request().is_none());
+        });
+    }
+
+    #[test]
+    fn fan_curve_clicks_and_drags_use_the_release_before_the_next_hover() {
+        use crate::ui::test_input::{button, frame};
+        for pid in [0x02c5, vent::PAD, vent::PWM, vent::CORE] {
+            let ctx = Context::default();
+            let mut state = Graph::default();
+            let accessory = (!profile::graph(pid)).then_some(pid);
+            let mut points = if let Some(pid) = accessory {
+                let mut program = vent::Program::default_for(pid);
+                program.mode = vent::Mode::Curve;
+                program
+                    .points(pid)
+                    .iter()
+                    .map(|&(c, n)| Point { c, cpu: n, gpu: n })
+                    .collect()
+            } else {
+                profile::factory(pid, 0).unwrap().cpu.clone()
+            };
+            let before = points.clone();
+            let draw = |state: &mut Graph, points: &mut Vec<Point>, events| {
+                frame(&ctx, 540., events, |ui| {
+                    chart(ui, state, points, profile::offset(pid, 0), None, accessory);
+                })
+            };
+            let (from, second) = first_two(&draw(&mut state, &mut points, vec![]));
+            let press = |at| {
+                vec![
+                    Event::PointerMoved(at),
+                    button(at, PointerButton::Primary, true),
+                ]
+            };
+            let release = |at, hover| {
+                vec![
+                    button(at, PointerButton::Primary, false),
+                    Event::PointerMoved(hover),
+                ]
+            };
+            draw(&mut state, &mut points, press(from));
+            draw(&mut state, &mut points, release(from, second));
+            assert_eq!(state.selected, Some(0), "selection on {pid:04x}");
+            assert_eq!(points, before);
+            draw(&mut state, &mut points, press(from));
+            draw(
+                &mut state,
+                &mut points,
+                vec![Event::PointerMoved(from.lerp(second, 0.5))],
+            );
+            draw(&mut state, &mut points, release(second, from));
+            assert_eq!(points[0].c, before[1].c - 1, "drag on {pid:04x}");
+            assert_eq!(&points[1..], &before[1..]);
+            draw(&mut state, &mut points, press(from));
+            draw(&mut state, &mut points, release(from, second));
+            assert_eq!(points.len(), before.len() + 1, "insert on {pid:04x}");
+            assert_eq!(points[0].c, before[0].c);
+        }
+    }
+
+    #[test]
+    fn fan_curves_move_on_primary_drag_and_delete_on_secondary_click() {
+        use crate::ui::test_input;
+        for button in [PointerButton::Secondary, PointerButton::Primary] {
+            let ctx = Context::default();
+            let mut points = profile::factory(0x2c5, 0).unwrap().cpu.clone();
+            let mut state = Graph::default();
+            let mut draw = |points: &mut Vec<Point>, events| {
+                test_input::frame(&ctx, 540., events, |ui| {
+                    chart(ui, &mut state, points, 200, None, None);
+                })
+            };
+            let from = test_input::handle(&draw(&mut points, vec![]), 4.5);
+            let before = points.clone();
+            draw(
+                &mut points,
+                vec![
+                    Event::PointerMoved(from),
+                    test_input::button(from, PointerButton::Primary, true),
+                ],
+            );
+            draw(
+                &mut points,
+                vec![test_input::button(from, PointerButton::Secondary, true)],
+            );
+            draw(
+                &mut points,
+                vec![
+                    test_input::button(from, PointerButton::Secondary, false),
+                    test_input::button(from, PointerButton::Primary, false),
+                ],
+            );
+            assert_eq!(points, before);
+            let [hover, press, moved, _] =
+                test_input::drag(from, from - vec2(12., 0.), PointerButton::Primary);
+            draw(&mut points, vec![hover, press]);
+            draw(&mut points, vec![moved]);
+            let held = points.clone();
+            let end = from - vec2(25., 0.);
+            for event in [
+                test_input::button(from, PointerButton::Middle, true),
+                Event::PointerMoved(end),
+                test_input::button(end, PointerButton::Primary, false),
+                test_input::button(end, PointerButton::Middle, false),
+            ] {
+                draw(&mut points, vec![event]);
+                assert_eq!(points, held);
+            }
+            points.clone_from(&before);
+            for event in test_input::drag(from, from - vec2(25., 0.), button) {
+                draw(&mut points, vec![event]);
+            }
+            assert_eq!(points != before, button == PointerButton::Primary);
+            if button == PointerButton::Secondary {
+                let press = test_input::button(from, button, true);
+                draw(&mut points, vec![Event::PointerMoved(from), press]);
+                draw(&mut points, vec![test_input::button(from, button, false)]);
+                assert_eq!(points, before[1..]);
+            }
+        }
+    }
 }

@@ -62,6 +62,172 @@ fn ambiguous_or_released_radio_cancels_only_its_pending_reconnect() -> Result<()
     Ok(())
 }
 
+fn local_macro(profile: &mut Profile) -> Sequence {
+    profile.maps.insert(
+        64,
+        Binding {
+            value: 0,
+            ..Binding::new(ActionKind::MacroRepeat)
+        },
+    );
+    profile.macro_names.insert(64, "Save".into());
+    Sequence {
+        name: "Save".into(),
+        steps: vec![Step::Down(4), Step::Up(4)],
+    }
+}
+
+#[test]
+fn a_verified_overlay_edit_cannot_approve_another_failed_button() -> Result<()> {
+    for dpi in [false, true] {
+        for (failed, changed_macro) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir()?;
+            let mut link = unsynapsed_engine::simulation::mock_with_inventory();
+            let mut app = workspace(1, link.snapshot(false)?);
+            app.test_desktop(&dir);
+            let name = "Work";
+            let slot = app.current_mouse_slot().unwrap();
+            let mut profile = Profile {
+                name: name.into(),
+                ..Default::default()
+            };
+            profile.stages[profile.active] = app.snap.dpi;
+            if changed_macro {
+                app.library.macros.push(local_macro(&mut profile));
+            }
+            app.library.profiles.push(profile.clone());
+            app.library.selected.insert(Target::Mouse, name.into());
+            let ticket = app.local_mouse_request(name)?;
+            app.activated_mouse(ticket, app.snap.clone(), KeyRead::Unchanged);
+            assert!(app.live_mouse());
+            let before = app.active_profiles().clone();
+            assert_eq!(before.len(), 1);
+            if changed_macro {
+                app.library.macros[0].steps.insert(1, Step::Delay(40));
+            }
+            let button = |key| {
+                Job::Assign(
+                    Box::new(Assignment {
+                        pid: DOCK,
+                        target: EditTarget::Overlay(slot.clone()),
+                        key,
+                        binding: Binding::new(ActionKind::Disabled),
+                        name: None,
+                        local: None,
+                    }),
+                    false,
+                )
+            };
+            if failed {
+                profile.maps.insert(65, Binding::new(ActionKind::Disabled));
+                app.library.profiles[0] = profile.clone();
+                app.remembered.pending = app.mouse_edit(&button(65));
+                app.confirm_mouse_edit(&Reply::Error("rejected".into()));
+            }
+            let mut snap = app.snap.clone();
+            let (job, keys) = if dpi {
+                snap.dpi = [1234; 2];
+                profile.stages[profile.active] = snap.dpi;
+                (
+                    Job::Edit(
+                        DOCK,
+                        EditTarget::Overlay(slot.clone()),
+                        Section::Sensor,
+                        Box::new(profile.clone()),
+                        Fields {
+                            dpi: true,
+                            ..Default::default()
+                        },
+                    ),
+                    KeyRead::Unchanged,
+                )
+            } else {
+                let binding = Binding::new(ActionKind::Disabled);
+                profile.maps.insert(66, binding.clone());
+                (
+                    button(66),
+                    KeyRead::Assigned {
+                        key: 66,
+                        binding,
+                        local: None,
+                    },
+                )
+            };
+            app.library.profiles[0] = profile.clone();
+            app.remembered.pending = app.mouse_edit(&job);
+            app.confirm_mouse_edit(&Reply::Updated(Box::new(snap), String::new(), None, keys));
+            let refused = failed || changed_macro;
+            assert_eq!(*app.active_profiles() == before, refused);
+
+            let mut next = workspace(2, link.snapshot(false)?);
+            let (worker, script) = Worker::scripted();
+            next.worker = worker;
+            next.test_desktop(&dir);
+            next.library = app.library;
+            next.queue_mouse_resume();
+            next.poll_resume(&Context::default());
+            assert_eq!(
+                matches!(script.next_request(), Some((_, Job::Activate(_, false), _))),
+                !refused
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn slot_approvals_use_the_prepared_buttons_and_the_reviewed_macro_revision() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+        let mut link = unsynapsed_engine::simulation::mock_with_inventory();
+        let mut app = workspace(1, link.snapshot(false)?);
+        app.test_desktop(&dir);
+        let mut profile = Profile {
+            name: "Work".into(),
+            ..Default::default()
+        };
+        profile.maps.insert(14, Binding::new(ActionKind::Disabled));
+        let macros = vec![local_macro(&mut profile)];
+        let review = link.review_onboard(crate::device::OnboardRequest {
+            profile: profile.clone(),
+            macros: macros.clone(),
+            slot: 1,
+            cycle: true,
+            expected: None,
+        })?;
+        app.library.profiles.push(profile);
+        app.library.macros = macros.clone();
+        app.library.macros[0].steps.insert(1, Step::Delay(40));
+        app.library
+            .save(route(app.pid).model, &Library::default())?;
+        app.remember_onboard(review);
+        app.show_device_settings();
+        let owner = app.owner_of(Target::Mouse).unwrap();
+        let Some(Job::RestoreKeys(_, _, restored, sequences)) =
+            app.restored_buttons(&owner, app.mouse_settings())
+        else {
+            panic!("missing cycle buttons")
+        };
+        assert_eq!(restored.maps.keys().copied().collect::<Vec<_>>(), [14, 128]);
+        assert!(
+            restored
+                .maps
+                .values()
+                .all(|binding| binding.kind == ActionKind::Profile)
+        );
+        assert!(sequences.is_empty());
+        app.library.macros = macros.clone();
+        let Some(Job::RestoreKeys(_, _, restored, sequences)) =
+            app.restored_buttons(&owner, app.mouse_settings())
+        else {
+            panic!("missing approved macro")
+        };
+        assert!(restored.maps.contains_key(&64));
+        assert_eq!(sequences, macros);
+        Ok(())
+    })
+}
+
 #[test]
 fn one_restart_restores_all_confirmed_areas_exactly_once() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -138,6 +304,73 @@ fn one_restart_restores_all_confirmed_areas_exactly_once() -> Result<()> {
                 .is_none()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn unlinked_mouse_edits_and_replays_keep_the_bank_seen_in_the_editor() -> Result<()> {
+    let ctx = Context::default();
+    let (mut app, script) = App::scripted(&ctx);
+    let dir = tempfile::tempdir()?;
+    app.test_desktop(&dir);
+    app.pid = DOCK;
+    app.online = true;
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"receiver A", 1));
+    let key = Slot {
+        id: 2,
+        label: "Second".into(),
+        identity: Some([47; 16]),
+    };
+    app.snap.slot = key.id;
+    app.snap.named_slot = Some(key.clone());
+    let mut profile = app.snap.editor(Target::Mouse);
+    profile.name = "Work".into();
+    profile.maps.insert(65, Binding::new(ActionKind::Disabled));
+    app.library
+        .selected
+        .insert(Target::Mouse, profile.name.clone());
+    app.library.profiles.push(profile);
+    app.show_device_settings();
+    assert_eq!(app.editing_profile(Target::Mouse), Some("Work"));
+    assert!(!app.mouse_preview() && !app.live_mouse() && !app.linked_mouse());
+
+    let before = app.p.clone();
+    app.p.stages[app.p.active] = [1750; 2];
+    app.queue_edit(Section::Sensor, before);
+    let Some(Pending::Controls(edit)) = app.writes.waiting.pop_front() else {
+        panic!("Expected a live sensitivity edit")
+    };
+    let Job::Edit(_, target, _, _, fields) = edit.clone().job(&app.snap)? else {
+        panic!()
+    };
+    assert_eq!(target, EditTarget::Live(key.clone()));
+    assert!(fields.dpi && !fields.restoring);
+    std::mem::take(&mut app.profile_edits).apply(&mut app.library)?;
+
+    let owner = app.owner_of(Target::Mouse).unwrap();
+    let value = Value::Stages(app.p.stages.clone(), app.p.active);
+    app.save_mouse_settings(|book| owner.record(book, vec![value]));
+    app.queue_settings(Target::Mouse);
+    app.poll_mouse_settings(&ctx);
+    let Some((_, Job::Edit(_, replay, _, _, fields), _)) = script.next_request() else {
+        panic!("Expected a sensitivity replay")
+    };
+    assert_eq!(replay, target);
+    assert!(fields.dpi && fields.restoring);
+
+    app.queue_button(65)?;
+    let Some(Pending::Button(request)) = app.writes.waiting.pop_front() else {
+        panic!()
+    };
+    assert_eq!(request.target, target);
+    app.snap.named_slot.as_mut().unwrap().identity = Some([48; 16]);
+    assert!(edit.job(&app.snap).is_err());
+    assert!(!app.current_assignment(&request));
+    app.snap.named_slot = None;
+    assert!(app.edit_target(Target::Mouse).is_none());
+    assert_eq!(app.edit_target(Target::Dock), Some(EditTarget::Dock(2)));
     Ok(())
 }
 

@@ -583,9 +583,7 @@ fn graph(ui: &mut Ui, c: &mut Curve) {
         let response = ui
             .interact(r, ui.id().with(("curve", i)), Sense::drag())
             .on_hover_cursor(CursorIcon::Grab);
-        if response.dragged()
-            && let Some(p) = response.interact_pointer_pos()
-        {
+        if let Some(p) = primary_drag_position(&response) {
             let xy = (b.clamp(p) - b.min) / b.size();
             c.drag(i, f64::from(xy.x) * 520., f64::from(xy.y) * 330.);
         }
@@ -616,11 +614,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_primary_drag_moves_a_haptic_curve_point() {
+        crate::ui::test_input::assert_primary_drag(Curve::default(), 5., vec2(25., 20.), graph);
+    }
+
+    #[test]
     fn a_wheel_read_uses_live_values_without_replacing_drafts_or_the_profile() {
         let mut editor = Editor::default();
         let profile = Draft::default();
         let mut snapshot = Snapshot {
-            slot: 1,
+            slot: crate::model::Slot::named(1, "Default"),
             wheel: Wheel::default(),
             accel: Some(true),
             custom: true,
@@ -693,7 +696,7 @@ mod tests {
         let draft = Draft::from_profile(&prefs);
         assert!(draft.wheel.high_resolution_preference);
         let snapshot = Snapshot {
-            slot: 1,
+            slot: crate::model::Slot::named(1, "Default"),
             wheel: Wheel::default(),
             accel: Some(false),
             browser: false,

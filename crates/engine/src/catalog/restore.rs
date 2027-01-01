@@ -157,6 +157,16 @@ fn device(book: &mut Book, unit: Unit) -> Option<&mut Device> {
     (d.pid == unit.pid).then_some(d)
 }
 
+/// A zeroed header compares equal to every replacement with that same
+/// erased header. Check eligibility both when capturing and when loading
+/// an old receipt. Device-wide settings use a separate path.
+pub fn profile_scope(pid: u16, slot: Option<&Slot>) -> bool {
+    match slot {
+        Some(key) => multi_slot(pid) && super::onboard::can_reselect(pid, key),
+        None => !multi_slot(pid),
+    }
+}
+
 /// One profile name must never transfer approval to a replacement bank.
 pub fn entry(
     book: &mut Book,
@@ -164,7 +174,7 @@ pub fn entry(
     profile: String,
     slot: Option<Slot>,
 ) -> Option<&mut Saved> {
-    if !supported(unit.pid) || multi_slot(unit.pid) != slot.is_some() {
+    if !supported(unit.pid) || !profile_scope(unit.pid, slot.as_ref()) {
         return None;
     }
     let saved = device(book, unit)?.profiles.entry(profile).or_default();
@@ -203,7 +213,7 @@ impl Edit {
 
     pub fn pin(mut self, key: Option<Slot>) -> Option<Self> {
         if multi_slot(self.unit.pid) && !device_setting(self.unit.pid, self.change.control) {
-            self.slot = Some(key?);
+            self.slot = Some(key.filter(|key| super::onboard::can_reselect(self.unit.pid, key))?);
         }
         Some(self)
     }
@@ -547,7 +557,7 @@ impl Request {
         profiles: Option<&crate::product::Profiles>,
     ) -> Option<Self> {
         let p = PRODUCTS.get(&unit.pid)?;
-        if !p.switching() || multi_slot(unit.pid) != slot.is_some() {
+        if !p.switching() || !profile_scope(unit.pid, slot.as_ref()) {
             return None;
         }
         let mut rules = Rules {
@@ -600,7 +610,7 @@ impl Request {
         macros: &[crate::bindings::Sequence],
         plate: Option<u8>,
     ) -> Option<Self> {
-        if saved.paused || !supported(unit.pid) || multi_slot(unit.pid) != saved.slot.is_some() {
+        if saved.paused || !supported(unit.pid) || !profile_scope(unit.pid, saved.slot.as_ref()) {
             return None;
         }
         let Some(set) = profiles else {
@@ -709,7 +719,7 @@ impl Request {
     }
 
     fn new(unit: Unit, saved: &Saved, settings: Option<&BTreeMap<String, Value>>) -> Option<Self> {
-        if saved.paused || !supported(unit.pid) || multi_slot(unit.pid) != saved.slot.is_some() {
+        if saved.paused || !supported(unit.pid) || !profile_scope(unit.pid, saved.slot.as_ref()) {
             return None;
         }
         let matches = |k: &String, v: &Target| {

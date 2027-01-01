@@ -3,7 +3,11 @@
 //! While the opted-in sleep rule owns a zone, use the same reversible
 //! live effect as the editor. Firmware can still take over after USB sleep.
 use super::{BTreeMap, Link, Owner, Result, SleepCheck, Zone, cmd, ensure};
-use crate::{device::effect_data, link::DeviceStatus, model::*};
+use crate::{
+    device::effect_data,
+    link::{EditWrite, track_edit},
+    model::*,
+};
 
 struct Channel {
     original: Light,
@@ -124,8 +128,6 @@ impl Effects {
             // Even a timeout may have changed the live effect. Keep the
             // conditional restore until wake, but never repeat the SET or
             // undo the already-verified brightness blackout on a refusal.
-            c.mask = Mask::Attempted;
-            check.attempted += 1;
             let off = Light {
                 effect: 0,
                 ..current
@@ -133,12 +135,13 @@ impl Effects {
             // A refusal leaves only the brightness change to undo.
             // Record it before the GET, which can itself time out. Status
             // 4 is a timeout and the original SET may still take effect.
-            if let Err(error) = send(l, id, off)
-                && let Some(status) = error.downcast_ref::<DeviceStatus>()
-                && matches!(status.code_for(l.pid), Some(3 | 5))
-            {
-                c.mask = Mask::Rejected;
-            }
+            let (_, progress, possible) = track_edit(l.pid, || send(l, id, off));
+            check.attempted += usize::from(progress != EditWrite::NotSent);
+            c.mask = if possible {
+                Mask::Attempted
+            } else {
+                Mask::Rejected
+            };
             let Ok((after, raw)) = l.read_light_raw(id, 0) else {
                 return;
             };
@@ -187,7 +190,10 @@ impl Effects {
                 ensure!(owner.on_charger(l), "Mouse unavailable • wake or reconnect");
             }
             owner.verify(l)?;
-            let ack = send(l, id, c.original);
+            let (ack, _, possible) = track_edit(l.pid, || send(l, id, c.original));
+            if !possible {
+                return ack;
+            }
             let (after, raw) = l.read_light_raw(id, 0)?;
             if raw != level || !after.matches_effect(&c.original) {
                 ack?;

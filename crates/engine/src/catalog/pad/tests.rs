@@ -10,6 +10,7 @@ struct Pad {
     light: [u8; 2],
     enabled: bool,
     failed: bool,
+    decline_fast_charge: bool,
     drift: bool,
     mismatch: bool,
     writes: Vec<Vec<u8>>,
@@ -62,7 +63,11 @@ impl Transport for Usb {
             }
             _ => panic!("Unexpected command {:02x} {input:?}", p[7]),
         };
-        self.reply[0] = 2;
+        self.reply[0] = if pad.decline_fast_charge && p[7] == 4 && input[1] == 33 {
+            3
+        } else {
+            2
+        };
         self.reply[5] = body.len() as u8;
         self.reply[8..8 + body.len()].copy_from_slice(&body);
         self.reply[88] = self.reply[2..88].iter().fold(0, |a, b| a ^ b);
@@ -111,6 +116,28 @@ fn charge_states_use_independent_stored_regions_and_priority() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_second_charging_zone_rejection_only_restores_the_first_zone() {
+    let light = [41, 10];
+    let (mut link, state) = fixture(Pad {
+        light,
+        decline_fast_charge: true,
+        ..Default::default()
+    });
+    assert!(
+        Field::ChargingLevel
+            .change(
+                &mut link,
+                Value::ChargingLevels(light),
+                Value::ChargingLevels([99; 2]),
+            )
+            .is_err()
+    );
+    let pad = state.lock().unwrap();
+    assert_eq!(pad.light, [41, 99]);
+    assert_eq!(pad.writes, [[1, 32, 99], [1, 33, 99], [1, 32, 41]]);
+}
+
 #[test]
 fn a_partial_brightness_change_restores_only_our_byte() {
     for (failed, drift, mismatch, expected) in [

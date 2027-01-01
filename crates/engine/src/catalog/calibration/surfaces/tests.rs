@@ -361,6 +361,30 @@ fn tracking_presets_and_manual_samples_round_trip_by_route() -> Result<()> {
 }
 
 #[test]
+fn focus_rejection_leaves_matching_external_activation_and_curve_in_place() -> Result<()> {
+    use crate::catalog::calibration::{change, read};
+    let new = Distances::Surface(focus::Profile::new(5, None, None)?);
+    for refused in [3, 11, 5] {
+        let (mut link, writes) = sensor(0x7a, [0, 4], None);
+        let old = read(&mut link)?;
+        let mut link = intercept(link, move |frame| {
+            if frame[7] == refused {
+                frame[0] = 3;
+            }
+        });
+        let err = change(&mut link, old, new).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::link::DeviceStatus>()
+                .and_then(|s| s.code_for(link.pid)),
+            Some(3),
+            "{err:#}"
+        );
+        assert_eq!(writes.borrow().iter().filter(|w| w.0 == refused).count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn preset_rollback_leaves_activation_alone_when_the_mode_changed_elsewhere() -> Result<()> {
     use crate::catalog::calibration::{change, read};
     let (mut link, writes) = sensor(0x7a, [0, 4], None);
@@ -467,6 +491,25 @@ fn rollback_waits_for_both_delayed_activation_and_deactivation() {
     assert_eq!(writes.iter().filter(|p| p.0 == 3).count(), 2);
     assert_eq!(read(&mut l).unwrap(), Setting::Automatic);
 }
+#[test]
+fn a_rejected_surface_activation_cannot_undo_an_external_enable() {
+    let (link, log) = sensor(92, [0, 4], None);
+    let mut l = intercept(link, |reply| {
+        if reply[7] == 3 {
+            reply[0] = 5;
+        }
+    });
+    let next = choice(92, "invictaspeed", 3);
+    let err = change(&mut l, Setting::Automatic, next).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<crate::link::DeviceStatus>()
+            .and_then(|s| s.code_for(l.pid)),
+        Some(5),
+        "{err:#}"
+    );
+    assert_eq!(*log.borrow(), vec![(3, vec![1])]);
+}
+
 #[test]
 fn restores_registers_after_a_lost_acknowledgement() {
     let (mut l, log) = sensor(92, [0, 4], Some(5));

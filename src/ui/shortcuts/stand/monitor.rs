@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 #[cfg(test)]
 mod approvals;
 
-type Reading = (Instant, StandEvent, Option<Window>);
+type Reading = (PressTime, StandEvent, Option<Window>);
 pub(super) struct Watch {
     _stop: Sender<()>,
     status: Receiver<Result<Option<Reading>, String>>,
@@ -28,7 +28,7 @@ impl Watch {
                     let mut sensor = StandInput::open()?;
                     let _ = report.try_send(Ok(None));
                     ctx.request_repaint();
-                    let mut last = None::<(Instant, StandEvent)>;
+                    let mut last = None::<(PressTime, StandEvent)>;
                     while matches!(
                         shutdown.recv_timeout(Duration::from_millis(20)),
                         Err(mpsc::RecvTimeoutError::Timeout)
@@ -36,9 +36,9 @@ impl Watch {
                         let Some(action) = sensor.poll()? else {
                             continue;
                         };
-                        let now = Instant::now();
+                        let now = PressTime::now();
                         if last.is_some_and(|(t, k)| {
-                            k == action && now.duration_since(t) < Duration::from_millis(300)
+                            k == action && t.age_at(now) < Duration::from_millis(300)
                         }) {
                             continue;
                         }
@@ -181,30 +181,30 @@ fn stand_drops_blocked_stale_or_disconnected_events() {
     };
     let approval = state.approval();
     state.queue.push_back(Task {
-        time: Instant::now(),
+        time: PressTime::now(),
         event: StandEvent::Lift,
         window: None,
         kind: Kind::Macro,
         action: Action::Pause,
     });
-    tx.send(Ok(Some((Instant::now(), StandEvent::Lift, None))))
+    tx.send(Ok(Some((PressTime::now(), StandEvent::Lift, None))))
         .unwrap();
     state.discard_pending();
     assert!(state.queue.is_empty() && approval.upgrade().is_none());
     let w = state.watcher.as_mut().unwrap();
     assert!(w.ready && w.read(false).is_none());
-    tx.send(Ok(Some((Instant::now(), StandEvent::Lift, None))))
+    tx.send(Ok(Some((PressTime::now(), StandEvent::Lift, None))))
         .unwrap();
     assert_eq!(w.read(true), None);
     let stale = Instant::now() - Duration::from_secs(1);
-    tx.send(Ok(Some((stale, StandEvent::Return, None))))
+    tx.send(Ok(Some((stale.into(), StandEvent::Return, None))))
         .unwrap();
     assert_eq!(w.read(false), None);
-    let last = (Instant::now(), StandEvent::Return, None);
+    let last = (PressTime::now(), StandEvent::Return, None);
     tx.send(Ok(Some((last.0, StandEvent::Lift, None)))).unwrap();
     tx.send(Ok(Some(last.clone()))).unwrap();
     assert_eq!(w.read(false), Some(last));
-    tx.send(Ok(Some((Instant::now(), StandEvent::Lift, None))))
+    tx.send(Ok(Some((PressTime::now(), StandEvent::Lift, None))))
         .unwrap();
     drop(tx);
     assert_eq!(w.read(false), None);

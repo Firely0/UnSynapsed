@@ -411,7 +411,9 @@ fn vertical_fader(ui: &mut Ui, area: Rect, value: &mut u8) -> Response {
         widget.bg_fill = GREEN;
         widget.bg_stroke = Stroke::NONE;
     }
-    rail.add(Slider::new(value, 0..=100).vertical().show_value(false))
+    rail.add(numeric_slider(value, 0..=100, |s| {
+        s.vertical().show_value(false)
+    }))
 }
 // Keep the entire value control, including its outer stroke and focus ring,
 // inside the lane's clip rectangle. Reserve the same space on both buses.
@@ -428,10 +430,9 @@ fn fader_value_rect(area: Rect) -> Rect {
 fn fader_value(ui: &mut Ui, area: Rect, value: &mut u8) -> Response {
     ui.put(
         fader_value_rect(area),
-        DragValue::new(value)
-            .range(0..=100)
-            .update_while_editing(false)
-            .suffix("%"),
+        numeric_drag(value, 0..=100, |field| {
+            field.update_while_editing(false).suffix("%")
+        }),
     )
 }
 
@@ -491,6 +492,33 @@ mod tests {
         assert_eq!(strip_width(1200., 8., 4), 294.);
         assert_eq!(strip_width(1200., 8., 13), MIN_STRIP_WIDTH);
         assert_eq!(strip_width(420., 8., 4), MIN_STRIP_WIDTH);
+    }
+
+    #[test]
+    fn only_primary_input_can_move_the_live_fader() {
+        use crate::ui::test_input::{drag, frame};
+        let area = Rect::from_min_size(pos2(30., 18.), vec2(24., FADER_HEIGHT));
+        for button in [
+            PointerButton::Secondary,
+            PointerButton::Middle,
+            PointerButton::Primary,
+        ] {
+            let ctx = Context::default();
+            let mut value = 50;
+            let mut changed = false;
+            let mut draw = |events| {
+                frame(&ctx, 340., events, |ui| {
+                    changed |= vertical_fader(ui, area, &mut value).changed();
+                });
+            };
+            let start = area.center();
+            draw(vec![]);
+            for event in drag(start, start - vec2(0., 40.), button) {
+                draw(vec![event]);
+            }
+            assert_eq!(changed, button == PointerButton::Primary, "{button:?}");
+            assert_eq!(value > 50, button == PointerButton::Primary, "{button:?}");
+        }
     }
 
     #[test]

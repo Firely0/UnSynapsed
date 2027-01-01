@@ -11,6 +11,49 @@ use actuation::priority::{GamingGate, GateRequest, GateStatus};
 mod power_tests;
 
 impl Session {
+    pub(super) fn dispatch_with_power(
+        &mut self,
+        job: Job,
+        send: &impl Fn(Reply),
+        current: impl Fn(ShortcutPress) -> bool + 'static,
+    ) -> Dispatch {
+        if let Job::GlobalBrightness(request, press) = job {
+            // The dial can target independent devices. Finish an output's
+            // readback or recovery before consulting power for the next one.
+            let mut write = Some(WriteEvidence::NotSent);
+            let report = self
+                .managed_lighting(|s| {
+                    write = None;
+                    s.global_brightness_if(request, move || current(press))
+                })
+                .unwrap_or_else(|| crate::brightness::Report {
+                    errors: vec![scenes::MANAGEMENT_DISABLED.into()],
+                    ..Default::default()
+                });
+            return (Ok(Reply::GlobalBrightness(report)), None, write);
+        }
+        let (pid, press, hold) = match &job {
+            Job::Backlight(r, press) => (r.pid, *press, None),
+            Job::SelectMap(pid, _, action, key, press) => (
+                *pid,
+                *press,
+                matches!(action, crate::bindings::keymaps::Action::Hold(_)).then(|| key.clone()),
+            ),
+            _ => return self.dispatch_editor(job, send),
+        };
+        crate::link::with_shortcut_write(
+            pid,
+            move || {
+                if let Some(key) = hold {
+                    anyhow::ensure!(key.pressed()?, keymaps::Released);
+                }
+                anyhow::ensure!(current(press), "The request expired. Confirm again.");
+                Ok(())
+            },
+            || self.dispatch_editor(job, send),
+        )
+    }
+
     pub(super) fn dispatch_editor(&mut self, job: Job, send: &impl Fn(Reply)) -> Dispatch {
         // The post-write panel opens a fresh connection. If it observes
         // a different slot, the next physical-switch poll already sees
@@ -37,11 +80,13 @@ impl Session {
             }
             let pid = job.lighting_pid(self.link.as_ref().map(|l| l.pid));
             scenes::with_management(&blocked, || match pid {
-                Some(pid) => scenes::with_device_target(pid, || self.dispatch_report(job)),
-                None => self.dispatch_report(job),
+                Some(pid) => {
+                    scenes::with_device_target(pid, || self.dispatch_with_updates(job, send))
+                }
+                None => self.dispatch_with_updates(job, send),
             })
         } else {
-            self.dispatch_report(job)
+            self.dispatch_with_updates(job, send)
         };
         if let Some((pid, reviewed, prior)) = before
             && let Some((current, slot, key)) = self.extra.get(pid).observed_panel()
@@ -353,7 +398,14 @@ impl Devices {
         self.power.retain(|pid, _| ids.contains(pid));
     }
     pub fn get(&mut self, pid: u16) -> &mut Editor {
-        if pid == crate::catalog::hanbo::PID
+        self.editor_and_profiles(pid).0
+    }
+
+    pub(super) fn editor_and_profiles(
+        &mut self,
+        pid: u16,
+    ) -> (&mut Editor, &mut BTreeMap<u16, side_buttons::Applied>) {
+        let editor = if pid == crate::catalog::hanbo::PID
             || system::dual_power(pid)
             || Audio::Latency.supported(pid)
             || PRODUCTS
@@ -368,7 +420,8 @@ impl Devices {
             self.linked.entry(pid).or_default()
         } else {
             &mut self.other
-        }
+        };
+        (editor, &mut self.local)
     }
     #[cfg(any(windows, target_os = "macos", test))]
     pub fn pause_snap_tap(&mut self, blocked: bool, send: &impl Fn(Reply)) {
@@ -1334,7 +1387,19 @@ impl Devices {
             }
         }
     }
-    fn switched(&mut self, pid: u16, slot: u8, key: Option<Slot>, send: &impl Fn(Reply)) {
+    // This check runs before ending temporary DPI, mappings or lighting.
+    // A missing observation still gets a fresh directory check at dispatch.
+    pub(super) fn stale_switch(&self, ticket: &profiles::Switch) -> bool {
+        !ticket.mouse
+            && self
+                .linked
+                .get(&ticket.pid)
+                .and_then(Editor::observed_panel)
+                .is_some_and(|(pid, id, key)| {
+                    pid == ticket.pid && ticket.source_changed(id, key.as_ref())
+                })
+    }
+    pub(super) fn switched(&mut self, pid: u16, slot: u8, key: Option<Slot>, send: &dyn Fn(Reply)) {
         self.local.remove(&pid);
         self.gaming.remove(&pid);
         if let Some(gate) = self.snap_tap.get_mut(&pid)
@@ -1537,25 +1602,37 @@ impl Devices {
         }
         Ok(())
     }
-    pub fn tick_cooling(&mut self, send: &impl Fn(Reply)) -> system::cooling::session::Active {
-        if self.cooling.is_empty() {
+}
+
+impl Session {
+    pub(super) fn tick_cooling(
+        &mut self,
+        send: &impl Fn(Reply),
+    ) -> system::cooling::session::Active {
+        if self.extra.cooling.is_empty() {
             return BTreeMap::new();
         }
         let mut active = BTreeMap::new();
-        for (pid, mut rule) in std::mem::take(&mut self.cooling) {
+        for (pid, mut rule) in std::mem::take(&mut self.extra.cooling) {
             match rule.tick() {
                 Ok(()) => {
                     active.insert(pid, rule.status());
-                    self.cooling.insert(pid, rule);
+                    self.extra.cooling.insert(pid, rule);
                 }
                 Err(e) => {
                     let extra = rule
                         .stop()
                         .err()
                         .map_or(String::new(), |error| format!("\n{error:#}"));
-                    send(Reply::Error(format!(
-                        "Automatic fan control stopped.\n{e:#}{extra}\nRead the current fan settings."
-                    )));
+                    // Inventory removes rules on a changed arrival before
+                    // another tick. Pair the error with that same connection.
+                    send(Reply::CoolingStopped(
+                        pid,
+                        self.arrival(pid),
+                        format!(
+                            "Automatic fan control stopped.\n{e:#}{extra}\nRead the current fan settings."
+                        ),
+                    ));
                 }
             }
         }

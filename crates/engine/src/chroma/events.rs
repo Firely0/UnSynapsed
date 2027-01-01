@@ -1,7 +1,7 @@
 //! Named game lighting. Event names are looked up only in a bounded,
 //! already-decoded collection and the built-in vocabulary. They are never
 //! file paths. Each session has its own idle, loop, one-shot and key layers.
-//! https://doc.wyvrn.com/docs/wyvrn-sdk/cpp/#hotkeys
+//! <https://doc.wyvrn.com/docs/wyvrn-sdk/cpp/#hotkeys>
 mod cooldown;
 mod dispatch;
 mod fade;

@@ -1,4 +1,5 @@
 //! A notification icon attached to the existing eframe window and event loop.
+use super::HideReason;
 use crate::i18n::tr;
 use eframe::egui::{Context, ViewportCommand, ViewportId};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -106,7 +107,10 @@ impl Tray {
     pub(crate) fn can_hide(&self) -> bool {
         self.0.available.get() && self.0.exit.get() == Exit::Idle
     }
-    pub(crate) fn hide(&self) -> bool {
+    pub(crate) fn hide(&self, reason: HideReason) -> bool {
+        if reason == HideReason::Startup && super::show_requested(&self.0.ctx) {
+            return false;
+        }
         self.0.keys.borrow_mut().reset();
         if !self.can_hide() {
             return false;
@@ -196,6 +200,7 @@ impl State {
     }
 
     fn show(&self) {
+        super::request_show(&self.ctx);
         // Restore natively even if a hidden viewport is no longer painting.
         // The viewport command also keeps winit's flags in sync and requests a repaint.
         if !self.hwnd.is_null() {
@@ -624,15 +629,19 @@ mod tests {
         let ctx = Context::default();
         let tray = Tray::mock(&ctx, false, false);
         assert!(!tray.can_hide());
-        assert!(!tray.hide());
+        assert!(!tray.hide(HideReason::Close));
         tray.0.available.set(true);
         assert!(tray.can_hide());
         tray.0.exit.set(Exit::Repaint);
         assert!(!tray.can_hide());
-        assert!(!tray.hide());
+        assert!(!tray.hide(HideReason::Close));
         assert!(tray.take_exit());
         assert!(!tray.take_exit());
-        let out = ctx.run_logic(&Default::default(), |_| assert!(tray.hide()));
+        let _ = ctx.run_logic(&Default::default(), |_| tray.show());
+        assert!(!tray.hide(HideReason::Startup));
+        let out = ctx.run_logic(&Default::default(), |_| {
+            assert!(tray.hide(HideReason::Close))
+        });
         assert_eq!(
             out.viewport_commands[&ViewportId::ROOT].as_slice(),
             &[ViewportCommand::Visible(false)]

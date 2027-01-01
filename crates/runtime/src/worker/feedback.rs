@@ -280,10 +280,7 @@ impl Review {
             } => target,
             _ => return None,
         };
-        match target {
-            EditTarget::Stored(key) | EditTarget::Overlay(key) => Some(key),
-            EditTarget::Live(_) => None,
-        }
+        target.mouse_key()
     }
 
     pub(super) fn finish(

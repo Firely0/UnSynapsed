@@ -2,7 +2,7 @@
 //! The model layout identifies the switch. Only a live device can authorize it.
 use super::{Control, PRODUCTS, Product, Session, Value, units};
 use crate::{
-    bindings::{ActionKind, Binding, Sequence, key_action},
+    bindings::{ActionKind, Binding, Sequence, assigned_macro, key_action},
     link::Link,
     model::MOUSE,
 };
@@ -35,14 +35,23 @@ pub struct Target {
     pub shift: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct LiveReading {
     action: [u8; 7],
     other: Option<[u8; 7]>,
     fixed_mode: Option<u8>,
 }
 
-#[derive(Clone, Copy)]
+// A one-button upload must still belong to this connection and this
+// pair of layers after the full scan of stored references.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UploadTarget {
+    route: LiveRoute,
+    layers: LiveReading,
+    original_macro: Option<crate::device::MacroStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LiveRoute {
     pid: u16,
     unit: Option<units::Unit>,
@@ -76,7 +85,7 @@ impl LiveRoute {
 struct LiveWrite {
     target: Target,
     route: LiveRoute,
-    sibling: Option<[u8; 7]>,
+    before: LiveReading,
     value: [u8; 7],
 }
 
@@ -96,6 +105,20 @@ impl Edit {
     /// Other immediate button edits target the live selector.
     pub fn touches_turn(&self) -> bool {
         self.old[0] == 22 || self.binding.kind == ActionKind::Perfect180
+    }
+
+    fn check_overlay(
+        &self,
+        link: &mut Link,
+        slot: Option<u8>,
+        local: Option<&live::Applied>,
+    ) -> Result<()> {
+        if let Some(name) = &self.overlay {
+            local
+                .context("The active local profile changed")?
+                .check_edit(link, name, slot)?;
+        }
+        Ok(())
     }
 
     pub fn saved_in(&self, target: Target, library: &crate::model::Library) -> bool {
@@ -269,24 +292,56 @@ impl Target {
         Ok(())
     }
 
+    pub(super) fn upload_target(
+        self,
+        link: &mut Link,
+        old: [u8; 7],
+        macros: &std::collections::BTreeSet<u16>,
+    ) -> Result<UploadTarget> {
+        let route = LiveRoute::capture(link);
+        route.check(link)?;
+        // The allocation scan reserves dangling IDs too. Replacing a
+        // dangling reference does not require reading a nonexistent macro.
+        let original_macro = assigned_macro(&old)
+            .filter(|id| macros.contains(id))
+            .map(|id| link.macro_stamp(id))
+            .transpose()?;
+        self.check_inventory(link)?;
+        let layers = self.read_layers(link)?;
+        ensure!(
+            layers.action == old,
+            "Assignment changed. Read this button again."
+        );
+        Ok(UploadTarget {
+            route,
+            layers,
+            original_macro,
+        })
+    }
+
     fn read(self, link: &mut Link) -> Result<[u8; 7]> {
         Ok(self.read_layers(link)?.action)
     }
 
-    fn read_layers(self, link: &mut Link) -> Result<LiveReading> {
+    fn active_turn(self, link: &mut Link) -> Result<Option<[u8; 7]>> {
         if self.turn_capable() && super::onboard::active(link)? == 1 {
             let stored = self.stored_action(link)?;
             ensure!(
                 super::onboard::active(link)? == 1,
                 "The active profile changed"
             );
-            if stored[0] == 22 {
-                return Ok(LiveReading {
-                    action: stored,
-                    other: None,
-                    fixed_mode: None,
-                });
-            }
+            return Ok((stored[0] == 22).then_some(stored));
+        }
+        Ok(None)
+    }
+
+    fn read_layers(self, link: &mut Link) -> Result<LiveReading> {
+        if let Some(action) = self.active_turn(link)? {
+            return Ok(LiveReading {
+                action,
+                other: None,
+                fixed_mode: None,
+            });
         }
         self.live_read(link)
     }
@@ -312,13 +367,39 @@ impl Target {
         Ok(LiveWrite {
             target: self,
             route,
-            sibling: before.other,
+            before,
             value,
         })
     }
 }
 
 impl LiveWrite {
+    // With a fixed echo, either the original or projected pair can require
+    // scanning another switch. Do not let that scan outlive a macro match.
+    fn recheck_macros(
+        &self,
+        link: &mut Link,
+        old: Option<super::onboard::ResolvedMacro>,
+        new: Option<super::onboard::ResolvedMacro>,
+    ) -> Result<()> {
+        if self.before.fixed_mode.is_none() || (old.is_none() && new.is_none()) {
+            return Ok(());
+        }
+        self.route.check(link)?;
+        for expected in [old, new].into_iter().flatten() {
+            expected.checked_id(link)?;
+        }
+        // The original and projected pairs have already been proven. Repeat
+        // both layers without starting another bank scan after the flash read.
+        self.target.check_inventory(link)?;
+        ensure!(
+            self.target.active_turn(link)?.is_none()
+                && self.target.same_live_pair(link, &self.before)?,
+            "Assignment changed. Read the button again"
+        );
+        Ok(())
+    }
+
     fn send(self, link: &mut Link) -> Result<[u8; 7]> {
         self.send_observed(link, &std::cell::Cell::new(false))
     }
@@ -329,14 +410,14 @@ impl LiveWrite {
         args[3..].copy_from_slice(&self.value);
         // A single assignment is ten bytes. Only the button inventory is
         // eighty. Never reissue an uncertain SET.
-        link.set_live_button(&args, written)
+        link.set_button_report(&args, written)
             .context("Assignment unconfirmed. Read the button before retrying")?;
         let actual = self
             .target
             .read_layers(link)
             .context("Could not verify the new assignment")?;
         ensure!(
-            actual.other == self.sibling,
+            actual.other == self.before.other,
             "The other layer of button {} changed",
             self.target.id
         );
@@ -349,12 +430,24 @@ impl LiveWrite {
     }
 }
 
-fn onboard(link: &mut Link, wanted: &Sequence) -> Result<Option<u16>> {
+fn onboard(
+    link: &mut Link,
+    wanted: &Sequence,
+    review: Option<&super::onboard::MacroPlan>,
+) -> Result<Option<super::onboard::ResolvedMacro>> {
     wanted.encode()?;
-    for id in link.macro_ids()? {
-        if link.macro_name(id)? == wanted.name && wanted.matches_onboard(&link.read_macro_body(id)?)
+    let ids = link.macro_ids()?;
+    if let Some(review) = review
+        && let Some(found) = review.recheck_match(link, &ids, wanted)?
+    {
+        return Ok(Some(found));
+    }
+    for id in ids {
+        let candidate = link.macro_candidate(id)?;
+        if candidate.name() == wanted.name
+            && let Some(stamp) = candidate.matching_stamp(wanted)?
         {
-            return Ok(Some(id));
+            return Ok(Some(super::onboard::ResolvedMacro { id, stamp }));
         }
     }
     Ok(None)
@@ -364,7 +457,12 @@ impl Session {
     /// The first call is read-only when an upload is needed. An approved
     /// ticket is consumed before the button write, which revalidates the
     /// original report, layer and active slot after the upload.
-    pub fn prepare_button(&mut self, target: Target, edit: &mut Edit) -> Result<bool> {
+    pub fn prepare_button(
+        &mut self,
+        target: Target,
+        edit: &mut Edit,
+        local: Option<&live::Applied>,
+    ) -> Result<bool> {
         if !edit.binding.kind.is_macro() {
             ensure!(edit.upload.is_none(), "Unexpected upload");
             return Ok(false);
@@ -388,12 +486,13 @@ impl Session {
         );
         let (l, _) = self.0.as_mut().context("Read controls first")?;
         super::onboard::guard(l, self.2)?;
+        edit.check_overlay(l, self.2, local)?;
         let seq = edit.sequence.as_ref().context("Choose a local macro")?;
         if let Some(approved) = edit.upload.take() {
             approved.store(l, target, edit)?;
             return Ok(false);
         }
-        if onboard(l, seq)?.is_some() {
+        if onboard(l, seq, None)?.is_some() {
             return Ok(false);
         }
         edit.upload = Some(Box::new(super::onboard::ButtonUpload::review(
@@ -450,6 +549,16 @@ impl Session {
         change: Option<Edit>,
         wheel: Option<&WheelReview>,
     ) -> Result<[u8; 7]> {
+        self.button_for_profile(target, change, wheel, None)
+    }
+
+    fn button_for_profile(
+        &mut self,
+        target: Target,
+        change: Option<Edit>,
+        wheel: Option<&WheelReview>,
+        local: Option<&live::Applied>,
+    ) -> Result<[u8; 7]> {
         if wheel.is_some()
             && let Some(edit) = &change
         {
@@ -491,17 +600,18 @@ impl Session {
         target.check_inventory(link)?;
         // Selector zero follows the active profile. A matching F-key on a
         // different bank must never authorize the expected mouse button.
-        let check = |link: &mut Link| wheel.map_or(Ok(()), |review| review.check(link, self.2));
+        let check = |link: &mut Link| -> Result<()> {
+            if let Some(review) = wheel {
+                review.check(link, self.2)?;
+            }
+            if let Some(edit) = &change {
+                edit.check_overlay(link, self.2, local)?;
+            }
+            Ok(())
+        };
         check(link)?;
         let turn = change.as_ref().is_some_and(Edit::touches_turn);
-        let Some(Edit {
-            old,
-            mut binding,
-            sequence,
-            upload,
-            ..
-        }) = change
-        else {
+        let Some(edit) = &change else {
             if wheel.is_none() {
                 return target.inspect(link);
             }
@@ -511,8 +621,11 @@ impl Session {
             check(link)?;
             return Ok(action);
         };
+        let old = edit.old;
+        let mut binding = edit.binding.clone();
+        let sequence = edit.sequence.as_ref();
         ensure!(
-            upload.is_none() && binding.kind != ActionKind::SavedSetting,
+            edit.upload.is_none() && binding.kind != ActionKind::SavedSetting,
             "Restoring a saved slot requires a dedicated editor"
         );
         ensure!(
@@ -529,15 +642,18 @@ impl Session {
                 "DPI exceeds the mouse limit"
             );
         }
-        if binding.kind.is_macro() {
+        let resolved = if binding.kind.is_macro() {
             let seq = sequence.context("Choose a local macro to match on the mouse")?;
-            binding.value = onboard(link, &seq)?
+            let matched = onboard(link, seq, None)?
                 .context("No verified matching macro. Review this assignment again.")?;
+            binding.value = matched.id;
             // Reading an onboard macro can take long enough for a plate swap.
             target.check_inventory(link)?;
+            Some(matched)
         } else {
             ensure!(sequence.is_none(), "Unexpected macro data");
-        }
+            None
+        };
         let next = binding.encode()?;
         let before = target.read_layers(link)?;
         ensure!(
@@ -546,12 +662,14 @@ impl Session {
         );
         if turn {
             super::onboard::guard(link, self.2)?;
+            check(link)?;
             return target.turn_write(link, old, next);
         }
         let confirmed = if key_action(old) == key_action(next) {
             old
         } else {
             let write = target.prepare(link, before, next)?;
+            write.recheck_macros(link, None, resolved)?;
             super::onboard::guard(link, self.2)?;
             check(link)?;
             write.send(link)?

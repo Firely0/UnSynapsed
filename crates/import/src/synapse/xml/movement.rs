@@ -30,13 +30,15 @@ impl Canvas {
                     scale: 1.,
                 };
             }
-            (crate::pointer::current().ok().map(|d| d.screen), 1.)
+            (crate::pointer::screen_size(), 1.)
         };
         Self { screen, scale }
     }
     fn dimensions(self) -> Result<[f64; 2]> {
-        Ok(self.screen.filter(|d|d.iter().all(|x|*x>0))
-           .context("A primary display is required for screen or window movement. Use JSON to keep the normalized coordinates.")?.map(f64::from))
+        self.screen
+            .filter(|size| size.iter().all(|&n| n > 0))
+            .map(|size| size.map(f64::from))
+            .context("A primary display is required for screen or window movement. Use JSON to keep the normalized coordinates.")
     }
     pub fn pixels(self, x: u16, y: u16) -> Result<[f64; 2]> {
         let [w, h] = self.dimensions()?;
@@ -241,6 +243,24 @@ mod tests {
         assert_eq!(seq.duration_range_ms().1, 17);
         Ok(p.events().collect())
     }
+    #[test]
+    fn xml_coordinate_conversion_requires_only_display_dimensions() -> Result<()> {
+        let canvas = Canvas {
+            screen: Some([1920, 1080]),
+            scale: 1.,
+        };
+        let [x, y] = canvas.pixels(12345, 23456)?;
+        assert_eq!(canvas.decode(1, x, y)?, Step::Cursor(12345, 23456));
+        assert_eq!(canvas.decode(2, x, y)?, Step::Foreground(12345, 23456));
+        for screen in [None, Some([1920, 0]), Some([-1, 1080])] {
+            let missing = Canvas { screen, ..canvas };
+            assert!(missing.pixels(12345, 23456).is_err());
+            assert!(missing.decode(1, x, y).is_err());
+            assert_eq!(missing.decode(3, 10., -5.)?, Step::Offset(10, -5));
+        }
+        Ok(())
+    }
+
     #[test]
     fn movement_samples_use_pixels_and_ms_with_fractional_carry() -> Result<()> {
         assert_eq!(samples_at("1", "60")?[0], Step::Cursor(32768, 32768));

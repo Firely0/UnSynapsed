@@ -1,6 +1,8 @@
 //! In-memory HID endpoint. These tests never enumerate a real USB bus.
 
 #[cfg(test)]
+mod assignment_macros;
+#[cfg(test)]
 mod lighting_power;
 #[cfg(test)]
 mod lighting_restore;
@@ -238,7 +240,16 @@ fn response(d: &[u8; 90], data: &[u8]) -> Vec<u8> {
     reply
 }
 
-fn header_page(d: &[u8; 90], slot: &Slot) -> Vec<u8> {
+#[cfg(test)]
+pub(crate) fn named_bank(id: u8) -> Slot {
+    Slot {
+        id,
+        label: "Work".into(),
+        identity: Some([id; 16]),
+    }
+}
+
+pub(crate) fn header_page(d: &[u8; 90], slot: &Slot) -> Vec<u8> {
     assert_eq!(d[8], slot.id);
     let mut page = d[8..8 + usize::from(d[5])].to_vec();
     if d[9..11] == [0, 0] {
@@ -551,6 +562,30 @@ fn top_button_profile_cycle_uses_ten_bytes_and_survives_a_lost_ack() {
         l.apply(Area::Keys, &p).unwrap();
         assert_eq!(l.key(0, 128).unwrap(), [7, 1, 4, 0, 0, 0, 0]);
     }
+}
+
+#[test]
+fn rejected_button_cannot_claim_a_matching_change_by_another_editor() -> Result<()> {
+    for status in [3, 4, 5] {
+        let mut l = intercept(move |m, d| {
+            full_inventory(m, d)?;
+            if d[6..8] == [2, 12] {
+                // A different editor applied the same binding. Only a
+                // genuine timeout allows our command to use that readback.
+                m.reply[0] = status;
+            }
+            Ok(())
+        });
+        let mut p = Profile::default();
+        p.maps.insert(64, Binding::new(ActionKind::DoubleClick));
+        assert_eq!(
+            l.apply(Area::Keys, &p).is_ok(),
+            status == 4,
+            "status {status}"
+        );
+        assert_eq!(l.key(0, 64)?, p.maps[&64].encode()?);
+    }
+    Ok(())
 }
 
 #[test]
@@ -1133,6 +1168,44 @@ fn dedicated_control_reads_are_scoped_and_skip_assignments() -> Result<()> {
     });
     assert!(link.mouse_diagnostic().is_err());
     Ok(())
+}
+
+#[test]
+fn only_one_declared_slot_byte_can_authorize_a_mouse_edit() {
+    for route in ROUTES {
+        for (payload, expected) in [
+            (&[1][..], Some(1)),
+            (&[5], Some(5)),
+            (&[], None),
+            (&[0], None),
+            (&[6], None),
+            (&[1, 2], None),
+            (&[1, 0], None),
+            (&[5; 80], None),
+        ] {
+            let mut link = intercept(move |m, d| {
+                assert!(d[7] >= 0x80, "Unexpected SET during preflight");
+                if (d[6], d[7]) == (5, 0x84) {
+                    assert_eq!((d[1], d[5]), (MOUSE, 1));
+                    m.reply = response(d, payload);
+                    if payload.len() == 1 {
+                        // Legacy HID padding outside the declared field is irrelevant.
+                        m.reply[9] = 0xff;
+                        m.reply[88] = checksum(&m.reply);
+                    }
+                    return Ok(());
+                }
+                m.send(d)
+            });
+            link.pid = route.id;
+            let prepared = link.prepare_apply(Area::Keys, &Profile::default());
+            if expected.is_some() {
+                assert_eq!(prepared.unwrap().slot, expected, "{:04X}", route.id);
+            } else {
+                assert!(prepared.is_err(), "{:04X} {payload:?}", route.id);
+            }
+        }
+    }
 }
 
 // Intercept a simulated transfer at either side of the write, including
@@ -1797,6 +1870,81 @@ fn lost_last_ack_recovers_exact_upload_and_assignment_uses_one_inventory() {
     count.set(0);
     l.apply(Area::Keys, &p).unwrap();
     assert_eq!(count.get(), 1);
+}
+
+#[test]
+fn rejected_macro_pages_do_not_own_matching_bytes_from_another_writer() {
+    // The second page is followed by an empty tail in the first case and
+    // completes the macro in the second. Neither permits cleanup or success.
+    for steps in [96, 64] {
+        let mut l = intercept(|m, d| {
+            full_inventory(m, d)?;
+            if d[6..8] == [6, 9] && d[13] == 64 {
+                // Model the same bytes supplied independently of our refusal.
+                m.reply[0] = 3;
+                m.reply[88] = checksum(&m.reply);
+            }
+            Ok(())
+        });
+        let mut seq = example_macro();
+        seq.steps = seq.steps.iter().cycle().take(steps).cloned().collect();
+        let err = l.upload(&seq).unwrap_err();
+        assert_eq!(l.macro_ids().unwrap(), [1], "{err:#}");
+        let status = err.downcast_ref::<crate::link::DeviceStatus>().unwrap();
+        assert_eq!(status.code_for(DOCK), Some(3));
+    }
+}
+
+#[test]
+fn recovery_does_not_claim_refused_macro_metadata() {
+    for offset in [0, 64] {
+        let mut l = intercept(move |m, d| {
+            full_inventory(m, d)?;
+            if d[6..8] == [6, 12] && d[11] == offset {
+                m.reply[0] = 3;
+                m.reply[88] = checksum(&m.reply);
+            }
+            Ok(())
+        });
+        let mut seq = example_macro();
+        seq.name = "A name long enough to span a second metadata page".into();
+        let err = l.upload(&seq).unwrap_err();
+        assert_eq!(l.macro_ids().unwrap(), [1], "{err:#}");
+        let status = err.downcast_ref::<crate::link::DeviceStatus>().unwrap();
+        assert_eq!(status.code_for(DOCK), Some(3));
+    }
+}
+
+#[test]
+fn macro_recovery_distinguishes_a_timeout_from_a_refusal_with_an_empty_tail() {
+    for timeout in [false, true] {
+        let mut l = intercept(move |m, d| {
+            if d[6..8] != [6, 9] || d[13] != 64 {
+                return full_inventory(m, d);
+            }
+            if timeout {
+                full_inventory(m, d)?;
+                m.reply[0] = 4;
+            } else {
+                // The last page was refused. Only our first page is present.
+                m.reply = response(d, &[]);
+                m.reply[0] = 3;
+            }
+            m.reply[88] = checksum(&m.reply);
+            Ok(())
+        });
+        let mut seq = example_macro();
+        seq.steps = seq.steps.iter().cycle().take(48).cloned().collect();
+        let result = l.upload(&seq);
+        if timeout {
+            assert_eq!(l.read_macro(result.unwrap()).unwrap(), seq);
+        } else {
+            let err = result.unwrap_err();
+            assert!(l.macro_ids().unwrap().is_empty(), "{err:#}");
+            let status = err.downcast_ref::<crate::link::DeviceStatus>().unwrap();
+            assert_eq!(status.code_for(DOCK), Some(3));
+        }
+    }
 }
 
 #[test]

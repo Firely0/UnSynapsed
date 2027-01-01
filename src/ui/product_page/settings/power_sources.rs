@@ -245,9 +245,12 @@ impl App {
                 b.at(src).lights.seed(c, v);
             }
         }
-        let start = b;
         let off = g.name == OFF;
         let id = Id::new(("system-power", pid, &profile, off));
+        let edit = ui.id().with(("supply-edit", id));
+        let baseline = (b, power.source, live.clone());
+        let start = hardware::held_preview(ui, edit, &baseline).unwrap_or(baseline);
+        b = start.0;
         let last = ui
             .data(|d| d.get_temp::<(Source, Option<Source>)>(id))
             .filter(|(_, s)| *s == power.source);
@@ -289,25 +292,24 @@ impl App {
             }
         });
         let mut action = None;
-        if b != start {
-            form.set(k.clone(), Preference::SystemLighting(Box::new(b)));
-        }
-        if let Some(old) = hardware::completed_edit(ui, ui.id().with(("supply-edit", id)), start, b)
-            && old != b
-            && self.save_completed_preferences(p, form, std::slice::from_ref(&k))
+        if let Some((old, _, _)) =
+            hardware::completed_edit(ui, edit, start, (b, power.source, live.clone()))
         {
-            if off {
-                action = Some(Action::Off)
-            } else if old.linked != b.linked {
-                action = Some(Action::Follow)
-            } else {
-                let was = old.get(src).lights;
-                let now = b.get(src).lights;
-                if let Some(&(c, _)) = live
-                    .iter()
-                    .find(|(c, _)| was.value(*c, true) != now.value(*c, true))
-                {
-                    action = Some(Action::Edit(c, src))
+            form.set(k.clone(), Preference::SystemLighting(Box::new(b)));
+            if self.save_completed_preferences(p, form, std::slice::from_ref(&k)) {
+                if off {
+                    action = Some(Action::Off)
+                } else if old.linked != b.linked {
+                    action = Some(Action::Follow)
+                } else {
+                    let was = old.get(src).lights;
+                    let now = b.get(src).lights;
+                    if let Some(&(c, _)) = live
+                        .iter()
+                        .find(|(c, _)| was.value(*c, true) != now.value(*c, true))
+                    {
+                        action = Some(Action::Edit(c, src))
+                    }
                 }
             }
         }

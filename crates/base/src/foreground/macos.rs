@@ -2,7 +2,7 @@
 //! Query only the current application, its focused window and fullscreen bit.
 //! Don't trigger permission prompts or invoke System Events.
 pub use super::mac_focus::Focus;
-use super::mac_focus::Identity;
+use super::mac_focus::{self, Identity};
 use std::{
     ffi::{c_char, c_void},
     ptr::null,
@@ -10,6 +10,7 @@ use std::{
 };
 
 type Ref = *const c_void;
+const FAILURE: i32 = -25200; // kAXErrorFailure
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
@@ -50,7 +51,6 @@ fn copy_attribute(
     key: &std::ffi::CStr,
     expected_type: usize,
 ) -> Result<Owned, i32> {
-    const FAILURE: i32 = -25200; // kAXErrorFailure
     let name = cf_string(key).ok_or(FAILURE)?;
     let mut value = null();
     // SAFETY: All callers supply a live, type-checked AXUIElement. Copy
@@ -107,24 +107,32 @@ pub(crate) fn focused_bounds() -> Option<[i32; 4]> {
     // (type 1) or CGSize (type 2). Every owned reference stays in this scope.
     unsafe {
         let app = focused_app()?;
-        let window = attribute(&app, c"AXFocusedWindow", AXUIElementGetTypeID())?;
+        let window = window_of(&app, process_id(&app)?).ok()?;
         let pos = attribute(&window, c"AXPosition", AXValueGetTypeID())?;
         let size = attribute(&window, c"AXSize", AXValueGetTypeID())?;
         let (mut p, mut s) = (Pair::default(), Pair::default());
         if AXValueGetValue(pos.0, 1, &mut p) == 0 || AXValueGetValue(size.0, 2, &mut s) == 0 {
             return None;
         }
-        Some([p.0 as i32, p.1 as i32, s.0 as i32, s.1 as i32])
+        mac_focus::bounds([p.0, p.1, s.0, s.1])
     }
 }
 
-fn external_pid(app: &Owned) -> Option<i32> {
+fn process_id(element: &Owned) -> Option<i32> {
     let mut pid = 0;
     // SAFETY: the caller owns this AX element during the whole query.
-    (unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0
-        && pid > 0
-        && pid as u32 != std::process::id())
-    .then_some(pid)
+    (unsafe { AXUIElementGetPid(element.0, &mut pid) } == 0 && pid > 0).then_some(pid)
+}
+
+fn window_of(app: &Owned, pid: i32) -> Result<Owned, i32> {
+    // SAFETY: AXUIElementGetTypeID takes no arguments.
+    let window = copy_attribute(app, c"AXFocusedWindow", unsafe { AXUIElementGetTypeID() })?;
+    // Don't attach another process's dimensions or fullscreen state to this
+    // app. Keep the AX errors above intact for windowless mouse shortcuts.
+    if process_id(&window) != Some(pid) {
+        return Err(FAILURE);
+    }
+    Ok(window)
 }
 
 // A window retained for comparison only. CFHash can collide even for
@@ -146,21 +154,16 @@ impl PartialEq for Window {
 }
 
 fn focused_window() -> Option<(i32, Result<Window, i32>)> {
-    // SAFETY: owned AX objects remain alive throughout the query.
-    unsafe {
-        let app = focused_app()?;
-        let pid = external_pid(&app)?;
-        if AXUIElementSetMessagingTimeout(app.0, 0.15) != 0 {
-            return None;
-        }
-        let window = copy_attribute(&app, c"AXFocusedWindow", AXUIElementGetTypeID());
-        if let Ok(window) = &window
-            && external_pid(window) != Some(pid)
-        {
-            return None;
-        }
-        Some((pid, window.map(|element| Window { element })))
+    let app = focused_app()?;
+    let pid = process_id(&app)?;
+    // SAFETY: the application element remains owned throughout the query.
+    if pid as u32 == std::process::id()
+        || unsafe { AXUIElementSetMessagingTimeout(app.0, 0.15) } != 0
+    {
+        return None;
     }
+    let window = window_of(&app, pid).map(|element| Window { element });
+    Some((pid, window))
 }
 
 pub fn shortcut_focus() -> Option<Focus> {
@@ -178,39 +181,51 @@ pub fn windowless_pid() -> Option<i32> {
     shortcut_focus()?.mouse_app()
 }
 
+struct Application {
+    pid: i32,
+    name: String,
+    full: Option<bool>,
+}
+
+fn application() -> Option<Application> {
+    let app = focused_app()?;
+    let pid = process_id(&app)?;
+    let window = window_of(&app, pid).ok()?;
+    let mut name = [0u8; 256];
+    // SAFETY: the window is a live AX element. Only a checked CFBoolean
+    // reaches CFBooleanGetValue. proc_name writes at most the buffer size.
+    let (full, len) = unsafe {
+        let full = copy_attribute(&window, c"AXFullScreen", CFBooleanGetTypeID())
+            .map(|v| CFBooleanGetValue(v.0) != 0);
+        (
+            full,
+            libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32),
+        )
+    };
+    Some(Application {
+        pid,
+        name: crate::programs::process_text(&name, len)?.to_owned(),
+        full: mac_focus::fullscreen(full),
+    })
+}
+
 pub fn foreground() -> Option<(bool, String)> {
-    foreground_observation(false).map(super::FullscreenObservation::raw)
+    // The browser wheel follows the application name even when AX cannot
+    // report fullscreen state. Preserve the original raw lookup for it.
+    let app = application()?;
+    Some((app.full.unwrap_or(false), app.name))
 }
 
 pub(super) fn foreground_observation(with_path: bool) -> Option<super::FullscreenObservation> {
-    // SAFETY: Every AX read uses a live element,
-    // bounded synchronous messaging, and a type-checked result. proc_name
-    // writes at most the supplied buffer size. No references escape the call.
-    unsafe {
-        let app = focused_app()?;
-        let mut pid = 0;
-        if AXUIElementGetPid(app.0, &mut pid) != 0 || pid <= 0 {
-            return None;
-        }
-        let window = attribute(&app, c"AXFocusedWindow", AXUIElementGetTypeID())?;
-        let full = attribute(&window, c"AXFullScreen", CFBooleanGetTypeID())
-            .is_some_and(|v| CFBooleanGetValue(v.0) != 0);
-        let mut name = [0u8; 256];
-        let n = libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32);
-        if n <= 0 {
-            return None;
-        }
-        let name = std::str::from_utf8(name.get(..n as usize)?)
-            .ok()?
-            .trim_end_matches('\0');
-        Some(super::FullscreenObservation {
-            full,
-            name: name.to_owned(),
-            executable: if full && with_path {
-                crate::programs::process_path(pid)
-            } else {
-                None
-            },
-        })
-    }
+    let app = application()?;
+    let full = app.full?;
+    Some(super::FullscreenObservation {
+        full,
+        name: app.name,
+        executable: if full && with_path {
+            crate::programs::process_path(app.pid)
+        } else {
+            None
+        },
+    })
 }

@@ -30,6 +30,18 @@ fn mouse_options() -> impl Iterator<Item = (&'static str, Step)> {
             ("Scroll Down", Wheel(false)),
         ])
 }
+fn coordinates<T: emath::Numeric>(ui: &mut Ui, x: &mut T, y: &mut T) -> bool {
+    let mut axis = |value: &mut T, prefix: &'static str| {
+        ui.add(numeric_drag(value, T::MIN..=T::MAX, |field| {
+            field.prefix(prefix)
+        }))
+        .changed()
+    };
+    let x_changed = axis(x, "X ");
+    let y_changed = axis(y, "Y ");
+    x_changed || y_changed
+}
+
 fn mouse_at(steps: &[Step], at: usize) -> u8 {
     steps[..at]
         .iter()
@@ -582,11 +594,9 @@ impl App {
                             if ui
                                 .add_sized(
                                     [72., 27.],
-                                    DragValue::new(&mut s)
-                                        .range(0.0..=5.0)
-                                        .speed(0.01)
-                                        .max_decimals(2)
-                                        .suffix("s"),
+                                    numeric_drag(&mut s, 0.0..=5.0, |field| {
+                                        field.speed(0.01).max_decimals(2).suffix("s")
+                                    }),
                                 )
                                 .changed()
                             {
@@ -684,7 +694,7 @@ impl App {
                             }
                             ui.add_sized(
                                 [96., 28.],
-                                DragValue::new(&mut n).range(1..=Sequence::MAX_REPEATS),
+                                numeric_drag(&mut n, 1..=Sequence::MAX_REPEATS, |field| field),
                             );
                             if ui
                                 .add_enabled(
@@ -809,13 +819,9 @@ impl App {
                     let mut v = n as f64 / 1000.;
                     ui.label(tr("Delay"));
                     if ui
-                        .add(
-                            DragValue::new(&mut v)
-                                .max_decimals(3)
-                                .range(0.0..=99999.999)
-                                .speed(0.001)
-                                .suffix(" s"),
-                        )
+                        .add(numeric_drag(&mut v, 0.0..=99999.999, |field| {
+                            field.max_decimals(3).speed(0.001).suffix(" s")
+                        }))
                         .changed()
                     {
                         edit = Some(Delay((v * 1000.).round() as u32));
@@ -830,7 +836,7 @@ impl App {
                         let mut changed = false;
                         for value in [&mut lo, &mut hi] {
                             changed |= ui
-                                .add(DragValue::new(value).range(0..=5000).suffix(" ms"))
+                                .add(numeric_drag(value, 0..=5000, |field| field.suffix(" ms")))
                                 .changed();
                         }
                         if changed {
@@ -871,9 +877,7 @@ impl App {
                 MouseDelta(mut x, mut y) => {
                     ui.label(tr("Mouse delta"));
                     ui.horizontal_wrapped(|ui| {
-                        let a = ui.add(DragValue::new(&mut x).prefix("X ")).changed();
-                        let b = ui.add(DragValue::new(&mut y).prefix("Y ")).changed();
-                        if a || b {
+                        if coordinates(ui, &mut x, &mut y) {
                             edit = Some(MouseDelta(x, y));
                         }
                     });
@@ -890,9 +894,7 @@ impl App {
                 Offset(mut x, mut y) => {
                     ui.label(tr("Start point (mouse cursor)"));
                     ui.horizontal_wrapped(|ui| {
-                        let a = ui.add(DragValue::new(&mut x).prefix("X ")).changed();
-                        let b = ui.add(DragValue::new(&mut y).prefix("Y ")).changed();
-                        if a || b {
+                        if coordinates(ui, &mut x, &mut y) {
                             edit = Some(Offset(x, y));
                         }
                     });
@@ -912,9 +914,7 @@ impl App {
                         tr("Cursor position")
                     });
                     ui.horizontal(|ui| {
-                        let a = ui.add(DragValue::new(&mut x).prefix("X ")).changed();
-                        let b = ui.add(DragValue::new(&mut y).prefix("Y ")).changed();
-                        if a || b {
+                        if coordinates(ui, &mut x, &mut y) {
                             edit = Some(if relative {
                                 Foreground(x, y)
                             } else {

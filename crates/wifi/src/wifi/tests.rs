@@ -1,9 +1,10 @@
-//! Loopback fixture acting as a light. The application has no loopback
-//! exception. Only these tests connect a Session to an existing local stream.
+//! In-memory scripts and loopback fixtures acting as a light. The application
+//! has no loopback exception.
 use super::*;
 use std::{
-    io::{Read, Write},
+    io::{Cursor, Read, Write},
     net::TcpListener,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -47,6 +48,86 @@ pub(super) fn variable(class: u8, op: u8, data: &[u8]) -> Vec<u8> {
     r[last] = checksum(&r);
     r
 }
+pub(super) type Writes = Arc<Mutex<Vec<Vec<u8>>>>;
+
+pub(super) struct Script {
+    input: Cursor<Vec<u8>>,
+    writes: Writes,
+}
+impl Read for Script {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.input.read(b)
+    }
+}
+impl Write for Script {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if b[7] < 128 && b[6] != 0x12 {
+            self.writes.lock().unwrap().push(b[6..b.len() - 2].to_vec());
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn session(data: Vec<u8>, writes: &Writes) -> Result<Session<Script>> {
+    Session::start(Script {
+        input: Cursor::new(data),
+        writes: writes.clone(),
+    })
+}
+
+#[test]
+fn variable_replies_follow_the_wire_length_without_consuming_the_next_reply() -> Result<()> {
+    let mut brightness = variable(15, 0x84, &[0, 0, 200]);
+    brightness[5] = 0;
+    let crc = brightness.len() - 2;
+    brightness[crc] = checksum(&brightness);
+    let mut responses = variable(0x12, 2, &[]);
+    responses.extend(brightness);
+    responses.extend(variable(15, 0x88, &[1, 26, 96]));
+    let mut light = session(responses, &Writes::default())?;
+    assert_eq!(light.command(15, 0x84, &[0, 0])?, [0, 0, 200]);
+    assert_eq!(light.command(15, 0x88, &[])?, [1, 26, 96]);
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_optional_read_cannot_arm_streaming() -> Result<()> {
+    for (owned, complete) in [(true, false), (true, true), (false, false)] {
+        let mut data = variable(0x12, 2, &[]);
+        data.extend(variable(15, 0x84, &[0, 0, 200]));
+        let mut mode = vec![if owned { 3 } else { 0 }, 0, 1, 1];
+        if owned {
+            mode.extend(MAC);
+        }
+        data.extend(variable(0, 0x84, &mode));
+        data.extend(variable(15, 0x88, &[1, 26, 96]));
+        data.extend(variable(15, 0x81, &[]));
+        // Unsupported effects are optional. EOF during the reply loses
+        // the control channel even though mode and strip length were valid.
+        if complete {
+            data.extend(variable(15, 0x82, &[]));
+        }
+        let writes = Writes::default();
+        let mut channel = session(data, &writes)?;
+        channel.owner = owned.then_some(MAC);
+        let result = channel.read(room_lights::STRIP);
+        assert_eq!(channel.interrupted(), !complete);
+        assert!(writes.lock().unwrap().is_empty());
+        if owned && !complete {
+            assert!(result.is_err());
+        } else {
+            let partial = result?;
+            assert_eq!(partial.strip, Some(96));
+            assert_eq!(partial.power, Some(true));
+            assert!(partial.effects.is_none());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn exchange(
     bridge: bool,
     server: impl FnOnce(TcpStream) + Send + 'static,

@@ -116,7 +116,7 @@ fn explicit_check_enables_one_ordinary_key_step_and_errors_disarm_without_replay
         assert!(app.pad_destination(&mut vec![]).is_none());
         check_card(&mut app, &ctx, vec![]);
         assert!(script.next_request().is_none());
-        let stale = Instant::now();
+        let stale = PressTime::now();
         click(&mut app, &ctx, ENABLE);
         let Some((
             id,
@@ -148,11 +148,11 @@ fn explicit_check_enables_one_ordinary_key_step_and_errors_disarm_without_replay
                 mods: 0,
             },
             blade,
-            Instant::now(),
+            PressTime::now(),
         );
         assert!(script.next_request().is_none());
-        app.run_pad_shortcut(key.chord, blade, Instant::now());
-        app.run_pad_shortcut(key.chord, blade, Instant::now());
+        app.run_pad_shortcut(key.chord, blade, PressTime::now());
+        app.run_pad_shortcut(key.chord, blade, PressTime::now());
         let Some((
             id,
             Job::PadShortcut {
@@ -172,7 +172,7 @@ fn explicit_check_enables_one_ordinary_key_step_and_errors_disarm_without_replay
         );
         app.replies();
         assert!(!app.pad_enabled(blade));
-        app.run_pad_shortcut(key.chord, blade, Instant::now());
+        app.run_pad_shortcut(key.chord, blade, PressTime::now());
         assert!(script.next_request().is_none());
         assert_eq!(app.library, before);
         assert_eq!(app.global_links(), [key]);
@@ -187,14 +187,14 @@ fn pad_choices_expire_on_power_loss_other_owners_new_arrivals_or_different_speed
     let p = pair();
     let blade = p.blade.pid;
     let ready = Ready::simulated(p);
-    app.shortcuts.pad.armed = Some((ready, Instant::now() - FRESH));
+    app.shortcuts.pad.armed = Some((ready, (std::time::Instant::now() - FRESH).into()));
     let mut choices = vec![];
     assert_eq!(app.pad_destination(&mut choices), Some(blade));
     assert!(choices.is_empty());
     click(&mut app, &ctx, "Pause");
     assert!(!app.pad_enabled(blade));
     for u in [p.blade, p.pad] {
-        app.shortcuts.pad.armed = Some((ready, Instant::now()));
+        app.shortcuts.pad.armed = Some((ready, PressTime::now()));
         assert!(app.pad_enabled(blade));
         app.hardware
             .arrivals
@@ -204,7 +204,7 @@ fn pad_choices_expire_on_power_loss_other_owners_new_arrivals_or_different_speed
         app.hardware.arrivals.insert(u.pid, u);
         assert!(!app.pad_enabled(blade));
     }
-    app.shortcuts.pad.armed = Some((ready, Instant::now()));
+    app.shortcuts.pad.armed = Some((ready, PressTime::now()));
     app.hardware.fan_sessions.insert(
         PAD,
         vent::session::Status {
@@ -218,7 +218,7 @@ fn pad_choices_expire_on_power_loss_other_owners_new_arrivals_or_different_speed
     app.retire_pad_shortcut();
     app.hardware.fan_sessions.clear();
     assert!(!app.pad_enabled(blade));
-    app.shortcuts.pad.armed = Some((ready, Instant::now()));
+    app.shortcuts.pad.armed = Some((ready, PressTime::now()));
     app.library.products.clear();
     assert_eq!(
         app.pad_pair().unwrap().levels,

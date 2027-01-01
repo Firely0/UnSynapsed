@@ -13,7 +13,6 @@ pub(in crate::ui) struct Editor {
     curve: Curve,
     preset: usize,
     point: Option<usize>,
-    tracking: bool,
     threshold: u8,
     preview: u8,
     axes: bool,
@@ -59,7 +58,6 @@ impl Editor {
             curve,
             preset: curve.index(p.model),
             point: None,
-            tracking: false,
             threshold: loaded
                 .map(|m| m.threshold)
                 .or_else(point)
@@ -186,29 +184,22 @@ impl Editor {
                 chart.bottom() - f32::from(p.y) / 255. * chart.height(),
             )
         };
-        let pos = response.interact_pointer_pos();
-        if response.is_pointer_button_down_on()
-            && !self.tracking
-            && let Some(cursor) = pos
-        {
+        let primary = primary_pointer(&response);
+        if primary && let Some(cursor) = edit_press(&response) {
             self.point = (0..4).min_by(|&i, &j| {
                 xy(self.curve.0[i])
                     .distance_sq(cursor)
                     .total_cmp(&xy(self.curve.0[j]).distance_sq(cursor))
             });
-            self.tracking = true;
-        }
-        if !response.is_pointer_button_down_on() {
-            self.tracking = false;
         }
         let limits = |curve: &Curve, i: usize| {
             let left = if i == 0 { lo } else { curve.0[i - 1].x };
             let right = if i == 3 { hi } else { curve.0[i + 1].x };
             (left, right)
         };
-        if self.tracking
-            && response.dragged()
-            && let Some(cursor) = pos
+        if primary
+            && (response.dragged() || response.drag_stopped())
+            && let Some(cursor) = edit_position(&response)
             && let Some(i) = self.point
         {
             let (left, right) = limits(&self.curve, i);
@@ -221,8 +212,9 @@ impl Editor {
             };
             self.preset = 4;
         }
+        let held = primary && response.is_pointer_button_down_on();
         response
-            .on_hover_cursor(if self.tracking {
+            .on_hover_cursor(if held {
                 CursorIcon::Grabbing
             } else {
                 CursorIcon::Grab
@@ -262,20 +254,23 @@ impl Editor {
         if let Some(i) = self.point {
             let (left, right) = limits(&self.curve, i);
             let p = &mut self.curve.0[i];
-            ui.horizontal(|ui| {
-                ui.label(format!("P{}", i + 1));
-                let x = ui.add(
-                    DragValue::new(&mut p.x)
-                        .range(left..=right)
-                        .speed(20.)
-                        .custom_formatter(|v, _| format!("{:.3}", v / 10000.))
-                        .custom_parser(|s| Some((s.parse::<f64>().ok()? * 10000.).round()))
-                        .suffix(" mm"),
-                );
-                let y = ui.add(DragValue::new(&mut p.y).range(0..=255).suffix(" / 255"));
-                if x.changed() || y.changed() {
-                    self.preset = 4;
-                }
+            ui.push_id(("analog-point", i), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("P{}", i + 1));
+                    let x = ui.add(numeric_drag(&mut p.x, left..=right, |field| {
+                        field
+                            .speed(20.)
+                            .custom_formatter(|v, _| format!("{:.4}", v / 10000.))
+                            .custom_parser(|s| numeric_input(s, 4).map(f64::from))
+                            .suffix(" mm")
+                    }));
+                    let y = ui.add(numeric_drag(&mut p.y, 0..=255, |field| {
+                        field.suffix(" / 255")
+                    }));
+                    if x.changed() || y.changed() {
+                        self.preset = 4;
+                    }
+                })
             });
         }
         if small(ui, tr("Reset curve")).clicked() {
@@ -368,6 +363,87 @@ impl Editor {
         );
         caption(ui, tr(self.port.backend()));
     }
+}
+
+#[cfg(test)]
+fn test_editor() -> (Editor, u16) {
+    let p = &PRODUCTS[&0x02cf];
+    let key = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|key| Port::Controller.available(p, key))
+        .unwrap();
+    (
+        Editor::new(Port::Controller, &Library::default(), p, key),
+        p.model,
+    )
+}
+
+#[test]
+fn focusing_an_analog_position_keeps_its_full_precision() {
+    use crate::ui::test_input;
+    let (mut editor, model) = test_editor();
+    editor.curve.0[1].x = 19432;
+    editor.point = Some(1);
+    let ctx = Context::default();
+    let mut draw =
+        |events| test_input::frame(&ctx, 440., events, |ui| editor.sensitivity(ui, model));
+    let frame = draw(vec![]);
+    let from = test_input::label(&frame, "1.9432");
+    for event in test_input::drag(from, from, PointerButton::Primary) {
+        draw(vec![event]);
+    }
+    draw(vec![]);
+    assert!(ctx.memory(|m| m.focused().is_some()));
+    draw(vec![test_input::key(Key::Tab)]);
+    draw(vec![]);
+    assert_eq!(editor.curve.0[1].x, 19432);
+}
+
+#[test]
+fn a_click_within_one_frame_can_select_a_response_point() {
+    use crate::ui::test_input::{drag, frame, handle};
+    let (mut editor, model) = test_editor();
+    let original = editor.curve;
+    let ctx = Context::default();
+    let mut draw = |events| frame(&ctx, 440., events, |ui| editor.sensitivity(ui, model));
+    let at = handle(&draw(vec![]), 4.);
+    draw(Vec::from(drag(at, at, PointerButton::Primary)));
+    assert_eq!(editor.curve, original);
+    assert_eq!(editor.point, Some(0));
+}
+
+#[test]
+fn only_primary_drag_moves_an_analog_response_point() {
+    use crate::ui::test_input;
+    let finish = |button, later_motion| {
+        let ctx = Context::default();
+        let (mut editor, model) = test_editor();
+        let curve = editor.curve;
+        let mut draw =
+            |events| test_input::frame(&ctx, 440., events, |ui| editor.sensitivity(ui, model));
+        let from = test_input::handle(&draw(vec![]), 4.);
+        for event in test_input::mixed_drag(from, from + vec2(25., -25.)) {
+            draw(vec![event]);
+        }
+        let [hover, press, moved, release] = test_input::drag(from, from + vec2(40., -40.), button);
+        draw(vec![hover, press]);
+        draw(vec![Event::PointerMoved(from + vec2(25., -25.))]);
+        draw(if later_motion {
+            vec![moved, release, Event::PointerMoved(from)]
+        } else {
+            vec![moved, release]
+        });
+        assert_eq!(editor.curve != curve, button == PointerButton::Primary);
+        assert_eq!(editor.point.is_some(), button == PointerButton::Primary);
+        editor.curve
+    };
+    finish(PointerButton::Secondary, true);
+    assert_eq!(
+        finish(PointerButton::Primary, true),
+        finish(PointerButton::Primary, false)
+    );
 }
 
 impl App {

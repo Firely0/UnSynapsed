@@ -29,6 +29,8 @@ pub enum Command {
 }
 pub struct Reply {
     pub list: List,
+    /// A confirmed forward selection can be restored once. A restore
+    /// consumes that change without authorizing a second switch.
     pub change: Option<Change>,
 }
 // Never infer the physical adapter from a user-editable endpoint name.
@@ -202,7 +204,7 @@ fn choose(
     );
     Ok(Reply {
         list,
-        change: Some(Change {
+        change: (!matches!(action, Command::Restore(_))).then_some(Change {
             old,
             current: key,
             roles,
@@ -497,6 +499,9 @@ mod tests {
             },
         )?;
         assert_eq!(r.list.active, change.old);
+        // A stand can miss Lift while its editor is open. The next Return
+        // must not use this reply to switch back to the headset.
+        assert_eq!(r.change, None);
         for s in ["Monitor", "Other"] {
             assert!(
                 choose(

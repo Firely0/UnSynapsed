@@ -22,12 +22,12 @@ fn standalone(h: &Rc<RefCell<Hub>>) -> Result<Bank> {
     let mut p = Player::prepare(link(h), &routes, &panel, &group, program, None)?;
     p.attach_game(&panel, &paint())?;
     let mut bank = Bank::default();
-    bank.0.insert(output(), p);
+    bank.players.insert(output(), p);
     Ok(bank)
 }
 
 fn age(bank: &mut Bank, ms: u64) {
-    let p = bank.0.get_mut(&output()).unwrap();
+    let p = bank.players.get_mut(&output()).unwrap();
     p.kraken.as_mut().unwrap().last.as_mut().unwrap().0 -= Duration::from_millis(ms);
 }
 
@@ -77,7 +77,7 @@ fn hub_only_games_map_the_sdk_row_without_changing_brightness_or_ui_effect() -> 
     bank.tick()?;
     assert_eq!(std::mem::take(&mut h.borrow_mut().writes)[0][8..], [0; 27]);
     bank.end_games(&Default::default())?;
-    assert!(bank.0.is_empty());
+    assert!(bank.players.is_empty());
     assert_eq!(h.borrow().writes, [vec![1, 15, 2, 3], vec![1, 0, 4, 0]]);
     assert_eq!(h.borrow().level, 140);
     Ok(())
@@ -87,7 +87,7 @@ fn hub_only_games_map_the_sdk_row_without_changing_brightness_or_ui_effect() -> 
 fn releasing_a_game_resumes_studio_and_keeps_the_original_restore_point() -> Result<()> {
     let h = hub();
     let mut bank = Bank::default();
-    bank.0.insert(output(), player(&h, None)?);
+    bank.players.insert(output(), player(&h, None)?);
     bank.tick()?;
     let studio = std::mem::take(&mut h.borrow_mut().writes).pop().unwrap();
     age(&mut bank, 101);
@@ -137,7 +137,7 @@ fn never_claim_a_dark_hub_or_a_disabled_studio_zone() -> Result<()> {
             _ => h.borrow_mut().level = 0,
         }
         let mut bank = Bank::default();
-        bank.0.insert(output(), p);
+        bank.players.insert(output(), p);
         assert!(
             bank.game(HUB, &paint(), true, &radio::Routes::new())
                 .is_err()
@@ -170,7 +170,7 @@ fn stale_routes_wrong_canvases_and_revoked_permissions_do_not_write() -> Result<
         assert!(bank.game(HUB, &paint(), true, &routes).is_err());
         assert!(bank.tick().is_err());
     });
-    assert!(bank.0.is_empty());
+    assert!(bank.players.is_empty());
     assert!(h.borrow().writes.is_empty());
     Ok(())
 }
@@ -188,7 +188,7 @@ fn never_overwrite_an_external_mode_or_effect_change_even_between_full_checks() 
         bank.game(HUB, &black, false, &radio::Routes::new())?;
         age(&mut bank, 101);
         assert!(bank.tick().is_err());
-        assert!(bank.0.is_empty());
+        assert!(bank.players.is_empty());
         assert!(h.borrow().writes.is_empty());
     }
     Ok(())
@@ -208,7 +208,7 @@ fn the_original_arrival_is_required_for_tick_and_release() -> Result<()> {
                         return standalone(&h);
                     }
                     let mut b = Bank::default();
-                    b.0.insert(output(), player(&h, None)?);
+                    b.players.insert(output(), player(&h, None)?);
                     b.game(HUB, &paint(), true, &radio::Routes::new())?;
                     Ok(b)
                 })?;
@@ -221,7 +221,7 @@ fn the_original_arrival_is_required_for_tick_and_release() -> Result<()> {
                 } else {
                     assert!(bank.tick().is_err());
                 }
-                assert!(bank.0.is_empty());
+                assert!(bank.players.is_empty());
                 assert!(h.borrow().writes.is_empty());
                 Ok(())
             })?;
@@ -239,7 +239,7 @@ fn switching_off_mid_game_stops_rows_without_relighting_the_headset() -> Result<
     h.borrow_mut().level = 0;
     age(&mut bank, 6000);
     assert!(bank.tick().is_err());
-    assert!(bank.0.is_empty());
+    assert!(bank.players.is_empty());
     assert_eq!(h.borrow().writes, [vec![1, 15, 2, 3], vec![1, 0, 4, 0]]);
     assert_eq!(h.borrow().level, 0);
     Ok(())
@@ -251,7 +251,7 @@ fn external_changes_at_game_release_prevent_both_studio_redraw_and_rollback() ->
         let h = hub();
         let mut bank = if studio {
             let mut b = Bank::default();
-            b.0.insert(output(), player(&h, None)?);
+            b.players.insert(output(), player(&h, None)?);
             b.game(HUB, &paint(), true, &radio::Routes::new())?;
             b
         } else {
@@ -261,7 +261,7 @@ fn external_changes_at_game_release_prevent_both_studio_redraw_and_rollback() ->
         h.borrow_mut().writes.clear();
         h.borrow_mut().effect = 1;
         assert!(bank.end_games(&Default::default()).is_err());
-        assert!(bank.0.is_empty());
+        assert!(bank.players.is_empty());
         assert!(h.borrow().writes.is_empty());
     }
     Ok(())

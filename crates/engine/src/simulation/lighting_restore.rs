@@ -6,7 +6,201 @@ use crate::{
     live_effects::LiveEffects,
     studio::{Program, Request},
 };
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
+
+// The simulator applies the requested value even when returning a refusal,
+// reproducing a matching edit by a second controller. Only a timeout allows
+// that readback to serve as evidence for our own recovery.
+type Writes = Rc<RefCell<Vec<(u8, u8, u8)>>>;
+fn matching_light(op: u8, zone: u8, status: u8) -> (Link, Writes) {
+    let writes = Writes::default();
+    let seen = writes.clone();
+    let mut first = true;
+    let link = intercept(move |dev, d| {
+        dev.send(d)?;
+        match (d[6], d[7]) {
+            (0, 0xbb) => dev.reply = response(d, &[0]),
+            (7, 0x84) => dev.reply = response(d, &[0, 0]),
+            (15, 2 | 4) => {
+                assert_eq!(d[8], 0);
+                seen.borrow_mut().push((d[7], d[9], d[10]));
+                if (d[7], d[9]) == (op, zone) && std::mem::take(&mut first) {
+                    dev.reply[0] = status;
+                }
+            }
+            _ => assert!(d[7] >= 128),
+        }
+        Ok(())
+    });
+    (link, writes)
+}
+
+#[test]
+fn refused_classic_game_color_leaves_a_matching_external_edit_alone() -> Result<()> {
+    use crate::{
+        catalog::{
+            scenes::Bank,
+            units::{Scope, Unit},
+        },
+        chroma::{Kind, fixture},
+    };
+    let pid = 0x0208;
+    let paint = fixture(
+        Kind::Keypad,
+        serde_json::json!({"effect":"CHROMA_STATIC","param":0x332211}),
+    );
+    for status in [3, 4, 5] {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let seen = writes.clone();
+        let mut rgb = [1, 2, 3];
+        let mut link = intercept(move |dev, d| {
+            assert_eq!(d[6], 3);
+            assert_eq!(d[8..10], [0, 5]);
+            dev.reply = match d[7] {
+                0x80 => response(d, &[0, 5, 1]),
+                0x82 => response(d, &[0, 5, 0]),
+                0x83 => response(d, &[0, 5, 96]),
+                0x81 => response(d, &[0, 5, rgb[0], rgb[1], rgb[2]]),
+                1 => {
+                    rgb.copy_from_slice(&d[10..13]);
+                    seen.borrow_mut().push(rgb);
+                    let mut reply = response(d, &[]);
+                    if seen.borrow().len() == 1 {
+                        reply[0] = status;
+                    }
+                    reply
+                }
+                _ => panic!("Unexpected classic lighting transfer"),
+            };
+            Ok(())
+        });
+        link.pid = pid;
+        let mut bank = Bank::default();
+        Scope::Device(Unit::new(pid, b"keypad", 1)).run(|| {
+            with_control_links(vec![link], || {
+                bank.game(pid, &paint, true, &Default::default())
+            })?;
+            assert!(bank.tick().is_err());
+            bank.end_games(&Default::default())
+        })?;
+        let mut expected = vec![[17, 34, 51]];
+        if status == 4 {
+            expected.push([1, 2, 3]);
+        }
+        assert_eq!(*writes.borrow(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_mouse_blackout_leaves_that_zone_alone_and_returns_its_peer() -> Result<()> {
+    for status in [3, 4, 5] {
+        let (mut link, writes) = matching_light(4, 4, status);
+        let mut lighting = Lighting::default();
+        let profile = Profile {
+            target: Target::Mouse,
+            options: LightOptions {
+                sleep_off: true,
+                ..Default::default()
+            },
+            lights: [(1, Light::default()), (4, Light::default())].into(),
+            ..Default::default()
+        };
+        lighting.enable(&mut link, &profile)?;
+        let result = lighting.power_event(&mut link, PowerEvent::Sleep, |_, _| Ok(()));
+        assert_eq!(result.is_ok(), status == 4);
+        lighting.power_event(&mut link, PowerEvent::Wake, |_, _| Ok(()))?;
+        let mut expected = vec![(4, 1, 0), (4, 4, 0), (4, 1, 100)];
+        if status == 4 {
+            expected.push((4, 4, 100));
+        }
+        assert_eq!(*writes.borrow(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_dock_dial_cannot_undo_an_external_level() -> Result<()> {
+    for status in [3, 4, 5] {
+        let (mut link, writes) = matching_light(4, DOCK_ZONE, status);
+        let mut turns = crate::brightness::Turns::default();
+        turns.push(crate::catalog::backlight::Action::Toggle);
+        let scope = crate::brightness::Scope {
+            pid: DOCK,
+            slot: Some(1),
+            turns: &turns,
+            origin: Default::default(),
+        };
+        let result =
+            Lighting::default().brightness(&mut link, Target::Dock, scope, &mut Default::default());
+        assert_eq!(result.is_ok(), status == 4);
+        assert_eq!(*writes.borrow(), [(4, DOCK_ZONE, 0)]);
+
+        // The same dial also drives the logo, wheel and grid in order.
+        // A refusal on the wheel must undo only the confirmed logo.
+        let (mut link, writes) = matching_light(4, 1, status);
+        let started = writes.clone();
+        let result = crate::link::with_shortcut_write(
+            DOCK,
+            move || {
+                assert!(started.borrow().is_empty(), "interrupted an active dial");
+                Ok(())
+            },
+            || {
+                Lighting::default().brightness(
+                    &mut link,
+                    Target::Mouse,
+                    scope,
+                    &mut Default::default(),
+                )
+            },
+        );
+        assert_eq!(result.is_ok(), status == 4);
+        let last = if status == 4 { (4, 5, 0) } else { (4, 4, 100) };
+        assert_eq!(*writes.borrow(), [(4, 4, 0), (4, 1, 0), last]);
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_local_playback_only_restores_a_possibly_accepted_set() -> Result<()> {
+    for op in [2, 4] {
+        for status in [3, 4, 5] {
+            let (mut link, writes) = matching_light(op, 4, status);
+            let light = Light {
+                effect: 1,
+                rgb: [11, 22, 33],
+                level: 60,
+                ..Default::default()
+            };
+            let profile = Profile {
+                target: Target::Mouse,
+                lights: [(4, light)].into(),
+                ..Default::default()
+            };
+            let mut live = LiveEffects::default();
+            let result = live.start_with_local_zones(&mut link, &profile, None, 1 << 4);
+            assert!(result.unwrap_err().is::<crate::link::DeviceStatus>());
+            assert!(!live.has_sessions());
+            let mut expected = vec![(2, 4, 1)];
+            if op == 4 {
+                expected.push((4, 4, 153));
+            }
+            if status == 4 {
+                expected.push((2, 4, 0));
+                if op == 4 {
+                    expected.push((4, 4, 100));
+                }
+            }
+            assert_eq!(*writes.borrow(), expected, "op={op}, status={status}");
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Change {

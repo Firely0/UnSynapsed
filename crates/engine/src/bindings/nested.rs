@@ -296,6 +296,54 @@ mod tests {
     }
 
     #[test]
+    fn repeated_calls_use_the_buttons_held_on_each_pass() -> Result<()> {
+        let child = sequence("Tap", vec![Buttons(2), Buttons(0)]);
+        let caller = sequence(
+            "Root",
+            vec![
+                Buttons(1),
+                LoopStart(2),
+                Macro("Tap".into()),
+                Buttons(0),
+                LoopEnd,
+            ],
+        );
+        let library = [child];
+        let expected = [
+            Buttons(1),
+            Buttons(3),
+            Buttons(1),
+            Buttons(0),
+            Buttons(2),
+            Buttons(0),
+            Buttons(0),
+        ];
+        assert_eq!(caller.playable(&library)?.steps, expected);
+        for mode in [Expansion::Desktop, Expansion::Mapped] {
+            let steps = caller.playback_steps(&library, mode, |_, rows| {
+                if rows.len() == 7 {
+                    assert_eq!(rows, [1, 3, 3, 4, 3, 3, 4]);
+                }
+                Ok(())
+            })?;
+            assert_eq!(steps, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_calls_recheck_mouse_and_media_conflicts_after_the_first_pass() {
+        for (press, release) in [(Buttons(2), Buttons(0)), (Media(0xcd), Media(0))] {
+            let child = sequence("Tap", vec![press.clone(), release.clone()]);
+            let caller = sequence(
+                "Root",
+                vec![LoopStart(2), Macro("Tap".into()), press, LoopEnd, release],
+            );
+            assert!(caller.encode_in(&[child]).is_err());
+        }
+    }
+
+    #[test]
     fn nested_calls_never_bypass_local_only_or_input_validation() {
         let caller = sequence("Root", vec![Down(4), Macro("Child".into()), Up(4)]);
         for events in [

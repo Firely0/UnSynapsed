@@ -78,15 +78,11 @@ pub(super) fn diagram(
                 Sense::click()
             },
         );
-        if r.clicked() || r.drag_started() {
+        let drag = primary_drag_position(&r);
+        if r.clicked() || (r.drag_started() && drag.is_some()) {
             focus.selected = i;
         }
-        if adjust
-            && r.dragged()
-            && let Some(at) = r
-                .interact_pointer_pos()
-                .filter(|v| v.distance(center) > 24.)
-        {
+        if adjust && let Some(at) = drag.filter(|v| v.distance(center) > 24.) {
             let new = drag_angle(at - center, i);
             if new != a {
                 edited = Some((i, new));
@@ -124,6 +120,23 @@ pub(super) fn diagram(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_primary_drag_moves_a_speaker() {
+        use crate::ui::test_input;
+        test_input::assert_handle_drag(
+            POINTS.map(|p| p.azimuth),
+            vec2(32., 8.),
+            |frame| test_input::label(frame, POINTS[0].short),
+            |ui, angles| {
+                if let Some((i, value)) =
+                    diagram(ui, angles, true, &mut Focus::default(), |_| false)
+                {
+                    angles[i] = value;
+                }
+            },
+        );
+    }
+
     #[test]
     fn rear_angles_never_flip_across_the_seam() {
         assert_eq!(drag_angle(direction(-176.), 3), 180);

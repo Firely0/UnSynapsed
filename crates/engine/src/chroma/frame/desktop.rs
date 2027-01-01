@@ -1,7 +1,7 @@
 //! The SDK defines a 19 by 37 virtual device. It doesn't supply a physical
 //! desk layout with each frame. Sample the whole canvas for each registered
 //! class, keeping gradients and edge colors consistent across devices.
-//! https://assets.razerzone.com/dev_portal/REST/html/md__r_e_s_t_external_03_desktop.html
+//! <https://assets.razerzone.com/dev_portal/REST/html/md__r_e_s_t_external_03_desktop.html>
 use super::{Frame, Kind, Rgb, Value, bgr, grid};
 use std::collections::BTreeSet;
 

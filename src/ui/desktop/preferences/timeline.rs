@@ -60,6 +60,7 @@ impl Handle {
 #[derive(Clone, Copy)]
 struct Drag {
     source: usize,
+    origin_x: f32,
     start: u32,
     end: u32,
     mode: Handle,
@@ -79,6 +80,24 @@ impl Drag {
         }
     }
 }
+
+/// egui's drag_delta is zero on release. Keep the last held point so that
+/// only the remaining movement up to release is applied to a pan or resize.
+fn drag_step(response: &Response) -> Option<Vec2> {
+    let key = response.id.with("drag-position");
+    if response.dragged() {
+        let at = edit_position(response)?;
+        response.ctx.data_mut(|m| m.insert_temp(key, at));
+        Some(response.drag_delta())
+    } else if response.drag_stopped() {
+        let last = response.ctx.data_mut(|m| m.remove_temp::<Pos2>(key))?;
+        let delta = edit_position(response)? - last;
+        (delta != Vec2::ZERO).then_some(delta)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     name: String,
@@ -113,7 +132,13 @@ fn studio_narrow(ui: &Ui) -> bool {
 
 // Egui can wrap just the slider track, leaving the value and caption
 // past the end of a toolbar. Reserve the whole row before laying it out.
-fn labeled_slider(ui: &mut Ui, slider: Slider<'_>, label: &str) -> Response {
+fn labeled_slider<T: emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    configure: impl FnOnce(Slider<'_>) -> Slider<'_>,
+) -> Response {
     // A wrapped row may have grown wider than the visible properties pane.
     // Leave room for the editable percentage and the scrollbar as well.
     let padding = 68. + ui.spacing().item_spacing.x * 2.;
@@ -134,10 +159,13 @@ fn labeled_slider(ui: &mut Ui, slider: Slider<'_>, label: &str) -> Response {
         if stacked {
             let caption = ui.label(label);
             ui.spacing_mut().slider_width = (width - padding).max(32.);
-            ui.add(slider).labelled_by(caption.id)
+            ui.add(numeric_slider(value, range, configure))
+                .labelled_by(caption.id)
         } else {
             ui.spacing_mut().slider_width = track;
-            ui.add(slider.text(label))
+            // Slider::text associates the label with both the rail and
+            // the editable number, including before the field gets focus.
+            ui.add(numeric_slider(value, range, |s| configure(s).text(label)))
         }
     })
     .inner
@@ -381,22 +409,19 @@ impl Editor {
             let mut length = self.draft.length;
             ui.label(tr("Duration"));
             if ui
-                .add(
-                    DragValue::new(&mut length)
-                        .range(100..=crate::studio::MAX_LENGTH)
-                        .speed(10)
-                        .suffix(" ms"),
-                )
+                .add(numeric_drag(
+                    &mut length,
+                    100..=crate::studio::MAX_LENGTH,
+                    |field| field.speed(10).suffix(" ms"),
+                ))
                 .changed()
             {
                 self.resize(length);
             }
             ui.spacing_mut().slider_width = 135.;
-            labeled_slider(
-                ui,
-                Slider::new(&mut self.draft.level, 0..=100).suffix("%"),
-                tr("Brightness"),
-            );
+            labeled_slider(ui, tr("Brightness"), &mut self.draft.level, 0..=100, |s| {
+                s.suffix("%")
+            });
         });
     }
     fn tracks(&mut self, ui: &mut Ui) {
@@ -411,8 +436,9 @@ impl Editor {
             ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click_and_drag());
         let range = (r.left() + label)..=r.right().max(r.left() + label + 8.);
         let x = |ms: u32| lerp(range.clone(), ms as f32 / length as f32);
-        if (s.dragged() || s.clicked())
-            && let Some(p) = s.interact_pointer_pos()
+        if primary_pointer(&s)
+            && (s.dragged() || s.drag_stopped() || s.clicked())
+            && let Some(p) = edit_position(&s)
         {
             self.animation = None;
             self.position = to_time((p.x - x(0)) / (x(length) - x(0))).min(length - 1);
@@ -452,7 +478,13 @@ impl Editor {
         }
         let mut reorder = None;
         let mut reorder_released = false;
-        let pointer = ui.input(|i| i.pointer.interact_pos());
+        // A reorder target can be drawn before the row being dragged.
+        let pointer = ui
+            .ctx()
+            .drag_stopped_id()
+            .and_then(|id| ui.ctx().read_response(id))
+            .and_then(|source| edit_position(&source))
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()));
         ScrollArea::vertical()
             .id_salt("tracks")
             .max_height(ui.available_height().clamp(35., 240.))
@@ -541,20 +573,21 @@ impl Editor {
                             pos2(cursor, r.bottom()),
                             Color32::WHITE,
                         );
-                        if s.clicked() || s.drag_started() {
+                        let dragged_to = primary_drag_position(&s);
+                        if s.clicked() || dragged_to.is_some() && s.drag_started() {
                             self.selected = i;
                         }
                         if let Some(handle) = s.hover_pos().and_then(|p| Handle::hit(p, clip, left))
                         {
                             ui.ctx().set_cursor_icon(handle.cursor(false));
                         }
-                        if s.drag_started_by(PointerButton::Primary)
-                            && let Some(mode) = ui
-                                .input(|input| input.pointer.press_origin())
-                                .and_then(|p| Handle::hit(p, clip, left))
+                        if s.drag_started()
+                            && let Some((at, delta)) = dragged_to.zip(s.total_drag_delta())
+                            && let Some(mode) = Handle::hit(at - delta, clip, left)
                         {
                             self.moving = Some(Drag {
                                 source: i,
+                                origin_x: at.x - delta.x,
                                 start: l.start,
                                 end: l.end,
                                 mode,
@@ -562,7 +595,11 @@ impl Editor {
                             self.animation = None;
                         }
                         if let Some(drag) = self.moving {
-                            if drag.mode == Handle::Order && drag.source == i && s.drag_stopped() {
+                            if dragged_to.is_some()
+                                && drag.mode == Handle::Order
+                                && drag.source == i
+                                && s.drag_stopped()
+                            {
                                 reorder_released = true;
                             }
                             if drag.mode == Handle::Order
@@ -586,17 +623,13 @@ impl Editor {
                                     }
                                 }
                             }
-                            if drag.source == i && s.dragged() {
-                                if let Some((origin, p)) =
-                                    ui.input(|i| i.pointer.press_origin()).zip(pointer)
-                                {
-                                    drag.apply(
-                                        l,
-                                        (p.x - origin.x) / (x(length) - x(0)) * length as f32,
-                                        length,
-                                    );
+                            if drag.source == i
+                                && let Some(p) = dragged_to
+                            {
+                                drag.apply(l, (p.x - drag.origin_x) / span * length as f32, length);
+                                if s.dragged() {
+                                    ui.ctx().set_cursor_icon(drag.mode.cursor(true));
                                 }
-                                ui.ctx().set_cursor_icon(drag.mode.cursor(true));
                             }
                         }
                         if s.hovered() && s.hover_pos().is_some_and(|p| left.contains(p)) {
@@ -692,11 +725,9 @@ impl Editor {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            labeled_slider(
-                ui,
-                Slider::new(&mut l.opacity, 0..=100).suffix("%"),
-                tr("Opacity"),
-            );
+            labeled_slider(ui, tr("Opacity"), &mut l.opacity, 0..=100, |s| {
+                s.suffix("%")
+            });
             let spec = panel::spec(l.kind);
             match spec.reverse {
                 panel::ReverseRule::Hidden => {}
@@ -709,7 +740,9 @@ impl Editor {
             }
             if spec.angle {
                 ui.label(tr("Angle"));
-                ui.add(DragValue::new(&mut l.angle).range(0..=359).suffix("°"));
+                ui.add(numeric_drag(&mut l.angle, 0..=359, |field| {
+                    field.suffix("°")
+                }));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -770,18 +803,16 @@ impl Editor {
         ui.add_space(4.);
         Grid::new("layer-time").num_columns(2).show(ui, |ui| {
             ui.label(tr("Start time"));
-            ui.add(
-                DragValue::new(&mut l.start)
-                    .range(0..=l.end - 1)
-                    .suffix(" ms"),
-            );
+            ui.add(numeric_drag(&mut l.start, 0..=l.end - 1, |field| {
+                field.suffix(" ms")
+            }));
             ui.end_row();
             ui.label(tr("End time"));
-            ui.add(
-                DragValue::new(&mut l.end)
-                    .range(l.start + 1..=self.draft.length)
-                    .suffix(" ms"),
-            );
+            ui.add(numeric_drag(
+                &mut l.end,
+                l.start + 1..=self.draft.length,
+                |field| field.suffix(" ms"),
+            ));
         });
         effect::playback(ui, l);
         effect::triggers(
@@ -966,8 +997,10 @@ impl Editor {
                     if handle.hovered() || handle.dragged() {
                         ui.painter().rect_filled(r.shrink2(vec2(1., 0.)), 1, GREEN);
                     }
-                    if handle.dragged() {
-                        self.rack.width = left + ui.input(|i| i.pointer.delta().x);
+                    if primary_pointer(&handle)
+                        && let Some(delta) = drag_step(&handle)
+                    {
+                        self.rack.width = left + delta.x;
                     }
                     if handle.double_clicked() {
                         self.rack.width = 250.;
@@ -995,11 +1028,11 @@ impl Editor {
                     );
                     if handle.double_clicked() {
                         self.canvas.preview_height = None;
-                    } else if handle.dragged()
+                    } else if primary_pointer(&handle)
+                        && let Some(delta) = drag_step(&handle)
                         && let Some(drawn) = self.canvas.drawn_preview_height
                     {
-                        self.canvas.preview_height =
-                            Some((drawn + ui.input(|i| i.pointer.delta().y)).clamp(80., 640.));
+                        self.canvas.preview_height = Some((drawn + delta.y).clamp(80., 640.));
                     }
                     ui.add_space(5.);
                     self.timeline_controls(ui);
@@ -1014,9 +1047,10 @@ impl Editor {
                     }
                     if handle.double_clicked() {
                         self.properties_width = None;
-                    } else if handle.dragged() {
-                        self.properties_width =
-                            Some((side - ui.input(|i| i.pointer.delta().x)).clamp(254., 410.));
+                    } else if primary_pointer(&handle)
+                        && let Some(delta) = drag_step(&handle)
+                    {
+                        self.properties_width = Some((side - delta.x).clamp(254., 410.));
                     }
                     panel(ui, "properties-panel", side, height, false, |ui| {
                         let footer = ui.spacing().interact_size.y + 34.;
@@ -1081,9 +1115,41 @@ impl Editor {
         }
     }
 }
+
+/// The last move and button release can arrive in a single paint.
+#[cfg(test)]
+fn drag_with_release_motion(from: Pos2, to: Pos2) -> [Vec<Event>; 3] {
+    let [hover, press, movement, release] =
+        crate::ui::test_input::drag(from, to, PointerButton::Primary);
+    [
+        vec![hover, press],
+        vec![Event::PointerMoved(from.lerp(to, 0.5))],
+        vec![movement, release],
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_parts_of_a_studio_slider_share_the_inline_label() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut level = 50_u8;
+        let out = crate::ui::test_input::frame(&ctx, 540., vec![], |ui| {
+            labeled_slider(ui, tr("Brightness"), &mut level, 0..=100, |s| s.suffix("%"));
+        });
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let mut controls = 0;
+        for (_, node) in tree.nodes {
+            if node.supports_action(accesskit::Action::Increment) {
+                controls += 1;
+                assert!(!node.labelled_by().is_empty(), "{:?}", node.role());
+            }
+        }
+        assert_eq!(controls, 2);
+    }
+
     #[test]
     fn the_translated_title_clears_the_first_timestamp_on_narrow_timelines() {
         let ctx = Context::default();
@@ -1188,41 +1254,130 @@ mod tests {
         e.draft.validate().unwrap();
     }
 
+    fn track_frame(ctx: &Context, s: &mut Editor, events: Vec<Event>) {
+        crate::ui::test_input::frame(ctx, 800., events, |ui| {
+            ui.set_width(800.);
+            let original = s.draft.clone();
+            s.tracks(ui);
+            s.record_edit(original, ui.input(|i| i.pointer.primary_down()));
+        });
+    }
     #[test]
     fn scrubbing_and_dragging_are_local_and_use_the_same_scale() {
+        use crate::ui::test_input::{button, drag};
         let mut s = Editor::default();
         s.draft.layers[0].end = 2000;
         let ctx = eframe::egui::Context::default();
-        let run = |s: &mut Editor, events: Vec<Event>| {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
-                events,
-                ..Default::default()
-            };
-            crate::ui::offscreen_frame(&ctx, input, |ui| {
-                ui.set_width(800.);
-                s.tracks(ui);
-            });
-        };
-        let down = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
+        let run = |s: &mut Editor, events| track_frame(&ctx, s, events);
         run(&mut s, vec![]);
         let p = pos2(496., 14.);
-        run(&mut s, vec![Event::PointerMoved(p), down(p, true)]);
-        run(&mut s, vec![down(p, false)]);
+        for event in drag(p, pos2(600., 14.), PointerButton::Secondary) {
+            run(&mut s, vec![event]);
+        }
+        for event in crate::ui::test_input::mixed_drag(p, pos2(600., 14.)) {
+            run(&mut s, vec![event]);
+        }
+        assert_eq!(s.position, 0);
+        run(
+            &mut s,
+            vec![
+                Event::PointerMoved(p),
+                button(p, PointerButton::Primary, true),
+            ],
+        );
+        run(&mut s, vec![button(p, PointerButton::Primary, false)]);
         assert!(s.position.abs_diff(2000) < 100, "{}", s.position);
-        let (p, q) = (pos2(300., 48.), pos2(452., 48.));
-        run(&mut s, vec![Event::PointerMoved(p), down(p, true)]);
-        run(&mut s, vec![Event::PointerMoved(q)]);
-        run(&mut s, vec![down(q, false)]);
+        let finish = |s: &mut Editor, from: Pos2, to: Pos2| {
+            for events in drag_with_release_motion(from, to) {
+                run(s, events);
+            }
+        };
+        finish(&mut s, p, pos2(648., 14.));
+        assert_eq!(s.position, 3000);
+        assert!(s.history.is_empty());
+        for event in drag(pos2(300., 48.), pos2(452., 48.), PointerButton::Primary) {
+            run(&mut s, vec![event]);
+        }
         assert_eq!(
             (s.draft.layers[0].start, s.draft.layers[0].end),
             (1000, 3000)
         );
+        finish(&mut s, pos2(452., 48.), pos2(300., 48.));
+        assert_eq!((s.draft.layers[0].start, s.draft.layers[0].end), (0, 2000));
+        finish(&mut s, pos2(195., 48.), pos2(271., 48.));
+        finish(&mut s, pos2(493., 48.), pos2(569., 48.));
+        assert_eq!(
+            (s.draft.layers[0].start, s.draft.layers[0].end),
+            (500, 2500)
+        );
+        assert_eq!(s.history.len(), 4);
+    }
+    #[test]
+    fn interrupted_slide_keeps_the_last_valid_motion_as_one_undoable_edit() {
+        use crate::ui::test_input;
+        let ctx = Context::default();
+        let mut s = Editor::default();
+        s.draft.layers[0].end = 2000;
+        let before = s.draft.clone();
+        track_frame(&ctx, &mut s, vec![]);
+        let [press, held, mut release] = drag_with_release_motion(pos2(300., 48.), pos2(452., 48.));
+        track_frame(&ctx, &mut s, press);
+        track_frame(&ctx, &mut s, held);
+        assert_eq!(s.draft.layers[0].start, 500);
+        let valid = s.draft.clone();
+        release.insert(0, test_input::key(Key::Escape));
+        track_frame(&ctx, &mut s, release);
+        assert_eq!(s.draft, valid);
+        assert_eq!(s.history.len(), 1);
+        let shortcut = |s: &mut Editor, key| {
+            let event = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            };
+            test_input::frame(&ctx, 800., vec![event], |ui| s.toolbar(ui));
+        };
+        shortcut(&mut s, Key::Z);
+        assert_eq!(s.draft, before);
+        shortcut(&mut s, Key::Y);
+        assert_eq!(s.draft, valid);
+    }
+    #[test]
+    fn final_pointer_motion_reorders_only_on_an_uninterrupted_release() {
+        let from = pos2(45., 85.);
+        let to = pos2(45., 38.);
+        for interruption in crate::ui::test_input::interruptions(to)
+            .into_iter()
+            .chain([vec![]])
+        {
+            let ctx = Context::default();
+            let mut s = Editor::default();
+            s.draft.layers.push(Layer::new(Kind::Wave, 2000));
+            let before = s.draft.clone();
+            track_frame(&ctx, &mut s, vec![]);
+            let [press, held, mut release] = drag_with_release_motion(from, to);
+            track_frame(&ctx, &mut s, press);
+            track_frame(&ctx, &mut s, held);
+            assert_eq!(s.draft, before);
+            let interrupted = !interruption.is_empty();
+            release.push(Event::PointerMoved(from));
+            track_frame(
+                &ctx,
+                &mut s,
+                interruption.into_iter().chain(release).collect(),
+            );
+            assert!(s.moving.is_none());
+            if interrupted {
+                assert_eq!(s.draft, before);
+                assert!(s.history.is_empty());
+            } else {
+                assert_eq!(s.selected, 0);
+                assert_eq!(s.draft.layers[0], before.layers[1]);
+                assert_eq!(s.history, [before]);
+            }
+        }
     }
     #[test]
     fn clips_cannot_be_trimmed_to_zero_or_slid_past_the_loop() {
@@ -1237,6 +1392,7 @@ mod tests {
             let mut l = layer.clone();
             Drag {
                 source: 0,
+                origin_x: 0.,
                 start: layer.start,
                 end: layer.end,
                 mode,

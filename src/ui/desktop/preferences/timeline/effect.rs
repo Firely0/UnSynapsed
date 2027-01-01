@@ -29,17 +29,13 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
     }
     if let Some(range) = k.speed() {
         let mut speed = l.motion.speed.unwrap_or_else(|| k.base_speed());
-        if labeled_slider(ui, Slider::new(&mut speed, range), tr("Speed")).changed() {
+        if labeled_slider(ui, tr("Speed"), &mut speed, range, |s| s).changed() {
             l.motion.speed = Some(speed);
             l.motion.period = None;
         }
         if spec.width {
             let min = if k == Kind::Ripple { 100 } else { 10 };
-            labeled_slider(
-                ui,
-                Slider::new(&mut l.motion.width, min..=400).clamping(SliderClamping::Edits),
-                tr("Width"),
-            );
+            labeled_slider(ui, tr("Width"), &mut l.motion.width, min..=400, |s| s);
         }
         if spec.split {
             ui.checkbox(&mut l.motion.split, tr("Split"));
@@ -49,12 +45,9 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
             ui.horizontal(|ui| {
                 ui.label(tr("Pause"));
                 if ui
-                    .add(
-                        DragValue::new(&mut pause)
-                            .range(0.0..=60.)
-                            .speed(0.05)
-                            .suffix(" s"),
-                    )
+                    .add(numeric_drag(&mut pause, 0.0..=60., |field| {
+                        field.speed(0.05).suffix(" s")
+                    }))
                     .changed()
                 {
                     l.motion.pause = (pause * 1000.).round() as u32;
@@ -80,7 +73,7 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
             if let Some(at) = &mut l.motion.canvas_center {
                 for (key, value) in ["X", "Y"].into_iter().zip(at) {
                     ui.label(key);
-                    ui.add(DragValue::new(value).range(-1000..=1000));
+                    ui.add(numeric_drag(value, -1000..=1000, |field| field));
                 }
             }
         });
@@ -89,8 +82,10 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
         let mut gain = l.motion.audio_gain();
         if labeled_slider(
             ui,
-            Slider::new(&mut gain, 1..=crate::studio::MAX_AUDIO_GAIN).suffix("%"),
             tr("Gain"),
+            &mut gain,
+            1..=crate::studio::MAX_AUDIO_GAIN,
+            |s| s.suffix("%"),
         )
         .changed()
         {
@@ -98,11 +93,7 @@ pub(super) fn properties(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
         }
     }
     if k == Kind::Starlight {
-        labeled_slider(
-            ui,
-            Slider::new(&mut l.motion.density, 1..=10),
-            tr("Density"),
-        );
+        labeled_slider(ui, tr("Density"), &mut l.motion.density, 1..=10, |s| s);
     }
     if k.has_gradient() || k == Kind::Audio {
         ui.checkbox(&mut l.motion.palette, tr("Custom gradient"));
@@ -135,12 +126,11 @@ pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
             ui.label(tr("Duration"));
             let mut p = l.period().max(1);
             if ui
-                .add(
-                    DragValue::new(&mut p)
-                        .range(1..=crate::studio::MAX_LENGTH)
-                        .speed(10)
-                        .suffix(" ms"),
-                )
+                .add(numeric_drag(
+                    &mut p,
+                    1..=crate::studio::MAX_LENGTH,
+                    |field| field.speed(10).suffix(" ms"),
+                ))
                 .changed()
             {
                 l.motion.period = Some(p);
@@ -168,11 +158,9 @@ pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
                 l.motion.cycles = if repeat { 0 } else { 1 };
             }
             if !repeat {
-                ui.add(
-                    DragValue::new(&mut l.motion.cycles)
-                        .range(1..=100)
-                        .suffix("×"),
-                );
+                ui.add(numeric_drag(&mut l.motion.cycles, 1..=100, |field| {
+                    field.suffix("×")
+                }));
             }
         });
     }

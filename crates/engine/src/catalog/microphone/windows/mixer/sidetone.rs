@@ -1,7 +1,7 @@
 //! Named local IDs come from each product's own simple-service config.
 //! Require a real Windows monitor branch as independent confirmation.
-//! https://learn.microsoft.com/windows/win32/coreaudio/device-topologies
-//! https://learn.microsoft.com/windows/win32/api/devicetopology/nf-devicetopology-idevicetopology-getsignalpath
+//! <https://learn.microsoft.com/windows/win32/coreaudio/device-topologies>
+//! <https://learn.microsoft.com/windows/win32/api/devicetopology/nf-devicetopology-idevicetopology-getsignalpath>
 mod graph;
 
 use super::*;

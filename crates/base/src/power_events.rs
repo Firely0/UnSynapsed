@@ -6,6 +6,17 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+/// Elapsed time since Linux boot, including time spent suspended. The
+/// monotonic clock used by Instant on Linux pauses while the system sleeps.
+#[cfg(target_os = "linux")]
+pub fn boot_time() -> Option<std::time::Duration> {
+    use rustix::time::{DynamicClockId, clock_gettime_dynamic};
+    clock_gettime_dynamic(DynamicClockId::Boottime)
+        .ok()?
+        .try_into()
+        .ok()
+}
+
 /// Sleep and shutdown are independent: a platform may report only one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transition {

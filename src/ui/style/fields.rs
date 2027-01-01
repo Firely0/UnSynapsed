@@ -3,6 +3,159 @@
 use super::*;
 use crate::i18n::trf;
 
+// egui reports lost_focus for two passes. A hidden field misses the first,
+// and Escape can leave its text waiting for the second. Ignore just that
+// stale parse so a fresh accessibility step or drag still works.
+fn stale_entry(ui: &Ui) -> bool {
+    let key = ui.next_auto_id().with("expired-entry");
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|d| d.remove_temp::<u64>(key)) == Some(pass)
+}
+
+fn cancelled_entry(response: &Response, widget: Id) -> bool {
+    let ctx = &response.ctx;
+    let pass = ctx.cumulative_pass_nr();
+    let key = widget.with("expired-entry");
+    // When the window is unfocused a slider reports the rail's ID even
+    // though its inner number field can still own keyboard focus.
+    let entry = widget.with("focused-entry");
+    if response.has_focus() {
+        ctx.data_mut(|d| {
+            d.insert_temp(entry, response.id);
+            // Allow the next pass to commit ordinary Enter or focus loss.
+            d.insert_temp(key, pass + 2);
+        });
+    }
+    if !response.enabled() || ctx.input(edit_cancelled) {
+        let id = ctx.data(|d| d.get_temp::<Id>(entry)).unwrap_or(response.id);
+        if response.lost_focus() || ctx.memory(|m| m.has_focus(id)) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            ctx.data_mut(|d| d.insert_temp(key, pass + 1));
+        }
+        return true;
+    }
+    false
+}
+
+/// egui accepts every pointer button and can even clamp disabled fields.
+/// Commit only an uninterrupted primary gesture or a non-pointer edit.
+/// Return the same decision to callers that save on change or drag release.
+fn numeric_edit<T: emath::Numeric>(
+    value: &mut T,
+    draw: impl FnOnce(&mut Ui, &mut T) -> Response,
+) -> impl Widget {
+    move |ui: &mut Ui| {
+        let mut next = *value;
+        // A slider returns its numeric field's ID while that field loses
+        // focus, then its rail's ID. Keep one gesture across that transition.
+        let id = ui.next_auto_id();
+        let mut response = draw(ui, &mut next);
+        let primary = primary_pointer_for(&response, id);
+        let gesture = response.is_pointer_button_down_on()
+            || response.dragged()
+            || response.drag_stopped()
+            || response.interact_pointer_pos().is_some();
+        if cancelled_entry(&response, id)
+            || (gesture && !primary)
+            || (!gesture && crate::ui::focus::blocked_step(&response))
+        {
+            use response::Flags;
+            response.flags.remove(
+                Flags::CHANGED | Flags::DRAGGED | Flags::DRAG_STARTED | Flags::DRAG_STOPPED,
+            );
+        } else {
+            track_back_tab(ui, &response, next != *value);
+            *value = next;
+        }
+        response
+    }
+}
+
+pub(in crate::ui) fn numeric_drag<T: emath::Numeric>(
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    configure: impl FnOnce(DragValue<'_>) -> DragValue<'_>,
+) -> impl Widget {
+    numeric_edit(value, |ui, next| {
+        // Keep out-of-range readbacks until this field is edited. An idle
+        // clamp can look like a write when a neighboring field is stepped.
+        let old = *next;
+        let id = ui.next_auto_id();
+        // Clamp numeric SetValue requests before conversion to the field's
+        // storage type. DragValue ignores requests carrying text.
+        let numeric_set = ui.input(|i| {
+            i.accesskit_action_requests(id, accesskit::Action::SetValue)
+                .any(|r| matches!(r.data, Some(accesskit::ActionData::NumericValue(_))))
+        });
+        let mut field = configure(
+            DragValue::new(next)
+                .range(range.clone())
+                .clamp_existing_to_range(numeric_set),
+        );
+        if stale_entry(ui) {
+            field = field.custom_parser(|_| None);
+        }
+        let mut response = field.ui(ui);
+        // egui applies arrow and accessibility steps after its range check.
+        if *next != old {
+            let (mut lo, mut hi) = range.into_inner();
+            if lo > hi {
+                std::mem::swap(&mut lo, &mut hi);
+            }
+            if !next.to_f64().is_finite() {
+                *next = old;
+            } else if *next < lo {
+                *next = lo;
+            } else if *next > hi {
+                *next = hi;
+            }
+            if *next == old {
+                response.flags.remove(response::Flags::CHANGED);
+            }
+        }
+        response
+    })
+}
+
+pub(in crate::ui) fn numeric_slider<T: emath::Numeric>(
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    configure: impl FnOnce(Slider<'_>) -> Slider<'_>,
+) -> impl Widget {
+    numeric_edit(value, |ui, next| {
+        let mut field = configure(Slider::new(next, range).clamping(SliderClamping::Edits));
+        if stale_entry(ui) {
+            field = field.custom_parser(|_| None);
+        }
+        // Native sliders read egui's last hover position internally. If
+        // the pointer moved again after release, map just this interaction
+        // to the release. Leave the events and subsequent widgets alone.
+        let delta = ui.input(|i| {
+            if !i.pointer.primary_released() || i.pointer.primary_pressed() || edit_cancelled(i) {
+                return None;
+            }
+            Some(i.pointer.interact_pos()? - primary_release(i)?)
+        });
+        if let Some(delta) = delta.filter(|d| *d != Vec2::ZERO)
+            && ui.ctx().drag_stopped_id().is_some()
+            && tracking_primary(ui.ctx(), ui.next_auto_id())
+        {
+            let layer = ui.layer_id();
+            let original = ui
+                .ctx()
+                .layer_transform_to_global(layer)
+                .unwrap_or_default();
+            let mut corrected = original;
+            corrected.translation += delta;
+            ui.ctx().set_transform_layer(layer, corrected);
+            let response = field.ui(ui);
+            ui.ctx().set_transform_layer(layer, original);
+            return response;
+        }
+        field.ui(ui)
+    })
+}
+
 fn option(
     ui: &mut Ui,
     value: &mut bool,
@@ -222,7 +375,7 @@ fn numeric_text(n: i32, decimals: u8) -> String {
     }
 }
 
-fn numeric_input(text: &str, decimals: u8) -> Option<i32> {
+pub(in crate::ui) fn numeric_input(text: &str, decimals: u8) -> Option<i32> {
     if decimals == 0 {
         return text.trim().parse().ok();
     }
@@ -460,20 +613,26 @@ fn number_badge(
                 .text_color(BLACK)
                 .font(FontId::proportional(12.)),
         );
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
-            ui.memory_mut(|m| m.request_focus(rail));
-            return None;
-        }
-        if response.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
-            if ui.input(|i| i.key_pressed(Key::Enter)) {
+        if ui.input(edit_cancelled) {
+            if ui.input(|i| i.focused && i.key_pressed(Key::Escape)) {
                 ui.memory_mut(|m| m.request_focus(rail));
             }
-            return ui
-                .input(|i| i.focused)
-                .then(|| numeric_input(&draft, decimals))
-                .flatten();
+            return None;
+        }
+        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        if response.lost_focus() || enter {
+            if enter {
+                ui.memory_mut(|m| m.request_focus(rail));
+            } else if draft == numeric_text(n, decimals) {
+                // Tabbing through an untouched fallback value is not an edit.
+                return None;
+            }
+            let next = numeric_input(&draft, decimals);
+            track_back_tab(ui, &response, next.is_some_and(|v| v != n));
+            return next;
         }
         if response.has_focus() {
+            track_back_tab(ui, &response, false);
             ui.data_mut(|d| d.insert_temp(badge_id, (frame, n, draft)));
         }
         return None;
@@ -517,6 +676,557 @@ fn number_badge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_edits_keep_keyboard_entry_and_protect_disabled_values() {
+        use crate::ui::test_input::{button, frame};
+        for (slider, key, modifiers, interrupted) in [
+            (false, Key::Enter, Modifiers::NONE, false),
+            (true, Key::Enter, Modifiers::NONE, false),
+            (false, Key::Tab, Modifiers::NONE, false),
+            (true, Key::Tab, Modifiers::NONE, false),
+            (false, Key::Tab, Modifiers::SHIFT, false),
+            (true, Key::Tab, Modifiers::SHIFT, false),
+            (false, Key::Escape, Modifiers::NONE, false),
+            (true, Key::Escape, Modifiers::NONE, false),
+            (false, Key::Enter, Modifiers::NONE, true),
+            (true, Key::Enter, Modifiers::NONE, true),
+        ] {
+            let expected = if interrupted || key == Key::Escape {
+                24
+            } else {
+                73
+            };
+            let ctx = Context::default();
+            let mut commits = vec![];
+            let mut draw = |events, enabled, value: &mut u8| {
+                let mut result = None;
+                frame(&ctx, 340., events, |ui| {
+                    let _ = ui.button("Previous");
+                    let before = *value;
+                    result = Some(if slider {
+                        ui.add_enabled(
+                            enabled,
+                            numeric_slider(value, 0..=100, |s| s.update_while_editing(false)),
+                        )
+                    } else {
+                        ui.add_enabled(
+                            enabled,
+                            numeric_drag(value, 0..=100, |n| n.update_while_editing(false)),
+                        )
+                    });
+                    if crate::ui::hardware::completed_edit(
+                        ui,
+                        ui.id().with("field"),
+                        before,
+                        *value,
+                    )
+                    .is_some()
+                    {
+                        commits.push(*value);
+                        if modifiers.shift {
+                            ui.push_id("other", |ui| assert!(!non_pointer_edit(ui)));
+                        }
+                    }
+                });
+                result.unwrap()
+            };
+            let mut value = 120;
+            assert!(!draw(vec![], false, &mut value).changed());
+            assert_eq!(value, 120);
+            value = 24;
+            let rect = draw(vec![], true, &mut value).rect;
+            let pos = if slider {
+                rect.right_center() - vec2(12., 0.)
+            } else {
+                rect.center()
+            };
+            draw(vec![Event::PointerMoved(pos)], true, &mut value);
+            for pressed in [true, false] {
+                draw(
+                    vec![button(pos, PointerButton::Primary, pressed)],
+                    true,
+                    &mut value,
+                );
+            }
+            draw(vec![], true, &mut value);
+            draw(vec![Event::Text("73".into())], true, &mut value);
+            assert_eq!(value, 24);
+            if interrupted {
+                draw(vec![Event::WindowFocused(false)], true, &mut value);
+                draw(vec![Event::WindowFocused(true)], true, &mut value);
+            }
+            let response = draw(
+                vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                true,
+                &mut value,
+            );
+            if slider && key == Key::Enter && !interrupted {
+                assert_eq!(value, expected);
+                // Press the rail immediately, while the number is losing focus.
+                let from = rect.left_center() + vec2(20., 0.);
+                let to = from + vec2(60., 0.);
+                let [hover, press, moved, release] =
+                    crate::ui::test_input::drag(from, to, PointerButton::Primary);
+                assert!(draw(vec![hover, press], true, &mut value).dragged());
+                let start = value;
+                assert!(draw(vec![moved], true, &mut value).dragged());
+                assert!(
+                    draw(vec![release, Event::PointerMoved(from)], true, &mut value).drag_stopped()
+                );
+                assert!(value > start);
+                continue;
+            }
+            let next = draw(vec![], true, &mut value);
+            if key == Key::Escape {
+                assert!(!response.changed() && !next.changed());
+            }
+            assert_eq!(value, expected, "slider={slider}, key={key:?}");
+            assert_eq!(commits, if expected == 73 { vec![73] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn escape_and_focus_loss_cancel_native_and_held_edits() {
+        use crate::ui::test_input::{drag, frame};
+        let escape = |pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for slider in [false, true] {
+            for (mut cancel, simultaneous) in [
+                (vec![escape(true)], false),
+                (vec![escape(true)], true),
+                (
+                    vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+                    false,
+                ),
+            ] {
+                let ctx = Context::default();
+                let mut value = 20_u8;
+                let mut draw = |events| {
+                    let mut rect = Rect::NOTHING;
+                    let (mut changed, mut stopped, mut completed) = (false, false, false);
+                    frame(&ctx, 340., events, |ui| {
+                        if ui.ctx().current_pass_index() == 0 {
+                            ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                            ui.ctx().request_discard("exercise repeated layout");
+                        }
+                        let before = value;
+                        let response = if slider {
+                            ui.add(numeric_slider(&mut value, 0..=100, |s| s))
+                        } else {
+                            ui.add(numeric_drag(&mut value, 0..=100, |n| n))
+                        };
+                        rect = response.rect;
+                        changed |= response.changed();
+                        stopped |= response.drag_stopped();
+                        completed |= crate::ui::hardware::completed_edit(
+                            ui,
+                            ui.id().with("edit"),
+                            before,
+                            value,
+                        )
+                        .is_some();
+                    });
+                    (rect, (changed, stopped, completed))
+                };
+                let from = draw(vec![]).0.left_center() + vec2(15., 0.);
+                let to = from + vec2(44., 0.);
+                let [hover, press, moved, release] = drag(from, to, PointerButton::Primary);
+                draw(vec![hover]);
+                draw(vec![press]);
+                assert_eq!(draw(vec![moved]).1, (true, false, false));
+                if simultaneous {
+                    cancel.push(release.clone());
+                }
+                assert_eq!(draw(cancel).1, (false, false, false));
+                if !simultaneous {
+                    assert_eq!(draw(vec![release]).1, (false, false, false));
+                }
+                draw(vec![escape(false)]);
+                // The next deliberate gesture still reaches both consumers.
+                let [_, _, _, end] = drag(from, to + vec2(20., 0.), PointerButton::Primary)
+                    .map(|event| draw(vec![event]).1);
+                assert_eq!(end, (false, true, true));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unrelated_consumed_shortcut_cannot_commit_an_idle_clamp() {
+        use crate::ui::test_input::{frame, key};
+        let ctx = Context::default();
+        for shortcut in [Key::F1, Key::ArrowUp] {
+            frame(&ctx, 340., vec![key(shortcut)], |ui| {
+                ui.input_mut(|i| i.consume_key(Modifiers::NONE, shortcut));
+                let mut value = 120_u8;
+                let before = value;
+                // Exercise the completion guard independently of the native
+                // fields' default policy for an out-of-range value.
+                let response = ui.add(numeric_drag(&mut value, 0..=100, |s| {
+                    s.clamp_existing_to_range(true)
+                }));
+                assert_eq!(value, 100);
+                assert!(
+                    crate::ui::hardware::completed_edit(ui, response.id, before, value).is_none()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_numeric_step_does_not_commit_a_neighboring_idle_clamp() {
+        use crate::ui::test_input::{activate, frame, key};
+        for access in [false, true] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let mut value = 20_u8;
+            let mut draw = |events| {
+                let mut id = Id::NULL;
+                frame(&ctx, 340., events, |ui| {
+                    let field = ui.add(numeric_drag(&mut value, 0..=100, |s| s.speed(1.)));
+                    id = field.id;
+                    if !access {
+                        field.request_focus();
+                    }
+                    for slider in [false, true] {
+                        let mut other = 120_u8;
+                        let before = other;
+                        let r = if slider {
+                            ui.add(numeric_slider(&mut other, 0..=100, |s| s))
+                        } else {
+                            ui.add(numeric_drag(&mut other, 0..=100, |s| s))
+                        };
+                        let edit = crate::ui::hardware::completed_edit(ui, r.id, before, other);
+                        assert_eq!(edit, None, "access={access}, slider={slider}");
+                        assert_eq!(other, before);
+                        assert!(!r.changed());
+                    }
+                });
+                id
+            };
+            draw(vec![]);
+            let id = draw(vec![]);
+            draw(vec![if access {
+                activate(id, accesskit::Action::Increment)
+            } else {
+                key(Key::ArrowUp)
+            }]);
+            assert_eq!(value, 21);
+        }
+    }
+
+    #[test]
+    fn only_numeric_accesskit_values_can_replace_an_invalid_readback() {
+        use crate::ui::test_input::frame;
+        use accesskit::ActionData::{NumericValue, Value};
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        // A malformed Local API port reads as zero until explicitly edited.
+        let mut port = 0_u16;
+        let mut draw = |events| {
+            let mut result = None;
+            frame(&ctx, 340., events, |ui| {
+                let r = ui.add(numeric_drag(&mut port, 1..=65535, |field| {
+                    field.update_while_editing(false)
+                }));
+                r.request_focus();
+                result = Some((r.id, port, r.changed()));
+            });
+            result.unwrap()
+        };
+        draw(vec![]);
+        let (id, _, _) = draw(vec![]);
+        let mut set = |data| {
+            let request = accesskit::ActionRequest {
+                action: accesskit::Action::SetValue,
+                target_node: id.accesskit_id(),
+                target_tree: accesskit::TreeId::ROOT,
+                data: Some(data),
+            };
+            draw(vec![Event::AccessKitActionRequest(request)])
+        };
+        assert_eq!(set(Value("8123".into())), (id, 0, false));
+        assert_eq!(set(NumericValue(-10.)), (id, 1, true));
+        assert_eq!(set(NumericValue(70000.)), (id, 65535, true));
+        assert_eq!(set(NumericValue(8123.)), (id, 8123, true));
+    }
+
+    #[test]
+    fn repeated_steps_respect_the_range_without_edits_at_the_edge() {
+        use crate::ui::test_input::{activate, frame, key};
+        for access in [true, false] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let mut duration = 110_u32;
+            let mut draw = |events| {
+                let mut result = None;
+                frame(&ctx, 340., events, |ui| {
+                    let r = ui.add(numeric_drag(&mut duration, 100..=120, |s| s.speed(10.)));
+                    if !access {
+                        r.request_focus();
+                    }
+                    result = Some((r.id, duration, r.changed()));
+                });
+                result.unwrap()
+            };
+            draw(vec![]);
+            let (id, _, _) = draw(vec![]);
+            let (down, up) = if access {
+                (
+                    activate(id, accesskit::Action::Decrement),
+                    activate(id, accesskit::Action::Increment),
+                )
+            } else {
+                (key(Key::ArrowDown), key(Key::ArrowUp))
+            };
+            assert_eq!(draw(vec![down.clone()]), (id, 100, true));
+            assert_eq!(draw(vec![down; 11]), (id, 100, false));
+            assert_eq!(draw(vec![up.clone(); 3]), (id, 120, true));
+            assert_eq!(draw(vec![up]), (id, 120, false));
+            assert_eq!(draw(vec![]), (id, 120, false));
+        }
+    }
+
+    #[test]
+    fn native_numeric_steps_reach_release_based_editors() {
+        use crate::ui::test_input::frame;
+        for access in [true, false] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let mut value = 20_u8;
+            let mut draw = |events| {
+                let mut id = Id::NULL;
+                let mut edits = vec![];
+                frame(&ctx, 340., events, |ui| {
+                    let old = value;
+                    let r = ui.add(numeric_drag(&mut value, 0..=100, |field| {
+                        field.speed(1.).update_while_editing(false)
+                    }));
+                    id = r.id;
+                    if !access {
+                        r.request_focus();
+                    }
+                    if let Some(before) =
+                        crate::ui::hardware::completed_edit(ui, id.with("edit"), old, value)
+                    {
+                        edits.push((before, value));
+                    }
+                });
+                (id, edits)
+            };
+            draw(vec![]);
+            let (id, _) = draw(vec![]);
+            let event = if access {
+                crate::ui::test_input::activate(id, accesskit::Action::Increment)
+            } else {
+                crate::ui::test_input::key(Key::ArrowUp)
+            };
+            assert_eq!(draw(vec![event]).1, [(20, 21)], "access={access}");
+            if access {
+                let set = Event::AccessKitActionRequest(accesskit::ActionRequest {
+                    action: accesskit::Action::SetValue,
+                    target_node: id.accesskit_id(),
+                    target_tree: accesskit::TreeId::ROOT,
+                    data: Some(accesskit::ActionData::NumericValue(130.)),
+                });
+                assert_eq!(draw(vec![set]).1, [(21, 100)]);
+            }
+            assert!(draw(vec![]).1.is_empty());
+        }
+    }
+
+    #[test]
+    fn normal_touch_releases_commit_and_cancelled_touches_do_not() {
+        use crate::ui::test_input::{button, frame, touch};
+        for (cancel, retouch) in [(false, false), (true, false), (true, true)] {
+            let ctx = Context::default();
+            let mut value = 20_u8;
+            let mut draw = |events| {
+                let mut completed = false;
+                let mut bounds = Rect::NOTHING;
+                frame(&ctx, 340., events, |ui| {
+                    let before = value;
+                    let res = ui.add(numeric_slider(&mut value, 0..=100, |s| s));
+                    bounds = res.rect;
+                    completed |= crate::ui::hardware::completed_edit(
+                        ui,
+                        ui.id().with("held"),
+                        before,
+                        value,
+                    )
+                    .is_some()
+                        || res.drag_stopped();
+                });
+                (bounds, completed, value)
+            };
+            let from = draw(vec![]).0.left_center() + vec2(18., 0.);
+            let to = from + vec2(62., 0.);
+            draw(vec![
+                touch(TouchPhase::Start, from),
+                Event::PointerMoved(from),
+                button(from, PointerButton::Primary, true),
+            ]);
+            draw(vec![touch(TouchPhase::Move, to), Event::PointerMoved(to)]);
+            // egui-winit sends PointerGone for both, but only End also releases
+            // the emulated primary button. A later release is a separate event.
+            let release = button(to, PointerButton::Primary, false);
+            if cancel {
+                let (_, done, last) = draw(vec![touch(TouchPhase::Cancel, to), Event::PointerGone]);
+                assert!(!done);
+                if retouch {
+                    let outside = to + vec2(110., 80.);
+                    let (_, done, next) = draw(vec![
+                        touch(TouchPhase::Start, outside),
+                        Event::PointerMoved(outside),
+                        button(outside, PointerButton::Primary, true),
+                    ]);
+                    assert!(!done && next == last, "a new touch away from the slider");
+                    assert!(!draw(vec![button(outside, PointerButton::Primary, false)]).1);
+                } else {
+                    assert!(!draw(vec![release]).1);
+                }
+            } else {
+                // The passive recording indicator can repaint without the
+                // main viewport losing focus or missing a frame of its drag.
+                let overlay = ViewportId::from_hash_of("game-take");
+                let mut input = RawInput {
+                    viewport_id: overlay,
+                    focused: false,
+                    events: vec![Event::WindowFocused(false)],
+                    ..Default::default()
+                };
+                input.viewports.insert(
+                    overlay,
+                    ViewportInfo {
+                        parent: Some(ViewportId::ROOT),
+                        ..Default::default()
+                    },
+                );
+                crate::ui::offscreen_frame(&ctx, input, |_| {});
+                assert!(
+                    draw(vec![
+                        touch(TouchPhase::End, to),
+                        release,
+                        Event::PointerGone
+                    ])
+                    .1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_slider_commits_at_release_even_with_later_motion() {
+        use crate::ui::test_input::{drag, frame};
+        for vertical in [false, true] {
+            let ctx = Context::default();
+            let transform = if vertical {
+                emath::TSTransform::new(vec2(46., 13.), 1.5)
+            } else {
+                emath::TSTransform::IDENTITY
+            };
+            let mut value = 20_u8;
+            let mut draw = |events: Vec<Event>| {
+                let mut rect = Rect::NOTHING;
+                frame(&ctx, 340., events.clone(), |ui| {
+                    let layer = ui.layer_id();
+                    ctx.set_transform_layer(layer, transform);
+                    let prior = ctx.input(|i| (i.pointer.interact_pos(), i.events.clone()));
+                    rect = ui
+                        .add(numeric_slider(&mut value, 0..=100, |s| {
+                            if vertical {
+                                s.vertical().show_value(false)
+                            } else {
+                                s
+                            }
+                        }))
+                        .rect;
+                    assert_eq!(
+                        ctx.layer_transform_to_global(layer).unwrap_or_default(),
+                        transform
+                    );
+                    assert!(ctx.input(|i| i.raw.events == events
+                        && i.pointer.interact_pos() == prior.0
+                        && i.events == prior.1));
+                    let mut other = 39_u8;
+                    ui.add(numeric_slider(&mut other, 0..=100, |s| s));
+                    assert_eq!(other, 39);
+                });
+                (rect, value)
+            };
+            let r = draw(vec![]).0;
+            let (from, end) = if vertical {
+                (
+                    r.center_bottom() - vec2(0., 20.),
+                    r.center_top() + vec2(0., 30.),
+                )
+            } else {
+                (
+                    r.left_center() + vec2(20., 0.),
+                    r.left_center() + vec2(70., 0.),
+                )
+            };
+            let (from, end) = (transform * from, transform * end);
+            let mut finish = |later_motion| {
+                let [hover, press, moved, release] = drag(from, end, PointerButton::Primary);
+                draw(vec![hover, press]);
+                draw(vec![Event::PointerMoved(from.lerp(end, 0.5))]);
+                let mut up = vec![moved, release];
+                if later_motion {
+                    up.push(Event::PointerMoved(from));
+                }
+                let at_release = draw(up).1;
+                assert_eq!(draw(vec![]).1, at_release);
+                at_release
+            };
+            let expected = finish(false);
+            assert!((60..=80).contains(&expected));
+            assert_eq!(finish(true), expected);
+        }
+    }
+
+    #[test]
+    fn native_slider_requires_a_continuous_primary_drag() {
+        use crate::ui::test_input::{button, frame};
+        use PointerButton::{Primary, Secondary};
+        for (mouse, interrupt) in [(Primary, false), (Primary, true), (Secondary, false)] {
+            let ctx = Context::default();
+            let mut value = 20_u8;
+            let mut draw = |events, enabled| {
+                let mut response = None;
+                frame(&ctx, 340., events, |ui| {
+                    response =
+                        Some(ui.add_enabled(enabled, numeric_slider(&mut value, 0..=100, |s| s)));
+                });
+                (response.unwrap(), value)
+            };
+            let left = draw(vec![], true).0.rect.left_center();
+            let from = left + vec2(20., 0.);
+            let to = left + vec2(86., 0.);
+            draw(vec![Event::PointerMoved(from)], true);
+            let (_, start) = draw(vec![button(from, mouse, true)], true);
+            draw(vec![Event::PointerMoved(to)], !interrupt);
+            let (end, actual) = draw(vec![button(to, mouse, false)], true);
+            if interrupt || mouse == Secondary {
+                assert_eq!(actual, start);
+                assert!(!end.changed() && !end.drag_stopped());
+            } else {
+                assert!(actual > start && end.drag_stopped());
+            }
+        }
+    }
+
     #[test]
     fn shared_radio_rows_select_once_and_respect_disabled_state() {
         use std::cell::Cell;
@@ -733,6 +1443,7 @@ mod tests {
                 |ui| {
                     let mut card =
                         child(ui, rect(Pos2::ZERO, 20., 20., 300., 120.), "compact-entry");
+                    ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
                     if amount(&mut card, "level", &mut n, 0..=100, 1, "%", true) {
                         commits.push(n)
                     }
@@ -747,7 +1458,11 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        for (x, input, end) in [(170., "100", Key::Enter), (170., "25", Key::Escape)] {
+        for (x, input, end) in [
+            (170., "", Key::Tab),
+            (170., "100", Key::Enter),
+            (170., "25", Key::Escape),
+        ] {
             let pos = pos2(x, 31.);
             frame(Some(Event::PointerMoved(pos)));
             for pressed in [true, false] {

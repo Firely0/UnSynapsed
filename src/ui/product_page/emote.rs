@@ -185,7 +185,9 @@ impl Editor {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Duration"));
                     let ms = &mut slides[self.now.index].ms;
-                    ui.add(DragValue::new(ms).range(50..=10000).speed(10).suffix(" ms"));
+                    ui.add(numeric_drag(ms, 50..=10000, |field| {
+                        field.speed(10).suffix(" ms")
+                    }));
                     let duration = *ms;
                     if small(ui, tr("Set all")).clicked() {
                         for slide in slides {

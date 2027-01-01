@@ -171,6 +171,11 @@ impl<T: std::io::Read + std::io::Write> Session<T> {
                 KeyAccess::Unknown
             },
         };
+        // Manual reads may show partial settings. An override also uses
+        // this result to arm streaming, which needs a live control channel.
+        if self.owner.is_some() {
+            self.check_connection()?;
+        }
         ensure!(
             result.chroma.is_some()
                 || result.white.is_some()

@@ -883,7 +883,7 @@ mod tests {
                     serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
                 );
                 player.attach_game(&panel, &paint)?;
-                bank.0.insert(target, player);
+                bank.players.insert(target, player);
                 // A game may exit before its first frame is due.
                 bank.end_games(&Default::default())?;
             } else if cause == "idle" {
@@ -891,7 +891,7 @@ mod tests {
                 player.frame()?;
                 assert_eq!(player.zones[&26].last.level, Value::Brightness(0));
                 player.scale = 100;
-                bank.0.insert(target, player);
+                bank.players.insert(target, player);
             } else {
                 use crate::brightness::{Memory, Scope, Turns};
                 let mut rules = crate::catalog::scenes::adaptive::Rules::default();
@@ -904,13 +904,13 @@ mod tests {
                     turns: &turns,
                     origin: Default::default(),
                 };
-                bank.0.insert(target, player);
+                bank.players.insert(target, player);
                 for level in [0, 100] {
                     assert_eq!(
                         rules.brightness(&mut bank, &Default::default(), &mut memory, scope)?,
                         level
                     );
-                    let z = &bank.0[&target].zones[&26];
+                    let z = &bank.players[&target].zones[&26];
                     assert_eq!(z.last.level, z.saved.level);
                     if level == 0 {
                         assert_eq!(z.last.color, Value::Effect(1, [0; 3]));
@@ -918,7 +918,7 @@ mod tests {
                 }
             }
             bank.tick()?;
-            let active = &bank.0[&target];
+            let active = &bank.players[&target];
             assert!(active.program == last);
             assert_eq!(active.ambient.sampled, Some(sampled));
             assert_eq!(active.zones[&26].last.color, Value::Effect(1, [12, 34, 56]));
@@ -938,15 +938,15 @@ mod tests {
         for (target, token) in [(a, 7), (b, 7), (c, 8)] {
             let (_, _, mut player) = fixture()?;
             player.token = token;
-            bank.0.insert(target, player);
+            bank.players.insert(target, player);
         }
         bank.interrupt_ambient(8, Some(a));
-        assert!(bank.0.values().all(|p| !p.ambient.interrupted));
+        assert!(bank.players.values().all(|p| !p.ambient.interrupted));
         bank.interrupt_ambient(7, Some(b));
-        assert!(bank.0[&b].ambient.interrupted);
-        assert!(!bank.0[&a].ambient.interrupted && !bank.0[&c].ambient.interrupted);
+        assert!(bank.players[&b].ambient.interrupted);
+        assert!(!bank.players[&a].ambient.interrupted && !bank.players[&c].ambient.interrupted);
         bank.interrupt_ambient(7, None);
-        assert!(bank.0[&a].ambient.interrupted && !bank.0[&c].ambient.interrupted);
+        assert!(bank.players[&a].ambient.interrupted && !bank.players[&c].ambient.interrupted);
         Ok(())
     }
 
@@ -1253,7 +1253,7 @@ mod wayland_tests {
         player.ambient.sampled = Some(Instant::now() - Duration::from_secs(1));
         worker.fail("The desktop closed the session.");
         let mut bank = Bank::default();
-        bank.0.insert(target, player);
+        bank.players.insert(target, player);
         assert_eq!(
             bank.tick().unwrap_err().to_string(),
             "Ambient screen capture failed. The desktop closed the session."
@@ -1261,13 +1261,13 @@ mod wayland_tests {
         assert!(worker.stopped());
         worker.frame([220, 220, 220]);
         bank.tick()?;
-        let Program::Layers(t) = &bank.0[&target].program else {
+        let Program::Layers(t) = &bank.players[&target].program else {
             unreachable!()
         };
         assert_eq!(t.layers[0].ambient_average, Some([12, 34, 56]));
         assert_eq!(t.layers[1].stops, saved);
         assert!(matches!(
-            bank.0[&target].ambient.capture,
+            bank.players[&target].ambient.capture,
             Capture::Stopped(None)
         ));
         Ok(())
@@ -1278,7 +1278,7 @@ mod wayland_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (panel, player, mut worker) = playing()?;
         let mut bank = Bank::default();
-        bank.0.insert(Output::Product(panel.pid), player);
+        bank.players.insert(Output::Product(panel.pid), player);
         let blocked = Arc::new(AtomicBool::new(false));
         crate::catalog::scenes::with_management(&blocked, || {
             assert!(!worker.stopped());
@@ -1298,7 +1298,7 @@ mod wayland_tests {
             let (panel, player, mut worker) = playing()?;
             let mut bank = Bank::default();
             let target = Output::Product(panel.pid);
-            bank.0.insert(target, player);
+            bank.players.insert(target, player);
             bank.stop(Some(22), Some(target), None)?;
             assert!(!worker.stopped());
             match action {
@@ -1306,7 +1306,7 @@ mod wayland_tests {
                 "disable" => bank.relinquish(),
                 "unplug" => bank.retain(&[]),
                 _ => {
-                    let player = bank.0.get_mut(&target).unwrap();
+                    let player = bank.players.get_mut(&target).unwrap();
                     let Program::Layers(t) = &mut player.program else {
                         unreachable!()
                     };

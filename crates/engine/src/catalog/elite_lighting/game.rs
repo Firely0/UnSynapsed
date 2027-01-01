@@ -1,7 +1,7 @@
 //! The wired DeathAdder Elite can apply and read back two independent
 //! volatile presets. Retain one restoration point across Studio and games.
 //! Never enter matrix mode, set a level or arm reconnect/profile replay.
-//! https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_92_0.json
+//! <https://apps.razer.com/synapse/lighting-engine/manifest/DeviceManifest_92_0.json>
 use super::*;
 use crate::{
     catalog::{

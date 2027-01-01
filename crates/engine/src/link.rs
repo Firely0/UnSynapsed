@@ -35,6 +35,19 @@ pub trait Transport {
         }
         self.send(data)
     }
+    /// A receiver runs its own checks before passing this final permission
+    /// check to the underlying transport. A cancellation is always unsent.
+    fn send_guarded(
+        &mut self,
+        data: &[u8; 90],
+        written: &std::cell::Cell<bool>,
+        check: Option<WriteCheck<'_>>,
+    ) -> Result<()> {
+        if let Some(check) = check {
+            check()?;
+        }
+        self.send_observed(data, written)
+    }
     fn recv(&mut self) -> Result<[u8; 90]>;
 }
 pub struct ReadOnly(pub Box<dyn Transport>);
@@ -258,12 +271,65 @@ pub enum EditWrite {
     Acknowledged,
 }
 
+pub type WriteCheck<'a> = Box<dyn FnOnce() -> Result<()> + 'a>;
+
+struct TrackedWrite<'a> {
+    sent: &'a std::cell::Cell<bool>,
+    check: Option<WriteCheck<'a>>,
+}
+
+struct ShortcutWrite {
+    pid: u16,
+    check: Option<WriteCheck<'static>>,
+}
+
 thread_local! {
     static EDIT_WRITE: std::cell::Cell<Option<EditWrite>> = const { std::cell::Cell::new(None) };
+    static SHORTCUT_WRITE: std::cell::RefCell<Option<ShortcutWrite>> = const { std::cell::RefCell::new(None) };
 }
 
 pub fn edit_write() -> Option<EditWrite> {
     EDIT_WRITE.get()
+}
+
+/// Check a shortcut after the last read, including any mode-slider query.
+/// A dial burst arms one check per output. Once the first transfer starts,
+/// the remaining channels, readback and recovery can finish independently.
+pub fn with_shortcut_write<T>(
+    pid: u16,
+    check: impl FnOnce() -> Result<()> + 'static,
+    action: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<ShortcutWrite>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHORTCUT_WRITE.set(self.0.take());
+        }
+    }
+    let _scope = Restore(SHORTCUT_WRITE.replace(Some(ShortcutWrite {
+        pid,
+        check: Some(Box::new(check)),
+    })));
+    action()
+}
+
+/// Also used by lighting transports that bypass Link. Keep a canceled
+/// output blocked until its scope ends: undoing an in-memory program edit
+/// may itself try to present a frame even though nothing was sent.
+pub(crate) fn start_shortcut_write(pid: u16) -> Result<()> {
+    let pending = SHORTCUT_WRITE.with_borrow_mut(|slot| {
+        slot.as_mut()
+            .filter(|guard| guard.pid == pid)
+            .map(|guard| guard.check.take())
+    });
+    if let Some(check) = pending {
+        let Some(check) = check else {
+            bail!("The request expired. Confirm again.");
+        };
+        check()?;
+        SHORTCUT_WRITE.set(None);
+    }
+    Ok(())
 }
 
 /// Reviewed edits run synchronously on one worker. Observe the last SET
@@ -278,6 +344,26 @@ pub fn observe_edit<T>(edit: impl FnOnce() -> T) -> (T, EditWrite) {
     }
     let _scope = Restore(EDIT_WRITE.replace(Some(EditWrite::NotSent)));
     (edit(), EDIT_WRITE.get().unwrap_or(EditWrite::Attempted))
+}
+
+/// Observe an edit containing a single SET plus any preflight and readback
+/// queries. Keep the outer worker's last transfer intact on preflight failure.
+/// Return the separate recovery decision because a rejected SET was sent,
+/// whereas an unsuccessful GET after an acknowledged SET cannot undo it.
+pub(crate) fn track_edit<T>(
+    pid: u16,
+    edit: impl FnOnce() -> Result<T>,
+) -> (Result<T>, EditWrite, bool) {
+    let (result, progress) = observe_edit(edit);
+    if progress != EditWrite::NotSent && edit_write().is_some() {
+        EDIT_WRITE.set(Some(progress));
+    }
+    let changed = match progress {
+        EditWrite::NotSent => false,
+        EditWrite::Attempted => !rejected_write(pid, &result),
+        EditWrite::Acknowledged => true,
+    };
+    (result, progress, changed)
 }
 
 /// A matching, checksum-validated rejection. Preserve the usual diagnostic
@@ -306,6 +392,14 @@ impl std::fmt::Display for DeviceStatus {
     }
 }
 impl std::error::Error for DeviceStatus {}
+
+fn rejected_write<T>(pid: u16, result: &Result<T>) -> bool {
+    result.as_ref().is_err_and(|error| {
+        error.downcast_ref::<DeviceStatus>().is_some_and(|status| {
+            status.op < 128 && status.code_for(pid).is_some_and(|code| code != 4)
+        })
+    })
+}
 
 // Hybrid's UI LED reader and worker-owned mode guard open separate handles
 // to the same feature-report collection. A SET/GET pair must not interleave
@@ -481,15 +575,64 @@ impl Link {
         data.try_into()
             .map_err(|_| anyhow::anyhow!("Incomplete firmware version"))
     }
-    /// Track a live button SET only when the transport can forward it.
-    /// A lost reply and a receiver declining the write need different recovery.
-    pub(crate) fn set_live_button(
+    /// Track a single complete SET separately from the enclosing edit. A
+    /// local refusal or a matching device rejection cannot justify recovery
+    /// even if another editor later supplies exactly the requested value.
+    /// Status 4 can mean a USB timeout, so preserve it for guarded readback.
+    pub(crate) fn set_tracked(
+        &mut self,
+        tx: u8,
+        command: (u8, u8),
+        args: &[u8],
+        record: impl FnOnce(),
+    ) -> Result<()> {
+        self.set_guarded(tx, command, args, None, record)
+    }
+
+    pub(crate) fn set_guarded(
+        &mut self,
+        tx: u8,
+        command: (u8, u8),
+        args: &[u8],
+        check: Option<WriteCheck<'_>>,
+        record: impl FnOnce(),
+    ) -> Result<()> {
+        let sent = std::cell::Cell::new(false);
+        ensure!(command.1 < 128, "Invalid write");
+        let result = self.exchange(
+            tx,
+            command,
+            u8::try_from(args.len())?,
+            args,
+            ReplyData::Declared,
+            Some(TrackedWrite { sent: &sent, check }),
+        );
+        if sent.get() && !rejected_write(self.pid, &result) {
+            record();
+        }
+        result.map(drop)
+    }
+    /// One assignment always has a three-byte address and seven-byte action.
+    pub(crate) fn set_button_report(
         &mut self,
         args: &[u8; 10],
+        pending: &std::cell::Cell<bool>,
+    ) -> Result<()> {
+        self.set_tracked(MOUSE, (2, 12), args, || pending.set(true))
+    }
+    /// Each report in a multi-step controller edit owns its own recovery.
+    /// A transport refusal before sending must not look like a lost reply.
+    pub(crate) fn set_controller_report(
+        &mut self,
+        op: u8,
+        args: &[u8],
         written: &std::cell::Cell<bool>,
     ) -> Result<()> {
-        self.exchange(MOUSE, (2, 12), 10, args, ReplyData::Declared, Some(written))?;
-        Ok(())
+        ensure!(
+            matches!((op, args.len()), (5, 9) | (6 | 0x15, 3) | (0x13 | 0x16, 4)),
+            "Unsupported controller setting"
+        );
+        self.set_tracked(0, (12, op), args, || written.set(true))
     }
     /// A single, fixed seat haptics preview. Like Chroma rows, stream
     /// frames are sent without polling for an acknowledgement or retrying.
@@ -577,7 +720,7 @@ impl Link {
         len: u8,
         args: &[u8],
         data: ReplyData,
-        written: Option<&std::cell::Cell<bool>>,
+        mut tracked: Option<TrackedWrite<'_>>,
     ) -> Result<Vec<u8>> {
         let tx = crate::pairing::turret::address(self)
             .unwrap_or_else(|| crate::pairing::original::control_address(self, tx, class, op));
@@ -642,21 +785,38 @@ impl Link {
             // A live lighting job may lose permission during a preceding
             // read. Never interrupt a GET, an acknowledgement or readback.
             if op < 128 {
-                if class == 0x0f && matches!(op, 2..=4) {
-                    crate::catalog::scenes::require_device_management(self.pid)?;
-                } else {
-                    crate::catalog::scenes::require_transport_management(self.pid)?;
-                }
-                if EDIT_WRITE.get().is_some() {
+                let pid = self.pid;
+                let permission = move || {
+                    if class == 0x0f && matches!(op, 2..=4) {
+                        crate::catalog::scenes::require_device_management(pid)
+                    } else {
+                        crate::catalog::scenes::require_transport_management(pid)
+                    }
+                };
+                permission()?;
+                let shortcut = SHORTCUT_WRITE
+                    .with_borrow(|slot| slot.as_ref().is_some_and(|guard| guard.pid == pid));
+                let editing = EDIT_WRITE.get().is_some();
+                if editing || tracked.is_some() || shortcut {
                     let observed = std::cell::Cell::new(false);
-                    let flag = written.unwrap_or(&observed);
-                    let sent = self.io.send_observed(&cmd, flag);
-                    if flag.get() {
+                    let flag = tracked.as_ref().map_or(&observed, |t| t.sent);
+                    let mut check = tracked.as_mut().and_then(|t| t.check.take());
+                    if shortcut {
+                        check = Some(Box::new(move || {
+                            if let Some(check) = check {
+                                check()?;
+                            }
+                            start_shortcut_write(pid)?;
+                            // Lighting can be revoked while probing the receiver
+                            // or draining the power listener.
+                            permission()
+                        }));
+                    }
+                    let sent = self.io.send_guarded(&cmd, flag, check);
+                    if editing && flag.get() {
                         EDIT_WRITE.set(Some(EditWrite::Attempted));
                     }
                     sent?;
-                } else if let Some(written) = written {
-                    self.io.send_observed(&cmd, written)?;
                 } else {
                     self.io.send(&cmd)?;
                 }
@@ -1380,6 +1540,43 @@ mod tests {
         raw[11] = 3;
         assert!(read(DOCK, raw, false).is_err());
     }
+    #[test]
+    fn nested_tracking_preserves_the_last_transfer_and_distinguishes_failed_reads() {
+        struct Bus([u8; 90]);
+        impl Transport for Bus {
+            fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+                self.0 = *data;
+                self.0[0] = if data[7] >= 128 { 5 } else { data[8] };
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                Ok(self.0)
+            }
+        }
+
+        let mut l = Link {
+            pid: WIRED,
+            io: Box::new(Bus([0; 90])),
+        };
+        for status in [2, 3, 4, 5] {
+            let ((), outer) = observe_edit(|| {
+                let (result, inner, recover) = track_edit(l.pid, || {
+                    l.set(5, 4, 1, &[status])?;
+                    l.get(5, 4, 1, &[])
+                });
+                assert!(result.is_err());
+                assert_eq!(recover, matches!(status, 2 | 4));
+                assert_eq!(inner == EditWrite::Acknowledged, status == 2);
+                assert!(edit_write() == Some(inner));
+                let (failed, read, owns) = track_edit(l.pid, || l.get(5, 4, 1, &[]));
+                assert!(failed.is_err() && read == EditWrite::NotSent && !owns);
+                assert!(edit_write() == Some(inner));
+            });
+            assert!(outer != EditWrite::NotSent);
+            assert!(edit_write().is_none());
+        }
+    }
+
     #[test]
     fn timeouts_never_repeat_a_set_or_turn_rejections_into_retries() {
         struct Rejected(u8, [u8; 90]);

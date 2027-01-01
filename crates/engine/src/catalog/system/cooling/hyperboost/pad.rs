@@ -86,9 +86,10 @@ impl Pad {
         if self.current == next {
             return Ok(());
         }
-        self.pending = Some(next);
         self.link
-            .request(self.tx, THERMAL, 1, 3, &[PROFILE, FAN, next])?;
+            .set_tracked(self.tx, (THERMAL, 1), &[PROFILE, FAN, next], || {
+                self.pending = Some(next);
+            })?;
         for delay in [15, 100, 320] {
             settle(delay);
             let actual = self.observe()?;
@@ -180,8 +181,10 @@ impl Pad {
     pub(super) fn attach(&mut self, blade: &mut Link) -> Result<()> {
         self.check()?;
         self.available(blade)?;
-        self.registered = true;
-        self.signal(blade, true)
+        let (result, _, submitted) =
+            crate::link::track_edit(blade.pid, || self.signal(blade, true));
+        self.registered = submitted;
+        result
     }
 
     pub(super) fn detach(&mut self, blade: &mut Link) -> Result<()> {

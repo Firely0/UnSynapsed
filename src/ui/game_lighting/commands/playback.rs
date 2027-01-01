@@ -67,7 +67,7 @@ pub(super) fn controls(ui: &mut Ui, action: &mut Action, library: &Library) {
             bar.lit = bar.lit.min(count);
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Lit keys"));
-                ui.add(DragValue::new(&mut bar.lit).range(0..=count));
+                ui.add(numeric_drag(&mut bar.lit, 0..=count, |field| field));
             });
         } else {
             caption(ui, tr("Enter 1 to 22 different keys, separated by commas."));
@@ -119,7 +119,7 @@ fn options(ui: &mut Ui, action: &mut Action) {
     text(ui, tr("Category"), &mut s.category, 48);
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Priority"));
-        ui.add(DragValue::new(&mut s.priority).range(0..=9));
+        ui.add(numeric_drag(&mut s.priority, 0..=9, |field| field));
     });
     caption(ui, tr("Higher numbers take precedence within this game."));
     if mode == Mode::Health {
@@ -127,7 +127,7 @@ fn options(ui: &mut Ui, action: &mut Action) {
     }
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Crossfade (ms)"));
-        ui.add(DragValue::new(&mut s.fade_ms).range(0..=5000));
+        ui.add(numeric_drag(&mut s.fade_ms, 0..=5000, |field| field));
     });
     if mode.resolve(&action.target) != Mode::Idle {
         ui.checkbox(&mut s.protected, tr("Block interruptions"));

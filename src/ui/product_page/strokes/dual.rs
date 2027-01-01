@@ -3,7 +3,7 @@
 use super::*;
 use crate::game_keys::{
     depth::stages::{self, Output, Pair, Stage},
-    pad::{Control, Destination, Port},
+    pad::{self, Control, Destination, Port},
 };
 
 pub(super) struct Editor {
@@ -47,6 +47,76 @@ fn reading_and_previewing_saved_values_preserves_native_precision() {
     }
 }
 
+#[test]
+fn focusing_a_preview_keeps_the_unrounded_sample_and_rejects_invalid_distances() {
+    for model in [0x244, 0x266, 0x2cf, 0x2eb] {
+        for v in [0, 1, 24, 257, 19791, 46620, u16::MAX] {
+            let text = preview_label(model, v);
+            assert_eq!(preview_sample(model, v, &text), Some(f64::from(v)));
+        }
+        for invalid in ["", "NaN", "inf", "-inf", "1e200"] {
+            assert_eq!(preview_sample(model, 42, invalid), None);
+        }
+    }
+}
+
+#[test]
+fn typed_preview_distances_use_the_displayed_unit_without_changing_the_stages() {
+    use crate::ui::test_input::{drag, frame, key, label};
+    for pid in [0x244, 0x266, 0x2cf, 0x2eb] {
+        let p = &PRODUCTS[&pid];
+        let pair = Pair::new(pid, 27);
+        let input = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| pair.available(p, b))
+            .unwrap();
+        let mut edit = Editor::new(p, input, Some(&pair)).unwrap();
+        let ctx = Context::default();
+        let mut draw = |events| frame(&ctx, 620., events, |ui| edit.body(ui, p, input));
+        let at = label(&draw(vec![]), "0.00 mm");
+        for event in drag(at, at, PointerButton::Primary) {
+            draw(vec![event]);
+        }
+        draw(vec![]);
+        draw(vec![Event::Text("2.25".into())]);
+        draw(vec![key(Key::Enter)]);
+        draw(vec![]);
+        assert_eq!(
+            crate::game_keys::pad::physical(p.model, edit.preview),
+            22500,
+            "{pid:04X}"
+        );
+        assert_eq!(edit.rule, pair);
+    }
+}
+
+/// Invert the live sample scale for a typed distance. A focus change
+/// re-parses the rounded label, so retain its exact underlying sample.
+fn preview_sample(model: u16, current: u16, text: &str) -> Option<f64> {
+    let distance = numeric_input(text.trim().trim_end_matches(" mm"), 4)?;
+    let mm = f64::from(distance);
+    if text.trim() == preview_label(model, current) {
+        return Some(f64::from(current));
+    }
+    if distance <= 0 {
+        return Some(0.);
+    }
+    let raw = if stages::byte_sensor(model) {
+        // Zero reports a released key. The first pressed sample starts at 1.5 mm.
+        let (min, max) = pad::limits(model);
+        ((mm - f64::from(min)) * f64::from(u16::MAX) / f64::from(max - min)).max(1.)
+    } else {
+        mm * f64::from(TENTH) / 1000.
+    };
+    Some(raw.round())
+}
+
+fn preview_label(model: u16, raw: u16) -> String {
+    format!("{:.2} mm", f64::from(pad::physical(model, raw)) / 10000.)
+}
+
 impl Editor {
     pub fn new(p: &Product, b: &Input, saved: Option<&Pair>) -> Option<Self> {
         if !stages::available(p, b) {
@@ -79,21 +149,20 @@ impl Editor {
             self.held.fill(false);
             self.preview = 0;
         }
-        let range = match maximum(p.model) {
+        let model = p.model;
+        let range = match maximum(model) {
             28 => 28 * TENTH,
             _ => u16::MAX,
         };
         ui.label(tr("Preview"));
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() - 110.).max(96.);
-            ui.add(
-                Slider::new(&mut self.preview, 0..=range).custom_formatter(|v, _| {
-                    format!(
-                        "{:.2} mm",
-                        f32::from(crate::game_keys::pad::physical(p.model, v as u16)) / 10000.
-                    )
-                }),
-            );
+            let sample = self.preview;
+            ui.add(numeric_slider(&mut self.preview, 0..=range, |field| {
+                field
+                    .custom_formatter(move |v, _| preview_label(model, v as u16))
+                    .custom_parser(move |s| preview_sample(model, sample, s))
+            }));
         });
         self.rule
             .update(p.model, &mut self.held, self.preview, |_, _| {});
@@ -129,13 +198,13 @@ fn point(ui: &mut Ui, model: u16, stage: &mut Stage, press: bool) {
     ui.scope(|ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 96.).max(96.);
         if ui
-            .add(
-                Slider::new(&mut level, min..=max)
+            .add(numeric_slider(&mut level, min..=max, |field| {
+                field
                     .custom_formatter(|v, _| format!("{:.1} mm", v / 10.))
                     .custom_parser(|v| {
-                        Some((v.trim_end_matches(" mm").parse::<f64>().ok()? * 10.).round())
-                    }),
-            )
+                        numeric_input(v.trim().trim_end_matches(" mm"), 1).map(f64::from)
+                    })
+            }))
             .changed()
         {
             let raw = stages::raw(model, level);

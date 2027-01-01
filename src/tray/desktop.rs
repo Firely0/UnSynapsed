@@ -1,13 +1,13 @@
 //! Menu callbacks only queue a choice. Resolve the device, slot identity
 //! and app state again on the eframe thread before dispatch.
-use super::Item;
 #[cfg(target_os = "linux")]
 use super::linux::Platform;
 #[cfg(target_os = "macos")]
 use super::macos::Platform;
+use super::{HideReason, Item};
 use crate::i18n::Language;
-use eframe::egui::{Context, ViewportCommand, ViewportId};
-use std::sync::{Arc, Mutex};
+use eframe::egui::{Context, Id, ViewportCommand, ViewportId};
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowMode {
@@ -30,7 +30,19 @@ impl WindowMode {
         }
         Self::Hide
     }
+    // The instance listener can activate the window even if the desktop
+    // has no tray. When there is a tray, order the native commands with
+    // Hide and clear the same flag a lost host checks before restoring.
     pub(crate) fn show(self, ctx: &Context) {
+        let tray = ctx.data(|d| d.get_temp::<Weak<Signals>>(Id::new(TRAY)));
+        if let Some(signals) = tray.and_then(|t| t.upgrade()) {
+            signals.show();
+        } else {
+            self.reveal(ctx);
+        }
+    }
+    fn reveal(self, ctx: &Context) {
+        super::request_show(ctx);
         match self {
             Self::Hide => {
                 for command in [
@@ -48,16 +60,21 @@ impl WindowMode {
     }
 }
 
+// Signals owns a clone of the context. Keep the reverse link weak.
+const TRAY: &str = "desktop-tray";
+
 #[derive(Default)]
 struct Actions {
-    available: bool,
+    // Registration can finish after a callback has already reported that
+    // the desktop has no tray. Only the initial state is unknown.
+    available: Option<bool>,
     hidden: bool,
     exit: bool,
     chosen: super::Selection,
 }
 impl Actions {
     fn can_hide(&self) -> bool {
-        self.available && !self.exit
+        self.available == Some(true) && !self.exit
     }
 }
 pub(super) struct Signals {
@@ -67,27 +84,38 @@ pub(super) struct Signals {
 }
 impl Signals {
     fn new(ctx: &Context, window: WindowMode) -> Arc<Self> {
-        Arc::new(Self {
+        let signals = Arc::new(Self {
             ctx: ctx.clone(),
             window,
             state: Mutex::default(),
-        })
+        });
+        ctx.data_mut(|d| d.insert_temp(Id::new(TRAY), Arc::downgrade(&signals)));
+        signals
     }
     fn state(&self) -> std::sync::MutexGuard<'_, Actions> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+    #[cfg(target_os = "linux")]
+    pub fn registered(&self) {
+        self.state().available.get_or_insert(true);
+    }
     pub fn available(&self, yes: bool) {
         let mut state = self.state();
-        state.available = yes;
-        let reveal = !yes && state.hidden;
-        drop(state);
-        if reveal {
-            self.show();
+        state.available = Some(yes);
+        if !yes && state.hidden {
+            self.reveal(&mut state);
         }
     }
+    #[cfg(target_os = "linux")]
+    pub fn hidden(&self) -> bool {
+        self.state().hidden
+    }
     pub fn show(&self) {
-        self.state().hidden = false;
-        self.window.show(&self.ctx);
+        self.reveal(&mut self.state());
+    }
+    fn reveal(&self, state: &mut Actions) {
+        state.hidden = false;
+        self.window.reveal(&self.ctx);
     }
     pub fn exit(&self) {
         self.state().exit = true;
@@ -127,9 +155,13 @@ impl Tray {
     pub(crate) fn can_hide(&self) -> bool {
         self.actions.state().can_hide()
     }
-    pub(crate) fn hide(&self) -> bool {
+    pub(crate) fn hide(&self, reason: HideReason) -> bool {
+        // A second launch can arrive after the UI checked startup. Test
+        // again under the same lock that orders the window commands.
         let mut state = self.actions.state();
-        if !state.can_hide() {
+        if !state.can_hide()
+            || (reason == HideReason::Startup && super::show_requested(&self.actions.ctx))
+        {
             return false;
         }
         let ctx = &self.actions.ctx;
@@ -224,14 +256,63 @@ impl Tray {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn registration_cannot_override_an_early_tray_host_change() {
+        let ctx = Context::default();
+        let actions = Signals::new(&ctx, WindowMode::Hide);
+        assert!(!actions.state().can_hide());
+        actions.registered();
+        assert!(actions.state().can_hide());
+
+        let late = Signals::new(&ctx, WindowMode::Hide);
+        late.available(false);
+        late.registered();
+        assert!(!late.state().can_hide());
+        late.available(true);
+        assert!(late.state().can_hide());
+        late.available(false);
+        assert!(!late.state().can_hide());
+    }
+
+    #[test]
+    fn second_launch_ends_the_hidden_state_before_host_loss() {
+        let ctx = Context::default();
+        let tray = Tray::mock(&ctx, true, false);
+        let _ = ctx.run_logic(&Default::default(), |_| {
+            assert!(tray.hide(HideReason::Close))
+        });
+        let _ = ctx.run_logic(&Default::default(), |_| WindowMode::Hide.show(&ctx));
+        let out = ctx.run_logic(&Default::default(), |_| {
+            assert!(!tray.hide(HideReason::Startup));
+            tray.actions.available(false);
+        });
+        assert!(out.viewport_commands.is_empty());
+
+        tray.actions.available(true);
+        let _ = ctx.run_logic(&Default::default(), |_| {
+            assert!(tray.hide(HideReason::Close))
+        });
+        let out = ctx.run_logic(&Default::default(), |_| tray.actions.available(false));
+        assert!(out.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::Visible(true)));
+
+        let weak = Arc::downgrade(&tray.actions);
+        drop(tray);
+        assert!(weak.upgrade().is_none());
+        let out = ctx.run_logic(&Default::default(), |_| WindowMode::Hide.show(&ctx));
+        assert!(out.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::Focus));
+    }
+
     #[test]
     fn losing_the_tray_reveals_the_hidden_window() {
         let ctx = Context::default();
         let tray = Tray::mock(&ctx, true, false);
-        let _ = ctx.run_logic(&Default::default(), |_| assert!(tray.hide()));
+        let _ = ctx.run_logic(&Default::default(), |_| {
+            assert!(tray.hide(HideReason::Close))
+        });
         let out = ctx.run_logic(&Default::default(), |_| tray.actions.available(false));
         assert!(out.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::Visible(true)));
-        assert!(!tray.hide());
+        assert!(!tray.hide(HideReason::Close));
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -240,7 +321,9 @@ mod tests {
         let ctx = Context::default();
         let tray = Tray::mock_window(&ctx, true, false, WindowMode::Wayland);
         for action in ["show", "exit", "second launch", "lost host"] {
-            let out = ctx.run_logic(&Default::default(), |_| assert!(tray.hide()));
+            let out = ctx.run_logic(&Default::default(), |_| {
+                assert!(tray.hide(HideReason::Close))
+            });
             assert_eq!(
                 out.viewport_commands[&ViewportId::ROOT],
                 [ViewportCommand::Close]
@@ -262,7 +345,8 @@ mod tests {
                 false
             }));
             assert!(!wayland::releasing_window(&ctx));
+            assert!(!tray.actions.hidden());
         }
-        assert!(!tray.hide());
+        assert!(!tray.hide(HideReason::Close));
     }
 }

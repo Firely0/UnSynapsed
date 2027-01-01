@@ -238,7 +238,7 @@ mod tests {
         let replies = ["F19", "F20"].map(|symbol| {
             let props = Fields::from([(
                 "trigger_description".into(),
-                Value::from(symbol).try_to_owned().unwrap(),
+                Variant::from(symbol).try_to_owned().unwrap(),
             )]);
             (symbol.to_string(), props)
         });

@@ -15,8 +15,7 @@ fn open(app: &mut App, model: u16, endpoint: u16) {
 }
 
 fn fixture(dir: &tempfile::TempDir) -> App {
-    let mut app = App::workspace(&Context::default());
-    app.worker = Worker::scripted().0;
+    let mut app = App::scripted(&Context::default()).0;
     app.test_desktop(dir);
     app.hardware.connected = vec![NAGA_V2];
     app.hardware

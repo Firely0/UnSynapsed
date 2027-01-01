@@ -1,11 +1,19 @@
 //! Fan controls share a temperature chart but keep the units, limits,
 //! settings and verification for each controller and port separate.
+mod action;
 mod dashboard;
 use super::*;
 use crate::catalog::{
     Control, Value,
     vent::{self, CORE, Mode, PAD, PWM, Plans, Program, Reading, session::Request},
 };
+use action::ChannelAction;
+
+enum Click {
+    None,
+    Preset,
+    RemovePoint,
+}
 
 fn visible_for_sampling(ui: &Ui) -> bool {
     // Some hosts keep rendering hidden windows without reporting occlusion.
@@ -28,7 +36,13 @@ fn presets(ui: &mut Ui, pid: u16, program: &mut Program) {
     }
 }
 
-fn curve(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, fahrenheit: Option<bool>) {
+fn curve(
+    ui: &mut Ui,
+    pid: u16,
+    program: &mut Program,
+    rpm: &mut bool,
+    fahrenheit: Option<bool>,
+) -> Click {
     if pid != PWM {
         ui.horizontal_wrapped(|ui| units(ui, rpm));
         presets(ui, pid, program);
@@ -48,10 +62,20 @@ fn curve(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, fahrenhei
     } else if let Some(i) = option_strip(ui, &labels, selected) {
         program.source = sources[i];
     }
-    super::performance::graph::external(ui, pid, program, *rpm, fahrenheit);
+    if super::performance::graph::external(ui, pid, program, *rpm, fahrenheit) {
+        Click::RemovePoint
+    } else {
+        Click::None
+    }
 }
 
-fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, unit: Option<bool>) {
+fn channel(
+    ui: &mut Ui,
+    pid: u16,
+    program: &mut Program,
+    rpm: &mut bool,
+    unit: Option<bool>,
+) -> Click {
     if pid == PWM {
         ui.label(tr("Mode"));
     }
@@ -90,9 +114,10 @@ fn channel(ui: &mut Ui, pid: u16, program: &mut Program, rpm: &mut bool, unit: O
                 true,
             );
         }
-        Mode::Curve => curve(ui, pid, program, rpm, unit),
+        Mode::Curve => return curve(ui, pid, program, rpm, unit),
         Mode::Off => (),
     }
+    Click::None
 }
 
 impl App {
@@ -186,7 +211,17 @@ impl App {
             ui.separator();
         }
         let current = live.get(&port).copied();
-        let channel_key = id.with(port);
+        let idle =
+            self.pending.is_none() && self.confirmation.is_none() && !self.stopped && !self.closing;
+        let enabled = pid != PAD || !connected || idle;
+        // Pad speed changes can go straight to the device. A changed target
+        // or a disabled editor must cancel the slider and its held preview.
+        // Other controllers can report a continuously changing tachometer.
+        let channel_key = id.with((port, current.filter(|_| pid == PAD), enabled));
+        let edit = channel_key.with("change");
+        if let Some(preview) = hardware::held_preview(ui, edit, &plans) {
+            plans = preview;
+        }
         let base = plans.channels.get(&port).cloned().unwrap_or_else(|| {
             current.map_or_else(|| Program::default_for(pid), |v| v.initial(pid))
         });
@@ -217,10 +252,9 @@ impl App {
                 {
                     plans.names.insert(port, edited.trim().to_owned());
                 }
+                track_back_tab(ui, &response, plans.names != before.names);
             });
         }
-        let idle =
-            self.pending.is_none() && self.confirmation.is_none() && !self.stopped && !self.closing;
         let mut fahrenheit = crate::ui::cooler::fahrenheit(ui);
         if pid == PAD {
             if connected && !self.stopped && !self.closing && visible_for_sampling(ui) {
@@ -245,17 +279,11 @@ impl App {
         } else if connected {
             fahrenheit = self.system_temperatures(ui, pid);
         }
-        let mut pad_click = false;
+        let mut click = Click::None;
         ui.push_id(channel_key, |ui| {
-            ui.add_enabled_ui(pid != PAD || !connected || idle, |ui| {
-                if pid == PAD {
-                    pad_click = dashboard::controls(
-                        ui,
-                        &mut program,
-                        &mut plans.show_rpm,
-                        current,
-                        fahrenheit,
-                    );
+            ui.add_enabled_ui(enabled, |ui| {
+                click = if pid == PAD {
+                    dashboard::controls(ui, &mut program, &mut plans.show_rpm, current, fahrenheit)
                 } else {
                     channel(
                         ui,
@@ -264,7 +292,7 @@ impl App {
                         &mut plans.show_rpm,
                         connected.then_some(fahrenheit),
                     )
-                }
+                };
             });
         });
         if let Some(v) = current
@@ -284,7 +312,6 @@ impl App {
         } else if let Some(e) = errors.get(&port) {
             caption(ui, notice(e));
         }
-        let mut saved_all = false;
         if pid == PWM {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -313,29 +340,20 @@ impl App {
                 caption(ui, notice(e.to_string()));
                 return None;
             }
-            form.set(k.clone(), Preference::Fans(Box::new(plans.clone())));
         }
-        let direct = pid == PAD
-            && session.is_none()
-            && program.mode != Mode::Curve
-            && matches!(
-                current,
-                Some(Reading::Pad { .. } | Reading::PadTargets { .. })
-            );
         // An explicit preset click can matter even if the editor already
         // shows it. The two pad selectors can have different owners.
-        let mut activated = pad_click && ui.input(|i| i.focused);
-        // Invalidate a held drag if readback changed in the meantime.
-        let original = current.filter(|_| pid == PAD);
-        if let Some((old, _)) = hardware::completed_edit(
-            ui,
-            channel_key.with("change"),
-            (before, original),
-            (plans.clone(), original),
-        ) {
+        let mut activated = matches!(click, Click::Preset) && ui.input(|i| i.focused);
+        let completed = hardware::completed_edit(ui, edit, before, plans.clone());
+        if matches!(click, Click::RemovePoint) || completed.is_some() {
+            // Keep held speeds out of the local draft. A later step or unit
+            // change saves the complete plan, including all other ports.
+            form.set(k.clone(), Preference::Fans(Box::new(plans.clone())));
             if !self.save_completed_preferences(p, form, std::slice::from_ref(&k)) {
                 return None;
             }
+        }
+        if let Some(old) = completed {
             // Changing units, names or curve points is local. Only a
             // completed single-channel preset or speed edit can reach the fan.
             activated |= current.is_some_and(|v| {
@@ -344,20 +362,6 @@ impl App {
                     .map_or_else(|| v.initial(pid) != program, |prior| prior != &program)
             });
         }
-        // First fill an absent speed locally. Applying it remains a distinct
-        // button after the saved level and the live pad have been reviewed.
-        if pid == PAD && program.mode == Mode::Fixed && base.unset[usize::from(program.fixed)] {
-            activated = false;
-        }
-        let mut review = activated
-            && !plans.linked
-            && program.mode != Mode::Curve
-            && current.is_some_and(|v| {
-                v.allows(program.mode)
-                    && v.target(&program, None).is_ok_and(|next| {
-                        (pid == PAD && program.mode == Mode::Off) || !v.same(next)
-                    })
-            });
         if let Some(status) = session {
             caption(ui, trf!("Fan control active · {0}", status.profile));
             if profile != status.profile
@@ -417,17 +421,20 @@ impl App {
             );
             return None;
         }
-        if direct && current.is_some_and(|v| v.allows(program.mode)) {
-            if let Some(v) = current
-                && let Ok(target) = v.target(&program, None)
-                && !review
-                && form.saved.contains_key(&k)
-                && !form.draft.contains_key(&k)
-                && !dashboard::reported(v, target)
-            {
-                review = command(ui, trf!("Apply saved {0}", notice(target.title()))).clicked();
+        let action = action::channel(pid, current, &base, &program, activated && !plans.linked);
+        let mut requested = match action {
+            ChannelAction::Local => return None,
+            ChannelAction::Apply => true,
+            ChannelAction::OfferSaved(target) => {
+                form.saved.contains_key(&k)
+                    && !form.draft.contains_key(&k)
+                    && command(ui, trf!("Apply saved {0}", notice(target.title()))).clicked()
             }
-        } else {
+            ChannelAction::Review { open } => open,
+        };
+        let mut saved_all = false;
+        let direct = matches!(action, ChannelAction::Apply | ChannelAction::OfferSaved(_));
+        if !direct {
             ui.horizontal_wrapped(|ui| {
                 if pid == PAD && program.mode == Mode::Fixed && program.fixed_speed().is_none() {
                     caption(ui, tr("Missing fixed fan speed"));
@@ -440,7 +447,7 @@ impl App {
                         tr("Only the fan name is saved. Set a mode or speed to add a fan plan."),
                     );
                 } else if current.is_some_and(|v| v.allows(program.mode)) {
-                    review |= command(ui, tr("Review fan settings")).clicked();
+                    requested |= command(ui, tr("Review fan settings")).clicked();
                 } else if current.is_some() && !(pid == PAD && program.mode == Mode::Curve) {
                     caption(ui, tr("Check the current fan speed before changing it."));
                 }
@@ -456,7 +463,7 @@ impl App {
                 }
             });
         }
-        if review || saved_all {
+        if requested || saved_all {
             if saved_all {
                 plans.channels.retain(|n, _| live.contains_key(n));
             } else {

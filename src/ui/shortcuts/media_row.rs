@@ -167,7 +167,7 @@ impl App {
         &mut self,
         ctx: &Context,
         key: Chord,
-        at: std::time::Instant,
+        at: PressTime,
         owner: (Unit, String),
         action: backlight::Action,
     ) {
@@ -179,7 +179,7 @@ impl App {
             return;
         }
         if self.scene_ready() && self.shortcuts.waiting.is_empty() {
-            self.run_shortcut(ctx, key, action, at, None);
+            self.run_shortcut(ctx, key, action, DevicePress::Key(at), None);
         } else if self.shortcuts.waiting.len() < 16 {
             self.shortcuts.waiting.push_back(Waiting {
                 at,
@@ -211,17 +211,14 @@ impl App {
                 .collect(),
         )
     }
-    pub(super) fn run_media_shortcut(&mut self, ctx: &Context, key: Chord, at: std::time::Instant) {
+    pub(super) fn run_media_shortcut(&mut self, ctx: &Context, key: Chord, at: PressTime) {
         let row = &self.shortcuts.media_row;
         let Some(action) = row.action(key) else {
             return;
         };
         let Some(owner) = &row.owner else { return };
         let pid = owner.0.pid;
-        if self.media_owner() != row.owner
-            || !self.shortcuts.registry.registered(key)
-            || at.elapsed() > crate::hotkeys::TRIGGER_LIFETIME
-        {
+        if self.media_owner() != row.owner || !self.shortcuts.registry.registered(key) {
             return;
         }
         #[cfg(target_os = "linux")]
@@ -233,6 +230,9 @@ impl App {
             }
             self.shortcuts.registry.portal(key)
         };
+        if at.elapsed() > crate::hotkeys::TRIGGER_LIFETIME {
+            return;
+        }
         if let Media::Keyboard(action) = action {
             self.media_backlight(ctx, key, at, owner.clone(), action);
             return;
@@ -403,7 +403,7 @@ mod tests {
         app.media_backlight(
             &ctx,
             key(11),
-            std::time::Instant::now(),
+            PressTime::now(),
             (unit, name.clone()),
             backlight::Action::Up,
         );

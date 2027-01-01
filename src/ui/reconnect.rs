@@ -450,7 +450,10 @@ impl App {
         if device.pid != unit.pid {
             return None;
         }
-        device.profiles.get(self.restore_profile_name(unit.pid))
+        device
+            .profiles
+            .get(self.restore_profile_name(unit.pid))
+            .filter(|saved| restore::profile_scope(unit.pid, saved.slot.as_ref()))
     }
     fn shared_settings(&self, unit: Unit) -> Option<&Saved> {
         self.restore_settings()
@@ -705,7 +708,7 @@ impl App {
             None
         };
         if let Job::Polling(_, reviewed) = job
-            && *reviewed != slot
+            && (*reviewed != slot || !restore::profile_scope(pid, slot.as_ref()))
         {
             return None;
         }
@@ -1288,9 +1291,11 @@ mod tests {
             desktop: 1000,
             fullscreen: 4000,
         };
-        let slot = Slot::named(2, "Desk");
+        let slot = Slot {
+            identity: Some([7; 16]),
+            ..Slot::named(2, "Desk")
+        };
         app.reconnect.observe(&BTreeMap::from([(pid, unit)]));
-        app.switching.identities.insert(pid, slot.clone());
         let job = Job::Polling(rule, Some(slot.clone()));
         let legacy = preference_key("Performance", "Polling Rate", "Full-Screen Polling Rate");
         let set = app.library.products.entry(model).or_default();
@@ -1299,6 +1304,17 @@ mod tests {
             .entry(name.clone())
             .or_default()
             .insert(legacy.clone(), Preference::Number(4000));
+        // A matching label and slot number cannot authorize automatic
+        // resumption after an unreadable or erased USB profile header.
+        for identity in [None, Some([0; 16]), Some([0xff; 16])] {
+            let erased = Slot {
+                identity,
+                ..slot.clone()
+            };
+            app.switching.identities.insert(pid, erased.clone());
+            assert!(app.rule_edit(&Job::Polling(rule, Some(erased))).is_none());
+        }
+        app.switching.identities.insert(pid, slot);
         let edit = app.rule_edit(&job).unwrap();
         let mut book = restore::Book::new();
         edit.save(&mut book, None);

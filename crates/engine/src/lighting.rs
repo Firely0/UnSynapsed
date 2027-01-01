@@ -257,7 +257,16 @@ impl Rule {
             );
             self.owner.verify(l)?;
             let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
-            let sent = cmd::BRIGHTNESS.write_on(l, tx, 3, &[0, id, value]);
+            let mut possible = false;
+            let sent = cmd::BRIGHTNESS.write_tracked_on(l, tx, &[0, id, value], &mut possible);
+            if !possible {
+                // A rejected wake must not be retried by stop(). For a
+                // refused dim, keep only an earlier verified override.
+                if value == z.base {
+                    self.zones.remove(&id);
+                }
+                return sent.map(|_| None);
+            }
             // Also verify a lost ACK. Restoration checks this exact
             // level again before touching an uncertain zone.
             z.last = value;
@@ -381,7 +390,7 @@ impl Lighting {
             };
             base.push((id, n));
         }
-        let result = memory.adjust(scope, None, &base, |id, before, next| {
+        let result = memory.adjust_live(scope, &base, |id, before, next, undo| {
             ensure!(l.slot()? == slot, "Mouse profile changed");
             let scale = rule
                 .as_ref()
@@ -391,13 +400,17 @@ impl Lighting {
             let current = read(l, id)?;
             let wanted = dim(next);
             ensure!(
-                current == dim(before) || current == wanted,
+                current == dim(before) || (undo && current == wanted),
                 "Brightness changed in another app"
             );
             if current != wanted {
                 owner.verify(l)?;
                 let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
-                let sent = cmd::BRIGHTNESS.write_on(l, tx, 3, &[0, id, wanted]);
+                let mut possible = false;
+                let sent = cmd::BRIGHTNESS.write_tracked_on(l, tx, &[0, id, wanted], &mut possible);
+                if !possible {
+                    return sent;
+                }
                 let readback = read(l, id);
                 if !matches!(readback,Ok(raw) if raw==wanted) {
                     sent?;

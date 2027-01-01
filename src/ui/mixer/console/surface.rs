@@ -418,9 +418,7 @@ mod tests {
     fn deferred_quit_keeps_idle_desk_edits_and_reviews_until_actual_close() {
         for editing in [true, false] {
             let ctx = Context::default();
-            let mut app = App::workspace(&ctx);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&ctx);
             app.send(Job::StopPairing);
             let (id, Job::StopPairing, _) = script.next_request().unwrap() else {
                 panic!("missing work")
@@ -446,9 +444,7 @@ mod tests {
     #[test]
     fn quit_revokes_a_surface_waiting_for_its_first_report_before_io_finishes() {
         let ctx = Context::default();
-        let mut app = App::workspace(&ctx);
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&ctx);
         app.send(Job::StopPairing);
         let (id, Job::StopPairing, _) = script.next_request().unwrap() else {
             panic!("missing work")

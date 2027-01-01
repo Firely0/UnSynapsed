@@ -1,9 +1,9 @@
 //! The explicit picker only considers clients currently playing to the
 //! chosen device. Never enumerate launched apps, obtain executable paths
 //! or use a name, bundle or PID as authority to follow a replacement.
-//! https://developer.apple.com/documentation/coreaudio/audiohardwareprocess
-//! https://developer.apple.com/documentation/appkit/nsrunningapplication/processidentifier
-//! https://developer.apple.com/documentation/coreaudio/catapdescription/init(processes:deviceuid:stream:)
+//! <https://developer.apple.com/documentation/coreaudio/audiohardwareprocess>
+//! <https://developer.apple.com/documentation/appkit/nsrunningapplication/processidentifier>
+//! <https://developer.apple.com/documentation/coreaudio/catapdescription/init(processes:deviceuid:stream:)>
 use super::*;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};

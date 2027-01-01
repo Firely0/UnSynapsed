@@ -168,9 +168,9 @@ fn gate(link: &mut Link, rotation: bool) -> Result<()> {
     if required != [0; 4] {
         let v = link.request(MOUSE, 0, 0x87, 4, &[])?;
         let current: [u8; 4] = v
-            .get(..4)
-            .context("Missing sensor firmware version")?
-            .try_into()?;
+            .as_slice()
+            .try_into()
+            .context("Missing sensor firmware version")?;
         ensure!(
             current != [255; 4] && current >= required,
             "This control requires mouse firmware {}.{}.{}.{} or newer",
@@ -180,6 +180,10 @@ fn gate(link: &mut Link, rotation: bool) -> Result<()> {
             required[3]
         );
     }
+    check_slot(link)
+}
+
+fn check_slot(link: &mut Link) -> Result<()> {
     ensure!(
         onboard::baseline(link)?.unwrap_or(1) == 1,
         "Select onboard slot 1 to edit this sensor setting."
@@ -202,6 +206,7 @@ fn rotation(link: &mut Link) -> Result<Value> {
         data.len() == 3 && data[0] == 1 && data[1] <= 1 && (-44..=44).contains(&(data[2] as i8)),
         "Unexpected rotation response"
     );
+    check_slot(link)?;
     Ok(Value::Rotation(data[1] != 0, data[2] as i8))
 }
 
@@ -213,16 +218,21 @@ fn packet(offset: usize) -> [u8; 37] {
     page
 }
 
+fn read_page(link: &mut Link, i: usize) -> Result<Vec<u8>> {
+    let header = packet(i * 8);
+    let data = link.request(MOUSE, 11, 0x93, 37, &header[..5])?;
+    ensure!(
+        data.len() == 37 && data[..5] == header[..5],
+        "Unexpected sensitivity data at point {}",
+        i * 8
+    );
+    Ok(data)
+}
+
 fn table(link: &mut Link) -> Result<Table> {
     let mut bytes = [0; 1000];
     for (i, chunk) in bytes.chunks_mut(32).enumerate() {
-        let header = packet(i * 8);
-        let data = link.request(MOUSE, 11, 0x93, 37, &header[..5])?;
-        ensure!(
-            data.len() == 37 && data[..5] == header[..5],
-            "Unexpected sensitivity data at point {}",
-            i * 8
-        );
+        let data = read_page(link, i)?;
         chunk.copy_from_slice(&data[5..5 + chunk.len()]);
     }
     Ok(bytes)
@@ -234,9 +244,19 @@ fn valid(table: &Table) -> bool {
         .all(|bytes| (0.1..=6.).contains(&f32::from_le_bytes(bytes.try_into().unwrap())))
 }
 
-fn dynamic(l: &mut Link, backup: bool) -> Result<(Dynamic, Option<Table>)> {
+fn dynamic(
+    l: &mut Link,
+    backup: bool,
+    expected: Option<Dynamic>,
+) -> Result<(Dynamic, Option<Table>)> {
     let enabled = setting(l, 16)? != 0;
     let mode = setting(l, 17)?;
+    // A stale selection already rules out a write. Only read the 32
+    // backup pages if the selection still belongs to the reviewed edit.
+    ensure!(
+        expected.is_none_or(|old| old.enabled == enabled && old.mode == mode),
+        "Sensitivity changed. Refresh the device."
+    );
     let mut value = Dynamic {
         enabled,
         mode,
@@ -259,6 +279,11 @@ fn dynamic(l: &mut Link, backup: bool) -> Result<(Dynamic, Option<Table>)> {
     } else {
         None
     };
+    // A profile button can switch slots during a 32-page read. An edit
+    // preflight already rechecks the slot in gate() before its first SET.
+    if expected.is_none() {
+        check_slot(l)?;
+    }
     Ok((value, saved))
 }
 
@@ -266,16 +291,53 @@ pub(super) fn read(link: &mut Link, control: Control) -> Result<Value> {
     gate(link, control == Control::Rotation)?;
     match control {
         Control::Rotation => rotation(link),
-        Control::Dynamic => Ok(Value::Dynamic(dynamic(link, false)?.0)),
+        Control::Dynamic => Ok(Value::Dynamic(dynamic(link, false, None)?.0)),
         _ => bail!("Unknown sensor setting"),
     }
 }
 
-fn put_table(l: &mut Link, bytes: &Table) -> Result<()> {
-    for (i, data) in bytes.chunks(32).enumerate() {
+fn check_selection(l: &mut Link, enabled: bool, mode: u8) -> Result<()> {
+    ensure!(
+        setting(l, 16)? == u8::from(enabled) && setting(l, 17)? == mode,
+        "Sensitivity changed. Refresh the device."
+    );
+    check_slot(l)
+}
+
+enum Transfer<'a> {
+    Upload(&'a mut usize),
+    Restore { attempted: usize },
+}
+
+fn put_table(
+    l: &mut Link,
+    before: &Table,
+    bytes: &Table,
+    mut transfer: Transfer<'_>,
+) -> Result<()> {
+    for (i, (old, data)) in before.chunks(32).zip(bytes.chunks(32)).enumerate() {
+        // A full transfer spans 32 reports. Check each page against the
+        // snapshot immediately before replacing it, including in recovery.
+        ensure!(
+            &read_page(l, i)?[5..5 + old.len()] == old,
+            "Another curve is now present"
+        );
+        check_selection(l, true, 3)?;
+        // A normal upload still sends the complete ordered table. During
+        // recovery keep checking every page for outside edits, but never
+        // rewrite a refused, unsent or already restored page.
+        if let Transfer::Restore { attempted } = transfer
+            && (i >= attempted || old == data)
+        {
+            continue;
+        }
         let mut page = packet(i * 8);
         page[5..5 + data.len()].copy_from_slice(data);
-        l.set(11, 19, 37, &page)?;
+        l.set_tracked(MOUSE, (11, 19), &page, || {
+            if let Transfer::Upload(end) = &mut transfer {
+                **end = i + 1;
+            }
+        })?;
         if data.len() == 32 && !crate::TEST_SUPPORT {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
@@ -286,59 +348,71 @@ fn put_table(l: &mut Link, bytes: &Table) -> Result<()> {
 fn restore(
     l: &mut Link,
     old: Dynamic,
-    desired: Dynamic,
-    curve: Option<(&Table, &Table)>,
+    attempted: Dynamic,
+    curve: Option<(&Table, &Table, usize)>,
 ) -> Result<()> {
     gate(l, false)?;
     let mode = setting(l, 17)?;
     let enabled = setting(l, 16)? != 0;
     ensure!(
-        (mode == old.mode || mode == desired.mode)
-            && (enabled == old.enabled || enabled == desired.enabled),
+        (mode == old.mode || mode == attempted.mode)
+            && (enabled == old.enabled || enabled == attempted.enabled),
         "The active setting has changed"
     );
-    if let Some((before, after)) = curve {
+    if let Some((before, after, pages)) = curve {
         let actual = table(l)?;
+        // A matching target on an unsent page cannot be our write.
         ensure!(
             actual
                 .chunks(32)
                 .zip(before.chunks(32).zip(after.chunks(32)))
-                .all(|(now, (a, b))| now == a || now == b),
+                .enumerate()
+                .all(|(i, (now, (a, b)))| now == a || (i < pages && now == b)),
             "Another curve is now present"
         );
         if &actual != before {
             ensure!(mode == 3, "The curve is no longer active");
-            put_table(l, before)?;
+            put_table(l, &actual, before, Transfer::Restore { attempted: pages })?;
             ensure!(&table(l)? == before, "Curve recovery failed");
         }
     }
     if mode != old.mode {
+        check_selection(l, enabled, mode)?;
         l.set(11, 17, 2, &[1, old.mode])?;
     }
     if enabled != old.enabled {
+        check_selection(l, enabled, old.mode)?;
         l.set(11, 16, 2, &[1, u8::from(old.enabled)])?;
     }
-    ensure!(dynamic(l, false)?.0 == old, "Sensitivity recovery failed");
+    ensure!(
+        dynamic(l, false, None)?.0 == old,
+        "Sensitivity recovery failed"
+    );
     Ok(())
 }
 
-fn apply(l: &mut Link, old: Dynamic, next: Dynamic) -> Result<()> {
+fn apply(l: &mut Link, old: Dynamic, mut next: Dynamic) -> Result<()> {
     next.validate()?;
-    ensure!(!old.matches(next), "No change");
-    let upload = match (next.enabled, next.mode, next.custom) {
-        (true, 3, Curve::Points(p)) => Some(p.samples()?),
-        (true, 3, Curve::OnDevice(_)) => {
-            ensure!(
-                old.mode == 3 && old.custom == next.custom,
-                "Select a custom template first"
-            );
-            None
-        }
-        _ => None,
+    // Use the exact bytes we will send for both comparisons. Interpolate
+    // the handles once, including when the original curve is already active.
+    let upload = if let (true, 3, Curve::Points(p)) = (next.enabled, next.mode, next.custom) {
+        let bytes = p.samples()?;
+        next.custom = Curve::OnDevice(fingerprint(&bytes));
+        Some(bytes)
+    } else {
+        None
     };
-    let (current, before) = dynamic(l, upload.is_some())?;
+    ensure!(!old.matches(next), "No change");
+    let reuse = next.enabled && next.mode == 3 && upload.is_none();
+    if reuse {
+        ensure!(
+            old.mode == 3 && old.custom == next.custom,
+            "Select a custom template first"
+        );
+    }
+    let (current, before) = dynamic(l, upload.is_some(), Some(old))?;
     ensure!(current == old, "Sensitivity changed. Refresh the device.");
-    if next.enabled && next.mode == 3 && upload.is_none() {
+    if reuse {
         ensure!(
             before.as_ref().is_some_and(valid),
             "Choose a template before enabling this curve"
@@ -346,28 +420,40 @@ fn apply(l: &mut Link, old: Dynamic, next: Dynamic) -> Result<()> {
     }
     let curve = before.as_ref().zip(upload.as_ref()).filter(|(a, b)| a != b);
     gate(l, false)?;
+    let mut attempted = old;
+    let mut pages = 0;
     let result = (|| -> Result<()> {
         if next.enabled != old.enabled {
-            l.set(11, 16, 2, &[1, u8::from(next.enabled)])?;
+            l.set_tracked(MOUSE, (11, 16), &[1, u8::from(next.enabled)], || {
+                attempted.enabled = next.enabled;
+            })?;
         }
         if next.enabled {
             if next.mode != old.mode || curve.is_some() {
-                l.set(11, 17, 2, &[1, next.mode])?;
+                check_selection(l, true, old.mode)?;
+                l.set_tracked(MOUSE, (11, 17), &[1, next.mode], || {
+                    attempted.mode = next.mode;
+                })?;
             }
-            if let Some((_, bytes)) = curve {
-                put_table(l, bytes)?;
+            if let Some((before, bytes)) = curve {
+                put_table(l, before, bytes, Transfer::Upload(&mut pages))?;
             }
         }
         gate(l, false)?;
-        let confirmed = dynamic(l, false)?.0;
+        let confirmed = dynamic(l, false, None)?.0;
         ensure!(confirmed.matches(next), "Sensitivity was not confirmed");
         Ok(())
     })();
     if let Err(error) = result {
-        if let Err(why) = restore(l, old, next, curve) {
-            bail!("{error:#}. Could not verify recovery of the previous sensitivity. {why:#}");
+        if attempted == old && pages == 0 {
+            return Err(error);
         }
-        bail!("{error:#}. Previous sensitivity restored.");
+        if let Err(why) = restore(l, old, attempted, curve.map(|(a, b)| (a, b, pages))) {
+            return Err(error.context(format!(
+                "Could not verify recovery of the previous sensitivity. {why:#}"
+            )));
+        }
+        return Err(error.context("Previous sensitivity restored"));
     }
     Ok(())
 }

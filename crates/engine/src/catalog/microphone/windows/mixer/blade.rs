@@ -1,6 +1,6 @@
 //! Confirm a real HD Audio endpoint and its adapter connector. Form
 //! factor alone can describe a shared headphone/speaker jack.
-//! https://learn.microsoft.com/windows/win32/api/devicetopology/nn-devicetopology-iksjackdescription
+//! <https://learn.microsoft.com/windows/win32/api/devicetopology/nn-devicetopology-iksjackdescription>
 use super::*;
 use crate::catalog::levels::{
     outputs::{Key, key},

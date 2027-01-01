@@ -171,7 +171,7 @@ mod tests {
             vec![],
         );
         Change::read(
-            Library::default(),
+            Library::default().into(),
             route(WIRED).model,
             Data::Database {
                 snapshot: source,

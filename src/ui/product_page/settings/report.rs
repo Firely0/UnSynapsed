@@ -3,11 +3,12 @@ use crate::{
     catalog::system::screen::report::{self, Report},
     ui::file_browser::{Browser, Kind},
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(in crate::ui::product_page) struct Viewer {
     files: Browser,
+    path: Option<PathBuf>,
     report: Option<Report>,
     message: String,
     column: usize,
@@ -37,16 +38,21 @@ impl Viewer {
     }
     fn read(&mut self, path: &Path) {
         self.files.close();
-        match Report::load(path) {
+        // Keep the chosen path available for retry, never old measurements.
+        self.path = Some(path.to_owned());
+        self.samples.clear();
+        self.column = 0;
+        self.row = None;
+        self.report = match Report::load(path) {
             Ok(data) => {
-                self.samples.clear();
                 self.message.clear();
-                self.column = 0;
-                self.row = None;
-                self.report = Some(data);
+                Some(data)
             }
-            Err(e) => self.message = format!("Could not read this report. {e}"),
-        }
+            Err(e) => {
+                self.message = format!("Could not read this report. {e}");
+                None
+            }
+        };
     }
     fn show(&mut self, ui: &mut Ui) -> bool {
         let screen = ui.ctx().content_rect().size();
@@ -91,10 +97,9 @@ impl Viewer {
             )
             .clicked()
             {
-                self.files
-                    .toggle(Kind::Report, self.report.as_ref().map(|r| r.file.as_path()));
+                self.files.toggle(Kind::Report, self.path.as_deref());
             }
-            if let Some(path) = self.report.as_ref().map(|r| r.file.clone()) {
+            if let Some(path) = self.path.clone() {
                 if command(ui, tr("Reload")).clicked() {
                     self.read(&path);
                 }
@@ -316,4 +321,29 @@ impl App {
             self.product.report = None;
         }
     }
+}
+
+#[test]
+fn a_failed_report_reload_clears_the_previous_measurements() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calibration.csv");
+    std::fs::write(&path, "red,0.75\nblue,1.25\n").unwrap();
+    let mut view = Viewer::default();
+    view.read(&path);
+    view.column = 2;
+    view.row = Some(1);
+    view.samples = view.report.as_ref().unwrap().series(1);
+    assert_eq!(view.samples.len(), 2);
+
+    std::fs::write(&path, "incomplete").unwrap();
+    view.read(&path);
+    assert!(!view.message.is_empty());
+    assert!(view.report.is_none() && view.samples.is_empty());
+    assert_eq!((view.column, view.row), (0, None));
+
+    let retry = view.path.clone().unwrap();
+    std::fs::write(&path, "green,2.5\n").unwrap();
+    view.read(&retry);
+    assert!(view.message.is_empty());
+    assert_eq!(view.report.unwrap().series(1), [(0, 2.5)]);
 }

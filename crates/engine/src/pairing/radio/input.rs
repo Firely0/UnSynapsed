@@ -98,6 +98,14 @@ impl Transport for ReviewedDock {
     }
 
     fn send_observed(&mut self, report: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+        self.send_guarded(report, written, None)
+    }
+    fn send_guarded(
+        &mut self,
+        report: &[u8; 90],
+        written: &std::cell::Cell<bool>,
+        check: Option<crate::link::WriteCheck<'_>>,
+    ) -> Result<()> {
         if report[7] < 128 {
             let current = Inventory::read_for_scan(&mut self.receiver)?;
             ensure!(
@@ -106,7 +114,7 @@ impl Transport for ReviewedDock {
             );
             crate::catalog::scenes::require_transport_management(DOCK)?;
         }
-        self.receiver.io.send_observed(report, written)
+        self.receiver.io.send_guarded(report, written, check)
     }
 
     fn recv(&mut self) -> Result<[u8; 90]> {

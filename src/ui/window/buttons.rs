@@ -127,9 +127,7 @@ fn title_bar_quit_protects_unsaved_assignments_without_hiding() {
 fn quit_waits_for_accepted_work_and_keeps_a_macro_draft() {
     for dirty in [false, true] {
         let ctx = Context::default();
-        let mut app = App::workspace(&ctx);
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&ctx);
         app.tray = Some(Tray::mock(&ctx, true, false));
         if dirty {
             app.seq.steps.push(Step::Delay(100));

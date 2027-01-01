@@ -312,7 +312,8 @@ impl Form {
         presets::from_preferences(|name| self.get(&effects(name)))
     }
     pub(super) fn level_fields(&mut self, ui: &mut Ui) {
-        let mixed = !self.mixed_levels.is_empty();
+        let mixed =
+            !self.mixed_levels.is_empty() && !self.draft.contains_key(&brightness("Brightness"));
         let mut enabled = if mixed {
             self.mixed_levels.iter().any(|&(_, n)| n != 0)
         } else {
@@ -798,15 +799,19 @@ impl App {
             })
             .collect::<Vec<_>>();
         if !extras.is_empty() {
-            self.local_gesture(ui, p, form, |ui, form| {
-                for f in &extras {
-                    let k = key("Lighting", g.name, &f.label);
-                    ui.push_id(&k, |ui| {
-                        if let Some(v) = edit(ui, f, form.get(&k), false) {
-                            form.set(k.clone(), v);
-                        }
-                    });
-                }
+            // The local master below must see the final pointer position
+            // before its release can be consumed by a sibling field.
+            ui.push_id("lighting-extras", |ui| {
+                self.local_gesture(ui, p, form, |ui, form| {
+                    for f in &extras {
+                        let k = key("Lighting", g.name, &f.label);
+                        ui.push_id(&k, |ui| {
+                            if let Some(v) = edit(ui, f, form.get(&k), false) {
+                                form.set(k.clone(), v);
+                            }
+                        });
+                    }
+                });
             });
         }
         if frame
@@ -998,13 +1003,22 @@ impl App {
             return;
         }
         let ready = self.pending.is_none() && self.confirmation.is_none();
-        let before = form.draft.clone();
         let profile = self.library.products.get(&p.model).map(|set| &set.selected);
-        ui.push_id((p.pid, profile), |ui| {
-            ui.add_enabled_ui(ready, |ui| show(ui, form));
-        });
         let id = ui.id().with(("zones", p.pid, profile, level));
-        if !ready || hardware::completed_edit(ui, id, before, form.draft.clone()).is_none() {
+        // Two zones can have the same label. Keep each selector and raw
+        // value even when the display combines them into a single summary.
+        let source: Vec<_> = actual
+            .iter()
+            .copied()
+            .filter(|(c, _)| c.device_lighting())
+            .collect();
+        let completed = ui
+            .push_id((p.pid, profile), |ui| {
+                ui.add_enabled_ui(ready, |ui| form.draft_gesture(ui, id, source, show))
+                    .inner
+            })
+            .inner;
+        if completed.is_none() {
             if !level {
                 self.frame_quick_controls(ui, p, form, false);
             }

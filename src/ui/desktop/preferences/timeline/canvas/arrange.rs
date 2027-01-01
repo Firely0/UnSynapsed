@@ -217,7 +217,7 @@ fn field<T: eframe::egui::emath::Numeric>(
         eframe::egui::Layout::top_down(Align::Min),
         |ui| {
             ui.weak(name);
-            ui.add_sized(vec2(width, 28.), DragValue::new(value).range(range))
+            ui.add_sized(vec2(width, 28.), numeric_drag(value, range, |field| field))
                 .changed()
         },
     )
@@ -372,21 +372,24 @@ impl Canvas {
                 .on_hover_cursor(CursorIcon::ResizeNwSe)
                 .on_hover_text(tr("Resize"));
             for (response, resizing) in [(&handle, false), (&resize, true)] {
-                if response.clicked() || response.dragged() {
+                let primary = primary_pointer(response);
+                let dragging = primary && response.dragged();
+                if response.clicked() || dragging {
                     next = id;
                 }
                 let key = response.id.with("drag-origin");
-                if response.drag_started()
+                if primary
+                    && response.drag_started()
                     && let Some(origin) = ui.input(|i| i.pointer.press_origin())
                 {
                     ui.data_mut(|m| m.insert_temp(key, (place, origin, board.size())));
                 }
-                if (response.dragged() || response.drag_stopped())
+                if primary
+                    && (response.dragged() || response.drag_stopped())
                     && let Some((start, origin, scale)) =
                         ui.data(|m| m.get_temp::<(Placement, Pos2, Vec2)>(key))
-                    && let Some(at) = response
-                        .interact_pointer_pos()
-                        .or_else(|| ui.ctx().pointer_interact_pos())
+                    && let Some(at) =
+                        edit_position(response).or_else(|| ui.ctx().pointer_interact_pos())
                 {
                     let delta = (at - origin) * 2000. / scale;
                     let sized = id.extent(t).is_some();
@@ -529,7 +532,7 @@ mod tests {
             extents: [(a, [400, 400])].into(),
             ..Default::default()
         };
-        let mut draw = |events: Vec<Event>| {
+        let mut draw = |t: &mut Timeline, events: Vec<Event>| {
             crate::ui::offscreen_frame(
                 &ctx,
                 RawInput {
@@ -540,15 +543,15 @@ mod tests {
                 |ui| {
                     editor.arrange(
                         ui,
-                        &mut t,
+                        t,
                         &[(a, Vec::new()), (b, Vec::new())].into(),
                         &Maps::new(),
                     )
                 },
             )
         };
-        draw(vec![]);
-        let frame = draw(vec![]);
+        draw(&mut t, vec![]);
+        let frame = draw(&mut t, vec![]);
         let corner = frame
             .shapes
             .iter()
@@ -561,20 +564,41 @@ mod tests {
                 _ => None,
             })
             .expect("primary resize handle");
-        let pointer = |pos, pressed| Event::PointerButton {
-            pos,
-            pressed,
-            button: PointerButton::Primary,
-            modifiers: Modifiers::NONE,
-        };
-        draw(vec![Event::PointerMoved(corner), pointer(corner, true)]);
-        for i in 1..=3 {
-            draw(vec![Event::PointerMoved(
-                corner + i as f32 * vec2(20., 10.),
-            )]);
+        let mut interrupted = t.clone();
+        let [hover, press, movement, release] =
+            crate::ui::test_input::drag(corner, corner + vec2(60., 30.), PointerButton::Primary);
+        draw(&mut interrupted, vec![hover, press]);
+        draw(
+            &mut interrupted,
+            vec![Event::PointerMoved(corner + vec2(20., 10.))],
+        );
+        let held = interrupted.extents[&a];
+        assert_ne!(held, t.extents[&a]);
+        draw(
+            &mut interrupted,
+            vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+        );
+        draw(&mut interrupted, vec![movement]);
+        draw(&mut interrupted, vec![release]);
+        assert_eq!(interrupted.extents[&a], held);
+        draw(&mut t, vec![]);
+        for button in [PointerButton::Secondary, PointerButton::Primary] {
+            let [hover, press, movement, release] =
+                crate::ui::test_input::drag(corner, corner + vec2(60., 30.), button);
+            draw(&mut t, vec![hover, press]);
+            for i in 1..=2 {
+                draw(
+                    &mut t,
+                    vec![Event::PointerMoved(corner + i as f32 * vec2(20., 10.))],
+                );
+            }
+            draw(&mut t, vec![movement]);
+            draw(&mut t, vec![release, Event::PointerMoved(corner)]);
+            draw(&mut t, vec![]);
+            if button == PointerButton::Secondary {
+                assert_eq!(t.extents[&a], [400, 400]);
+            }
         }
-        draw(vec![pointer(corner + vec2(60., 30.), false)]);
-        draw(vec![]);
         let [w, h] = t.extents[&a];
         assert!(w > 500 && h > 500, "failed to resize {:?}", t.extents);
         assert_eq!(t.positions[&a][0] - (w as i16 / 2), -700);

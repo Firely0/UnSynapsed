@@ -337,6 +337,9 @@ impl HueDialog {
             }
             return;
         }
+        if !super::lighting::begin_edit(ui, ("hue", b.id())) {
+            self.preview = None;
+        }
         if self.preview.is_none()
             && ui.input(|i| i.focused && !i.pointer.any_released())
             && super::lighting::ready(ui)
@@ -420,11 +423,45 @@ impl Change {
     }
 }
 
+fn finish_lamp_edit(
+    ui: &Ui,
+    id: &str,
+    preview: &mut Option<(String, Change)>,
+    next: Change,
+) -> Option<Change> {
+    if super::lighting::ready(ui) {
+        *preview = None;
+        return Some(next);
+    }
+    *preview = super::lighting::interactive(ui).then(|| (id.to_owned(), next));
+    None
+}
+
+#[test]
+fn hue_ignores_a_power_edit_from_an_inactive_panel() {
+    for (focused, enabled) in [(true, true), (false, true), (true, false)] {
+        let ctx = Context::default();
+        let mut preview = None;
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                focused,
+                ..Default::default()
+            },
+            |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                let proposed = finish_lamp_edit(ui, "lamp", &mut preview, Change::Power(false));
+                assert_eq!(proposed.is_some(), focused && enabled);
+            },
+        );
+        assert!(preview.is_none(), "focused={focused}, enabled={enabled}");
+    }
+}
+
 fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Option<Change> {
     ui.separator();
-    if !ui.input(|i| i.focused) {
-        *preview = None;
-    }
     let draft = preview
         .as_ref()
         .filter(|(id, _)| *id == l.id)
@@ -479,12 +516,7 @@ fn lamp(ui: &mut Ui, l: &Light, preview: &mut Option<(String, Change)>) -> Optio
             });
         }
     }
-    let next = next?;
-    if !super::lighting::ready(ui) {
-        *preview = Some((l.id.clone(), next));
-        return None;
-    }
-    *preview = None;
+    let next = finish_lamp_edit(ui, &l.id, preview, next?)?;
     match next {
         Change::Brightness(n) if Some(n) == l.brightness => None,
         Change::Temperature(k) if !l.temperature_changed(k) => None,

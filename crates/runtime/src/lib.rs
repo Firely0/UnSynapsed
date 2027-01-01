@@ -4,7 +4,9 @@
 #[cfg(test)]
 const _: () = assert!(unsynapsed_engine::TEST_SUPPORT);
 
-use unsynapsed_base::{activity, controls, foreground, keycodes, programs, wake};
+#[cfg(windows)]
+use unsynapsed_base::controls;
+use unsynapsed_base::{activity, foreground, keycodes, programs, wake};
 #[cfg(target_os = "macos")]
 use unsynapsed_engine::mac;
 #[cfg(test)]

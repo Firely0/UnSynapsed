@@ -139,24 +139,28 @@ fn sample_history_stays_within_app_policy_on_all_four_controllers() -> Result<()
 struct State {
     speed: u8,
     mode: [u8; 2],
+    shared_mode: bool,
     adapter: [u8; 2],
     connected: bool,
     on: bool,
     foreign: bool,
     writes: Vec<Vec<u8>>,
     lost: usize,
+    rejected: usize,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             speed: 32,
             mode: [0; 2],
+            shared_mode: false,
             adapter: [18, 18],
             connected: false,
             on: true,
             foreign: false,
             writes: vec![],
             lost: 0,
+            rejected: 0,
         }
     }
 }
@@ -195,7 +199,15 @@ impl Transport for Device {
                 if b[10] == 7 {
                     assert!(state.connected && state.on && state.speed >= 48);
                 }
-                state.mode[usize::from(b[9] - 1)] = b[10];
+                // A matching external entry is simulated below. A rejected
+                // exit leaves the current selector in HyperBoost.
+                if b[10] == MODE || state.rejected != state.writes.len() + 1 {
+                    if state.shared_mode {
+                        state.mode.fill(b[10]);
+                    } else {
+                        state.mode[usize::from(b[9] - 1)] = b[10];
+                    }
+                }
             }
             (true, 0, 0xb7, 1) => r[8] = 1,
             (true, 0, 0xd7, 1) => r[8] = u8::from(state.on),
@@ -215,6 +227,13 @@ impl Transport for Device {
             state.writes.push([&b[6..8], &b[8..8 + n]].concat());
             if state.lost == state.writes.len() {
                 bail!("Lost acknowledgement")
+            }
+            if state.rejected == state.writes.len() {
+                // Reject the command. During entry a competing controller
+                // happens to supply the same value.
+                r[0] = 5;
+                self.reply = r;
+                return Ok(());
             }
         }
         r[0] = 2;
@@ -442,6 +461,27 @@ fn lost_ack_never_replays_and_only_owned_settings_are_restored() -> Result<()> {
     Ok(())
 }
 #[test]
+fn rejected_hyperboost_writes_never_claim_a_matching_external_change() -> Result<()> {
+    for rejected in 1..=4 {
+        let (mut blade, pad, state) = fixture(State {
+            rejected,
+            ..Default::default()
+        });
+        let mut rule = prepared(&mut blade, pad)?;
+        assert!(rule.begin(&mut blade, ac).is_err());
+        let release = rule.release(&mut blade, ac);
+        let state = state.borrow();
+        assert_eq!(state.speed, 48, "rejected SET {rejected}");
+        assert_eq!(state.connected, rejected == 2);
+        assert_eq!(state.mode[0] == MODE, rejected >= 3);
+        assert_eq!(state.mode[1] == MODE, rejected == 4);
+        assert_eq!(state.writes.len(), rejected + usize::from(rejected >= 3));
+        assert_eq!(release.is_err(), rejected >= 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn unplug_and_external_changes_do_not_leave_an_owned_boost_or_overwrite_new_values() -> Result<()> {
     for case in ["battery", "foreign", "changed", "off"] {
         let (mut blade, pad, state) = fixture(State::default());
@@ -479,6 +519,31 @@ fn unplug_and_external_changes_do_not_leave_an_owned_boost_or_overwrite_new_valu
         }
         if case == "foreign" {
             assert_eq!(state.writes.iter().filter(|b| b[1] == 88).count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exiting_boost_preserves_another_fans_preset() -> Result<()> {
+    for shared_mode in [false, true] {
+        for changed in [0, 1] {
+            let (mut blade, pad, state) = fixture(State {
+                shared_mode,
+                ..Default::default()
+            });
+            let mut rule = prepared(&mut blade, pad)?;
+            rule.begin(&mut blade, ac)?;
+            rule.pad.set(1200)?;
+            state.borrow_mut().mode[changed] = 5;
+            let result = rule.release(&mut blade, ac);
+            let state = state.borrow();
+            assert_eq!(state.mode[changed], 5);
+            assert_eq!(state.mode[1 - changed], if shared_mode { MODE } else { 0 });
+            if shared_mode {
+                assert!(result.is_err());
+                assert_eq!(state.speed, 48);
+            }
         }
     }
     Ok(())
@@ -591,5 +656,25 @@ fn a_higher_existing_target_is_not_reduced_during_entry_or_exit() -> Result<()> 
     let state = state.borrow();
     assert_eq!(state.speed, 54);
     assert_eq!(state.writes.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn a_rejected_boost_exit_cannot_retry_through_a_mirror() -> Result<()> {
+    for shared_mode in [false, true] {
+        let (mut blade, pad, state) = fixture(State {
+            shared_mode,
+            rejected: 5,
+            ..Default::default()
+        });
+        let mut rule = prepared(&mut blade, pad)?;
+        rule.begin(&mut blade, ac)?;
+        assert!(rule.release(&mut blade, ac).is_err());
+        let state = state.borrow();
+        assert_eq!(state.mode, [MODE, if shared_mode { MODE } else { 0 }]);
+        assert_eq!(state.speed, 48);
+        assert!(!state.connected);
+        assert_eq!(state.writes.len(), if shared_mode { 6 } else { 7 });
+    }
     Ok(())
 }

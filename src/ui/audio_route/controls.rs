@@ -297,11 +297,9 @@ pub(super) fn levels(ui: &mut Ui, old: u8, mut muted: bool) -> Option<Edit> {
     let mut change = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 146.).clamp(75., 255.);
-        let response = ui.add(
-            Slider::new(&mut gain, min..=100)
-                .clamping(SliderClamping::Edits)
-                .suffix("%"),
-        );
+        let response = ui.add(numeric_slider(&mut gain, min..=100, |field| {
+            field.suffix("%")
+        }));
         if response.dragged() {
             ui.data_mut(|data| data.insert_temp(id, gain));
         } else {

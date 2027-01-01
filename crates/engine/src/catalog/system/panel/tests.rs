@@ -18,6 +18,7 @@ struct Laptop {
     change_at: Option<usize>,
     mode_reads: usize,
     empty_sku: bool,
+    extra_sku: u8,
     ignore: bool,
     writes: Vec<Vec<u8>>,
 }
@@ -51,7 +52,7 @@ impl Transport for Bus {
                 r[8] = d.resolution;
             }
             (13, 143, 1) if d.empty_sku => r[5] = 0,
-            (13, 143, 1) => r[8] = u8::from(d.support) * 2,
+            (13, 143, 1) => r[8] = (u8::from(d.support) * 2) | d.extra_sku,
             (13, 9, 2) => {
                 assert_eq!(b[8], 0);
                 if !d.ignore {
@@ -257,6 +258,26 @@ fn dimming_and_native_switches_are_independent_capabilities() -> Result<()> {
         assert_eq!(Field::Resolution.simulated(&mut l).is_ok(), native);
         assert_eq!(d.borrow().mode_reads, usize::from(native));
         assert!(d.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_sku_layouts_cannot_authorize_a_panel_switch() -> Result<()> {
+    let (mut l, d) = link(0x02b7);
+    for flags in 0..=7 {
+        d.borrow_mut().extra_sku = flags;
+        assert_eq!(mini_led(&mut l)?, flags & 2 != 0);
+    }
+    for flags in [u8::MAX, 0x82, 10, 8] {
+        d.borrow_mut().extra_sku = flags;
+        assert!(set_dimming(&mut l, true).is_err());
+        assert!(d.borrow().writes.is_empty());
+        d.borrow_mut().power_reads = 0;
+        assert!(Field::LocalDimming.simulated(&mut l).is_err());
+        assert!(Field::Resolution.simulated(&mut l).is_err());
+        assert_eq!(d.borrow().power_reads, 0);
+        assert_eq!(d.borrow().mode_reads, 0);
     }
     Ok(())
 }

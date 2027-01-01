@@ -109,9 +109,7 @@ fn a_reviewed_rename_preserves_exact_macro_slots_and_requires_new_playback_appro
         ];
         let revision = playback::revision("Nested", &before.library.macros)?;
         seed(&files, &before);
-        let mut app = App::workspace(&Context::default());
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&Context::default());
         app.library = before.library.clone();
         app.test_desktop(&dir);
         app.open_sequence(app.library.macros[0].clone(), true);
@@ -188,9 +186,7 @@ fn local_switch_references_need_a_fresh_approval_after_reviewed_profile_changes(
         ]))?;
         // Exercise a resolution change without registering any desktop key.
         seed(&files, &before);
-        let mut app = App::workspace(&Context::default());
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&Context::default());
         app.library = before.library.clone();
         app.test_desktop(&dir);
         let change = |app: &mut App| -> Result<()> {
@@ -380,9 +376,7 @@ fn rename_and_delete_commit_all_saved_references_without_granting_matching_repla
     let files = files(&dir);
     let before = linked(&dir)?;
     seed(&files, &before);
-    let mut app = App::workspace(&Context::default());
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(&Context::default());
     app.library = before.library;
     app.test_desktop(&dir);
     let group = Group::Catalog(NAGA_V2);
@@ -580,9 +574,7 @@ fn naga_catalog_and_dedicated_profiles_with_the_same_name_keep_distinct_links() 
             );
         }
         seed(&paths, &before);
-        let mut app = App::workspace(&Context::default());
-        let (worker, script) = Worker::scripted();
-        app.worker = worker;
+        let (mut app, script) = App::scripted(&Context::default());
         app.library = before.library.clone();
         app.test_desktop(&dir);
         app.switching.local = [(WIRED, "Work".into()), (NAGA_BLE, "Work".into())].into();

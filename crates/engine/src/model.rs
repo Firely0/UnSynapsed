@@ -756,7 +756,8 @@ impl Library {
         Ok(names)
     }
     pub fn merge_one(&mut self, seq: crate::bindings::Sequence) -> usize {
-        reuse::Resolver::default().insert(self, seq, |_| true)
+        let reserved = self.missing_macro_targets(Default::default());
+        reuse::Resolver::default().insert(self, seq, &reserved, |_| true)
     }
 }
 impl Library {

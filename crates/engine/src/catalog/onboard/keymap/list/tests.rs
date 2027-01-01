@@ -8,6 +8,8 @@ use std::{
 #[derive(Default)]
 struct State {
     active: Cell<u8>,
+    refuse: Cell<bool>,
+    status: Cell<Option<u8>>,
     slot: Cell<u8>,
     driver: Cell<bool>,
     lost: Cell<bool>,
@@ -15,6 +17,7 @@ struct State {
     wrong_echo: Cell<bool>,
     ids: RefCell<Vec<u8>>,
     switches: RefCell<Vec<u8>>,
+    reads_until_release: Cell<Option<usize>>,
 }
 struct Device {
     data: Rc<State>,
@@ -29,7 +32,12 @@ impl Transport for Device {
         match (req[6], req[7], args) {
             (5, 0x84, [0]) => a[8] = s.slot.get(),
             (0, 0x84, [0, 0]) => a[8] = if s.driver.get() { 3 } else { 0 },
-            (2, 0xb6, [2, 0]) => a[9] = s.active.get(),
+            (2, 0xb6, [2, 0]) => {
+                a[9] = s.active.get();
+                if let Some(n) = s.reads_until_release.get() {
+                    s.reads_until_release.set(Some(n.saturating_sub(1)));
+                }
+            }
             (2, 0xb2, [2]) => {
                 let list = s.ids.borrow();
                 a[5] = 2 + list.len() as u8;
@@ -66,7 +74,22 @@ impl Transport for Device {
         self.reply = a;
         Ok(())
     }
+    fn send_observed(&mut self, req: &[u8; 90], written: &Cell<bool>) -> Result<()> {
+        if req[7] == 0x36 && self.data.refuse.replace(false) {
+            // A different editor selected the very same map.
+            self.data.active.set(3);
+            bail!("Selection was not sent");
+        }
+        written.set(true);
+        self.send(req)
+    }
+
     fn recv(&mut self) -> Result<[u8; 90]> {
+        if self.reply[7] == 0x36
+            && let Some(status) = self.data.status.take()
+        {
+            self.reply[0] = status;
+        }
         if self.reply[7] == 0x36 && self.data.lost.replace(false) {
             bail!("lost reply")
         }
@@ -91,6 +114,64 @@ fn fixture() -> (Link, Rc<State>) {
 }
 
 #[test]
+fn a_release_during_the_last_map_read_prevents_the_shortcut_write() -> Result<()> {
+    let (mut link, state) = fixture();
+    let maps = Maps::read(&mut link, 2)?;
+    // Two current-map reads surround the list and one immediately precedes SET.
+    state.reads_until_release.set(Some(3));
+    let key = state.clone();
+    let result = crate::link::with_shortcut_write(
+        joystick::PID,
+        move || {
+            ensure!(key.reads_until_release.get() != Some(0), "released");
+            Ok(())
+        },
+        || maps.switch(&mut link, 3),
+    );
+    assert_eq!(state.reads_until_release.get(), Some(0));
+    assert!(state.switches.borrow().is_empty(), "switch after release");
+    assert_eq!(result.unwrap_err().to_string(), "released");
+    assert_eq!(state.active.get(), 1);
+    // Manual changes and later restores never inherit the failed check.
+    let held = maps.switch(&mut link, 3)?;
+    assert_eq!(held.switch(&mut link, 1)?, maps);
+    assert_eq!(*state.switches.borrow(), [3, 1]);
+    Ok(())
+}
+
+#[test]
+fn a_shortcut_checks_once_and_never_blocks_keymap_recovery() -> Result<()> {
+    use crate::link::with_shortcut_write;
+    let (mut link, state) = fixture();
+    let maps = Maps::read(&mut link, 2)?;
+    // No SET means the check is discarded on return.
+    with_shortcut_write(
+        joystick::PID,
+        || panic!("no change"),
+        || maps.switch(&mut link, 1),
+    )?;
+    let held = maps.switch(&mut link, 3)?;
+    assert_eq!(held.switch(&mut link, 1)?, maps);
+    assert_eq!(state.switches.take(), [3, 1]);
+    let check = state.clone();
+    state.lost.set(true);
+    with_shortcut_write(
+        joystick::PID,
+        move || {
+            assert!(check.switches.borrow().is_empty());
+            Ok(())
+        },
+        || -> Result<()> {
+            let held = maps.switch(&mut link, 3)?;
+            assert_eq!(held.switch(&mut link, 1)?, maps);
+            Ok(())
+        },
+    )?;
+    assert_eq!(*state.switches.borrow(), [3, 1]);
+    Ok(())
+}
+
+#[test]
 fn reads_nonconsecutive_maps_and_switches_once_after_a_lost_reply() -> Result<()> {
     let (mut l, s) = fixture();
     let maps = Maps::read(&mut l, 2)?;
@@ -104,6 +185,34 @@ fn reads_nonconsecutive_maps_and_switches_once_after_a_lost_reply() -> Result<()
     assert_eq!(changed.switch(&mut l, 3)?, changed);
     assert!(maps.switch(&mut l, 3).is_err());
     assert_eq!(*s.switches.borrow(), [3]);
+    Ok(())
+}
+
+#[test]
+fn a_matching_map_cannot_authorize_a_held_switch_after_refusal() -> Result<()> {
+    for status in [Some(3), Some(5), Some(4), None] {
+        let (mut link, s) = fixture();
+        let maps = Maps::read(&mut link, 2)?;
+        s.status.set(status);
+        s.refuse.set(status.is_none());
+        let receipt = maps.switch(&mut link, 3);
+        if status == Some(4) {
+            assert_eq!(receipt?.active, 3);
+        } else {
+            let error = receipt.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<crate::link::DeviceStatus>()
+                    .and_then(|e| e.code_for(link.pid)),
+                status
+            );
+        }
+        assert_eq!(
+            *s.switches.borrow(),
+            if status.is_some() { vec![3] } else { vec![] }
+        );
+        assert_eq!(s.active.get(), 3);
+    }
     Ok(())
 }
 

@@ -102,7 +102,7 @@ fn bluez_matches_the_same_pnp_sources_as_the_bluetooth_scan() {
                 let [vl, vh] = vid.to_le_bytes();
                 let id = [source, vl, vh, lo, hi, 0, 1];
                 let alias = format!("{scheme}:v{vid:04X}p{pid:04X}d0100");
-                let value = OwnedValue::try_from(Variant::from(alias)).unwrap();
+                let value = OwnedVariant::try_from(Variant::from(alias)).unwrap();
                 let props = Props::from([("Modalias".into(), value)]);
                 assert_eq!(
                     vendor(&props, pid),

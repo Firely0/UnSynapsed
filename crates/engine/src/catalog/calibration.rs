@@ -242,9 +242,11 @@ pub fn change(l: &mut Link, old: Distances, new: Distances) -> Result<()> {
         "No valid tracking change"
     );
     ensure!(read(l)? == old, "Tracking changed. Read controls again");
-    if mode == 4 && matches!(old, Distances::Standard(_)) {
-        s.pair(l)?;
-    }
+    let original_pair = if mode == 4 && matches!(old, Distances::Standard(_)) {
+        s.pair(l)?
+    } else {
+        old
+    };
     let activate = !matches!(s.family, Family::Pixart | Family::PixartHeight);
     let mut apply = || -> Result<()> {
         l.request(s.tx, PROXIMITY, 3, 3, &[0, 4, u8::from(activate)])?;
@@ -260,6 +262,10 @@ pub fn change(l: &mut Link, old: Distances, new: Distances) -> Result<()> {
             ensure!(
                 s.enabled(l)? && s.mode(l)? == [4, 0],
                 "The mouse did not enter asymmetric mode"
+            );
+            ensure!(
+                s.pair(l)? == original_pair,
+                "The original sensor setting changed"
             );
             l.request(s.tx, PROXIMITY, 5, 10, &[0, 4, lift - 1, land - 1])?;
         }
@@ -285,6 +291,7 @@ mod tests {
         state: Vec<u8>,
         setting: Vec<u8>,
         config: Vec<u8>,
+        external_pair: bool,
         ignore: u8,
         log: Log,
         reply: [u8; 90],
@@ -297,6 +304,7 @@ mod tests {
                 state: vec![0, 4, 0],
                 setting: vec![0, 4, 1, 1],
                 config: vec![0, 4, 1, 12, 11, 0, 0, 0, 0, 0],
+                external_pair: false,
                 ignore: 0,
                 log: Log::default(),
                 reply: [0; 90],
@@ -339,7 +347,12 @@ mod tests {
                     if self.ignore != op {
                         match op {
                             3 => self.state.copy_from_slice(args),
-                            11 => self.setting.copy_from_slice(args),
+                            11 => {
+                                self.setting.copy_from_slice(args);
+                                if self.external_pair {
+                                    self.config[3..5].copy_from_slice(&[17, 16]);
+                                }
+                            }
                             _ => self.config[3..5].copy_from_slice(&args[2..4]),
                         }
                     }
@@ -379,6 +392,21 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn a_changed_asymmetric_pair_is_never_overwritten_after_selecting_the_mode() -> Result<()> {
+        for pid in [0xa7, 0xa8] {
+            let (mut l, log) = Sensor {
+                external_pair: true,
+                ..Sensor::default()
+            }
+            .open(pid);
+            assert!(change(&mut l, MEDIUM, ASYM).is_err());
+            assert_eq!(read(&mut l)?, Distances::Asymmetric { lift: 18, land: 17 });
+            assert_eq!(log.borrow().len(), 2);
+        }
+        Ok(())
     }
 
     #[test]

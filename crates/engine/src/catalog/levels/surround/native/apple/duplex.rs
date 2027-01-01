@@ -1,8 +1,8 @@
 //! A process tap receives output audio. A physical device with a mic is
 //! eligible only when the output and global stream indices both say zero.
-//! https://developer.apple.com/documentation/coreaudio/catapdescription
-//! https://developer.apple.com/documentation/coreaudio/audiohardwaredevice/streams
-//! https://developer.apple.com/documentation/coreaudio/audiohardwarestream
+//! <https://developer.apple.com/documentation/coreaudio/catapdescription>
+//! <https://developer.apple.com/documentation/coreaudio/audiohardwaredevice/streams>
+//! <https://developer.apple.com/documentation/coreaudio/audiohardwarestream>
 use super::{Purpose, player};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

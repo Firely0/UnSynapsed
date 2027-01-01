@@ -651,11 +651,18 @@ impl App {
                 || (!cols.left.is_empty() && !cols.right.is_empty()));
         let column = card_column_width(full, two);
         let scope = if backend.dedicated() {
+            // A held DPI slider or focused entry must not follow a new
+            // arrival, receiver child or bank reusing the same slot number.
             Id::new((
                 "dedicated-performance",
-                self.pid,
+                games::Source::capture(self, WIRED, self.pid),
                 self.profile_label(Target::Mouse),
                 self.snap.slot,
+                self.current_mouse_slot()
+                    .map(|key| (key.label, key.identity)),
+                self.online,
+                self.mouse_preview(),
+                self.live_mouse(),
             ))
         } else {
             self.card_scope(p)
@@ -975,6 +982,62 @@ impl<'a> Columns<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_dpi_drag_cannot_follow_a_replacement_mouse_or_slot() {
+        use crate::catalog::units::Unit;
+        let ctx = Context::default();
+        let (mut app, script) = App::scripted(&ctx);
+        app.pid = WIRED;
+        app.online = true;
+        app.snap.slot = 2;
+        app.snap.named_slot = Some(Slot {
+            id: 2,
+            label: "Saved".into(),
+            identity: Some([1; 16]),
+        });
+        app.hardware
+            .arrivals
+            .insert(WIRED, Unit::new(WIRED, b"mouse", 1));
+        let mut groups = dedicated_performance_groups(route(WIRED));
+        groups.retain(|g| g.name == "Sensitivity");
+        use crate::ui::test_input;
+        let draw = |app: &mut App, events| {
+            test_input::frame(&ctx, 520., events, |ui| {
+                app.render_columns_for(
+                    ui,
+                    &PRODUCTS[&WIRED],
+                    "Performance",
+                    &groups,
+                    &mut Form::default(),
+                    CardBackend::DedicatedPerformance,
+                )
+            })
+        };
+        for case in ["same", "mouse", "slot", "preview"] {
+            app.p.stages = vec![[800; 2]];
+            app.p.active = 0;
+            let pos = test_input::handle(&draw(&mut app, vec![]), 6.);
+            let [hover, press, drag, release] =
+                test_input::drag(pos, pos + vec2(75., 0.), PointerButton::Primary);
+            draw(&mut app, vec![hover, press]);
+            let before = app.p.clone();
+            match case {
+                "mouse" => {
+                    app.hardware
+                        .arrivals
+                        .insert(WIRED, Unit::new(WIRED, b"mouse", 2));
+                }
+                "slot" => app.snap.named_slot.as_mut().unwrap().identity = Some([2; 16]),
+                "preview" => app.preview_mouse = true,
+                _ => {}
+            }
+            draw(&mut app, vec![drag]);
+            draw(&mut app, vec![release]);
+            assert_eq!(app.p != before, case == "same", "{case}");
+            assert!(script.next_request().is_none());
+        }
+    }
+
     #[test]
     fn dedicated_performance_uses_shared_layout_without_catalog_profile_edits() {
         Language::English.activate();

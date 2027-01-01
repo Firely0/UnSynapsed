@@ -60,7 +60,7 @@ pub(super) struct Picker {
     file: Option<File>,
     // Setup chooses its destination before opening the package. Do not
     // substitute a newly selected library between the two review screens.
-    setup: Option<(Library, &'static Model)>,
+    setup: Option<(Destination, &'static Model)>,
     exporting: bool,
     confirmations: Confirmations,
     path: String,
@@ -78,7 +78,7 @@ impl Picker {
     pub(super) fn open(
         path: &std::path::Path,
         expected: Option<u16>,
-        setup: Option<(Library, &'static Model)>,
+        setup: Option<(Destination, &'static Model)>,
     ) -> Result<Box<Self>> {
         anyhow::ensure!(file_browser::local(path), "Choose a file on a local drive");
         Ok(Box::new(Self {
@@ -311,7 +311,7 @@ impl Picker {
     pub(super) fn next(
         mut self: Box<Self>,
         action: Action,
-        lib: &Library,
+        app: &App,
         model: &'static Model,
     ) -> Dialog {
         match action {
@@ -326,7 +326,8 @@ impl Picker {
                 if self.exporting {
                     if let Some(model) = self.expected
                         && file.options.rows.iter().any(|row| {
-                            row.enabled && saved_profile(lib, model, &row.name) != Some(model)
+                            row.enabled
+                                && saved_profile(&app.library, model, &row.name) != Some(model)
                         })
                     {
                         return Dialog::Message(STALE_PROFILE.into());
@@ -341,7 +342,10 @@ impl Picker {
                         file.export(&dir).map(Transfer::Written)
                     })
                 } else {
-                    let (before, model) = self.setup.take().unwrap_or_else(|| (lib.clone(), model));
+                    let (before, model) = self
+                        .setup
+                        .take()
+                        .unwrap_or_else(|| (app.import_destination(), model));
                     start(Phase::Reading, move || {
                         Change::read(before, model, Data::Profiles(Box::new(file)), None)
                             .map(Box::new)
@@ -705,8 +709,7 @@ mod tests {
         crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             assert!(dialog.show(ui) == Action::Wait);
         });
-        let Dialog::Profiles(mut dialog) =
-            dialog.next(Action::CheckFile, &app.library, route(WIRED).model)
+        let Dialog::Profiles(mut dialog) = dialog.next(Action::CheckFile, &app, route(WIRED).model)
         else {
             panic!("a shared name is not evidence of identical macro actions");
         };
@@ -729,7 +732,7 @@ mod tests {
             .get_mut("Intro")
             .unwrap() = true;
         let Dialog::Working(task, Phase::Writing) =
-            dialog.next(Action::CheckFile, &app.library, route(WIRED).model)
+            dialog.next(Action::CheckFile, &app, route(WIRED).model)
         else {
             panic!("explicit approval should export the chosen local copy");
         };
@@ -866,7 +869,7 @@ mod tests {
         assert_eq!(selected.file.as_ref().unwrap().editor(), NAGA_BLE);
         app.library.products.remove(&WIRED);
         assert!(matches!(
-            selected.next(Action::CheckFile, &app.library, route(WIRED).model),
+            selected.next(Action::CheckFile, &app, route(WIRED).model),
             Dialog::Message(_)
         ));
         assert!(app.can_export_profile(DONGLE, "Work"));
@@ -904,7 +907,7 @@ mod tests {
             .copy_active("Renamed".into(), true);
         assert!(!app.can_export_profile(alias, "Default"));
         assert!(matches!(
-            selected.next(Action::CheckFile, &app.library, route(WIRED).model),
+            selected.next(Action::CheckFile, &app, route(WIRED).model),
             Dialog::Message(_)
         ));
         let p = Profile {

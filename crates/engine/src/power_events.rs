@@ -125,6 +125,7 @@ impl Shared {
     }
 }
 
+#[derive(Clone)]
 pub struct Listener {
     shared: Arc<Mutex<Shared>>,
     // Only live workers receive a wake. The last one closes the monitor.

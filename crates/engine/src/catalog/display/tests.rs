@@ -4,6 +4,8 @@ struct Monitor {
     values: [u8; 256],
     changes: Vec<(u8, u8)>,
     fail: Option<u8>,
+    switch_after: Option<u8>,
+    change_after_read: Option<(u8, u8, u8)>,
     hdr: bool,
 }
 impl Default for Monitor {
@@ -26,6 +28,8 @@ impl Default for Monitor {
             values,
             changes: vec![],
             fail: None,
+            switch_after: None,
+            change_after_read: None,
             hdr: false,
         }
     }
@@ -38,10 +42,20 @@ impl Bus for Monitor {
         if self.fail == Some(code) && self.changes.last().is_some_and(|v| v.0 == code) {
             bail!("No reply");
         }
-        Ok(self.values[code as usize])
+        let value = self.values[code as usize];
+        if let Some((after, target, new)) = self.change_after_read
+            && code == after
+        {
+            self.change_after_read = None;
+            self.values[target as usize] = new;
+        }
+        Ok(value)
     }
     fn set(&mut self, code: u8, value: u8) -> Result<()> {
         self.changes.push((code, value));
+        if self.switch_after == Some(code) {
+            self.values[0xdc] = 15;
+        }
         if self.fail == Some(code) && code != 0x60 {
             self.fail = None;
             bail!("No reply");
@@ -114,6 +128,114 @@ fn partial_preset_restores_settings_and_stale_changes_are_rejected() {
     assert!(write(&mut m, FAST, Game, preset, custom).is_err());
     assert!(m.changes.is_empty());
 }
+#[test]
+fn unrecognized_monitor_modes_cannot_authorize_a_dependent_change() -> Result<()> {
+    for (code, field, next) in [
+        (
+            0xdc,
+            Temperature,
+            Panel::Color {
+                preset: 2,
+                gain: [50; 3],
+            },
+        ),
+        (0x14, Cinema, Panel::Enabled(true)),
+        (0x7d, Input, Panel::Input(3)),
+    ] {
+        let mut m = Monitor::default();
+        m.values[code] = u8::MAX;
+        let old = read(&mut m, FAST, field)?;
+        assert!(write(&mut m, FAST, field, old, next).is_err(), "{field:?}");
+        assert!(m.changes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_newly_selected_monitor_bank_must_have_a_valid_backup() -> Result<()> {
+    for pid in [STANDARD, FAST] {
+        for (field, code, next) in [
+            (Game, 0x72, Panel::Gaming(Gaming::preset(pid, 5))),
+            (Game, 0xeb, Panel::Gaming(Gaming::preset(pid, 5))),
+            (
+                Temperature,
+                0x1a,
+                Panel::Color {
+                    preset: 5,
+                    gain: [60; 3],
+                },
+            ),
+            (
+                Multi,
+                0x80,
+                Panel::Dual {
+                    mode: 1,
+                    input: 1,
+                    size: 2,
+                    position: 3,
+                },
+            ),
+        ] {
+            let mut m = Monitor::default();
+            m.values[code] = u8::MAX;
+            let initial = m.values;
+            let before = read(&mut m, pid, field)?;
+            assert!(
+                write(&mut m, pid, field, before, next).is_err(),
+                "{field:?}"
+            );
+            assert_eq!(m.values, initial);
+            // Selecting the bank exposes invalid data. Restore the selector
+            // alone, without overwriting or replaying an unknown setting.
+            assert_eq!(m.changes.len(), 2);
+            assert_eq!(m.changes[0].0, m.changes[1].0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_late_preset_or_brightness_change_blocks_the_first_display_write() -> Result<()> {
+    for (code, changed) in [(0xdc, 15), (0x10, 31)] {
+        let mut m = Monitor::default();
+        m.values[0xdc] = 16;
+        let before = read(&mut m, FAST, Game)?;
+        let Panel::Gaming(mut custom) = before else {
+            unreachable!();
+        };
+        custom.brightness = 40;
+        // The last field in the review read is the custom color gamut.
+        m.change_after_read = Some((0x5f, code, changed));
+        assert!(write(&mut m, FAST, Game, before, Panel::Gaming(custom)).is_err());
+        assert_eq!(m.values[code as usize], changed);
+        assert!(m.changes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_changed_preset_blocks_further_adjustment_and_rollback_in_another_mode() -> Result<()> {
+    for after in [0x10, 0x12] {
+        let mut m = Monitor {
+            switch_after: Some(after),
+            fail: (after == 0x12).then_some(0x12),
+            ..Monitor::default()
+        };
+        let before = read(&mut m, FAST, Game)?;
+        let custom = Panel::Gaming(Gaming {
+            preset: 5,
+            brightness: 4,
+            contrast: 42,
+            ..Gaming::preset(FAST, 0)
+        });
+        assert!(write(&mut m, FAST, Game, before, custom).is_err());
+        assert_eq!(m.values[0xdc], 15);
+        let expected = [(0xdc, 16), (0x10, 4), (0x12, 42)];
+        assert_eq!(m.changes, expected[..if after == 0x10 { 2 } else { 3 }]);
+    }
+    Ok(())
+}
+
 #[test]
 fn active_input_and_dual_picture_are_checked_before_switching() {
     let mut m = Monitor::default();

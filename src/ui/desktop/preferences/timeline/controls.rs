@@ -516,6 +516,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_divider_requires_a_continuous_primary_drag() {
+        use crate::ui::test_input::{drag, frame, mixed_drag};
+        let ctx = Context::default();
+        crate::ui::style::configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let draw = |app: &mut App, events| frame(&ctx, 1280., events, |ui| app.gamer_room(ui));
+        draw(&mut app, vec![]);
+        app.desk.prefs.studio.draft.layers[0].target = Some(Output::Product(619));
+        let out = draw(&mut app, vec![]);
+        assert!(app.desk.prefs.studio.canvas.drawn_preview_height.is_some());
+        let start = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill == EDGE && r.rect.height() == 2. && r.rect.width() > 250. =>
+                {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+            .expect("preview divider");
+        let end = start + vec2(0., 25.);
+        for event in mixed_drag(start, end) {
+            draw(&mut app, vec![event]);
+        }
+        assert!(app.desk.prefs.studio.canvas.preview_height.is_none());
+        for event in drag(start, end, PointerButton::Primary) {
+            draw(&mut app, vec![event]);
+        }
+        assert!(app.desk.prefs.studio.canvas.preview_height.is_some());
+    }
+
+    #[test]
     fn room_overview_keeps_the_properties_visible_at_minimum_width() {
         let mut missing = vec![];
         let old = Language::current();

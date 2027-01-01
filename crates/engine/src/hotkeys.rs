@@ -26,7 +26,9 @@ use linux as platform;
 #[cfg(any(target_os = "macos", test))]
 mod carbon;
 mod check;
+mod timing;
 pub use check::Tester;
+pub use timing::{DevicePress, PressTime};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]
@@ -78,7 +80,7 @@ impl Chord {
 #[derive(Clone, Copy)]
 pub struct Press {
     pub key: Chord,
-    pub at: Instant,
+    pub at: PressTime,
     window: Option<u64>,
     #[cfg(target_os = "macos")]
     mouse_app: Option<i32>,
@@ -92,7 +94,7 @@ pub enum Dispatch {
 }
 
 impl Press {
-    fn new(key: Chord, at: Instant) -> Self {
+    fn new(key: Chord, at: PressTime) -> Self {
         // Already expired in the native queue. A delayed stop doesn't
         // need another focus lookup and must not carry a usable target.
         if at.elapsed() >= TRIGGER_LIFETIME {
@@ -120,23 +122,36 @@ impl Press {
         }
     }
 
+    /// Check again after any blocking focus or permission lookup. Expiring
+    /// while resolving one shortcut must not stop an unrelated action.
+    pub fn dispatch(self, active: Option<(Chord, Instant)>) -> Option<Dispatch> {
+        if self.at.elapsed() < TRIGGER_LIFETIME {
+            // Keep registered modifiers even if released before dispatch.
+            return Some(Dispatch::Press(self));
+        }
+        // X11 timestamps a whole drain together. FIFO order still makes
+        // a second tap in that drain a stop, even across a stalled frame.
+        active
+            .filter(|&(key, start)| key == self.key && start <= self.at.instant())
+            .map(|_| Dispatch::Stop)
+    }
+
     /// A delayed desktop press cannot arm a recording or type into an
     /// unrelated foreground window. A slow foreground lookup also counts
     /// against the same lifetime as a delayed UI frame.
     pub fn target(&self) -> Option<crate::foreground::Target> {
         self.window?;
         let target = crate::foreground::target()?;
-        self.matches_window(&target, Instant::now())
+        self.matches_window(&target, PressTime::now())
             .then_some(target)
     }
 
-    fn matches_window(&self, target: &crate::foreground::Target, now: Instant) -> bool {
+    fn matches_window(&self, target: &crate::foreground::Target, now: PressTime) -> bool {
         self.window == Some(target.window) && self.fresh(now)
     }
 
-    fn fresh(&self, now: Instant) -> bool {
-        now.checked_duration_since(self.at)
-            .is_some_and(|age| age < TRIGGER_LIFETIME)
+    fn fresh(&self, now: PressTime) -> bool {
+        now.instant() >= self.at.instant() && self.at.age_at(now) < TRIGGER_LIFETIME
     }
 
     /// Direct mouse output only. A press captured with a window cannot
@@ -146,7 +161,7 @@ impl Press {
         let pid = self.mouse_app?;
         (self.window.is_none()
             && crate::foreground::macos::windowless_pid() == Some(pid)
-            && self.fresh(Instant::now()))
+            && self.fresh(PressTime::now()))
         .then_some(pid)
     }
 }
@@ -157,7 +172,7 @@ struct Events {
     overflow: Arc<AtomicBool>,
 }
 impl Events {
-    fn notify_at(&self, key: Chord, at: Instant) {
+    fn notify_at(&self, key: Chord, at: PressTime) {
         self.offer(Press::new(key, at));
     }
     fn offer(&self, press: Press) {
@@ -273,12 +288,12 @@ impl Registry {
         )
     }
 
-    pub(crate) fn device_hold(&self, chord: Chord, at: Instant) -> Option<DeviceHold> {
+    pub(crate) fn device_hold(&self, chord: Chord, at: PressTime) -> Option<DeviceHold> {
         if chord.mods != 0
             || !chord.valid()
             || !self.registered(chord)
             || self.overflowed()
-            || self.discarded_through.is_some_and(|t| at <= t)
+            || self.discarded_through.is_some_and(|t| at.instant() <= t)
             || at.elapsed() >= TRIGGER_LIFETIME
         {
             return None;
@@ -289,7 +304,7 @@ impl Registry {
             if !self.approved(chord, wayland::Kind::Device) {
                 return None;
             }
-            HeldKey::Activation(self.portal_hold(chord, at)?)
+            HeldKey::Activation(self.portal_hold(chord, at.instant())?)
         } else {
             key
         };
@@ -522,18 +537,14 @@ impl Registry {
         }
         let rx = self.input.as_ref()?;
         while let Ok(press) = rx.try_recv() {
-            if self.discarded_through.is_some_and(|t| press.at <= t) {
+            if self
+                .discarded_through
+                .is_some_and(|t| press.at.instant() <= t)
+            {
                 continue;
             }
-            if press.at.elapsed() < TRIGGER_LIFETIME {
-                // Keep the registered modifier bits through dispatch. A user
-                // can release Shift before the desktop click worker starts.
-                return Some(Dispatch::Press(press));
-            }
-            // X11 timestamps a whole drain together. FIFO order still makes
-            // a second tap in that drain a stop, even across a stalled frame.
-            if active.is_some_and(|(key, start)| key == press.key && start <= press.at) {
-                return Some(Dispatch::Stop);
+            if let Some(event) = press.dispatch(active) {
+                return Some(event);
             }
         }
         None
@@ -546,7 +557,7 @@ mod tests {
     fn press(key: Chord, at: Instant) -> Press {
         Press {
             key,
-            at,
+            at: at.into(),
             window: Some(125),
             #[cfg(target_os = "macos")]
             mouse_app: None,
@@ -567,8 +578,11 @@ mod tests {
             app: "editor.exe".into(),
         };
         assert!(p.matches_window(&target, p.at));
-        assert!(p.matches_window(&target, p.at + Duration::from_millis(249)));
-        assert!(!p.matches_window(&target, p.at + TRIGGER_LIFETIME));
+        assert!(p.matches_window(
+            &target,
+            (p.at.instant() + Duration::from_millis(249)).into()
+        ));
+        assert!(!p.matches_window(&target, (p.at.instant() + TRIGGER_LIFETIME).into()));
         // Even another window of the same process must not receive output.
         target.window = 126;
         assert!(!p.matches_window(&target, p.at));
@@ -616,16 +630,20 @@ mod tests {
             mods: 0,
         };
         let at = Instant::now();
-        assert!(registry.device_hold(key, at).is_none());
+        assert!(registry.device_hold(key, at.into()).is_none());
         registry.requested.insert(key);
         let first = Arc::downgrade(&registry.hold_epoch);
         registry.discard_pending();
         assert!(first.upgrade().is_none());
-        assert!(registry.device_hold(key, at).is_none());
+        assert!(registry.device_hold(key, at.into()).is_none());
         let second = Arc::downgrade(&registry.hold_epoch);
         registry.retire_input();
         assert!(second.upgrade().is_none());
-        assert!(registry.device_hold(key, at - TRIGGER_LIFETIME).is_none());
+        assert!(
+            registry
+                .device_hold(key, (at - TRIGGER_LIFETIME).into())
+                .is_none()
+        );
     }
 
     #[test]
@@ -653,7 +671,7 @@ mod tests {
             tx.try_send(press(key, at)).unwrap();
         }
         assert_eq!(
-            registry.poll_press().unwrap().at,
+            registry.poll_press().unwrap().at.instant(),
             cutoff + Duration::from_millis(1)
         );
         assert_eq!(registry.poll(), None);
@@ -703,7 +721,7 @@ mod tests {
             mods: 0,
         };
         let submitted = Instant::now() - Duration::from_secs(1);
-        let late = Press::new(key, submitted);
+        let late = Press::new(key, submitted.into());
         assert!(late.window.is_none());
         let (tx, rx) = mpsc::sync_channel(2);
         let mut registry = Registry {
@@ -760,6 +778,30 @@ mod tests {
             Some(Dispatch::Stop)
         ));
         assert!(registry.poll_press().is_none());
+    }
+
+    #[test]
+    fn late_focus_resolution_cannot_start_an_action_or_stop_another_shortcut() {
+        let key = Chord {
+            usage: 104,
+            mods: 0,
+        };
+        let other = Chord { mods: 1, ..key };
+        let at = Instant::now() - TRIGGER_LIFETIME;
+        let late = press(key, at);
+        assert!(late.dispatch(None).is_none());
+        assert!(late.dispatch(Some((other, at))).is_none());
+        assert!(
+            late.dispatch(Some((key, at + Duration::from_millis(1))))
+                .is_none()
+        );
+        assert!(matches!(
+            late.dispatch(Some((key, at))),
+            Some(Dispatch::Stop)
+        ));
+        assert!(
+            matches!(press(other, Instant::now()).dispatch(Some((key, at))), Some(Dispatch::Press(p)) if p.key == other)
+        );
     }
 
     #[test]

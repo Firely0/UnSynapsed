@@ -22,12 +22,12 @@ fn target(l: &mut Link) -> Result<u8> {
     };
     Ok(id)
 }
-fn select(l: &mut Link, id: u8) -> Result<()> {
+fn select(l: &mut Link, id: u8, record: impl FnOnce()) -> Result<()> {
     ensure!(
         l.pid == joystick::PID && (1..=254).contains(&id),
         "Invalid keymap target"
     );
-    l.request(0, 2, 0x37, 1, &[id])?;
+    l.set_tracked(0, (2, 0x37), &[id], record)?;
     ensure!(target(l)? == id, "Keymap target not confirmed");
     Ok(())
 }
@@ -79,7 +79,7 @@ impl Address {
                 now == self.active,
                 "Another editor changed the keymap address"
             );
-            select(l, self.previous)?;
+            select(l, self.previous, || {})?;
         }
         Ok(())
     }
@@ -108,16 +108,19 @@ pub(super) fn with_target<T>(
         a.active
     );
     a.verify(l, a.previous)?;
+    // Only a selection we could have made needs restoring. An editor
+    // can independently choose the same address after a refusal.
+    let mut restore = false;
     let result: Result<T> = (|| {
         if a.temporary() {
-            select(l, a.active)?;
+            select(l, a.active, || restore = true)?;
             a.verify(l, a.active)?;
         }
         let result = f(l)?;
         a.verify(l, a.active)?;
         Ok(result)
     })();
-    if a.temporary()
+    if restore
         && let Err(err) = a
             .restore(l)
             .context("Could not restore the previous keymap address")

@@ -331,6 +331,36 @@ fn power_transitions_never_take_over_a_new_display() -> Result<()> {
     Ok(())
 }
 #[test]
+fn plugging_in_waits_for_the_same_panel_before_restoring_the_desktop_rate() -> Result<()> {
+    for changed in [false, true] {
+        let h = Fake::new();
+        let mut s = Service::default();
+        let now = Instant::now();
+        let v = s.read(711, &h)?;
+        edit(&h, &mut s, v, Action::Battery(true))?;
+        s.update(&h, now, Some(Source::Battery)).unwrap()?;
+        h.unavailable.set(1);
+        assert!(s.update(&h, now, Some(Source::Plugged)).is_none());
+        assert_eq!(s.running(), Some(711));
+        assert_eq!(h.writes.get(), 1);
+        if changed {
+            h.display.borrow_mut().key = "eDP-2".into();
+        }
+        let later = now + Duration::from_secs(1);
+        let result = s.update(&h, later, Some(Source::Plugged)).unwrap();
+        if changed {
+            assert!(result.is_err());
+            assert_eq!(h.writes.get(), 1);
+        } else {
+            assert_eq!(result?.panel.rate, 240_000);
+            assert_eq!(h.writes.get(), 2);
+        }
+        assert!(s.running().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_confirmed_default_remains_readable_without_a_selectable_icc_list() -> Result<()> {
     let h = Fake::new();
     let mut s = Service::default();

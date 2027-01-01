@@ -91,8 +91,6 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-// The caller holds the sibling lock. Also compare the source bytes immediately
-// before replacement to catch edits by other tools while staging the write.
 /// Keep JSON punctuation and individual fields from becoming separate disk
 /// writes. Flush explicitly so that a short final write fails before sync,
 /// validation or replacement of the original file.
@@ -106,6 +104,8 @@ pub fn write_pretty_json(
     Ok(())
 }
 
+/// The caller holds the sibling lock. Compare the source bytes immediately
+/// before replacement to catch edits by other tools while staging the write.
 pub fn persist_checked(
     path: &Path,
     original: Option<&[u8]>,

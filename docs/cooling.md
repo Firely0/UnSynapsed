@@ -22,6 +22,10 @@ The app requests readings every two seconds while a connected cooling page is vi
 - PWM duty is a percentage. A separate tachometer reading shows measured RPM when available.
 - Hanbo pump curves use coolant temperature. Advanced radiator fan curves use fresh CPU readings. Select **Read controls** to refresh the coolant temperature and measured pump and fan speeds. The host chart is independent of these readings.
 
+On a Blade with custom curves, click the graph to add a point or drag an existing point. Right-click a point to remove it. Keep at least two points. Changing the display between RPM and percent leaves the curve intact. Review and confirm changes when prompted.
+
+If a fan update stops partway through, refresh the fan settings and check both fans before retrying. A reported change on one fan only confirms that fan.
+
 For a supported Blade and powered cooling pad, see [HyperBoost](hyperboost.md).
 
 ## Cycling pad modes from a Blade

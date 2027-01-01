@@ -274,9 +274,7 @@ mod tests {
     fn exact_paths_dismissal_and_removed_games_never_inherit_a_preselected_action() {
         let dir = tempfile::tempdir().unwrap();
         unsynapsed_engine::simulation::with_library_root(dir.path(), || {
-            let mut app = App::workspace(&Context::default());
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&Context::default());
             app.test_desktop(&dir);
             let link = suggestion(dir.path().join("title.exe"));
             let other = suggestion(dir.path().join("second/title.exe"));

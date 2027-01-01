@@ -5,12 +5,15 @@
 //! A linked 2023 Blade 16 can also include its separately verified lid zone.
 use super::onboard_settings::{ColorRead, read_static_color};
 use super::{
-    Change, Control, Link, PRODUCTS, Session, Value, effect_control, onboard, presets, regions,
-    scenes, system::static_frame, units,
+    Change, Control, Link, PRODUCTS, Session, Value, WriteEvidence, effect_control, onboard,
+    presets, regions, scenes, system::static_frame, units,
 };
+use crate::link::{EditWrite, track_edit};
 use anyhow::{Context, Result, bail, ensure};
 
 pub mod matrix;
+#[cfg(test)]
+mod recovery;
 
 /// A different value was observed before an edit. Recovery also needs
 /// independent proof that no earlier zone in the plan was written.
@@ -23,7 +26,7 @@ impl std::fmt::Display for StaleLighting {
 }
 impl std::error::Error for StaleLighting {}
 
-/// 00CD through Mouse Dock Pro: 0F/02 [00,00,04,01,28,00]
+/// 00CD through Mouse Dock Pro: 0F/02 `[00,00,04,01,28,00]`
 /// acknowledged; all three 0F/82 reports independently echoed Wave.
 /// The per-region 0F/81 catalogue remains 012F. OpenRazer documents
 /// selector zero, transaction 1F and Wave on the direct USB/own-receiver
@@ -67,7 +70,6 @@ pub(super) fn global_wave_set(
     l: &mut Link,
     value: Value,
     expected: &[(Control, Value)],
-    attempted: &mut bool,
     guard: impl FnOnce(&mut Link) -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -104,8 +106,13 @@ pub(super) fn global_wave_set(
     }
     let data = presets::data(0, 0, value)?;
     guard(l)?;
-    *attempted = true;
-    let ack = l.request(0x1f, 15, 2, data.len() as u8, &data);
+    let mut possible = false;
+    let ack = l.set_tracked(0x1f, (15, 2), &data, || possible = true);
+    // A matching GET can settle a lost acknowledgement, but it cannot
+    // turn another controller's Wave into a successful SET of our own.
+    if !possible {
+        return ack;
+    }
     for zone in [1, 4, 10] {
         let c = effect_control(l, 0x1f, zone)?;
         if c.read_at(l, 0)? != value {
@@ -772,17 +779,9 @@ impl Plan {
         control: Control,
         old: Value,
         new: Value,
-        attempted: impl FnOnce(),
     ) -> Result<()> {
         if self.fixed_brightness_only() {
-            // change_from checks the selected bank and the old level again
-            // before SET. A conflicting GET is not our change to undo.
-            let mut evidence = Some(super::WriteEvidence::NotSent);
-            let result = control.change_from(l, old, new, baseline, None, &mut evidence);
-            if !matches!(evidence, Some(super::WriteEvidence::NotSent)) {
-                attempted();
-            }
-            return result;
+            return control.change_from(l, old, new, baseline, None, &mut None);
         }
         if matches!(control, Control::Brightness { .. }) {
             // Pin the reviewed bank even if the user cycles profiles during
@@ -791,7 +790,6 @@ impl Plan {
             ensure!(control.read_at(l, slot)? == old, StaleLighting);
             self.verify_zones(l)?;
             onboard::guard(l, baseline)?;
-            attempted();
             control.write_at(l, slot, old, new)?;
             ensure!(
                 control.backlight_after_write(l, slot, old)? == new,
@@ -800,11 +798,9 @@ impl Plan {
             Ok(())
         } else if let Some(request) = self.storage() {
             let slot = request.slot.id;
-            attempted();
             control.write_at(l, slot, old, new)?;
             l.confirm(|l| Ok(control.read_at(l, slot)? == new), control.label())
         } else {
-            attempted();
             control.change(l, old, new)
         }
     }
@@ -917,6 +913,17 @@ impl Plan {
         Ok(())
     }
 }
+
+// These single-command edits cannot roll back. A SET that reached
+// the transport without an acknowledgement is still unconfirmed.
+fn single_write_evidence(progress: EditWrite) -> Option<WriteEvidence> {
+    match progress {
+        EditWrite::NotSent => Some(WriteEvidence::NotSent),
+        EditWrite::Attempted => None,
+        EditWrite::Acknowledged => Some(WriteEvidence::Sent),
+    }
+}
+
 impl Session {
     /// Require a restorable preset from every slot-addressed zone. The
     /// single-zone exception in read_static_color requires a separate
@@ -1015,9 +1022,9 @@ impl Session {
     pub fn apply_quick_lighting_observed(
         &mut self,
         plan: Plan,
-        evidence: &mut Option<super::WriteEvidence>,
+        evidence: &mut Option<WriteEvidence>,
     ) -> Result<()> {
-        *evidence = Some(super::WriteEvidence::NotSent);
+        *evidence = Some(WriteEvidence::NotSent);
         ensure!(
             plan.stored.as_ref().is_none_or(|s| s.approved),
             "Review and confirm the onboard color before saving"
@@ -1042,13 +1049,11 @@ impl Session {
         );
         plan.guard(&mut l, slot)?;
         if let Some((ports, mask, next)) = plan.shared_argb {
-            let mut attempted = false;
-            let result = scenes::set_argb_native(&mut l, ports, mask, next, &mut attempted, |l| {
+            let mut progress = EditWrite::NotSent;
+            let result = scenes::set_argb_native(&mut l, ports, mask, next, &mut progress, |l| {
                 plan.guard(l, slot)
             });
-            if attempted {
-                *evidence = Some(super::WriteEvidence::Sent);
-            }
+            *evidence = single_write_evidence(progress);
             return result;
         }
         if let Some(action) = &plan.write_only {
@@ -1084,13 +1089,9 @@ impl Session {
             // One SET, with no rollback or retry. The slot's previous
             // contents are unknown even when a fresh GET looks identical.
             let next = Value::Effect(1, stored.request.color);
-            let (result, sent) =
-                crate::link::observe_edit(|| control.write_at(&mut l, id, stored.live, next));
-            *evidence = match sent {
-                crate::link::EditWrite::NotSent => Some(super::WriteEvidence::NotSent),
-                crate::link::EditWrite::Attempted => None,
-                crate::link::EditWrite::Acknowledged => Some(super::WriteEvidence::Sent),
-            };
+            let (result, sent, _) =
+                track_edit(l.pid, || control.write_at(&mut l, id, stored.live, next));
+            *evidence = single_write_evidence(sent);
             return result;
         }
         for c in &plan.edits {
@@ -1129,15 +1130,14 @@ impl Session {
             plan.guard(&mut l, slot)?;
             let next = plan.edits[0].next;
             let expected: Vec<_> = plan.edits.iter().map(|c| (c.control, c.previous)).collect();
-            let mut attempted = false;
-            let result = global_wave_set(&mut l, next, &expected, &mut attempted, |l| {
-                plan.guard(l, slot)
+            let (result, sent, may_have_changed) = track_edit(l.pid, || {
+                global_wave_set(&mut l, next, &expected, |l| plan.guard(l, slot))
             });
-            if attempted {
+            if sent != EditWrite::NotSent {
                 *evidence = None;
             }
             if let Err(error) = result {
-                if !attempted {
+                if !may_have_changed {
                     return Err(error);
                 }
                 plan.guard(&mut l, slot)?;
@@ -1147,10 +1147,9 @@ impl Session {
                 let mut current = Vec::new();
                 for c in &plan.edits {
                     let actual = plan.read(&mut l, c.control, slot)?;
-                    ensure!(
-                        actual == c.previous || actual == next,
-                        "{error:#}. Lighting changed; check device"
-                    );
+                    if actual != c.previous && actual != next {
+                        return Err(error).context("Lighting changed during recovery");
+                    }
                     changed |= actual != c.previous;
                     current.push((c.control, actual));
                 }
@@ -1158,13 +1157,14 @@ impl Session {
                     return Err(error);
                 }
                 if let Some(previous) = previous_wave {
-                    global_wave_set(&mut l, previous, &current, &mut false, |l| {
-                        plan.guard(l, slot)
-                    })?;
+                    global_wave_set(&mut l, previous, &current, |l| plan.guard(l, slot))?;
                 } else {
                     for c in &plan.edits {
                         if plan.read(&mut l, c.control, slot)? == next && next != c.previous {
-                            plan.change(&mut l, slot, c.control, next, c.previous, || {})?;
+                            // These are live effects. A profile switch can replace
+                            // the remaining zones while the first one is restored.
+                            plan.guard(&mut l, slot)?;
+                            plan.change(&mut l, slot, c.control, next, c.previous)?;
                         }
                     }
                 }
@@ -1173,7 +1173,7 @@ impl Session {
             plan.guard(&mut l, slot)?;
             return Ok(());
         }
-        let mut attempted = Vec::new();
+        let mut rollback = Vec::new();
         let write = (|| -> Result<()> {
             for c in plan.edits.iter().filter(|c| c.previous != c.next) {
                 plan.guard(&mut l, slot)?;
@@ -1184,12 +1184,19 @@ impl Session {
                         "Stored or live color changed. Review again."
                     );
                 }
-                plan.change(&mut l, slot, c.control, c.previous, c.next, || {
-                    // A later failure can trigger a partial rollback. Do not
-                    // describe a transient value from before that rollback.
+                // The final GET, capability checks and receiver can still
+                // stop this zone before its SET. A rejected SET was sent,
+                // but neither case authorizes undoing another editor's value.
+                let (result, sent, may_have_changed) = track_edit(l.pid, || {
+                    plan.change(&mut l, slot, c.control, c.previous, c.next)
+                });
+                if sent != EditWrite::NotSent {
                     *evidence = None;
-                    attempted.push(*c)
-                })?;
+                }
+                if may_have_changed {
+                    rollback.push(c);
+                }
+                result?;
             }
             for c in &plan.edits {
                 ensure!(
@@ -1207,26 +1214,32 @@ impl Session {
             Ok(())
         })();
         if let Err(e) = write {
+            if rollback.is_empty() {
+                return Err(e);
+            }
             if let Some(previous) = previous_wave.filter(|_| global_route) {
                 plan.guard(&mut l, slot)?;
                 let mut current = Vec::new();
                 for c in &plan.edits {
                     let actual = plan.read(&mut l, c.control, slot)?;
-                    ensure!(
-                        actual == c.previous || actual == c.next,
-                        "{e:#}. Lighting changed; check device"
-                    );
+                    // Wave affects every zone. An untouched zone must
+                    // still hold the original Wave, even if a rival chose
+                    // exactly the preset in our plan.
+                    let expected = rollback
+                        .iter()
+                        .any(|edit| edit.control == c.control && edit.next == actual);
+                    if actual != previous && !expected {
+                        return Err(e).context("Lighting changed during recovery");
+                    }
                     current.push((c.control, actual));
                 }
-                if !attempted.is_empty() && current.iter().any(|&(_, value)| value != previous) {
-                    global_wave_set(&mut l, previous, &current, &mut false, |l| {
-                        plan.guard(l, slot)
-                    })?;
+                if current.iter().any(|&(_, value)| value != previous) {
+                    global_wave_set(&mut l, previous, &current, |l| plan.guard(l, slot))?;
                 }
                 return Err(e);
             }
             let mut uncertain = 0;
-            for c in attempted.iter().rev() {
+            for c in rollback.iter().rev() {
                 let restore = (|| -> Result<()> {
                     plan.guard(&mut l, slot)?;
                     let actual = plan.read(&mut l, c.control, slot)?;
@@ -1237,14 +1250,15 @@ impl Session {
                         actual == c.next && !matches!(c.previous, Value::Effect(8, _)),
                         "Previous lighting cannot be restored"
                     );
-                    plan.change(&mut l, slot, c.control, c.next, c.previous, || {})
+                    plan.change(&mut l, slot, c.control, c.next, c.previous)
                 })();
                 uncertain += usize::from(restore.is_err());
             }
-            ensure!(
-                uncertain == 0,
-                "{e:#}. Check lighting on {uncertain} zone settings that could not be restored."
-            );
+            if uncertain > 0 {
+                return Err(e).with_context(|| {
+                    format!("Lighting recovery incomplete. Check the affected zones ({uncertain})")
+                });
+            }
             return Err(e);
         }
         *evidence = None;
@@ -1370,6 +1384,7 @@ mod tests {
             reads: Vec<u8>,
             wave: bool,
             partial: bool,
+            status: u8,
         }
         struct Mock {
             state: Rc<RefCell<State>>,
@@ -1404,7 +1419,7 @@ mod tests {
                     _ => panic!("Unexpected Wave packet"),
                 };
                 let mut r = *b;
-                r[0] = 2;
+                r[0] = if b[7] == 2 { s.status } else { 2 };
                 r[5] = value.len() as u8;
                 r[8..8 + value.len()].copy_from_slice(&value);
                 r[88] = r[2..88].iter().fold(0, |a, b| a ^ b);
@@ -1415,9 +1430,12 @@ mod tests {
                 Ok(self.reply)
             }
         }
-        for partial in [false, true] {
+        // A timeout can be resolved by reading every zone. A refusal
+        // cannot, even when another controller selected the same Wave.
+        for (status, partial) in [(2, false), (2, true), (4, false), (4, true), (5, false)] {
             let state = Rc::new(RefCell::new(State {
                 partial,
+                status,
                 ..Default::default()
             }));
             let mut link = Link {
@@ -1444,15 +1462,20 @@ mod tests {
                     )
                 })
                 .collect();
-            let mut attempted = false;
-            assert_eq!(
-                global_wave_set(&mut link, wave, &expected, &mut attempted, |_| Ok(())).is_ok(),
-                !partial
-            );
-            assert!(attempted);
+            let (result, sent, may_have_changed) = track_edit(link.pid, || {
+                global_wave_set(&mut link, wave, &expected, |_| Ok(()))
+            });
+            assert_eq!(result.is_ok(), !partial && status != 5);
+            assert!(sent != EditWrite::NotSent);
+            assert_eq!(sent == EditWrite::Acknowledged, status == 2);
+            assert_eq!(may_have_changed, status != 5);
             let state = state.borrow();
             assert_eq!(state.writes, [vec![0, 0, 4, 1, 40, 0]]);
-            assert_eq!(state.reads, [1, 4, 10, 1, 4, 10]);
+            if status == 5 {
+                assert_eq!(state.reads, [1, 4, 10]);
+            } else {
+                assert_eq!(state.reads, [1, 4, 10, 1, 4, 10]);
+            }
         }
         Ok(())
     }

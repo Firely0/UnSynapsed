@@ -121,8 +121,9 @@ impl Led {
         // Keep the attempted color for conditional recovery. Some devices
         // accept a transfer but lose the acknowledgement.
         check(unit, link)?;
-        self.current.rgb = rgb;
-        link.request(TX, 3, 1, 5, &[0, self.zone, rgb[0], rgb[1], rgb[2]])?;
+        link.set_tracked(TX, (3, 1), &[0, self.zone, rgb[0], rgb[1], rgb[2]], || {
+            self.current.rgb = rgb;
+        })?;
         ensure!(read(unit, link, self.zone)? == self.current, DIFFERENT);
         Ok(())
     }

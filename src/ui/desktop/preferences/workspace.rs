@@ -124,6 +124,12 @@ impl Files {
     }
 
     fn verify(&self, previous: &Contents) -> Result<Revision> {
+        let (current, desktop) = self.verify_library(&previous.library)?;
+        ensure!(desktop == previous.desktop, "{CHANGED}");
+        Ok(current)
+    }
+
+    fn verify_library(&self, previous: &Library) -> Result<(Revision, Preferences)> {
         ensure!(
             !pending_workspace(&self.desktop).try_exists()?,
             "{CONFLICT}"
@@ -133,12 +139,9 @@ impl Files {
             Some(bytes) => serde_json::from_slice(bytes)?,
             None => Library::default(),
         };
-        ensure!(
-            library == previous.library
-                && Preferences::decode(current.desktop.as_deref())? == previous.desktop,
-            "{CHANGED}"
-        );
-        Ok(current)
+        ensure!(&library == previous, "{CHANGED}");
+        let desktop = Preferences::decode(current.desktop.as_deref())?;
+        Ok((current, desktop))
     }
 
     fn replace(
@@ -224,6 +227,42 @@ impl Files {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+/// Keep desktop and CLI imports in the selected unit's directory. No locks or
+/// recovery on preview. Only an import that adds macros can revive a shortcut.
+pub(crate) struct ImportTarget(PathBuf);
+
+impl ImportTarget {
+    pub(crate) fn current() -> Result<Self> {
+        Ok(Self(
+            crate::catalog::units::directory()?.join("desktop.json"),
+        ))
+    }
+
+    pub(crate) fn macro_links(&self) -> Result<std::collections::BTreeSet<String>> {
+        let bytes = read_optional(&self.0)?;
+        Ok(Preferences::decode(bytes.as_deref())?.macro_links())
+    }
+
+    pub(crate) fn save(self, model: &Model, before: &Library, after: &Library) -> Result<()> {
+        if after.macros.len() <= before.macros.len() {
+            return after.save(model, before);
+        }
+
+        // Recheck shortcuts *after* taking both workspace locks. A shortcut
+        // added elsewhere during review must stay dormant, even if it points
+        // to the exact revision about to be imported.
+        after.validate(model)?;
+        let files = Files::for_desktop(&self.0, model)?;
+        let _locks = files.locks()?;
+        let (current, desktop) = files.verify_library(before)?;
+        ensure!(
+            after.preserves_macro_links(before, Some(&desktop.macro_links())),
+            "{CHANGED}"
+        );
+        persist_checked(&files.library, current.library.as_deref(), after)
     }
 }
 

@@ -3,7 +3,9 @@
 //! Brightness and effect have separate lifetimes even on a combined report.
 use super::*;
 use crate::catalog::units::Unit;
+use crate::worker::{KeyRead, profiles::Local};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::ui) enum Value {
@@ -362,8 +364,8 @@ impl Owner {
             pid: self.pid,
             target: self.target,
             profile: self.name.clone(),
-            // The current slot is checked on every job. Only a stored edit
-            // may write that slot and must remember its exact identity.
+            // Only an active local overlay is independent of the stored
+            // bank across arrivals. Each queued edit pins its current bank.
             slot: if self.local { None } else { self.slot.clone() },
             local: self.local,
         }
@@ -403,10 +405,45 @@ impl Owner {
     }
 }
 
+// The library is saved before dispatch and may already contain other
+// queued or rejected edits. Keep only the verified inputs for this live
+// activation. A button digest includes its resolved local macro events.
+#[derive(PartialEq, Eq)]
+struct LocalInputs {
+    dpi: [u16; 2],
+    buttons: BTreeMap<u16, [u8; 32]>,
+}
+
+impl LocalInputs {
+    fn from_ticket(ticket: &Local) -> Option<Self> {
+        let p = &ticket.profile;
+        let mut buttons = BTreeMap::new();
+        for (&key, binding) in &p.maps {
+            let name = p.macro_names.get(&key);
+            let sequence = if binding.kind.is_macro() && binding.value == 0 {
+                let name = name?;
+                Some(ticket.macros.iter().find(|m| m.name == *name)?)
+            } else {
+                None
+            };
+            buttons.insert(key, resume::stamp(&(binding, name, sequence))?);
+        }
+        Some(Self {
+            dpi: *p.stages.get(p.active)?,
+            buttons,
+        })
+    }
+}
+
+enum LocalEdit {
+    Dpi([u16; 2]),
+    Button(u16, [u8; 32]),
+}
+
 pub(in crate::ui) struct ReplyCheck {
     owner: Owner,
     edits: Vec<Value>,
-    local_inputs: bool,
+    local: Option<LocalEdit>,
     restoring: bool,
 }
 
@@ -430,27 +467,60 @@ impl ReplyCheck {
 pub(in crate::ui) struct State {
     pub(in crate::ui) pending: Option<ReplyCheck>,
     due: VecDeque<(Owner, Section)>,
+    local: Option<(Owner, LocalInputs)>,
 }
 
 impl State {
     pub(in crate::ui) fn cancel_replay(&mut self) {
         self.due.clear();
     }
+
+    pub(in crate::ui) fn rename_local_mouse(&mut self, old: &str, new: &str) {
+        if let Some((owner, _)) = &mut self.local
+            && owner.name.as_deref() == Some(old)
+        {
+            owner.name = Some(new.to_owned());
+        }
+    }
 }
 
 impl App {
-    fn button_sequence(&self, profile: &Profile, key: u16) -> Option<Sequence> {
+    pub(in crate::ui) fn verified_local_inputs(&mut self, ticket: &Local) {
+        self.remembered.local = self
+            .hardware
+            .arrival(ticket.pid)
+            .zip(LocalInputs::from_ticket(ticket))
+            .map(|(unit, inputs)| {
+                (
+                    Owner {
+                        unit,
+                        pid: ticket.pid,
+                        target: Target::Mouse,
+                        name: Some(ticket.profile.name.clone()),
+                        slot: Some(ticket.from.clone()),
+                        local: true,
+                    },
+                    inputs,
+                )
+            });
+    }
+
+    fn button_sequence(macros: &[Sequence], profile: &Profile, key: u16) -> Option<Sequence> {
         let name = profile.macro_names.get(&key)?;
-        self.library
-            .macros
+        macros
             .iter()
             .find(|s| s.name == *name)?
-            .playable(&self.library.macros)
+            .playable(macros)
             .ok()
             .map(|s| s.into_owned())
     }
 
-    pub(in crate::ui) fn remember_slot_settings(&mut self, p: &Profile, slot: Slot) {
+    pub(in crate::ui) fn remember_slot_settings(
+        &mut self,
+        p: &Profile,
+        macros: &[Sequence],
+        slot: Slot,
+    ) {
         use Value::*;
         let Some(unit) = self.hardware.arrival(self.pid) else {
             return;
@@ -482,8 +552,11 @@ impl App {
             Speed(p.speed),
         ];
         edits.extend(reviewed_lighting(p, true));
+        // Use the prepared assignments and macro bodies approved for this
+        // transfer, including the two optional profile cycle buttons.
         for (&key, binding) in &p.maps {
-            if let Some(button) = Value::button(key, binding, self.button_sequence(p, key).as_ref())
+            if let Some(button) =
+                Value::button(key, binding, Self::button_sequence(macros, p, key).as_ref())
             {
                 edits.push(button);
             }
@@ -538,15 +611,24 @@ impl App {
         })
     }
     pub(in crate::ui) fn mouse_edit(&mut self, job: &Job) -> Option<ReplyCheck> {
-        let (owner, edits, local_inputs) = match job {
+        let (owner, edits, local) = match job {
             Job::Edit(pid, _, area, p, fields) if *pid == self.pid => {
                 let owner = self.owner_of(p.target)?;
                 let edits = difference(*pid, *area, *fields, &self.snap.editor(p.target), p);
-                let inputs = fields.dpi && owner.local;
-                (owner, edits, inputs)
+                let local = if fields.dpi && owner.local {
+                    Some(LocalEdit::Dpi(*p.stages.get(p.active)?))
+                } else {
+                    None
+                };
+                (owner, edits, local)
             }
             Job::Assign(a, _) if matches!(a.target, EditTarget::Overlay(_)) => {
-                (self.owner_of(Target::Mouse)?, Vec::new(), true)
+                let button = resume::stamp(&(&a.binding, &a.name, &a.local))?;
+                (
+                    self.owner_of(Target::Mouse)?,
+                    Vec::new(),
+                    Some(LocalEdit::Button(a.key, button)),
+                )
             }
             Job::Assign(a, _) if matches!(a.target, EditTarget::Stored(_)) => {
                 let owner = self.owner_of(Target::Mouse)?;
@@ -555,7 +637,7 @@ impl App {
                     return None;
                 }
                 let button = Value::button(a.key, &a.binding, a.local.as_ref())?;
-                (owner, vec![button], false)
+                (owner, vec![button], None)
             }
             Job::Apply(Section::Lights, p, _)
                 if p.target == Target::Mouse && !self.live_mouse() =>
@@ -563,7 +645,7 @@ impl App {
                 (
                     self.owner_of(Target::Mouse)?,
                     reviewed_lighting(p, false),
-                    false,
+                    None,
                 )
             }
             _ => return None,
@@ -579,7 +661,7 @@ impl App {
         Some(ReplyCheck {
             owner,
             edits,
-            local_inputs,
+            local,
             restoring,
         })
     }
@@ -588,7 +670,7 @@ impl App {
         let Some(check) = self.remembered.pending.take() else {
             return;
         };
-        let Reply::Updated(s, ..) = reply else {
+        let Reply::Updated(s, _, _, keys) = reply else {
             if check.restoring {
                 self.remembered.due.retain(|(o, _)| *o != check.owner);
             }
@@ -604,12 +686,27 @@ impl App {
         {
             return;
         }
-        if check.local_inputs
-            && let Some(name) = owner.name.as_deref()
-            && let Ok(ticket) = self.local_mouse_request(name)
-            && ticket.profile.stages.get(ticket.profile.active) == Some(&s.dpi)
+        if let Some(edit) = check.local
+            && let Some((active, inputs)) = &mut self.remembered.local
+            && *active == owner
         {
-            self.remember_local_mouse(&ticket);
+            match (edit, keys) {
+                (LocalEdit::Dpi(dpi), KeyRead::Unchanged) if dpi == s.dpi => inputs.dpi = dpi,
+                (LocalEdit::Button(key, digest), KeyRead::Assigned { key: actual, .. })
+                    if key == *actual =>
+                {
+                    inputs.buttons.insert(key, digest);
+                }
+                _ => return,
+            }
+            if let Some(name) = owner.name.as_deref()
+                && let Ok(ticket) = self.local_mouse_request(name)
+                && let Some((_, verified)) = &self.remembered.local
+                && verified.dpi == s.dpi
+                && LocalInputs::from_ticket(&ticket).as_ref() == Some(verified)
+            {
+                self.remember_local_mouse(&ticket);
+            }
         }
         if check.edits.is_empty() {
             return;
@@ -756,7 +853,7 @@ impl App {
             let Some(binding) = source.maps.get(key) else {
                 continue;
             };
-            let sequence = self.button_sequence(source, *key);
+            let sequence = Self::button_sequence(&self.library.macros, source, *key);
             if Value::button(*key, binding, sequence.as_ref()).as_ref() != Some(saved) {
                 continue;
             }

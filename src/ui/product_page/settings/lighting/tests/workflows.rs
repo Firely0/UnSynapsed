@@ -29,7 +29,7 @@ fn lighting(ctx: &Context, app: &mut App, pid: u16, events: Vec<Event>) -> FullO
     )
 }
 
-fn choose_brightness(ctx: &Context, app: &mut App, pid: u16, percent: u8) {
+fn brightness_position(ctx: &Context, app: &mut App, pid: u16, percent: u8) -> Pos2 {
     let frame = lighting(ctx, app, pid, Vec::new());
     let bar = frame
         .shapes
@@ -39,33 +39,33 @@ fn choose_brightness(ctx: &Context, app: &mut App, pid: u16, percent: u8) {
             _ => None,
         })
         .expect("brightness slider");
-    let pos = pos2(
+    pos2(
         bar.left() + 8. + (bar.width() - 16.) * f32::from(percent) / 100.,
         bar.center().y,
-    );
+    )
+}
+
+fn choose_brightness(ctx: &Context, app: &mut App, pid: u16, percent: u8) {
+    let pos = brightness_position(ctx, app, pid, percent);
     click_lighting(ctx, app, pid, pos);
 }
 
+fn lighting_button(ctx: &Context, app: &mut App, pid: u16, pos: Pos2, pressed: bool) -> FullOutput {
+    lighting(
+        ctx,
+        app,
+        pid,
+        vec![
+            Event::PointerMoved(pos),
+            crate::ui::test_input::button(pos, PointerButton::Primary, pressed),
+        ],
+    )
+}
+
 fn click_lighting(ctx: &Context, app: &mut App, pid: u16, pos: Pos2) {
-    for pressed in [true, false] {
-        lighting(
-            ctx,
-            app,
-            pid,
-            vec![
-                Event::PointerMoved(pos),
-                Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::default(),
-                },
-            ],
-        );
-        if pressed {
-            assert!(app.pending.is_none());
-        }
-    }
+    lighting_button(ctx, app, pid, pos, true);
+    assert!(app.pending.is_none());
+    lighting_button(ctx, app, pid, pos, false);
 }
 
 fn inspect(
@@ -663,24 +663,277 @@ fn keyboard_gesture_survives_delayed_confirmation_refresh_and_restart() {
     });
 }
 
+fn cancel_brightness(ctx: &Context, app: &mut App, pid: u16) -> FullOutput {
+    let pos = brightness_position(ctx, app, pid, 22);
+    lighting_button(ctx, app, pid, pos, true);
+    lighting(ctx, app, pid, vec![crate::ui::test_input::key(Key::Escape)]);
+    lighting_button(ctx, app, pid, pos, false)
+}
+
+#[test]
+fn local_brightness_commits_typed_levels_on_tab_in_both_directions() {
+    use crate::ui::test_input::key;
+    for (modifiers, cancel, next) in [
+        (Modifiers::NONE, None, None),
+        (Modifiers::SHIFT, None, None),
+        (Modifiers::SHIFT, Some(key(Key::Escape)), None),
+        (Modifiers::SHIFT, Some(Event::WindowFocused(false)), None),
+        (Modifiers::SHIFT, None, Some(key(Key::Escape))),
+        (Modifiers::SHIFT, None, Some(Event::WindowFocused(false))),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        with_library_root(dir.path(), || {
+            let ctx = Context::default();
+            let pid = 0xf27;
+            let (mut app, script) = App::scripted(&ctx);
+            app.test_desktop(&dir);
+            choose_brightness(&ctx, &mut app, pid, 65);
+            let frame = lighting(&ctx, &mut app, pid, vec![]);
+            let badge = crate::ui::test_input::label(&frame, "65%");
+            click_lighting(&ctx, &mut app, pid, badge);
+            lighting(&ctx, &mut app, pid, vec![]);
+            assert!(ctx.text_edit_focused());
+            lighting(&ctx, &mut app, pid, vec![Event::Text("43".into())]);
+            let revision = app.saves.revision();
+            let expected = if cancel.is_some() || next.is_some() {
+                65
+            } else {
+                43
+            };
+            let mut events = vec![Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }];
+            events.extend(cancel);
+            lighting(&ctx, &mut app, pid, events);
+            lighting(&ctx, &mut app, pid, next.into_iter().collect());
+            lighting(&ctx, &mut app, pid, vec![]);
+            let book = &app.library.products[&PRODUCTS[&pid].model];
+            assert_eq!(
+                book.preferences[&book.selected][&brightness("Brightness")],
+                Preference::Number(expected)
+            );
+            assert_eq!(app.saves.revision(), revision + u64::from(expected == 43));
+            assert!(app.product.local.0.is_empty() && script.next_request().is_none());
+        });
+    }
+}
+
+#[test]
+fn an_extra_logo_field_cannot_commit_brightness_before_the_final_pointer_position() {
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let ctx = Context::default();
+        let pid = 0x0f27;
+        let (mut app, script) = App::scripted(&ctx);
+        app.test_desktop(&dir);
+        let start = brightness_position(&ctx, &mut app, pid, 22);
+        let middle = brightness_position(&ctx, &mut app, pid, 44);
+        let end = brightness_position(&ctx, &mut app, pid, 76);
+        let revision = app.saves.revision();
+        lighting_button(&ctx, &mut app, pid, start, true);
+        lighting(&ctx, &mut app, pid, vec![Event::PointerMoved(middle)]);
+        assert_eq!(app.saves.revision(), revision);
+        lighting_button(&ctx, &mut app, pid, end, false);
+        let book = &app.library.products[&PRODUCTS[&pid].model];
+        let saved = &book.preferences[&book.selected];
+        assert_eq!(saved[&brightness("Brightness")], Preference::Number(76));
+        assert!(!saved.contains_key(&brightness("Logo")));
+        assert_eq!(app.saves.revision(), revision + 1);
+        assert!(app.product.local.0.is_empty() && script.next_request().is_none());
+    });
+}
+
+#[test]
+fn a_local_save_retry_keeps_the_completed_level_after_a_cancelled_drag() {
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let ctx = Context::default();
+        let pid = 0xa7;
+        let (mut app, script) = App::scripted(&ctx);
+        app.test_desktop(&dir);
+        app.load_error = Some("test save failure".into());
+        choose_brightness(&ctx, &mut app, pid, 65);
+        let id = (PRODUCTS[&pid].model, "Default".to_owned());
+        assert_eq!(
+            app.product.local.0[&id][&brightness("Brightness")],
+            Preference::Number(65)
+        );
+        app.load_error = None;
+        let frame = cancel_brightness(&ctx, &mut app, pid);
+        let save = crate::ui::test_input::label(&frame, "Save local edits");
+        click_lighting(&ctx, &mut app, pid, save);
+        let book = &app.library.products[&id.0];
+        assert_eq!(
+            book.preferences[&book.selected][&brightness("Brightness")],
+            Preference::Number(65)
+        );
+        assert!(!app.product.local.0.contains_key(&id));
+        assert!(script.next_request().is_none());
+    });
+}
+
+#[test]
+fn a_cancelled_blade_brightness_cannot_be_saved_by_the_next_switch() {
+    use crate::catalog::system::banks;
+    use crate::ui::test_input::label;
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let ctx = Context::default();
+        let pid = 0x02e0;
+        let (mut app, script) = App::scripted(&ctx);
+        app.test_desktop(&dir);
+        let frame = cancel_brightness(&ctx, &mut app, pid);
+        let switch = label(&frame, "Enabled");
+        click_lighting(&ctx, &mut app, pid, switch);
+        let book = &app.library.products[&PRODUCTS[&pid].model];
+        let Preference::SystemLighting(saved) = &book.preferences[&book.selected][&banks::key()]
+        else {
+            panic!("missing system lighting bank");
+        };
+        assert_eq!(
+            saved.shared.lights.keyboard,
+            Some(banks::Brightness {
+                level: 100,
+                enabled: false
+            })
+        );
+        assert!(script.next_request().is_none());
+    });
+}
+
+fn mouse_rows(levels: [u8; 2]) -> Readings {
+    zones(levels).into_iter().map(|(c, v)| (c, Ok(v))).collect()
+}
+
+fn linked_mouse(ctx: &Context, dir: &tempfile::TempDir, levels: [u8; 2]) -> (App, Script, Unit) {
+    let unit = Unit::new(0xa7, b"two zones", 1);
+    let (mut app, script) = editor(ctx, dir, unit);
+    app.open_product(unit.pid);
+    inspect(
+        ctx,
+        &mut app,
+        &script,
+        unit,
+        Some(Slot::named(1, "Default")),
+        mouse_rows(levels),
+    );
+    (app, script, unit)
+}
+
+#[test]
+fn a_dock_drag_cannot_follow_another_zone_with_the_same_label_and_level() {
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let ctx = Context::default();
+        let pid = 0xa4;
+        let unit = Unit::new(pid, b"dock", 1);
+        let (mut app, script) = editor(&ctx, &dir, unit);
+        app.open_product(pid);
+        // Both selectors are reported as “Underglow brightness”.
+        let zone = |zone| Control::Zone { tx: 0xff, zone };
+        let rows = |id| vec![(zone(id), Ok(Value::Brightness(127)))];
+        inspect(&ctx, &mut app, &script, unit, None, rows(10));
+        let before = app.library.clone();
+        let pos = brightness_position(&ctx, &mut app, pid, 22);
+        lighting_button(&ctx, &mut app, pid, pos, true);
+        app.hardware.received(pid, Ok(rows(15)));
+        lighting_button(&ctx, &mut app, pid, pos, false);
+        assert!(script.next_request().is_none());
+        assert_eq!(app.library, before);
+        assert!(app.product.local.0.is_empty());
+
+        choose_brightness(&ctx, &mut app, pid, 22);
+        let Some((_, Job::QuickLighting(plan), Some(arrival))) = script.next_request() else {
+            panic!("expected a fresh dock brightness edit");
+        };
+        assert_eq!(arrival, unit);
+        let [change] = plan.live_edits() else {
+            panic!()
+        };
+        assert_eq!(change.control, zone(15));
+        assert_eq!(change.next, Value::Brightness(56));
+        assert!(script.next_request().is_none());
+    });
+}
+
+#[test]
+fn a_linked_drag_can_only_finish_against_the_levels_it_started_from() {
+    for refreshed in [[122, 132], [122, 151]] {
+        let dir = tempfile::tempdir().unwrap();
+        with_library_root(dir.path(), || {
+            let ctx = Context::default();
+            let (mut app, script, unit) = linked_mouse(&ctx, &dir, [122, 132]);
+            let saved = app.library.clone();
+            let pos = brightness_position(&ctx, &mut app, unit.pid, 22);
+            lighting_button(&ctx, &mut app, unit.pid, pos, true);
+            assert!(app.product.local.0.is_empty() && script.next_request().is_none());
+            app.hardware.received(unit.pid, Ok(mouse_rows(refreshed)));
+            lighting_button(&ctx, &mut app, unit.pid, pos, false);
+            if refreshed == [122, 132] {
+                let Some((_, Job::QuickLighting(plan), Some(arrival))) = script.next_request()
+                else {
+                    panic!("expected one linked gesture");
+                };
+                assert_eq!(arrival, unit);
+                assert_eq!(plan.live_edits().len(), 2);
+                assert!(
+                    plan.live_edits()
+                        .iter()
+                        .all(|change| change.next == Value::Brightness(56))
+                );
+            } else {
+                assert_eq!(app.library, saved);
+            }
+            assert!(app.product.local.0.is_empty() && script.next_request().is_none());
+        });
+    }
+}
+
+#[test]
+fn a_cancelled_linked_brightness_cannot_be_saved_by_the_next_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let ctx = Context::default();
+        let (mut app, script, unit) = linked_mouse(&ctx, &dir, [127, 127]);
+        let pid = unit.pid;
+        let frame = cancel_brightness(&ctx, &mut app, pid);
+        assert!(script.next_request().is_none());
+        let switch = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.size() == vec2(32., 18.) => Some(r.rect.center()),
+                _ => None,
+            })
+            .expect("brightness switch");
+        click_lighting(&ctx, &mut app, pid, switch);
+        let Some((_, Job::QuickLighting(plan), Some(arrival))) = script.next_request() else {
+            panic!("Expected an explicit switch off")
+        };
+        assert_eq!(arrival, unit);
+        assert_eq!(plan.live_edits().len(), 2);
+        assert!(
+            plan.live_edits()
+                .iter()
+                .all(|c| c.next == Value::Brightness(0))
+        );
+        let book = &app.library.products[&PRODUCTS[&pid].model];
+        let saved = &book.preferences[&book.selected];
+        assert_eq!(saved[&brightness("Brightness")], Preference::Number(50));
+    });
+}
+
 #[test]
 fn a_linked_mouse_gesture_keeps_independent_zone_receipts() {
     let dir = tempfile::tempdir().unwrap();
     with_library_root(dir.path(), || {
         let ctx = Context::default();
-        let pid = 0xa7;
-        let unit = Unit::new(pid, b"two zones", 1);
-        let (mut app, script) = editor(&ctx, &dir, unit);
-        let rows = |levels| zones(levels).into_iter().map(|(c, v)| (c, Ok(v))).collect();
-        app.open_product(pid);
-        inspect(
-            &ctx,
-            &mut app,
-            &script,
-            unit,
-            Some(Slot::named(1, "Default")),
-            rows([127, 127]),
-        );
+        let (mut app, script, unit) = linked_mouse(&ctx, &dir, [127, 127]);
+        let pid = unit.pid;
         choose_brightness(&ctx, &mut app, pid, 22);
         let Some((id, Job::QuickLighting(plan), arrival)) = script.next_request() else {
             panic!("Expected the linked zone edit")
@@ -701,7 +954,7 @@ fn a_linked_mouse_gesture_keeps_independent_zone_receipts() {
         // at another level and must not inherit the logo's approval.
         script.deliver(
             Some(id),
-            Reply::QuickLighting(pid, None, Ok(rows([56, 127]))),
+            Reply::QuickLighting(pid, None, Ok(mouse_rows([56, 127]))),
         );
         app.replies();
         let result = app.last_save_summary(pid, None).unwrap();

@@ -141,14 +141,21 @@ pub(super) struct Levels {
 pub(in super::super) struct Live {
     pub bus: Shared,
     levels: Arc<Mutex<Levels>>,
+    muted: Arc<[[AtomicBool; N]; BUSES]>,
     peaks: Arc<[AtomicU8; N + BUSES]>,
     bleep: Arc<AtomicBool>,
 }
 impl Live {
     pub(super) fn new(p: &impl Routing) -> Self {
+        let levels = p.levels();
         Self {
             bus: Shared::new(Mix::default()),
-            levels: Arc::new(Mutex::new(p.levels())),
+            levels: Arc::new(Mutex::new(levels)),
+            muted: Arc::new(
+                levels
+                    .gains
+                    .map(|bus| bus.map(|gain| AtomicBool::new(gain == 0.))),
+            ),
             peaks: Default::default(),
             bleep: Default::default(),
         }
@@ -156,6 +163,11 @@ impl Live {
     pub(super) fn set_levels(&self, p: &impl Routing) {
         if let Ok(mut levels) = self.levels.lock() {
             *levels = p.levels();
+            for (bus, gains) in self.muted.iter().zip(levels.gains) {
+                for (mute, gain) in bus.iter().zip(gains) {
+                    mute.store(gain == 0., Ordering::Release);
+                }
+            }
         }
     }
     fn meter(&self, i: usize, value: f32) {
@@ -310,9 +322,32 @@ impl Drop for Session {
     }
 }
 
+struct CaptureGate {
+    live: Live,
+    bus: usize,
+    input: usize,
+    console: bool,
+}
+impl dsp::CaptureGate for CaptureGate {
+    fn muted(&self) -> bool {
+        self.live.muted[self.bus][self.input].load(Ordering::Acquire)
+            || (self.console
+                && self.input == console::fx::MIC
+                && self.live.bleep.load(Ordering::Acquire))
+    }
+
+    fn muted_peak(&self, peak: f32) {
+        // Raw input meters still indicate activity on a muted strip. The
+        // console's Mic and Line meters use the processor output instead.
+        if !self.console || !matches!(self.input, console::fx::MIC | console::fx::LINE) {
+            self.live.meter(self.input, peak);
+        }
+    }
+}
+
 /// One consumer per destination. Each tap compensates for the difference
 /// between its source clock and this destination's sample clock. Both
-/// mixes keep consuming muted channels so unmuting never replays old audio.
+/// mixes keep consuming muted channels to maintain their timing.
 pub(in super::super) struct Mixdown {
     bus: usize,
     live: Live,
@@ -334,6 +369,16 @@ impl Mixdown {
                 p.configure(fx);
                 p
             });
+        // Render mutes immediately. Also silence this destination at capture
+        // so releasing mute or Bleep cannot replay buffered microphone audio.
+        for (input, tap) in &taps {
+            tap.set_gate(CaptureGate {
+                live: live.clone(),
+                bus,
+                input: *input,
+                console: dsp.is_some(),
+            });
+        }
         Self {
             bus,
             dsp,
@@ -358,6 +403,14 @@ impl Render for Mixdown {
             self.wanted = data.gains[self.bus];
             if let (Some(processor), Some(fx)) = (&mut self.dsp, data.processing) {
                 processor.configure(fx);
+            }
+        } else {
+            // A status read may hold the lock after a mute was published.
+            // Silence queued audio now. Only a full snapshot can raise gain.
+            for (gain, muted) in self.wanted.iter_mut().zip(&self.live.muted[self.bus]) {
+                if muted.load(Ordering::Acquire) {
+                    *gain = 0.;
+                }
             }
         }
         let bleep = self.live.bleep.load(Ordering::Acquire);
@@ -403,6 +456,92 @@ impl Render for Mixdown {
             set(i, 0.);
         }
         self.live.meter(N + self.bus, peak);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn published_mute_stops_queued_audio_even_during_a_status_read() {
+    let mut preset = Preset::default();
+    let live = Live::new(&preset);
+    let mut buses: [Mixdown; 2] = std::array::from_fn(|bus| {
+        let tap = Tap::new(48_000);
+        let mixer = Mixdown::new(bus, live.clone(), vec![(MIC, tap.clone())], 48_000);
+        tap.feed(4_800, 1, |_| 0.6);
+        mixer
+    });
+    live.bus.opened.store(true, Ordering::Release);
+    let mut render = || {
+        std::array::from_fn::<_, 2, _>(|bus| {
+            let mut peak = 0f32;
+            buses[bus].render(960, 2, |_, v| peak = peak.max(v.abs()));
+            peak
+        })
+    };
+    assert!(render().iter().all(|peak| *peak > 0.1));
+    preset.channels[MIC].mix[0].enabled = false;
+    live.set_levels(&preset);
+    // Session::destinations can hold this lock during a render callback.
+    let _read = live.levels.lock().unwrap();
+    let [stream, monitor] = render();
+    assert_eq!(stream, 0.);
+    assert!(monitor > 0.1);
+}
+
+#[cfg(test)]
+#[test]
+fn an_initially_muted_strip_still_shows_input_activity() {
+    let mut preset = Preset::default();
+    preset.channels[MIC].source = Some(Feed::Input([1; 32]));
+    preset.outputs[0] = Some([2; 32]);
+    preset.master[0].enabled = false;
+    let session = Session {
+        pid: 0x0d06,
+        routes: preset.patch(),
+        live: Live::new(&preset),
+        handle: None,
+    };
+    let tap = Tap::new(48_000);
+    let mut bus = Mixdown::new(0, session.live.clone(), vec![(MIC, tap.clone())], 48_000);
+    session.live.bus.opened.store(true, Ordering::Release);
+    tap.feed(2_400, 1, |_| 0.6);
+    bus.render(960, 2, |_, v| assert_eq!(v, 0.));
+    let peaks = session.peaks();
+    assert_eq!(peaks[MIC], 60);
+    assert_eq!(peaks[N], 0);
+    preset.master[0].enabled = true;
+    session.adjust(&preset).unwrap();
+    bus.render(4_800, 2, |_, v| assert_eq!(v, 0.));
+}
+
+#[cfg(test)]
+#[test]
+fn bleep_replaces_the_microphone_before_buffering() {
+    use console::fx::MIC;
+    let mut c = console::Console::default();
+    c.sources[MIC] = Some(Feed::Input([1; 32]));
+    c.destinations[0] = Some([2; 32]);
+    c.routing[0][MIC] = true;
+    let session = Session {
+        pid: console::PID,
+        routes: c.patch(),
+        live: Live::new(&c),
+        handle: None,
+    };
+    let tap = Tap::new(48_000);
+    let mut bus = Mixdown::new(0, session.live.clone(), vec![(MIC, tap.clone())], 48_000);
+    session.live.bus.opened.store(true, Ordering::Release);
+    session.bleep(true);
+    for _ in 0..20 {
+        tap.feed(480, 1, |_| 0.6);
+        let mut peak = 0f32;
+        bus.render(960, 2, |_, v| peak = peak.max(v.abs()));
+        assert!((0.04..0.05).contains(&peak));
+    }
+    session.bleep(false);
+    for _ in 0..12 {
+        tap.feed(480, 1, |_| 0.);
+        bus.render(960, 2, |_, v| assert_eq!(v, 0.));
     }
 }
 

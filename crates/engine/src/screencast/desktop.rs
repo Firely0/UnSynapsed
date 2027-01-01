@@ -4,10 +4,7 @@ use super::{CLOSED, DESKTOP, Outcome};
 use anyhow::{Result, ensure};
 use futures_lite::{Stream, StreamExt};
 use std::{collections::HashMap, time::Duration};
-use zbus::{
-    Message, Proxy,
-    zvariant::{OwnedObjectPath, OwnedValue},
-};
+use zbus::{Message, OwnedObjectPath, OwnedVariant, Proxy};
 
 const SERVICE: &str = "org.freedesktop.login1";
 const SESSION: &str = "org.freedesktop.login1.Session";
@@ -15,7 +12,7 @@ const SESSION: &str = "org.freedesktop.login1.Session";
 fn still_active(message: &Message, stop_on_idle: bool) -> bool {
     let body = message.body();
     let Ok((SESSION, changes, invalid)) =
-        body.deserialize::<(&str, HashMap<String, OwnedValue>, Vec<&str>)>()
+        body.deserialize::<(&str, HashMap<String, OwnedVariant>, Vec<&str>)>()
     else {
         return false;
     };
@@ -39,20 +36,17 @@ pub(crate) async fn monitor(
     ensure!(!crate::TEST_SUPPORT, "{DESKTOP}");
     let builder = match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
         Ok(address) if super::portal::local_bus(&address) => {
-            zbus::connection::Builder::address(address.as_str())?
+            zbus::connection::Builder::address(address.as_str())
         }
         Err(std::env::VarError::NotPresent) => {
             if x11 && !std::path::Path::new("/run/dbus/system_bus_socket").try_exists()? {
                 return Ok(None);
             }
-            zbus::connection::Builder::system()?
+            zbus::connection::Builder::system()
         }
         _ => anyhow::bail!("{DESKTOP}"),
     };
-    let bus = builder
-        .method_timeout(Duration::from_secs(3))
-        .build()
-        .await?;
+    let bus = crate::dbus::connect(builder, Duration::from_secs(3)).await?;
     if x11
         && !zbus::fdo::DBusProxy::new(&bus)
             .await?
@@ -157,7 +151,7 @@ pub(crate) use x11::X11Session;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     #[test]
     fn lock_inactive_unknown_and_invalidated_state_end_sharing() -> Result<()> {
@@ -172,12 +166,12 @@ mod tests {
             ("IdleHint", false, vec!["LockedHint"], false),
             ("IdleHint", false, vec!["Active"], false),
         ] {
-            let changes = HashMap::from([(key, Value::from(value))]);
+            let changes = HashMap::from([(key, Variant::from(value))]);
             let event = Message::signal(
                 "/test",
                 "org.freedesktop.DBus.Properties",
                 "PropertiesChanged",
-            )?
+            )
             .build(&(SESSION, changes, &invalidated))?;
             assert_eq!(still_active(&event, true), active);
             let only_idle = key == "IdleHint" && value || invalidated == ["IdleHint"];
@@ -187,21 +181,21 @@ mod tests {
             "/test",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
-        )?
+        )
         .build(&())?;
         assert!(!still_active(&malformed, true));
         assert!(!still_active(&malformed, false));
         for (interface, key, value) in [
-            (SESSION, "Active", Value::from(1u32)),
-            (SESSION, "LockedHint", Value::from("false")),
-            (SESSION, "IdleHint", Value::from("false")),
-            ("unrelated", "LockedHint", Value::from(false)),
+            (SESSION, "Active", Variant::from(1u32)),
+            (SESSION, "LockedHint", Variant::from("false")),
+            (SESSION, "IdleHint", Variant::from("false")),
+            ("unrelated", "LockedHint", Variant::from(false)),
         ] {
             let event = Message::signal(
                 "/test",
                 "org.freedesktop.DBus.Properties",
                 "PropertiesChanged",
-            )?
+            )
             .build(&(interface, HashMap::from([(key, value)]), Vec::<&str>::new()))?;
             assert!(!still_active(&event, true));
         }
@@ -216,10 +210,10 @@ mod tests {
                 "/test",
                 "org.freedesktop.DBus.Properties",
                 "PropertiesChanged",
-            )?
+            )
             .build(&(
                 SESSION,
-                HashMap::from([(name, Value::from(true))]),
+                HashMap::from([(name, Variant::from(true))]),
                 Vec::<&str>::new(),
             ))
         };
@@ -249,10 +243,10 @@ mod tests {
             "/test",
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
-        )?
+        )
         .build(&(
             SESSION,
-            HashMap::from([("Active", Value::from(true))]),
+            HashMap::from([("Active", Variant::from(true))]),
             Vec::<&str>::new(),
         ))?;
         let events = stream::iter((0..256).map(|_| active.clone()));

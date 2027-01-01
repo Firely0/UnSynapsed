@@ -130,7 +130,9 @@ impl Selected {
                 let mut f = self.frame + 1;
                 ui.spacing_mut().slider_width = ui.available_width().clamp(60., 220.);
                 if ui
-                    .add(Slider::new(&mut f, 1..=clip.frame_count()).show_value(false))
+                    .add(numeric_slider(&mut f, 1..=clip.frame_count(), |field| {
+                        field.show_value(false)
+                    }))
                     .changed()
                 {
                     self.playing = None;

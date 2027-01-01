@@ -425,9 +425,15 @@ impl GamingGate {
                         "Snap Tap session ended"
                     );
                 }
-                self.owner.dirty = true;
+                // Even a refused restore must not be retried by finish().
+                // Leave recovery to a fresh user-approved read and gesture.
                 self.uncertain = true;
                 Ok(())
+            },
+            || {
+                // A refused disable must not claim an external edit that
+                // happens to match the disabled table.
+                self.owner.dirty = true;
             },
             if active {
                 CommitIntent::RestoreOriginal

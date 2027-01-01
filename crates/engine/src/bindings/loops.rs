@@ -142,10 +142,45 @@ impl Sequence {
         Ok(())
     }
 
-    /// Check the final size before copying a body. Each stack entry indexes
-    /// events in the output, so nested loops need no recursion.
     pub fn expanded_steps(&self) -> Result<Vec<Step>> {
         self.expand_with(&Default::default(), Expansion::Onboard, None)
+    }
+
+    /// Repeat row indices before resolving calls. A child inherits the buttons
+    /// and media key held at that invocation, which can change between passes.
+    /// Bound the row list here and the expanded events separately below.
+    fn unrolled_rows(&self) -> Result<Vec<usize>> {
+        self.validate_structure()?;
+        let mut starts = Vec::new();
+        let mut order = Vec::with_capacity(self.steps.len().min(MAX_EVENTS));
+        for (i, step) in self.steps.iter().enumerate() {
+            match step {
+                Step::LoopStart(n) => starts.push((order.len(), *n as usize)),
+                Step::LoopEnd => {
+                    let (start, count) = starts.pop().context("Missing Start Loop")?;
+                    let end = order.len();
+                    let len = end - start;
+                    ensure!(len != 0, "Add an event between Start Loop and End Loop");
+                    ensure!(
+                        count <= (MAX_EVENTS - start) / len,
+                        "Row {} · Use at most 8192 events",
+                        i + 1
+                    );
+                    for _ in 1..count {
+                        order.extend_from_within(start..end);
+                    }
+                }
+                _ => {
+                    ensure!(
+                        order.len() < MAX_EVENTS,
+                        "Row {} · Use at most 8192 events",
+                        i + 1
+                    );
+                    order.push(i);
+                }
+            }
+        }
+        Ok(order)
     }
 
     pub(super) fn expand_with(
@@ -155,11 +190,11 @@ impl Sequence {
         check: Option<super::nested::StepCheck>,
     ) -> Result<Vec<Step>> {
         let local = destination != Expansion::Onboard;
-        self.validate_structure()?;
-        let mut starts = Vec::new();
-        let mut out = Vec::with_capacity(self.steps.len().min(MAX_EVENTS));
+        let order = self.unrolled_rows()?;
+        let mut out = Vec::with_capacity(order.len());
         let mut rows = Vec::new();
-        for (i, step) in self.steps.iter().enumerate() {
+        for i in order {
+            let step = &self.steps[i];
             match step {
                 Step::MouseEdge(..) => bail!(
                     "Restore or delete the incomplete mouse click on row {}",
@@ -290,24 +325,6 @@ impl Sequence {
                         i + 1
                     );
                     out.extend(events);
-                }
-                Step::LoopStart(n) => starts.push((out.len(), *n as usize)),
-                Step::LoopEnd => {
-                    let (start, count) = starts.pop().context("Missing Start Loop")?;
-                    let end = out.len();
-                    let len = end - start;
-                    ensure!(len != 0, "Add an event between Start Loop and End Loop");
-                    ensure!(
-                        count <= (MAX_EVENTS - start) / len,
-                        "Row {} · Use at most 8192 events",
-                        i + 1
-                    );
-                    for _ in 1..count {
-                        out.extend_from_within(start..end);
-                        if check.is_some() {
-                            rows.extend_from_within(start..end);
-                        }
-                    }
                 }
                 event => {
                     ensure!(

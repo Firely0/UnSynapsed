@@ -83,22 +83,40 @@ impl Fields {
     }
 }
 
-/// A live edit follows only the active selector. A stored edit must still
-/// point to the exact profile seen by the editor when the gesture began.
+/// Mouse edits carry the bank seen when the gesture began. Even a live
+/// edit can update the active bank's DPI stages or lighting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditTarget {
-    Live(u8),
+    /// Keep buttons, wheel and live receiver polling on selector zero.
+    Live(Slot),
     Stored(Slot),
     /// A local profile is active over this exact, otherwise unrelated slot.
     Overlay(Slot),
+    /// Dock lighting has its own store. The paired route still checks the selector.
+    Dock(u8),
 }
 
 impl EditTarget {
     pub fn slot(&self) -> u8 {
         match self {
-            Self::Live(id) => *id,
-            Self::Stored(slot) | Self::Overlay(slot) => slot.id,
+            Self::Dock(id) => *id,
+            Self::Live(slot) | Self::Stored(slot) | Self::Overlay(slot) => slot.id,
         }
+    }
+
+    pub fn mouse_key(&self) -> Option<&Slot> {
+        match self {
+            Self::Dock(_) => None,
+            Self::Live(key) | Self::Stored(key) | Self::Overlay(key) => Some(key),
+        }
+    }
+
+    pub fn matches_snapshot(&self, snapshot: &Snapshot) -> bool {
+        snapshot.slot != 0
+            && self.slot() == snapshot.slot
+            && self
+                .mouse_key()
+                .is_none_or(|key| snapshot.active_key().as_ref() == Some(key))
     }
 }
 
@@ -111,7 +129,12 @@ pub struct ApplyCheck {
     pub fields: Fields,
     route: u16,
     pub slot: Option<u8>,
+    // The bank being changed. In a reviewed transfer it can be
+    // different from the active selector in `slot`.
     pub(super) identity: Option<Slot>,
+    // Only local macros resolved for this transfer. Explicit hardware
+    // references do not acquire an unrelated same-named library body.
+    pub(super) resolved_macros: BTreeMap<u16, flash::MacroStamp>,
     destination: u8,
     pub polling: Option<Polling>,
     pub(super) saved_polling: Option<u16>,
@@ -123,28 +146,31 @@ impl ApplyCheck {
             self.slot == Some(target.slot()),
             "Onboard profile changed. Refresh the mouse"
         );
-        if let EditTarget::Overlay(key) = target {
-            return self.pin_live(l, key);
-        }
-        if let EditTarget::Stored(key) = target {
-            ensure!(
-                l.onboard_ids()?.contains(&key.id),
-                "Onboard profile no longer present. Refresh the mouse"
-            );
-            self.destination = key.id;
-            self.identity = Some(key.clone());
-            self.verify_profile(l)?;
-            if self.fields.rate && l.polling_route().receiver_polling() {
-                let old = l
-                    .rate_at(key.id)
-                    .context("Cannot verify the saved polling rate")?;
-                ensure!(
-                    self.fields.stored_hz == Some(old),
-                    "Saved polling changed. Refresh the mouse"
-                );
-                self.saved_polling = Some(old);
-                self.verify_profile(l)?;
+        let key = match target {
+            EditTarget::Dock(_) => bail!("Wrong target for this profile"),
+            EditTarget::Live(key) if !key.identifies_bank() => {
+                bail!("Refresh the current onboard profile")
             }
+            EditTarget::Live(key) | EditTarget::Overlay(key) => return self.pin_live(l, key),
+            EditTarget::Stored(key) => key,
+        };
+        ensure!(
+            l.onboard_ids()?.contains(&key.id),
+            "Onboard profile no longer present. Refresh the mouse"
+        );
+        self.destination = key.id;
+        self.identity = Some(key.clone());
+        self.verify_profile(l)?;
+        if self.fields.rate && l.polling_route().receiver_polling() {
+            let old = l
+                .rate_at(key.id)
+                .context("Cannot verify the saved polling rate")?;
+            ensure!(
+                self.fields.stored_hz == Some(old),
+                "Saved polling changed. Refresh the mouse"
+            );
+            self.saved_polling = Some(old);
+            self.verify_profile(l)?;
         }
         Ok(())
     }
@@ -165,10 +191,7 @@ impl ApplyCheck {
 
     pub(super) fn verify_profile(&self, l: &mut Link) -> Result<()> {
         if let Some(key) = &self.identity {
-            ensure!(
-                l.mouse_key(key.id)? == *key,
-                "Onboard profile was replaced. Refresh the mouse"
-            );
+            l.verify_mouse_key(key)?;
         }
         self.verify_slot(l)
     }
@@ -182,9 +205,12 @@ impl ApplyCheck {
         }
         Ok(())
     }
-    pub fn verify(&self, l: &mut Link) -> Result<()> {
+    pub(super) fn verify_device(&self, l: &mut Link) -> Result<()> {
         ensure!(self.route == l.pid, "Device connection changed");
-        l.verify()?;
+        l.verify()
+    }
+    pub fn verify(&self, l: &mut Link) -> Result<()> {
+        self.verify_device(l)?;
         self.verify_profile(l)
     }
 }
@@ -213,6 +239,10 @@ impl Link {
             "Refresh the current onboard profile"
         );
         ensure!(fields.valid_edit(area), "Invalid settings edit");
+        ensure!(
+            matches!(target, EditTarget::Dock(_)) == (p.target == Target::Dock),
+            "Wrong target for this profile"
+        );
         if matches!(target, EditTarget::Overlay(_)) {
             // Live sensitivity is handled by LocalState, which owns its
             // pre-activation value. Never point its changes at a stage bank.
@@ -245,7 +275,9 @@ impl Link {
             );
         }
         let mut check = self.prepare(area, p, fields, Some(target))?;
-        check.pin(self, target)?;
+        if p.target == Target::Mouse {
+            check.pin(self, target)?;
+        }
         Ok(check)
     }
 
@@ -279,6 +311,7 @@ impl Link {
             route: self.pid,
             slot: expected_slot,
             identity: None,
+            resolved_macros: BTreeMap::new(),
             destination: 0,
             polling: None,
             saved_polling: None,

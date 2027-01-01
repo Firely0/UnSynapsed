@@ -322,6 +322,14 @@ impl State {
                 Some(held) => (held.original, held.overlay),
                 None => (r.previous.clone(), r.overlay.clone()),
             };
+            // An unlinked original can return without a local name. Never
+            // retain such a return, including its overlay, on a blank key.
+            if !crate::catalog::onboard::can_reselect(s.pid, &initial) {
+                if let Some(held) = overlay {
+                    held.revoke();
+                }
+                return;
+            }
             if initial != r.selected || overlay.is_some() {
                 self.held.insert(
                     s.model,
@@ -471,6 +479,7 @@ impl App {
                     slots.get_or_init(|| (self.game_choices(), self.slot_readers()));
                 if self
                     .game_slot(game, model, choices, readers)
+                    .or_else(|| self.held_game_slot(key, game, model))
                     .is_some_and(|s| s.pid == pid)
                 {
                     return true;

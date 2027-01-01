@@ -133,7 +133,10 @@ fn profile_activation_requires_matching_approved_profile_and_slot() {
     use crate::product::{Preference, Profiles};
     let pid = 0x2b4;
     let unit = Unit::new(pid, b"keyboard", 1);
-    let slot = Slot::named(2, "Default");
+    let slot = Slot {
+        identity: Some([7; 16]),
+        ..Slot::named(2, "Default")
+    };
     let mut profiles = Profiles::default();
     let control = PRODUCTS[&pid]
         .controls
@@ -168,6 +171,15 @@ fn profile_activation_requires_matching_approved_profile_and_slot() {
     let make = |saved: Option<&Saved>, set: &Profiles, slot: Slot| {
         Request::polling_activation(unit, Some(slot), saved, Some(set)).unwrap()
     };
+    // Identical labels and two erased headers are not a match, even for
+    // approvals made by versions that stored the raw identity.
+    for identity in [None, Some([0; 16]), Some([0xff; 16])] {
+        let mut old = saved.clone();
+        old.slot.as_mut().unwrap().identity = identity;
+        let request =
+            Request::polling_activation(unit, old.slot.clone(), Some(&old), Some(&profiles));
+        assert!(request.is_none());
+    }
     let request = make(Some(&saved), &profiles, slot.clone());
     assert!(request.rules.activate_polling);
     assert_eq!(request.rules.polling, Some(rule));
@@ -180,7 +192,14 @@ fn profile_activation_requires_matching_approved_profile_and_slot() {
     assert!(draft.rules.polling.is_none());
     assert!(draft.rules.desktop_polling.is_none());
     profiles.selected = "Default".into();
-    let other = make(Some(&saved), &profiles, Slot::named(3, "Other"));
+    let other = make(
+        Some(&saved),
+        &profiles,
+        Slot {
+            identity: Some([3; 16]),
+            ..Slot::named(3, "Other")
+        },
+    );
     assert!(other.rules.polling.is_none());
     assert!(other.rules.desktop_polling.is_none());
     saved.paused = true;
@@ -1209,6 +1228,42 @@ fn a_live_zone_receipt_cannot_authorize_keyboard_profile_brightness() -> Result<
 }
 
 #[test]
+fn an_erased_named_bank_cannot_replace_a_verified_receipt() {
+    let pid = 0xa7;
+    let unit = Unit::new(pid, b"mouse", 4);
+    let control = Control::Zone { tx: 31, zone: 4 };
+    let verified = Slot {
+        identity: Some([5; 16]),
+        ..Slot::named(2, "Work")
+    };
+    let mut book = Book::default();
+    entry(&mut book, unit, "Work".into(), Some(verified.clone())).unwrap();
+    for identity in [None, Some([0; 16]), Some([0xff; 16])] {
+        let key = Some(Slot {
+            identity,
+            ..verified.clone()
+        });
+        let change = Change {
+            pid,
+            control,
+            previous: Value::Brightness(42),
+            next: Value::Brightness(22),
+        };
+        assert!(
+            Edit::new(unit, "Work".into(), change)
+                .unwrap()
+                .pin(key.clone())
+                .is_none()
+        );
+        assert!(entry(&mut book, unit, "Work".into(), key).is_none());
+        assert_eq!(
+            book[&unit.folder()].profiles["Work"].slot.as_ref(),
+            Some(&verified)
+        );
+    }
+}
+
+#[test]
 fn quick_effect_and_level_resume_only_verified_zones_on_the_same_profile() -> Result<()> {
     use crate::product::{Preference, Profiles, preference_key};
     let pid = 0xa7;
@@ -1267,13 +1322,21 @@ fn quick_effect_and_level_resume_only_verified_zones_on_the_same_profile() -> Re
         );
         Edit::new(unit, name.clone(), c)
             .unwrap()
-            .pin(Some(Slot::named(2, &name)))
+            .pin(Some(Slot {
+                identity: Some([2; 16]),
+                ..Slot::named(2, &name)
+            }))
             .unwrap()
             .confirm(&rows(26, new), &mut book);
     }
     let book: Book = serde_json::from_slice(&serde_json::to_vec(&book)?)?;
     let profiles: Profiles = serde_json::from_slice(&serde_json::to_vec(&profiles)?)?;
     let saved = &book[&unit.folder()].profiles[&name];
+    for identity in [None, Some([0; 16]), Some([0xff; 16])] {
+        let mut old = saved.clone();
+        old.slot.as_mut().unwrap().identity = identity;
+        assert!(Request::from_profile(unit, &old, Some(&profiles), &[], None).is_none());
+    }
     let request = |p: &Profiles| Request::from_profile(unit, saved, Some(p), &[], None);
     let mut disabled = request(&profiles).unwrap();
     disabled.skip_lighting();

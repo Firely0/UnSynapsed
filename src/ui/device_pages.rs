@@ -915,11 +915,7 @@ impl App {
                         && command(ui, tr("Replace mouse lighting…")).clicked()
                     {
                         self.desk.more = false;
-                        self.confirmation = Some(Job::Apply(
-                            Section::Lights,
-                            Box::new(self.p.clone()),
-                            vec![],
-                        ));
+                        self.apply(Section::Lights);
                     }
                     if self.hardware.lighting_paused(route(self.pid).pid) {
                         caption(ui, tr("Full profile writes include lighting. Enable Manage device lighting in Settings to use them."));
@@ -935,7 +931,7 @@ impl App {
                             self.confirmation = Some(Job::Apply(
                                 Section::Lights,
                                 Box::new(self.desk.dock.clone()),
-                                vec![],
+                                Default::default(),
                             ));
                         }
                     } else if !self.mouse_preview() && self.needs_apply(Section::All)

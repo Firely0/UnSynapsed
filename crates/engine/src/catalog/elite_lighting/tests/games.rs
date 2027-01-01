@@ -87,6 +87,20 @@ fn sdk_button_light_needs_an_authorized_worker_and_fresh_focus_through_the_trans
 }
 
 #[test]
+fn refused_first_led_never_claims_a_matching_game_color() -> Result<()> {
+    Scope::Device(unit()).run(|| {
+        let m = mouse();
+        let mut bank = scenes::Bank::default();
+        let link = scenes::matching_refusal(link(&m), [15, 2]);
+        bank.begin_discrete(PID, link, &paint(0x332211, 0x665544))?;
+        assert!(bank.tick().is_err());
+        bank.end_games(&Default::default())?;
+        assert_eq!(m.borrow().writes.len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
 fn the_two_cells_keep_the_original_effects_through_game_handoff() -> Result<()> {
     assert!(scenes::game_candidate(PID));
     assert!(scenes::candidate(PID));

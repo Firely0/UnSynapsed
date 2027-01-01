@@ -133,9 +133,7 @@ fn inert_migration_uses_reviewed_aliases_and_requires_a_separate_game_choice() -
     let dir = tempfile::tempdir()?;
     let ctx = Context::default();
     configure(&ctx);
-    let mut app = App::workspace(&ctx);
-    let (worker, script) = Worker::scripted();
-    app.worker = worker;
+    let (mut app, script) = App::scripted(&ctx);
     let prefs = dir.path().join("desktop.json");
     let lib = dir.path().join("library.json");
     app.desk.prefs.test_file = Some(prefs.clone());

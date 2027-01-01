@@ -1,8 +1,8 @@
 //! Optional Windows Volume Mixer route. Both known interfaces expose the
 //! same WinRT vtable prefix. Fail closed for other versions or inconsistent
 //! role pairs. Only expose per-app render operations, never a blanket reset.
-//! ABI references: https://github.com/File-New-Project/EarTrumpet/tree/master/EarTrumpet/Interop/MMDeviceAPI
-//! and https://learn.microsoft.com/windows/win32/coreaudio/device-roles
+//! ABI references: <https://github.com/File-New-Project/EarTrumpet/tree/master/EarTrumpet/Interop/MMDeviceAPI>
+//! and <https://learn.microsoft.com/windows/win32/coreaudio/device-roles>
 use super::{CHANGED, Key, outputs};
 use anyhow::{Context, Result, ensure};
 use std::ffi::c_void;

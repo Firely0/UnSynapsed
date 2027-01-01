@@ -439,13 +439,42 @@ impl App {
                 )
             }
             Ok(Response::Switched(inv)) => {
+                let p = &PRODUCTS[&pid];
+                // Activate in this dialog bypasses the normal switch queue.
+                // Supersede the old restart choice even for an unlinked slot.
+                self.supersede_switch(pid, p.model, true);
                 self.switching.clear_local(pid);
+                let key = inv.key(inv.active).ok();
+                if !crate::catalog::restore::firmware_profiles(p.model) {
+                    if let Some(actual) = &key
+                        && let Some(selection) = self.catalog_slot_selection(p, inv.active)
+                        && selection.slot.matches(actual)
+                        && self.library.products[&p.model]
+                            .entries
+                            .contains_key(&selection.name)
+                    {
+                        // Older links only carried a label. Pin the identity
+                        // the user just selected, as the header selector does.
+                        if selection.slot != *actual && !storage::bluetooth(pid) {
+                            let mut next = self.library.clone();
+                            next.products
+                                .entry(p.model)
+                                .or_default()
+                                .stored_slots
+                                .insert(inv.active, actual.clone());
+                            self.update_library(next);
+                        }
+                        self.remember_stored(&selection, actual.clone());
+                    } else {
+                        self.clear_resume(pid);
+                    }
+                }
                 if visible {
                     self.product.memory.active = None;
                     self.product.preview = false;
                     self.product.edit_locally = false;
-                    self.catalog_slot(pid, inv.active, inv.key(inv.active).ok());
                 }
+                self.catalog_slot(pid, inv.active, key);
                 let id = inv.active;
                 (inv, format!("Switched to slot {id}."))
             }
@@ -853,9 +882,7 @@ mod tests {
         use crate::catalog::units::Unit;
         use unsynapsed_engine::simulation::{dock, mock_with_inventory};
         for open in [true, false] {
-            let mut app = App::workspace(&Context::default());
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&Context::default());
             let pid = 0x00a8;
             let unit = Unit::new(DOCK, b"receiver", 1);
             let directory = |first| {
@@ -909,9 +936,7 @@ mod tests {
         for replaced in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             with_library_root(dir.path(), || {
-                let mut app = App::workspace(&Context::default());
-                let (worker, script) = Worker::scripted();
-                app.worker = worker;
+                let (mut app, script) = App::scripted(&Context::default());
                 app.test_desktop(&dir);
                 let pid = storage::joystick::PID;
                 let model = PRODUCTS[&pid].model;
@@ -937,7 +962,11 @@ mod tests {
                     pid,
                     inv.key(1).unwrap(),
                     Action::Select(2),
-                    104,
+                    104.into(),
+                    crate::worker::ShortcutPress {
+                        at: crate::hotkeys::DevicePress::Key(crate::hotkeys::PressTime::now()),
+                        generation: 0,
+                    },
                 ));
                 let Some((id, Job::SelectMap(..), _)) = script.next_request() else {
                     panic!("expected a scripted keymap selection")
@@ -969,9 +998,7 @@ mod tests {
     fn a_late_inventory_or_slot_change_cannot_restore_a_replacement_panel() {
         use crate::catalog::units::Unit;
         for activate in [false, true] {
-            let mut app = App::workspace(&Context::default());
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&Context::default());
             let pid = NAGA_V2;
             let unit = Unit::new(pid, b"catalog", 1);
             app.hardware.connected.push(pid);
@@ -1018,9 +1045,7 @@ mod tests {
         for while_reading in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             with_library_root(dir.path(), || {
-                let mut app = App::workspace(&Context::default());
-                let (worker, script) = Worker::scripted();
-                app.worker = worker;
+                let (mut app, script) = App::scripted(&Context::default());
                 app.test_desktop(&dir);
                 let pid = NAGA_V2;
                 app.hardware.connected.push(pid);

@@ -112,13 +112,14 @@ impl Request {
             ensure!(distance.is_none(), "Unsupported calibration mode");
             None
         };
+        let mut enabled = false;
         let mut started = false;
         let kind = u8::from(preset);
         let capture = (|| -> Result<Sample> {
             if let Some(s) = &mut smart {
                 s.start(&mut l, || self.signals.input.load(Acquire) == CANCEL)?;
             } else {
-                sensor.set(&mut l, 3, &[1])?;
+                sensor.set_tracked(&mut l, 3, &[1], || enabled = true)?;
             }
             // PixArt and Philips engines advance on the SET acknowledgement.
             // Only the Start notification below means collection has begun.
@@ -133,11 +134,12 @@ impl Request {
                     "Calibration canceled"
                 );
             }
-            if let Some(s) = &mut smart {
-                s.measuring();
-            }
-            started = true;
-            sensor.set(&mut l, 9, &[kind, 0])?;
+            sensor.set_tracked(&mut l, 9, &[kind, 0], || {
+                if let Some(s) = &mut smart {
+                    s.measuring();
+                }
+                started = true;
+            })?;
             let mut at = Instant::now();
             let mut collecting = false;
             let mut ended = false;
@@ -219,11 +221,12 @@ impl Request {
             Ok(())
         };
         // Some sensors report a clear bit throughout collection. A clear
-        // reading cannot excuse a rejected disable. Always attempt cleanup,
-        // then allow the applied configuration time to settle.
+        // reading cannot excuse a rejected disable. Clean up only the
+        // stages we may have started, then let the configuration settle.
         let disable = match smart {
             Some(s) => s.restore(&mut l),
-            None => sensor.set(&mut l, 3, &[0]),
+            None if enabled => sensor.set(&mut l, 3, &[0]),
+            None => Ok(()),
         };
         let restored = sensor.wait_stable(&mut l, false, 2).and_then(|stable| {
             ensure!(
@@ -406,6 +409,52 @@ mod cleanup_tests {
     use super::*;
     use crate::catalog::calibration::surfaces::tests::measuring_sensor;
     use crate::link::Transport;
+
+    #[test]
+    fn a_rejected_capture_does_not_stop_or_disable_another_measurement() -> Result<()> {
+        use crate::catalog::calibration::surfaces::tests::{intercept, sensor};
+        for focus in [false, true] {
+            for refused in [3, 9, 11] {
+                if !focus && refused == 11 {
+                    continue;
+                }
+                let (link, writes) = if focus {
+                    sensor(0x7b, [0, 4], None)
+                } else {
+                    measuring_sensor(vec![12, 13, 2, 0, 0, 0, 0, 54])
+                };
+                let mut link = intercept(link, move |reply| {
+                    if reply[7] == refused {
+                        reply[0] = 3;
+                    }
+                });
+                let dev = Sensor::open(&mut link)?;
+                let (_handle, request) = Request::new(
+                    link.pid,
+                    Mat {
+                        key: "Cloth".into(),
+                        level: 2,
+                        landing: None,
+                        sample: None,
+                    },
+                );
+                let result = request.capture(
+                    link,
+                    &dev,
+                    false,
+                    focus.then_some(Distances::Standard(2)),
+                    |_| panic!("a rejected capture never starts"),
+                );
+                assert!(result.is_err());
+                let log = writes.borrow();
+                assert_eq!(log.iter().filter(|w| w.0 == refused).count(), 1, "{log:?}");
+                if refused == 9 {
+                    assert_eq!(log.last(), Some(&(3, vec![0])));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[derive(Clone, Copy)]
     enum Fault {

@@ -202,6 +202,24 @@ impl App {
             || self.onboard.is_some()
     }
 
+    /// Keyboard and tray commands can arrive outside the current dialog.
+    /// Keep its editor in place until the user answers or recording ends.
+    pub(super) fn modal_input_blocked(&self) -> bool {
+        self.navigation_blocked()
+            || self.confirmation.is_some()
+            || self.desk.message.is_some()
+            || !self.desk.cooling_alerts.is_empty()
+            || self.confirming_exit()
+            || self.closing
+            || self.exit_after_io
+            || self.close_after_edits
+            || self.macro_update_open()
+            || self.recorder.is_some()
+            || self.editor.game_take.is_some()
+            || self.profile_removal.is_some()
+            || self.profile_name.is_some()
+    }
+
     pub(super) fn change_device(&mut self, dest: Destination) {
         if self.navigation_blocked() || self.defer_assignment(assignment::Leave::Physical(dest)) {
             return;
@@ -301,6 +319,10 @@ impl App {
         std::mem::swap(&mut self.temperatures, &mut other.temperatures);
         std::mem::swap(&mut self.updates, &mut other.updates);
         std::mem::swap(&mut self.desk.tabs, &mut other.desk.tabs);
+        std::mem::swap(
+            &mut self.desk.cooling_alerts,
+            &mut other.desk.cooling_alerts,
+        );
         self.desk.exchange_history(&mut other.desk);
     }
 }
@@ -612,6 +634,10 @@ impl Window {
             app.devices.device_lighting_unsaved = self.main.devices.device_lighting_unsaved;
             if Some(unit) != active {
                 Scope::Device(unit).run(|| app.background(ctx, allow_startup));
+                self.main
+                    .desk
+                    .cooling_alerts
+                    .append(&mut app.desk.cooling_alerts);
             }
             if recheck {
                 Scope::Device(unit).run(|| app.recheck_paired(unit));
@@ -672,6 +698,10 @@ impl Window {
 
         if let Some(unit) = active {
             let app = self.peers.get_mut(&unit).unwrap();
+            // A Blade may still be driving the fans in a background editor.
+            app.desk
+                .cooling_alerts
+                .append(&mut self.main.desk.cooling_alerts);
             app.devices.detached = !root_available || !units.contains(&unit);
             app.devices
                 .endpoints
@@ -906,7 +936,7 @@ impl Window {
                 if !close && request == Some(CaptureRequest::StopAppMic) {
                     app.close_app_mic(false);
                 } else {
-                    app.close_audio_inputs(to_tray);
+                    app.close_live_inputs(to_tray);
                 }
             }
         }
@@ -914,7 +944,7 @@ impl Window {
     fn tray_choice(&mut self, item: crate::tray::Item) {
         // Open bypasses the profile switch checks, so guard even when the
         // menu points at the current editor. Show the existing dialog.
-        if self.foreground(|a| a.navigation_blocked()) {
+        if self.foreground(|a| a.modal_input_blocked()) {
             return;
         }
         if item.unit.is_some_and(|unit| {
@@ -1278,6 +1308,7 @@ impl eframe::App for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod cooling;
     mod desktop_inputs;
 
     fn offline_editor(
@@ -1816,6 +1847,31 @@ mod tests {
     }
 
     #[test]
+    fn tray_open_cannot_navigate_behind_a_confirmation_in_the_current_workspace() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let pid = 0xc4;
+        window.main.hardware.discovered(Ok(vec![pid]));
+        window
+            .main
+            .hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"mouse", 1));
+        let open = window
+            .main
+            .tray_items()
+            .into_iter()
+            .find(|row| row.action == crate::tray::Action::Open)
+            .unwrap();
+        window.main.confirmation = Some(Job::StopPairing);
+        window.tray_choice(open.clone());
+        assert!(window.main.page == Screen::Dashboard);
+        assert!(window.main.confirmation.take().is_some());
+        window.tray_choice(open);
+        assert!(window.main.page == Screen::Product);
+    }
+
+    #[test]
     fn primary_tray_rows_expire_before_switching_workspaces_or_opening_an_editor() {
         use crate::tray::Action;
         let ctx = Context::default();
@@ -1840,7 +1896,7 @@ mod tests {
         let rows = window.main.tray_items();
         assert!(
             rows.iter()
-                .any(|row| matches!(row.action, Action::Local(_)))
+                .any(|row| matches!(row.action, Action::Local { .. }))
         );
         assert!(rows.iter().any(|row| row.action == Action::Open));
         for language in Language::ALL {
@@ -1897,7 +1953,7 @@ mod tests {
             window.peers[&unit]
                 .tray_items()
                 .into_iter()
-                .find(|i| matches!(i.action, Action::Local(_)))
+                .find(|i| matches!(i.action, Action::Local { .. }))
                 .unwrap()
         };
         let (a, b) = (choice(first), choice(second));

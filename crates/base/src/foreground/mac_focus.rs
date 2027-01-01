@@ -2,6 +2,26 @@
 //! on different threads. Keep one comparable window and issue a fresh token
 //! whenever the observed focus changes, even within the same application.
 
+// AXError.h. Only an explicitly missing window permits mouse-only fallback.
+const ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const NOT_IMPLEMENTED: i32 = -25208;
+const NO_VALUE: i32 = -25212;
+
+pub(super) fn fullscreen(value: Result<bool, i32>) -> Option<bool> {
+    match value {
+        Ok(full) => Some(full),
+        // Ordinary windows need not export AXFullScreen. A failed query,
+        // however, must not end Gaming Mode or revert Smart Polling.
+        Err(ATTRIBUTE_UNSUPPORTED | NOT_IMPLEMENTED | NO_VALUE) => Some(false),
+        Err(_) => None,
+    }
+}
+
+pub(super) fn bounds(rect: [f64; 4]) -> Option<[i32; 4]> {
+    let rect = crate::pointer::mac_coordinates(rect)?;
+    (rect[2] > 0 && rect[3] > 0).then_some(rect)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Window(u64),
@@ -46,7 +66,7 @@ impl<W: PartialEq> Identity<W> {
             Ok(window) => window,
             // kAXErrorAttributeUnsupported and kAXErrorNoValue for
             // AXFocusedWindow only. Never give this target to a macro.
-            Err(-25205 | -25212) => return Some(Focus::MouseApp(pid)),
+            Err(ATTRIBUTE_UNSUPPORTED | NO_VALUE) => return Some(Focus::MouseApp(pid)),
             Err(_) => return None,
         };
         if !previous.is_some_and(|(p, prior)| p == pid && prior == window) {
@@ -63,6 +83,34 @@ impl<W: PartialEq> Identity<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_fullscreen_support_differs_from_a_failed_focus_query() {
+        for full in [true, false] {
+            assert_eq!(fullscreen(Ok(full)), Some(full));
+        }
+        for unsupported in [-25205, -25208, -25212] {
+            assert_eq!(fullscreen(Err(unsupported)), Some(false));
+        }
+        for failed in [-25204, -25211, -25202, -25200] {
+            assert_eq!(fullscreen(Err(failed)), None);
+        }
+    }
+
+    #[test]
+    fn ax_geometry_preserves_negative_origins_and_rejects_invalid_values() {
+        let valid = [-50.5, 30.25, 1280.0, 910.0];
+        assert_eq!(bounds(valid), Some([-50, 30, 1280, 910]));
+        for i in 0..4 {
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20] {
+                let mut rect = valid;
+                rect[i] = invalid;
+                assert_eq!(bounds(rect), None);
+            }
+        }
+        assert_eq!(bounds([0.0, 0.0, 0.0, 1.0]), None);
+        assert_eq!(bounds([0.0, 0.0, 1.0, -1.0]), None);
+    }
 
     #[test]
     fn ax_window_identity_uses_equality_even_with_colliding_hashes() {
@@ -91,7 +139,7 @@ mod tests {
         let first = state.observe(query);
         assert!(first.and_then(Focus::window).is_some());
         assert!(first.and_then(Focus::mouse_app).is_none());
-        for error in [-25204, -25211, -25200] {
+        for error in [-25204, -25211, -25200, -25208] {
             assert_eq!(state.observe(Some((42, Err(error)))), None);
         }
         assert_ne!(state.observe(query), first);

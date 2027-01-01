@@ -27,9 +27,7 @@ fn unplugging_a_shared_dock_does_not_move_a_mouse_edit_to_the_cable_or_keyboard(
         let dir = tempfile::tempdir().unwrap();
         with_library_root(dir.path(), || {
             let ctx = Context::default();
-            let mut app = App::workspace(&ctx);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&ctx);
             app.test_desktop(&dir);
             let scan = |app: &mut App, inventory| {
                 script.deliver(None, Reply::Products(Ok(inventory), false));

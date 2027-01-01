@@ -11,7 +11,7 @@ pub(super) struct Playback {
 
 impl Playback {
     fn player<'a>(&self, scenes: &'a mut Bank) -> Option<&'a mut Player> {
-        scenes.0.values_mut().find(|p| {
+        scenes.players.values_mut().find(|p| {
             p.token == self.token
                 && p.link.pid == self.unit.pid
                 && p.arrival == Some(self.unit)
@@ -33,7 +33,7 @@ impl Request {
             && !unit.bluetooth
             && self.scene.is_some_and(|token| {
                 token != 0
-                    && scenes.0.values().any(|p| {
+                    && scenes.players.values().any(|p| {
                         p.link.pid == self.pid
                             && p.token == token
                             && p.game.is_none()
@@ -214,14 +214,14 @@ pub(in crate::catalog::scenes) fn exercise_playback(unit: Unit, scenes: &mut Ban
                 Instant::now(),
                 Update::Desktop,
             )?;
-            assert_eq!(scenes.0.values().next().unwrap().scale, 0);
+            assert_eq!(scenes.players.values().next().unwrap().scale, 0);
         }
         // A key or pointer event wakes an idle desktop. A dark display wins.
         rules.advance(scenes, signal(0, true), Instant::now(), Update::Desktop)?;
-        assert_eq!(scenes.0.values().next().unwrap().scale, 0);
+        assert_eq!(scenes.players.values().next().unwrap().scale, 0);
         rules.advance(scenes, signal(0, false), Instant::now(), Update::Desktop)?;
         scenes.tick()?;
-        assert_eq!(scenes.0.values().next().unwrap().scale, 100);
+        assert_eq!(scenes.players.values().next().unwrap().scale, 100);
         // An unreadable desktop must not leave a dark player under a
         // discarded rule. Restore scaling only on the exact same session.
         rules.advance(scenes, signal(0, true), Instant::now(), Update::Desktop)?;
@@ -230,14 +230,14 @@ pub(in crate::catalog::scenes) fn exercise_playback(unit: Unit, scenes: &mut Ban
                 .advance(scenes, Activity::default(), Instant::now(), Update::Desktop)
                 .is_err()
         );
-        assert_eq!(scenes.0.values().next().unwrap().scale, 100);
+        assert_eq!(scenes.players.values().next().unwrap().scale, 100);
         assert!(!rules.has_session(pid));
         rules.change_playback(request.clone(), scenes, signal(0, false))?;
-        scenes.0.values_mut().next().unwrap().token += 1;
+        scenes.players.values_mut().next().unwrap().token += 1;
         rules.advance(scenes, signal(0, true), Instant::now(), Update::Desktop)?;
         assert!(!rules.has_session(pid));
-        assert_eq!(scenes.0.values().next().unwrap().scale, 100);
-        scenes.0.values_mut().next().unwrap().token = token;
+        assert_eq!(scenes.players.values().next().unwrap().scale, 100);
+        scenes.players.values_mut().next().unwrap().token = token;
         rules.change_playback(request.clone(), scenes, signal(0, false))?;
         request.target = None;
         let stale = Request {

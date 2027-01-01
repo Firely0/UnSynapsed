@@ -7,6 +7,8 @@ use crate::device::{
 };
 use crate::simulation::mock_with_inventory;
 
+mod queued;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Before,
@@ -84,6 +86,101 @@ fn updated(s: &mut Session, job: Job, expected: SaveResult) -> Result<Box<Snapsh
 }
 
 #[test]
+fn live_edits_recheck_identity_after_the_last_setting_read() {
+    for read in [[4, 0x86], [7, 0x83], [7, 0x81]] {
+        let identity = Rc::new(std::cell::Cell::new(47));
+        let (mut session, writes) = recording_session(two_slot_mouse_with_identity(
+            Rc::new(std::cell::Cell::new(2)),
+            false,
+            identity.clone(),
+        ));
+        let replacement = identity.clone();
+        inject(&mut session, move |_, command, _| {
+            if command[..2] == read {
+                replacement.set(48);
+            }
+            Ok(())
+        });
+        let job = Job::Edit(
+            DOCK,
+            EditTarget::Live(session.observed_key.clone().unwrap()),
+            if read[0] == 4 {
+                Area::Sensor
+            } else {
+                Area::Power
+            },
+            Box::new(Profile {
+                stages: vec![[1600; 2]],
+                active: 0,
+                sleep: 420,
+                low: 20,
+                ..Default::default()
+            }),
+            Fields {
+                dpi: read[0] == 4,
+                sleep: read[1] == 0x83,
+                low: read[1] == 0x81,
+                ..Default::default()
+            },
+        );
+        let (result, _, evidence) = session.dispatch_report(job);
+        assert_eq!(identity.get(), 48);
+        assert!(writes.borrow().is_empty(), "{read:?}: {writes:?}");
+        assert!(result.is_err());
+        assert_eq!(evidence, Some(WriteEvidence::NotSent));
+    }
+}
+
+#[test]
+fn dock_lighting_needs_no_mouse_header_and_cannot_authorize_a_mouse_edit() -> Result<()> {
+    let (mut session, writes) =
+        recording_session(two_slot_mouse(Rc::new(std::cell::Cell::new(2)), false));
+    session.observed_key = None;
+    inject(&mut session, |_, command, _| {
+        if command[..2] == [5, 0x88] {
+            anyhow::bail!("Mouse header unavailable")
+        }
+        Ok(())
+    });
+    let mut assignment = local_assignment(65);
+    assignment.target = EditTarget::Dock(2);
+    assert!(session.dispatch(Job::Assign(assignment, true)).is_err());
+    let wrong = Job::Edit(
+        DOCK,
+        EditTarget::Dock(2),
+        Area::Sensor,
+        Box::default(),
+        Fields {
+            dpi: true,
+            ..Default::default()
+        },
+    );
+    assert!(session.dispatch(wrong).is_err());
+    assert!(writes.borrow().is_empty());
+
+    let snap = session.link.as_mut().unwrap().snapshot(false)?;
+    assert!(snap.active_key().is_none());
+    let mut profile = snap.editor(Target::Dock);
+    let mut baseline = [(0, Light::default()); 4];
+    baseline[0] = (DOCK_ZONE, snap.stored_lights[&DOCK_ZONE]);
+    profile.lights.get_mut(&DOCK_ZONE).unwrap().level = 23;
+    let job = Job::Edit(
+        DOCK,
+        EditTarget::Dock(2),
+        Area::Lights,
+        Box::new(profile),
+        Fields {
+            zones: 1 << DOCK_ZONE,
+            baseline: Some(baseline),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(session.dispatch(job)?, Reply::Updated(..)));
+    assert_eq!(*writes.borrow(), [[15, 2], [15, 4]]);
+    Ok(())
+}
+
+#[test]
 fn power_uses_only_the_current_requested_fields_and_never_reuses_a_receipt() -> Result<()> {
     for pid in [WIRED, DONGLE, DOCK] {
         for (low, sleep, expected) in [
@@ -114,7 +211,7 @@ fn power_uses_only_the_current_requested_fields_and_never_reuses_a_receipt() -> 
             };
             let job = Job::Edit(
                 pid,
-                EditTarget::Live(1),
+                EditTarget::Live(Slot::named(1, "Default")),
                 Area::Power,
                 Box::new(profile),
                 Fields {
@@ -183,7 +280,13 @@ fn receiver_requires_the_requested_selectors_and_ignores_unrelated_banks() -> Re
             ..Default::default()
         };
         let job = if fault == 4 {
-            Job::Edit(DOCK, EditTarget::Live(1), Area::Sensor, Box::new(p), f)
+            Job::Edit(
+                DOCK,
+                EditTarget::Live(Slot::named(1, "Default")),
+                Area::Sensor,
+                Box::new(p),
+                f,
+            )
         } else {
             stored(Area::Sensor, p, f)
         };
@@ -296,7 +399,7 @@ fn stored_and_live_buttons_and_wheels_use_their_own_destinations() -> Result<()>
         let target = if stored {
             EditTarget::Stored(Slot::named(1, "Default"))
         } else {
-            EditTarget::Live(1)
+            EditTarget::Live(Slot::named(1, "Default"))
         };
         for button in [false, true] {
             let (mut session, writes) = recording_session(mock_with_inventory());
@@ -393,6 +496,26 @@ fn local() -> profiles::Local {
         },
         macros: vec![],
     }
+}
+
+// Exercise the desktop request boundary as well as the final device checks.
+fn dispatch_edit(s: &mut Session, request: Request, sleeping: bool) -> Result<Reply> {
+    let id = request.id;
+    let (tx, rx) = channel();
+    let accepted = s.preflight(request, (sleeping, 0), &|done, reply| {
+        assert_eq!(done, id);
+        tx.send(reply).unwrap()
+    });
+    let Some(request) = accepted else {
+        let reply = rx.try_recv()?;
+        assert!(rx.try_recv().is_err());
+        return Ok(reply);
+    };
+    assert!(rx.try_recv().is_err());
+    s.before_lighting_change(&request.job)?;
+    on_unit(request.arrival, || {
+        s.dispatch_editor(request.job, &|_| unreachable!()).0
+    })
 }
 
 #[test]
@@ -515,6 +638,9 @@ fn live_activation_and_stored_stages_do_not_verify_one_another() -> Result<()> {
 #[test]
 fn pending_sleep_blocks_the_queued_color_transfer_and_its_early_restoration() -> Result<()> {
     let (mut state, writes) = recording_session(mock_with_inventory());
+    let unit = crate::catalog::units::Unit::new(DOCK, b"receiver", 1);
+    state.usb.push(DOCK);
+    state.arrivals.insert(DOCK, unit);
     let p = Profile {
         lights: [(
             4,
@@ -527,24 +653,32 @@ fn pending_sleep_blocks_the_queued_color_transfer_and_its_early_restoration() ->
         .into(),
         ..Default::default()
     };
-    let request = Request {
+    let request = || Request {
         id: RequestId(1),
-        arrival: None,
-        job: Job::Apply(Area::Lights, Box::new(p.clone()), vec![]),
+        arrival: Some(unit),
+        job: Job::Apply(
+            Area::Lights,
+            Box::new(p.clone()),
+            ApplyInputs {
+                bank: Some((DOCK, Slot::named(1, "Default"))),
+                ..Default::default()
+            },
+        ),
     };
-    assert!(state.current_request(&request));
+    assert!(state.current_request(&request()));
     let sleep = Profile {
         options: LightOptions {
             sleep_off: true,
             ..Default::default()
         },
-        ..p
+        ..p.clone()
     };
     let link = state.link.as_mut().unwrap();
     state.lighting.enable(link, &sleep)?;
     #[cfg(target_os = "linux")]
+    let post = state.adaptive.simulate_power();
+    #[cfg(target_os = "linux")]
     {
-        let post = state.adaptive.simulate_power();
         let (delay, _) = std::os::unix::net::UnixStream::pair()?;
         post(Some(delay.into()));
         state.linux_power(false, PowerCheck::Running, &|_| ())?;
@@ -555,25 +689,38 @@ fn pending_sleep_blocks_the_queued_color_transfer_and_its_early_restoration() ->
         .power_event(link, PowerEvent::Sleep, |_, _| Ok(()))?;
     assert_eq!(state.link.as_mut().unwrap().read_light_raw(4, 0)?.1, 0);
     writes.borrow_mut().clear();
-    let (tx, rx) = channel();
     let desktop = cfg!(not(target_os = "linux"));
-    if let Some(request) = state.preflight(request, (desktop, 0), &|id, reply| {
-        tx.send((id, reply)).unwrap()
-    }) {
-        state.before_lighting_change(&request.job)?;
-        let _ = state.dispatch_editor(request.job, &|_| unreachable!());
-    }
+    let reply = dispatch_edit(&mut state, request(), desktop)?;
     assert!(
         writes.borrow().is_empty(),
         "Unexpected SETs {:?}",
         writes.borrow()
     );
-    assert!(matches!(
-        rx.try_recv()?,
-        (RequestId(1), Reply::Error(e)) if e == LIGHTING_PAUSED
-    ));
+    assert!(matches!(reply, Reply::Error(e) if e == LIGHTING_PAUSED));
     assert!(state.lighting.sleeping(Target::Mouse));
     assert_eq!(state.link.as_mut().unwrap().read_light_raw(4, 0)?.1, 0);
+
+    // Reissuing the same settings after wake must reach the stored bank.
+    #[cfg(target_os = "linux")]
+    {
+        post(None);
+        state.linux_power(false, PowerCheck::Running, &|_| ())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    state.lighting.power_event(
+        state.link.as_mut().unwrap(),
+        PowerEvent::Wake,
+        |_, _| Ok(()),
+    )?;
+    writes.borrow_mut().clear();
+    assert!(matches!(
+        dispatch_edit(&mut state, request(), false)?,
+        Reply::Updated(..)
+    ));
+    assert!(!writes.borrow().is_empty());
+    let (stored, _) = state.link.as_mut().unwrap().read_light_raw(4, 1)?;
+    assert_eq!(stored.level, p.lights[&4].level);
+    assert_eq!(stored.effect, p.lights[&4].effect);
     Ok(())
 }
 
@@ -634,7 +781,14 @@ fn native_dimming_dock_effects_and_explicit_applies_are_checked_separately() -> 
         });
         updated(
             &mut session,
-            Job::Apply(Area::Lights, Box::new(p), vec![]),
+            Job::Apply(
+                Area::Lights,
+                Box::new(p),
+                ApplyInputs {
+                    bank: (id != DOCK_ZONE).then(|| (DOCK, Slot::named(1, "Default"))),
+                    ..Default::default()
+                },
+            ),
             expected,
         )?;
     }
@@ -746,7 +900,7 @@ fn a_receiver_replacement_cannot_confirm_a_same_pid_mouse_edit() {
     session.rate = Some(session.link.as_mut().unwrap().polling().unwrap());
     let job = Job::Edit(
         DONGLE,
-        EditTarget::Live(1),
+        EditTarget::Live(Slot::named(1, "Default")),
         Area::Power,
         Box::new(Profile {
             low: 20,
@@ -775,7 +929,7 @@ fn a_malformed_wheel_reply_cannot_confirm_a_clamped_value() -> Result<()> {
     });
     let job = Job::Edit(
         DOCK,
-        EditTarget::Live(1),
+        EditTarget::Live(Slot::named(1, "Default")),
         Area::Wheel,
         Box::new(Profile {
             speed: 4,
@@ -804,7 +958,7 @@ fn a_missing_active_mode_bit_cannot_be_repaired_into_a_verified_save() -> Result
         });
         let job = Job::Edit(
             DOCK,
-            EditTarget::Live(1),
+            EditTarget::Live(Slot::named(1, "Default")),
             Area::Wheel,
             Box::new(Profile {
                 enabled: requested,
@@ -844,7 +998,7 @@ fn a_slot_change_observed_during_polling_invalidates_the_whole_refresh() {
         });
         let job = Job::Edit(
             pid,
-            EditTarget::Live(1),
+            EditTarget::Live(Slot::named(1, "Default")),
             Area::Wheel,
             Box::new(Profile {
                 speed: 3,

@@ -29,7 +29,7 @@ pub(in crate::ui) struct Switches {
     error: String,
     selected: BTreeSet<String>,
     separate: bool,
-    drag: Option<(Pos2, BTreeSet<String>)>,
+    drag: Option<SelectionDrag<String>>,
     depth: bool,
     priority: priority::Editor,
     behavior: behavior::Editor,
@@ -50,6 +50,13 @@ impl Switches {
         .then_some(&live.values.gaming)
     }
 }
+
+pub(super) struct SelectionDrag<T> {
+    origin: Pos2,
+    base: BTreeSet<T>,
+    last_frame: u64,
+}
+
 impl boards::Board {
     pub(super) fn drag_selection<T: Clone + Ord>(
         &self,
@@ -57,48 +64,62 @@ impl boards::Board {
         bounds: Rect,
         items: impl Iterator<Item = (usize, T)>,
         selected: &mut BTreeSet<T>,
-        drag: &mut Option<(Pos2, BTreeSet<T>)>,
+        drag: &mut Option<SelectionDrag<T>>,
     ) -> (bool, bool) {
-        let (pos, pressed, release, add, down, focus) = ui.input(|i| {
+        let (pos, pressed, origin, add, down, cancelled) = ui.input(|i| {
+            let down = i.pointer.primary_down();
             (
-                i.pointer.interact_pos(),
+                if down {
+                    i.pointer.interact_pos()
+                } else {
+                    primary_release(i)
+                },
                 i.pointer.primary_pressed(),
-                i.pointer.primary_released(),
+                i.pointer.press_origin(),
                 i.modifiers.command || i.modifiers.ctrl,
-                i.pointer.primary_down(),
-                i.focused,
+                down,
+                edit_cancelled(i),
             )
         });
-        if pressed
-            && ui.ui_contains_pointer()
-            && let Some(pt) = pos.filter(|p| bounds.contains(*p))
-        {
-            *drag = Some((
-                pt,
-                if add {
-                    selected.clone()
-                } else {
-                    BTreeSet::new()
-                },
-            ));
+        // The board can disappear for a frame when changing tabs. A release
+        // after that gap must not extend the old selection.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let Some(pt) = pos.filter(|_| ui.is_enabled() && !cancelled) else {
+            *drag = None;
+            return (false, add);
+        };
+        if pressed {
+            *drag = origin
+                .filter(|p| {
+                    bounds.contains(*p) && ui.clip_rect().contains(*p) && ui.ui_contains_pointer()
+                })
+                .map(|origin| SelectionDrag {
+                    origin,
+                    base: if add {
+                        selected.clone()
+                    } else {
+                        BTreeSet::new()
+                    },
+                    last_frame: frame,
+                });
         }
-        let mut dragging = false;
-        if (down || release)
-            && focus
-            && let (Some((origin, base)), Some(pt)) = (&*drag, pos)
-            && origin.distance(pt) > 5.
-        {
-            let selection = Rect::from_two_pos(*origin, bounds.clamp(pt));
-            selected.clone_from(base);
+        let Some(active) = drag.as_mut().filter(|d| d.last_frame + 1 >= frame) else {
+            *drag = None;
+            return (false, add);
+        };
+        active.last_frame = frame;
+        let dragging = active.origin.distance(pt) > 5.;
+        if dragging {
+            let selection = Rect::from_two_pos(active.origin, bounds.clamp(pt));
+            selected.clone_from(&active.base);
             for (idx, id) in items {
                 if self.contains(idx) && selection.contains(self.bounds(idx).center()) {
                     selected.insert(id);
                 }
             }
-            dragging = true;
             border(ui, selection, 2, GREEN);
         }
-        if !down || !focus {
+        if !down {
             *drag = None;
         }
 
@@ -214,7 +235,7 @@ fn distance(ui: &mut Ui, label: &str, n: u8, min: u8, limit: u8, mixed: bool) ->
     });
     let enabled = ui.is_enabled();
     let held = scaled_amount(ui, label, &mut preview, min..=limit, 1, (" mm", 1), enabled);
-    if enabled && (held || prior.is_some()) && ui.input(|i| i.focused) {
+    if enabled && (held || prior.is_some()) && !ui.input(edit_cancelled) {
         if ui.input(|i| i.pointer.primary_down()) {
             let frame = ui.ctx().cumulative_frame_nr();
             ui.data_mut(|d| d.insert_temp(id, (frame, n, preview)));
@@ -935,6 +956,130 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_ranges_end_at_release_and_respect_interrupted_drags() {
+        use crate::ui::test_input;
+        let p = &PRODUCTS[&719];
+        let keys = ["KEY_A", "KEY_S", "KEY_D"].map(|id| {
+            p.layout()
+                .buttons
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.id == id)
+                .unwrap()
+        });
+        let ctx = Context::default();
+        let mut state = Switches::default();
+        let draw = |s: &mut Switches, events| {
+            let mut points = [Pos2::ZERO; 3];
+            let mut tap = None;
+            test_input::frame(&ctx, 880., events, |ui| {
+                let (bounds, _) = ui.allocate_exact_size(vec2(880., 300.), Sense::hover());
+                let mut board = boards::Board::new(ui, p.model, bounds, &keys);
+                points = keys.map(|(i, _)| board.bounds(i).center());
+                let (dragging, add) = board.drag_selection(
+                    ui,
+                    bounds,
+                    keys.iter().map(|(i, b)| (*i, b.id.clone())),
+                    &mut s.selected,
+                    &mut s.drag,
+                );
+                for (i, _) in keys {
+                    if board.show(ui, i, true, false, String::new()).1 && !dragging {
+                        tap = Some((i, add));
+                    }
+                }
+            });
+            (points, tap)
+        };
+        let ([a, s, d], _) = draw(&mut state, vec![]);
+        let inset = vec2(8., 8.);
+        let from = a - inset;
+        let to = s + inset;
+        let [hover, press, moved, release] = test_input::drag(from, to, PointerButton::Primary);
+        draw(&mut state, vec![hover, press]);
+        draw(&mut state, vec![Event::PointerMoved(a + inset)]);
+        assert_eq!(state.selected, ["KEY_A".into()].into());
+        draw(
+            &mut state,
+            vec![moved, release, Event::PointerMoved(d + inset)],
+        );
+        assert_eq!(state.selected, ["KEY_A".into(), "KEY_S".into()].into());
+        for interrupted in test_input::interruptions(to)
+            .into_iter()
+            .chain([vec![test_input::touch(TouchPhase::Cancel, to)], vec![]])
+        {
+            let [hover, press, moved, release] = test_input::drag(from, to, PointerButton::Primary);
+            draw(&mut state, vec![hover, press]);
+            draw(&mut state, vec![Event::PointerMoved(a + inset)]);
+            if interrupted.is_empty() {
+                test_input::frame(&ctx, 880., vec![], |_| {});
+            } else {
+                draw(&mut state, interrupted);
+            }
+            draw(&mut state, vec![moved, release]);
+            assert_eq!(state.selected, ["KEY_A".into()].into());
+            assert!(state.drag.is_none());
+        }
+        for event in test_input::mixed_drag(from, to) {
+            draw(&mut state, vec![event]);
+        }
+        assert_eq!(state.selected, ["KEY_A".into()].into());
+
+        // Ctrl adds to the original range, even if released before the pointer.
+        state.selected = ["KEY_D".into()].into();
+        let [hover, press, moved, release] = test_input::drag(from, to, PointerButton::Primary);
+        draw(
+            &mut state,
+            vec![Event::ModifiersChanged(Modifiers::CTRL), hover, press],
+        );
+        draw(
+            &mut state,
+            vec![Event::ModifiersChanged(Modifiers::NONE), moved],
+        );
+        draw(&mut state, vec![release, Event::PointerGone]);
+        assert_eq!(
+            state.selected,
+            ["KEY_A".into(), "KEY_S".into(), "KEY_D".into()].into()
+        );
+        for button in [PointerButton::Secondary, PointerButton::Primary] {
+            let [hover, press, _, release] = test_input::drag(s, s, button);
+            draw(
+                &mut state,
+                vec![Event::ModifiersChanged(Modifiers::CTRL), hover, press],
+            );
+            let (_, tap) = draw(&mut state, vec![release, Event::PointerMoved(d)]);
+            assert_eq!(
+                tap,
+                (button == PointerButton::Primary).then_some((keys[1].0, true))
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_keys_never_apply_the_actuation_distance() {
+        use crate::ui::test_input;
+        let ctx = Context::default();
+        let draw = |events| {
+            let mut edit = None;
+            let output = test_input::frame(&ctx, 430., events, |ui| {
+                edit = distance(ui, "Press", 13, 1, 40, true).or(edit);
+            });
+            (output, edit)
+        };
+        let from = test_input::handle(&draw(vec![]).0, 8.);
+        let to = from + vec2(90., 0.);
+        for events in test_input::interruptions(to).into_iter().chain([vec![]]) {
+            let [hover, press, drag, release] = test_input::drag(from, to, PointerButton::Primary);
+            assert!(draw(vec![hover, press]).1.is_none());
+            assert!(draw(vec![drag]).1.is_none());
+            let cancelled = !events.is_empty();
+            assert!(draw(events).1.is_none());
+            assert_eq!(draw(vec![release]).1.is_some(), !cancelled);
+            assert!(draw(vec![]).1.is_none());
+        }
+    }
 
     #[test]
     fn depth_and_direction_edits_preserve_other_mixed_values() {

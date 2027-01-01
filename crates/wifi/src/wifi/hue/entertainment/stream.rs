@@ -149,27 +149,56 @@ fn run(b: &Bridge, area: &Area, show: Show, state: Arc<State>) -> Result<()> {
     if state.stopped() {
         return Ok(());
     }
-    b.action(area, true)?;
-    let outcome = runtime.block_on(async {
-        if state.stopped() {
-            return Ok(());
-        }
-        let socket = tokio::net::UdpSocket::from_std(socket)?;
-        let connection = timeout(
-            Duration::from_secs(6),
-            DTLSConn::new(Arc::new(socket), config(&app, key), true, None),
-        )
-        .await
-        .context("Hue did not start streaming in time")?
-        .map_err(|_| {
-            anyhow::anyhow!("Hue could not start an authenticated stream. Reconnect or pair again.")
-        })?;
-        let sent = play(&connection, b, area, &app, &state, show, meter).await;
-        let _ = timeout(Duration::from_secs(1), connection.close()).await;
-        sent
-    });
-    state.active.store(false, Ordering::Release);
-    let release = b.release(area, &app);
+    let stream = || {
+        runtime.block_on(async {
+            if state.stopped() {
+                return Ok(());
+            }
+            let socket = tokio::net::UdpSocket::from_std(socket)?;
+            let connection = timeout(
+                Duration::from_secs(6),
+                DTLSConn::new(Arc::new(socket), config(&app, key), true, None),
+            )
+            .await
+            .context("Hue did not start streaming in time")?
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Hue could not start an authenticated stream. Reconnect or pair again."
+                )
+            })?;
+            let sent = play(&connection, b, area, &app, &state, show, meter).await;
+            let _ = timeout(Duration::from_secs(1), connection.close()).await;
+            sent
+        })
+    };
+    let release = |confirmed| {
+        state.active.store(false, Ordering::Release);
+        area.release(&b.current(area)?, &app, confirmed, || {
+            area.confirm_action(b.submit_action(area, false)?)
+        })
+    };
+    after_start(area, b.submit_action(area, true), stream, release)
+}
+
+// An unsubmitted or refused Start cannot own an area, even if another
+// instance uses the same application ID. A lost reply still requires a
+// guarded release. Never retry Start or open DTLS on failure.
+fn after_start(
+    area: &Area,
+    submitted: Result<impl std::io::Read + std::io::Write>,
+    stream: impl FnOnce() -> Result<()>,
+    release: impl FnOnce(bool) -> Result<()>,
+) -> Result<()> {
+    let start = area.confirm_action(submitted?);
+    if start
+        .as_ref()
+        .is_err_and(|error| error.is::<super::super::Refused>())
+    {
+        return start;
+    }
+    let confirmed = start.is_ok();
+    let outcome = start.and_then(|()| stream());
+    let release = release(confirmed);
     match (outcome, release) {
         (Err(err), Err(other)) => bail!("{err:#}. {other:#}"),
         (result, other) => result.and(other),
@@ -370,6 +399,80 @@ mod tests {
         let mut e = room();
         e.channels[0].position.z = 1.2;
         assert!(area(e, [1; 32]).is_err());
+    }
+
+    #[test]
+    fn only_a_submitted_and_possibly_accepted_start_checks_for_release() -> Result<()> {
+        use std::io::Cursor;
+        let selected = area(room(), [1; 32])?;
+        let response = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let success = response(&format!(
+            r#"{{"errors":[],"data":[{{"rid":"{AREA_ID}","rtype":"entertainment_configuration"}}]}}"#
+        ));
+        for (wire, release) in [
+            (None, None),
+            (Some("HTTP/1.1 403 Forbidden\r\n\r\n".into()), None),
+            (Some("HTTP/1.1 409 Conflict\r\n\r\n".into()), None),
+            (Some(response(r#"{"errors":[{}],"data":[]}"#)), None),
+            (Some(String::new()), Some(false)),
+            (Some(response("{")), Some(false)),
+            (Some(success), Some(true)),
+        ] {
+            let submitted = wire
+                .map(|s| Cursor::new(s.into_bytes()))
+                .context("Start was not sent");
+            let mut streamed = false;
+            let mut released = None;
+            let result = after_start(
+                &selected,
+                submitted,
+                || {
+                    streamed = true;
+                    Ok(())
+                },
+                |confirmed| {
+                    released = Some(confirmed);
+                    Ok(())
+                },
+            );
+            assert_eq!(streamed, release == Some(true));
+            assert_eq!(result.is_ok(), streamed);
+            assert_eq!(released, release);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_start_acknowledgement_only_releases_the_same_area_and_owner() -> Result<()> {
+        let selected = area(room(), [1; 32])?;
+        let no_stop = || panic!("unexpected Stop");
+        selected.release(&selected, APP_ID, false, no_stop)?;
+        let mut fresh = selected.clone();
+        fresh.busy = true;
+        assert!(selected.release(&fresh, APP_ID, false, no_stop).is_err());
+        fresh.owner = Some(AREA_ID.into());
+        assert!(selected.release(&fresh, APP_ID, false, no_stop).is_err());
+        fresh.owner = Some(APP_ID.into());
+        let mut stops = 0;
+        selected.release(&fresh, APP_ID, false, || {
+            stops += 1;
+            Ok(())
+        })?;
+        assert_eq!(stops, 1);
+        fresh.points.clear();
+        assert!(selected.release(&fresh, APP_ID, false, no_stop).is_err());
+        // A confirmed stream can still release its own area after a layout
+        // change, and a lost Stop must remain visible to the caller.
+        let error = selected
+            .release(&fresh, APP_ID, true, || bail!("lost Stop"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "The Hue Bridge did not confirm Stop");
+        Ok(())
     }
 
     #[test]

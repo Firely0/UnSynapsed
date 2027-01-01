@@ -155,10 +155,7 @@ pub(super) fn edit_region(
                     // A render alone must never silently rewrite stored edges.
                     ui.add_sized(
                         [column.min(available), 28.],
-                        DragValue::new(&mut rect[i])
-                            .range(range)
-                            .clamp_existing_to_range(false)
-                            .suffix("%"),
+                        numeric_drag(&mut rect[i], range, |field| field.suffix("%")),
                     );
                 });
             }
@@ -175,14 +172,14 @@ pub(super) fn edit_region(
         .on_hover_text(tr("Drag to select a screen region."));
     ui.painter().rect_filled(r, 3., Color32::from_gray(47));
     let origin = response.id.with("area-origin");
-    if response.drag_started()
-        && let Some(p) = ui.input(|i| i.pointer.press_origin())
-    {
+    let primary = primary_pointer(&response);
+    if primary && let Some(p) = edit_press(&response) {
         ui.data_mut(|d| d.insert_temp(origin, p));
     }
-    if (response.dragged() || response.drag_stopped())
+    if primary
+        && (response.dragged() || response.drag_stopped())
         && let Some(start) = ui.data(|d| d.get_temp::<Pos2>(origin))
-        && let Some(end) = response.interact_pointer_pos()
+        && let Some(end) = edit_position(&response)
     {
         let relative = |p| ((r.clamp(p) - r.min) / r.size()) * 100.;
         let (a, b) = (relative(start), relative(end));
@@ -193,7 +190,7 @@ pub(super) fn edit_region(
             rect[i + 2] = (upper[i].ceil() as i32).clamp(rect[i] + 1, 100);
         }
     }
-    if !response.dragged() {
+    if !primary || !response.dragged() {
         ui.data_mut(|d| d.remove::<Pos2>(origin));
     }
     let pos =
@@ -270,6 +267,10 @@ mod tests {
         let r = render(&ctx, &mut rect, Vec::new());
         let a = r.center() + r.size() * 0.25;
         let b = r.min - Vec2::splat(5.);
+        for event in crate::ui::test_input::drag(a, b, PointerButton::Secondary) {
+            render(&ctx, &mut rect, vec![event]);
+            assert_eq!(rect, [0, 0, 100, 100]);
+        }
         let pointer = |pos, pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -282,7 +283,11 @@ mod tests {
             vec![Event::PointerMoved(a), pointer(a, true)],
         );
         render(&ctx, &mut rect, vec![Event::PointerMoved(b)]);
-        render(&ctx, &mut rect, vec![pointer(b, false)]);
+        render(
+            &ctx,
+            &mut rect,
+            vec![pointer(b, false), Event::PointerMoved(a)],
+        );
         assert_eq!(rect, [0, 0, 75, 75]);
         render(&ctx, &mut rect, vec![Event::PointerMoved(a)]);
         assert_eq!(rect, [0, 0, 75, 75]);

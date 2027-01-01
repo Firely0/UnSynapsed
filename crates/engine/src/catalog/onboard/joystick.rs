@@ -50,43 +50,51 @@ impl State {
             read(l)? == *self,
             "Thumbstick mode changed since review. Refresh and try again."
         );
-        if let Err(error) = self.write(l, target) {
-            // A timeout can happen after a successful SET. Only undo values
-            // attributable to this change. Never blindly replay a write.
-            let restored = read(l).and_then(|now| {
+        let mut attempted = *self;
+        if let Err(error) = Self::write(l, &mut attempted, target) {
+            if attempted == *self {
+                return Err(error);
+            }
+            // A timed-out SET may have succeeded. Never undo a matching
+            // change to a field whose SET was refused or never sent.
+            let restored = read(l).and_then(|mut now| {
                 ensure!(
-                    (now.report == self.report || now.report == target.report)
-                        && (now.mapping == self.mapping || now.mapping == target.mapping),
+                    (now.report == self.report || now.report == attempted.report)
+                        && (now.mapping == self.mapping || now.mapping == attempted.mapping),
                     "Another controller changed the thumbstick mode"
                 );
-                now.write(l, *self)
+                Self::write(l, &mut now, *self)
             });
-            match restored {
-                Ok(()) => bail!("{error:#}. Previous thumbstick mode restored."),
-                Err(reason) => bail!(
-                    "{error:#}. Could not verify restoration of the previous thumbstick mode. {reason:#}"
-                ),
-            }
+            return Err(match restored {
+                Ok(()) => error.context("Previous thumbstick mode restored"),
+                Err(reason) => error.context(format!(
+                    "Could not verify restoration of the previous thumbstick mode. {reason:#}"
+                )),
+            });
         }
         Ok(target)
     }
 
-    fn write(&self, l: &mut Link, target: Self) -> Result<()> {
-        let mut now = *self;
+    fn write(l: &mut Link, attempted: &mut Self, target: Self) -> Result<()> {
+        let mut now = *attempted;
         if now.report != target.report {
-            l.request(TX, 2, 0x38, 1, &[target.report])?;
+            l.set_tracked(TX, (2, 0x38), &[target.report], || {
+                attempted.report = target.report;
+            })?;
             now = read(l)?;
             ensure!(
                 now.report == target.report,
                 "Thumbstick report mode did not change"
             );
             ensure!(
-                now.mapping == self.mapping || now.mapping == target.mapping,
+                now.mapping == attempted.mapping || now.mapping == target.mapping,
                 "Thumbstick mapping changed during the write"
             );
         }
         if now.mapping != target.mapping {
-            l.request(TX, 2, 0x39, 2, &[PROFILE, target.mapping])?;
+            l.set_tracked(TX, (2, 0x39), &[PROFILE, target.mapping], || {
+                attempted.mapping = target.mapping;
+            })?;
             now = read(l)?;
         }
         ensure!(
@@ -100,13 +108,19 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::Transport;
+    use crate::link::{DeviceStatus, Transport};
     use std::{cell::RefCell, rc::Rc};
+
+    enum Reply {
+        Lost,
+        Status(u8),
+        SetMapping { value: u8, status: u8 },
+    }
 
     struct Keypad {
         state: State,
         writes: Rc<RefCell<Vec<u8>>>,
-        fail_once: u8,
+        once: Option<(u8, Reply)>,
         reply: [u8; 90],
     }
 
@@ -130,20 +144,26 @@ mod tests {
         }
 
         fn recv(&mut self) -> Result<[u8; 90]> {
-            if self.fail_once == self.reply[7] {
-                self.fail_once = 0;
-                bail!("Lost reply");
+            if let Some((_, reply)) = self.once.take_if(|(op, _)| *op == self.reply[7]) {
+                self.reply[0] = match reply {
+                    Reply::Lost => bail!("Lost reply"),
+                    Reply::Status(status) => status,
+                    Reply::SetMapping { value, status } => {
+                        self.state.mapping = value;
+                        status
+                    }
+                };
             }
             Ok(self.reply)
         }
     }
 
-    fn keypad(report: u8, mapping: u8, fail_once: u8) -> (Link, Rc<RefCell<Vec<u8>>>) {
+    fn keypad(report: u8, mapping: u8, once: Option<(u8, Reply)>) -> (Link, Rc<RefCell<Vec<u8>>>) {
         let writes = Rc::new(RefCell::new(Vec::new()));
         let io = Box::new(Keypad {
             state: State { report, mapping },
             writes: writes.clone(),
-            fail_once,
+            once,
             reply: [0; 90],
         });
         (Link { pid: PID, io }, writes)
@@ -151,7 +171,7 @@ mod tests {
 
     #[test]
     fn switching_checks_the_snapshot_and_writes_only_changes() -> Result<()> {
-        let (mut l, writes) = keypad(0, 0, 0);
+        let (mut l, writes) = keypad(0, 0, None);
         let analog = read(&mut l)?;
         assert_eq!(analog.label(), "Analog");
         assert!(analog.apply(&mut l, 3).is_err());
@@ -171,7 +191,7 @@ mod tests {
     #[test]
     fn both_commands_recover_from_a_lost_acknowledgment() -> Result<()> {
         for op in [0x38, 0x39] {
-            let (mut l, writes) = keypad(0, 0, op);
+            let (mut l, writes) = keypad(0, 0, Some((op, Reply::Lost)));
             let before = read(&mut l)?;
             assert!(before.apply(&mut l, 2).is_err());
             assert_eq!(read(&mut l)?, before);
@@ -181,9 +201,56 @@ mod tests {
     }
 
     #[test]
+    fn refused_writes_do_not_own_matching_thumbstick_changes() -> Result<()> {
+        // The mock applies our target before returning an error, as if
+        // another editor had selected the same value.
+        for (report, mapping, expected) in [
+            (0, 0, &[0x38][..]),
+            (0, 0, &[0x38, 0x39]),
+            (1, 1, &[0x39]),
+            (0, 2, &[0x38]),
+        ] {
+            let op = *expected.last().unwrap();
+            for status in [3, 4, 5] {
+                let (mut l, writes) = keypad(report, mapping, Some((op, Reply::Status(status))));
+                let before = read(&mut l)?;
+                let err = before.apply(&mut l, 2).unwrap_err();
+                let now = read(&mut l)?;
+                if status == 4 {
+                    assert_eq!(now, before);
+                } else {
+                    assert_eq!(now.report, 1);
+                    assert_eq!(now.mapping, if op == 0x39 { 2 } else { mapping });
+                    assert_eq!(writes.borrow().as_slice(), expected);
+                }
+                assert_eq!(
+                    err.downcast_ref::<DeviceStatus>()
+                        .and_then(|s| s.code_for(PID)),
+                    Some(status),
+                    "{err:#}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_mapping_already_in_place_is_neither_resent_nor_undone() -> Result<()> {
+        for status in [2, 4] {
+            let reply = Reply::SetMapping { value: 2, status };
+            let (mut l, writes) = keypad(0, 0, Some((0x38, reply)));
+            let result = read(&mut l)?.apply(&mut l, 2);
+            assert_eq!(result.is_ok(), status == 2);
+            assert_eq!(read(&mut l)?.mode(), Some(2));
+            assert_eq!(&*writes.borrow(), &[0x38]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unrecognized_mode_bytes_never_trigger_a_repair() {
         for (report, mapping) in [(2, 0), (1, 3)] {
-            let (mut link, writes) = keypad(report, mapping, 0);
+            let (mut link, writes) = keypad(report, mapping, None);
             assert!(read(&mut link).is_err());
             assert!(writes.borrow().is_empty());
         }

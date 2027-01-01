@@ -15,8 +15,10 @@ const PID: u16 = 0xa7;
 enum Scenario {
     Stable,
     Edited,
+    Erased,
     CancelOnSelect,
     CancelOnRead,
+    Refused(SwitchFailure),
 }
 use Scenario::*;
 
@@ -50,12 +52,16 @@ impl Transport for Mouse {
         }
         self.inner.send(packet)?;
         self.response = self.inner.recv()?;
+        let reply = &mut self.response;
         if packet[6..9] == [4, 0x85, 0] {
-            let reply = &mut self.response;
             reply[9..11].copy_from_slice(&self.dpi.get().to_be_bytes());
             reply[11..13].copy_from_slice(&self.dpi.get().to_be_bytes());
-            reply[88] = reply[2..88].iter().fold(0, |a, b| a ^ b);
+        } else if self.scenario == Erased && packet[6..11] == [5, 0x88, 2, 0, 0] {
+            reply[13..29].fill(0xff);
+        } else {
+            return Ok(());
         }
+        reply[88] = reply[2..88].iter().fold(0, |a, b| a ^ b);
         Ok(())
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
@@ -69,6 +75,11 @@ fn linked_slot_returns_the_verified_live_dpi_once_unless_an_owner_changed_it() -
 }
 
 #[test]
+fn an_erased_link_does_not_displace_the_active_dpi_overlay() -> Result<()> {
+    verify_returns(&[(2, Erased)])
+}
+
+#[test]
 fn a_return_revoked_during_slot_confirmation_skips_live_dpi() -> Result<()> {
     verify_returns(&[(2, CancelOnSelect)])
 }
@@ -76,6 +87,14 @@ fn a_return_revoked_during_slot_confirmation_skips_live_dpi() -> Result<()> {
 #[test]
 fn a_return_revoked_during_the_dpi_read_skips_the_write() -> Result<()> {
     verify_returns(&[(1, CancelOnRead)])
+}
+
+#[test]
+fn a_refused_return_cannot_restore_live_dpi_after_an_external_slot_change() -> Result<()> {
+    verify_returns(&[
+        (2, Refused(SwitchFailure::BeforeSend)),
+        (2, Refused(SwitchFailure::Rejected)),
+    ])
 }
 
 fn verify_returns(cases: &[(u8, Scenario)]) -> Result<()> {
@@ -117,11 +136,13 @@ fn verify_returns(cases: &[(u8, Scenario)]) -> Result<()> {
             from,
             overlay,
             mouse: false,
+            temporary: true,
             resume_only: false,
             rule: None,
         };
         let capture = Overlay::capture(plan.clone(), unit, None, [5; 32]).unwrap();
-        let result = with_control_links((0..4).map(|_| link()).collect(), || -> Result<_> {
+        let opens = if scenario == Erased { 2 } else { 4 };
+        let result = with_control_links((0..opens).map(|_| link()).collect(), || -> Result<_> {
             let request = live::Request {
                 plan: plan.clone(),
                 focus: None,
@@ -129,7 +150,16 @@ fn verify_returns(cases: &[(u8, Scenario)]) -> Result<()> {
             request.apply(&worker.radios, &mut worker.extra.local)?;
             assert_eq!(dpi.get(), 1200);
             worker.switch_profile(job(target, None, Some(capture)))
-        })?;
+        });
+        if scenario == Erased {
+            assert_eq!(inventory.key(2)?.identity, Some([0xff; 16]));
+            assert!(result.is_err());
+            assert_eq!((active.get(), dpi.get()), (1, 1200));
+            assert!(worker.extra.local.contains_key(&PID));
+            assert_eq!(*writes.borrow(), [1200]);
+            continue;
+        }
+        let result = result?;
         assert_eq!(dpi.get(), 800);
         assert_eq!(active.get(), target);
         assert!(!worker.extra.local.contains_key(&PID));
@@ -145,6 +175,15 @@ fn verify_returns(cases: &[(u8, Scenario)]) -> Result<()> {
             *cancel.borrow_mut() = Some(held.clone());
         }
         let restore = job(1, Some(result.selected), Some(held.clone()));
+        if let Refused(failure) = scenario {
+            let refused = refuse_switch(link(), active.clone(), failure);
+            let back = with_control_links(vec![link(), refused], || worker.switch_profile(restore));
+            assert!(back.is_err());
+            assert_eq!((active.get(), dpi.get()), (1, 800));
+            assert!(!worker.extra.local.contains_key(&PID));
+            assert_eq!(*writes.borrow(), [1200]);
+            continue;
+        }
         let count = if target == 1 || scenario == CancelOnSelect {
             2
         } else {

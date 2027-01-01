@@ -203,6 +203,7 @@ enum Change {
     BeforeMask,
     AfterMask,
     AfterRestore,
+    RefusedRestore,
     NewChild,
     MoveChild,
     ReuseBank,
@@ -443,6 +444,11 @@ fn simulate(change: Change) -> Result<ResultLog> {
                 } else if d[7] == 2 {
                     s.masked = d[10] == 0;
                     s.restored = !s.masked;
+                    if s.restored && change == RefusedRestore {
+                        // Another controller selected the saved effect as
+                        // our wake SET was rejected. Leave its level alone.
+                        dev.reply[0] = 3;
+                    }
                     if s.masked && change == ColorAfterMaskAndOff {
                         let red = Light {
                             rgb: [252, 8, 2],
@@ -526,7 +532,12 @@ fn simulate(change: Change) -> Result<ResultLog> {
     }
     if matches!(
         change,
-        ColorBeforeRestore | AfterRestore | NewEffect | NewLevel | WakeAndSleepAgain
+        ColorBeforeRestore
+            | AfterRestore
+            | RefusedRestore
+            | NewEffect
+            | NewLevel
+            | WakeAndSleepAgain
     ) {
         assert_eq!(rules.before_sleep().unwrap().confirmed, 1);
         state.borrow_mut().waking = true;
@@ -733,7 +744,7 @@ fn dock_power_never_brightens_a_replacement_after_returning_the_effect() -> Resu
     let foreign = simulate(ColorBeforeRestore)?;
     assert_eq!(foreign.writes, [(4, 4, 0), (2, 4, 0)]);
     assert_eq!(foreign.raw, 0);
-    for change in [AfterRestore, NewLevel, NewEffect] {
+    for change in [AfterRestore, RefusedRestore, NewLevel, NewEffect] {
         let log = simulate(change)?;
         assert_eq!(log.raw, if change == NewLevel { 77 } else { 0 });
         assert_eq!(log.writes, [(4, 4, 0), (2, 4, 0), (2, 4, 1)]);

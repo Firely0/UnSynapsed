@@ -407,9 +407,9 @@ impl Session {
                     .with_context(|| format!("{} write failed", p.label()))?;
                 self.confirm(p, new)?;
             }
-            // Coupled PTZ controls can undo earlier writes. Re-read the
-            // complete position, including axes we didn't need to set.
-            if changes.len() == 3 && changes.iter().all(|(p, ..)| framing::AXES.contains(p)) {
+            // A later image or PTZ adjustment can invalidate an earlier
+            // one. Verify the whole preset, including unchanged fields.
+            if changes.len() > 1 {
                 for &(p, _, new) in changes {
                     self.confirm(p, new)?;
                 }
@@ -632,6 +632,7 @@ mod presets {
         fields: Rc<RefCell<Vec<(Property, Dial)>>>,
         log: Rc<RefCell<Vec<Property>>>,
         fail: Option<Property>,
+        brightness_after_balance: Option<u8>,
     }
     impl Hardware {
         fn new(image: super::Picture) -> Self {
@@ -639,6 +640,7 @@ mod presets {
                 fields: Rc::new(RefCell::new(image.parts().collect())),
                 log: Default::default(),
                 fail: None,
+                brightness_after_balance: None,
             }
         }
         fn session(&self, pid: u16) -> Session {
@@ -676,6 +678,12 @@ mod presets {
             self.log.borrow_mut().push(p);
             ensure!(self.fail != Some(p), "test write failed");
             self.set(p, d);
+            if p == Property::Balance
+                && d.auto == Some(false)
+                && let Some(level) = self.brightness_after_balance
+            {
+                self.set(Brightness, Dial::level(level));
+            }
             Ok(())
         }
     }
@@ -754,6 +762,23 @@ mod presets {
             }
         }
     }
+    #[test]
+    fn a_preset_must_confirm_earlier_and_unchanged_fields_after_the_last_write() {
+        for pid in [0xe06, 0xe08] {
+            let base = Picture::draft(pid).unwrap();
+            let next = base.preset(pid, 1).unwrap();
+            let mut io = Hardware::new(base);
+            io.brightness_after_balance = Some(22);
+            let result = io.session(pid).apply(image(pid, base, next));
+            assert!(result.is_err());
+            let mut expected = base;
+            expected.levels[0] = 22;
+            assert_eq!(io.session(pid).picture(), Some(expected));
+            let brightness_writes = io.log.borrow().iter().filter(|&&p| p == Brightness).count();
+            assert_eq!(brightness_writes, usize::from(pid == 0xe06));
+        }
+    }
+
     #[test]
     fn failed_preset_undoes_only_fields_confirmed_written() {
         let pid = 0xe06;

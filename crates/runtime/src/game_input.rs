@@ -353,7 +353,6 @@ struct State {
     inherited: BTreeSet<u8>,
     suppressed: BTreeSet<u8>,
     routing: assignments::Routing,
-    residual: [i32; 2],
 }
 #[derive(Debug, Default)]
 struct Pair {
@@ -366,7 +365,6 @@ impl State {
         Self {
             routing: Default::default(),
             inherited: BTreeSet::new(),
-            residual: [0; 2],
             suppressed: config
                 .travel
                 .iter()

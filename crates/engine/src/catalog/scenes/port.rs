@@ -209,6 +209,7 @@ impl Animation {
         let Some((policy, unit)) = device_management::frame_context(output.pid) else {
             return Ok(None);
         };
+        crate::link::start_shortcut_write(output.pid)?;
         require_management()?;
         ensure!((30..=60).contains(&fps), "Invalid lighting frame rate");
         let stop = Arc::new(AtomicBool::new(false));
@@ -368,6 +369,7 @@ fn batch(
         let start = usize::from(i) * stride;
         let length = usize::from(p.length(usize::from(i))) * 3;
         report[6..6 + length].copy_from_slice(&frame[start..start + length]);
+        crate::link::start_shortcut_write(pid)?;
         require_management()?;
         send(&report)?;
     }
@@ -415,6 +417,26 @@ mod tests {
         assert_eq!(stats.max_send, Duration::from_millis(10));
         assert_eq!(stats.max_gap, Duration::from_millis(62));
     }
+    #[test]
+    fn a_canceled_dial_cannot_begin_an_argb_batch() -> Result<()> {
+        let ports = Ports {
+            physical: [1; 6],
+            configured: [0; 6],
+        };
+        let mut sent = vec![];
+        let mut show = || {
+            batch(strips::USB, &ports, &[33; 6 * 80 * 3], |row| {
+                sent.push(row[1]);
+                Ok(())
+            })
+        };
+        let result = crate::link::with_shortcut_write(strips::USB, || bail!("resumed"), &mut show);
+        assert_eq!(result.unwrap_err().to_string(), "resumed");
+        show()?;
+        assert_eq!(sent, [4, 4, 4, 4, 4, 132]);
+        Ok(())
+    }
+
     #[test]
     fn opt_out_before_the_second_row_never_latches_the_batch() {
         use std::sync::{

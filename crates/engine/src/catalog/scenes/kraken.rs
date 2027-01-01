@@ -27,15 +27,17 @@ fn read(l: &mut Link, register: [u8; 2]) -> Result<u8> {
     Ok(v)
 }
 
-fn set(l: &mut Link, register: [u8; 2], value: u8) -> Result<()> {
+fn set(l: &mut Link, register: [u8; 2], value: u8, record: impl FnOnce()) -> Result<()> {
     ensure!(l.pid == HUB, "Unexpected headset lighting target");
     let [class, op] = register;
-    let sent = l.request(TX, class, op, 1, &[value]);
-    if read(l, register)? != value {
-        sent?;
-        bail!("Lighting changed during verification")
-    }
-    Ok(())
+    verified_set(l, TX, (class, op), &[value], |l| {
+        record();
+        ensure!(
+            read(l, register)? == value,
+            "Lighting changed during verification"
+        );
+        Ok(())
+    })
 }
 
 fn ready(l: &mut Link) -> Result<()> {
@@ -232,14 +234,12 @@ impl Stream {
             return Ok(());
         }
         if self.phase == Phase::Idle {
-            self.phase = Phase::TakingMode;
-            set(l, MODE, DRIVER)?;
+            set(l, MODE, DRIVER, || self.phase = Phase::TakingMode)?;
             ensure!(
                 read(l, EFFECT)? == self.saved,
                 "Headset lighting changed. Read again"
             );
-            self.phase = Phase::TakingEffect;
-            set(l, EFFECT, CUSTOM)?;
+            set(l, EFFECT, CUSTOM, || self.phase = Phase::TakingEffect)?;
             self.phase = Phase::Playing;
             self.check(l)?;
         }
@@ -259,14 +259,16 @@ impl Stream {
         match (self.phase, mode, effect) {
             (Phase::TakingMode, 0, id) if id == self.saved => return Ok(()),
             (Phase::TakingMode | Phase::TakingEffect, DRIVER, id) if id == self.saved => {}
-            (Phase::TakingEffect | Phase::Playing, DRIVER, CUSTOM) => set(l, EFFECT, self.saved)?,
+            (Phase::TakingEffect | Phase::Playing, DRIVER, CUSTOM) => {
+                set(l, EFFECT, self.saved, || {})?
+            }
             _ => bail!("Headset or lighting changed. The current effect was left alone."),
         }
         ensure!(
             read(l, MODE)? == DRIVER && read(l, EFFECT)? == self.saved,
             "Headset or lighting changed. The current effect was left alone."
         );
-        set(l, MODE, 0)
+        set(l, MODE, 0, || {})
     }
 }
 
@@ -463,7 +465,8 @@ mod tests {
         p.frame()?;
         h.borrow_mut().writes.clear();
         let mut bank = Bank::default();
-        bank.0.insert(Output::Product(PRODUCTS[&HUB].model), p);
+        bank.players
+            .insert(Output::Product(PRODUCTS[&HUB].model), p);
         adaptive::exercise_playback(unit, &mut bank)?;
         let writes = std::mem::take(&mut h.borrow_mut().writes);
         assert_eq!(writes.len(), 2);
@@ -471,6 +474,19 @@ mod tests {
         assert_eq!(writes[1][8..], [255, 0, 0].repeat(9));
         bank.stop(None, None, None)?;
         assert_eq!(h.borrow().level, 140);
+        Ok(())
+    }
+
+    #[test]
+    fn refused_hub_setup_cannot_claim_a_matching_mode_or_selector() -> Result<()> {
+        for (command, writes) in [(MODE, 1), (EFFECT, 2)] {
+            let h = hub();
+            let mut p = player(&h, None)?;
+            p.link = matching_refusal(p.link, command);
+            assert!(p.frame().is_err());
+            let _ = p.restore();
+            assert_eq!(h.borrow().writes.len(), writes);
+        }
         Ok(())
     }
 

@@ -95,7 +95,7 @@ unsafe extern "C" fn callback(_: Handle, event: Handle, data: Handle) -> i32 {
         // A focus query may reenter the app loop. Finish reading the
         // listener first and keep the original queue alive through dispatch.
         let events = Rc::clone(&listener.events);
-        events.notify_at(key.key, at);
+        events.notify_at(key.key, at.into());
     }
     0
 }

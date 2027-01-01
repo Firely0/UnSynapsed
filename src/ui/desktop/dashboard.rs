@@ -255,7 +255,8 @@ impl Board {
         if response.clicked() {
             response.request_focus();
         }
-        if response.drag_started() {
+        let primary = primary_pointer(&response);
+        if primary && response.drag_started() {
             response.dnd_set_drag_payload(Drag {
                 generation: self.generation,
                 section,
@@ -263,10 +264,11 @@ impl Board {
                 from: slot,
             });
         }
-        if response.dragged() || response.has_focus() {
+        let dragging = primary && response.dragged();
+        if dragging || response.has_focus() {
             border(ui, r.expand(2.), 6, SOFT);
         }
-        if response.dragged() {
+        if dragging {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             let viewport = ui.clip_rect();
             if let Some(p) = response
@@ -291,7 +293,7 @@ impl Board {
             && self.valid(section, &drag)
         {
             border(ui, r.expand(2.), 6, GREEN);
-            if response.dnd_release_payload::<Drag>().is_some() {
+            if primary_drop(ui) && response.dnd_release_payload::<Drag>().is_some() {
                 change = Some(Move {
                     section,
                     from: drag.from,

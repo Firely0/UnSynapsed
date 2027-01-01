@@ -2,7 +2,9 @@
 //! small references in the queue, never copies of an expanded timeline.
 use super::*;
 use playback::Target;
-use std::{collections::VecDeque, time::Instant};
+use std::collections::VecDeque;
+#[cfg(test)]
+use std::time::Instant;
 
 impl App {
     /// Key Binds also lists saved, disabled links. The trigger stored on
@@ -107,19 +109,19 @@ impl Report {
 }
 
 #[derive(Default)]
-pub(super) struct Queue(VecDeque<(Instant, Request)>);
+pub(super) struct Queue(VecDeque<(PressTime, Request)>);
 
 impl Queue {
-    fn push(&mut self, now: Instant, item: Request) -> bool {
+    fn push(&mut self, now: PressTime, item: Request) -> bool {
         if self.0.len() >= 31 {
             return false;
         }
         self.0.push_back((now, item));
         true
     }
-    fn pop(&mut self, now: Instant, links: &[Link]) -> Option<Request> {
+    fn pop(&mut self, now: PressTime, links: &[Link]) -> Option<Request> {
         let (t, r) = self.0.pop_front()?;
-        if now.saturating_duration_since(t) >= Duration::from_secs(120) || !r.armed(links) {
+        if t.age_at(now) >= Duration::from_secs(120) || !r.armed(links) {
             self.0.clear();
             return None;
         }
@@ -195,7 +197,7 @@ impl State {
         }
     }
     fn enqueue(&mut self, request: Request) -> bool {
-        if self.queue.push(Instant::now(), request) {
+        if self.queue.push(PressTime::now(), request) {
             return true;
         }
         // The OS listener and device queue may both have more of this
@@ -445,7 +447,7 @@ impl App {
                 }
                 if !self.shortcuts.queue.0.is_empty() {
                     let links = self.global_links().to_vec();
-                    if let Some(r) = self.shortcuts.queue.pop(Instant::now(), &links) {
+                    if let Some(r) = self.shortcuts.queue.pop(PressTime::now(), &links) {
                         self.start_item(r, Some(&s.target));
                     }
                 }
@@ -546,7 +548,7 @@ mod tests {
             });
             if method == Playback::Queue {
                 assert!(app.shortcuts.queue.push(
-                    Instant::now(),
+                    PressTime::now(),
                     Request {
                         key,
                         devices: Default::default(),
@@ -621,7 +623,7 @@ mod tests {
             assert!(app.shortcuts.enqueue(trigger.clone()));
         }
         app.shortcuts.waiting.push_back(Waiting {
-            at: Instant::now(),
+            at: PressTime::now(),
             #[cfg(any(windows, target_os = "linux"))]
             media_owner: None,
             link: Link {
@@ -642,7 +644,7 @@ mod tests {
     #[test]
     fn order_repeated_taps_and_cancel_on_edit_or_expiry() {
         let mut q = Queue::default();
-        let now = Instant::now();
+        let now = PressTime::now();
         let links = [104, 105].map(|usage| Link {
             chord: Chord { usage, mods: 0 },
             enabled: true,
@@ -672,7 +674,11 @@ mod tests {
             assert!(q.push(now, entry(105)));
         }
         assert!(!q.push(now, entry(105)));
-        assert!(q.pop(now + Duration::from_secs(120), &links).is_none() && q.0.is_empty());
+        assert!(
+            q.pop((now.instant() + Duration::from_secs(120)).into(), &links)
+                .is_none()
+                && q.0.is_empty()
+        );
     }
     #[test]
     fn each_queued_switch_keeps_the_connection_from_its_own_press() {
@@ -714,7 +720,7 @@ mod tests {
             app.refresh_shortcut_inputs();
             let now = Instant::now() + Duration::from_millis(1);
             assert!(queue.push(
-                now,
+                now.into(),
                 Request {
                     key,
                     name: name.clone(),
@@ -725,8 +731,8 @@ mod tests {
             ));
         }
         let now = Instant::now() + Duration::from_millis(1);
-        let first = queue.pop(now, &links).unwrap();
-        let second = queue.pop(now, &links).unwrap();
+        let first = queue.pop(now.into(), &links).unwrap();
+        let second = queue.pop(now.into(), &links).unwrap();
         assert!(!first.devices.accepts(&app, output));
         assert!(second.devices.accepts(&app, output));
         // A simultaneous second connection of this model is ambiguous, even
@@ -759,7 +765,7 @@ mod tests {
         });
         for usage in [105, 106] {
             assert!(state.queue.push(
-                Instant::now(),
+                PressTime::now(),
                 Request {
                     key: Chord { usage, mods: 0 },
                     devices: Default::default(),
@@ -797,7 +803,7 @@ mod tests {
             kind: ResultKind::Active,
         });
         assert!(app.shortcuts.queue.push(
-            Instant::now(),
+            PressTime::now(),
             Request {
                 key: other,
                 devices: Default::default(),
@@ -807,7 +813,7 @@ mod tests {
             }
         ));
         app.shortcuts.waiting.push_back(Waiting {
-            at: Instant::now(),
+            at: PressTime::now(),
             #[cfg(any(windows, target_os = "linux"))]
             media_owner: None,
             link: Link {
@@ -868,7 +874,7 @@ mod tests {
             kind: ResultKind::Active,
         });
         assert!(app.shortcuts.queue.push(
-            Instant::now(),
+            PressTime::now(),
             Request {
                 key,
                 devices: Default::default(),

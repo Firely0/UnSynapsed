@@ -110,6 +110,58 @@ fn split_mix_mutes_monitor_and_stop_apply_on_the_next_audio_block() {
 }
 
 #[test]
+fn muted_capture_cannot_play_on_release_even_between_render_callbacks() {
+    for blocks in [0, 30] {
+        let mut preset = Preset::default();
+        let live = Live::new(&preset);
+        let taps: [Tap; 2] = std::array::from_fn(|_| Tap::new(48_000));
+        let mut buses: [Mixdown; 2] = std::array::from_fn(|bus| {
+            Mixdown::new(bus, live.clone(), vec![(MIC, taps[bus].clone())], 48_000)
+        });
+        live.bus.opened.store(true, Ordering::Release);
+        let capture = |value| {
+            for tap in &taps {
+                tap.feed(480, 1, |_| value);
+            }
+        };
+        let mut render = || {
+            std::array::from_fn::<_, 2, _>(|i| {
+                let mut peak = 0f32;
+                buses[i].render(960, 2, |_, v| peak = peak.max(v.abs()));
+                peak
+            })
+        };
+        for _ in 0..20 {
+            capture(0.);
+            render();
+        }
+        preset.channels[MIC].mix[0].enabled = false;
+        live.set_levels(&preset);
+        for _ in 0..blocks {
+            capture(0.6);
+            assert_eq!(render()[0], 0.);
+        }
+        // The last block arrives during mute and is first read after release.
+        capture(0.6);
+        preset.channels[MIC].mix[0].enabled = true;
+        live.set_levels(&preset);
+        let mut monitor = 0f32;
+        for _ in 0..12 {
+            capture(0.);
+            let [stream, other] = render();
+            assert_eq!(stream, 0.);
+            monitor = monitor.max(other);
+        }
+        assert!(monitor > 0.1);
+        capture(0.4);
+        assert!((0..12).any(|_| {
+            capture(0.);
+            render()[0] > 0.05
+        }));
+    }
+}
+
+#[test]
 fn mixer_hosts_use_the_right_microphone_and_can_monitor_without_one() -> Result<()> {
     let mut devices = Devices {
         returns: Default::default(),

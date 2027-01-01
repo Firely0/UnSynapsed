@@ -1,7 +1,7 @@
 //! Plasma's configuration is a change set. Only submit a mode for the
 //! chosen output. In particular, do not send new scale, VRR, HDR, priority,
 //! brightness, profile or position values.
-//! https://wayland.app/protocols/kde-output-management-v2
+//! <https://wayland.app/protocols/kde-output-management-v2>
 use super::*;
 use base64::prelude::*;
 use wayland_client::{WEnum, event_created_child};

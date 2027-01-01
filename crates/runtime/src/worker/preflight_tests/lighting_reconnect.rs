@@ -306,12 +306,18 @@ fn keyboard_shortcuts_pin_the_direct_or_paired_usb_arrival() {
             state.radios.insert(pid, master);
         }
         let request = |arrival| {
-            let job = Job::Backlight(backlight::Request {
-                pid,
-                action: backlight::Action::Up,
-                expected: None,
-                identity: None,
-            });
+            let job = Job::Backlight(
+                backlight::Request {
+                    pid,
+                    action: backlight::Action::Up,
+                    expected: None,
+                    identity: None,
+                },
+                ShortcutPress {
+                    at: DevicePress::Key(PressTime::now()),
+                    generation: 0,
+                },
+            );
             assert_eq!(job.arrival_pid(), Some(pid));
             assert_eq!(job.lighting_pid(None), Some(pid));
             Request {
@@ -349,18 +355,90 @@ fn keyboard_shortcuts_pin_the_direct_or_paired_usb_arrival() {
 }
 
 #[test]
+fn a_power_change_during_the_last_keyboard_read_cancels_only_the_shortcut() -> Result<()> {
+    let unit = Unit::new(KEYBOARD, b"keyboard", 1);
+    for (identity, interrupted, opt_out) in [
+        (None, true, false),
+        (Some([2; 16]), true, false),
+        (Some([2; 16]), false, true),
+        (Some([2; 16]), false, false),
+    ] {
+        let mut state = Session::default();
+        state.usb.push(KEYBOARD);
+        state.arrivals.insert(KEYBOARD, unit);
+        let reads = Rc::new(Cell::new(0));
+        let writes = Rc::new(Cell::new(0));
+        let observed = reads.clone();
+        let sent = writes.clone();
+        let link = keyboard(2, 127, move |d| {
+            if d[6..10] == [15, 0x84, 2, 5] {
+                observed.set(observed.get() + 1);
+            } else if d[7] < 128 {
+                sent.set(sent.get() + 1);
+            }
+        });
+        let request = backlight::Request {
+            pid: KEYBOARD,
+            action: backlight::Action::Toggle,
+            expected: Some(2),
+            identity,
+        };
+        // Dispatch already began. A slow awake read can outlast the queue limit.
+        let press = DevicePress::Key((Instant::now() - Duration::from_secs(1)).into());
+        let job = Job::Backlight(
+            request,
+            ShortcutPress {
+                at: press,
+                generation: 7,
+            },
+        );
+        state.before_lighting_change(&job)?;
+        let current = reads.clone();
+        let revoked = state.lighting_revoked.clone();
+        let reply = on_unit(Some(unit), || {
+            with_control_links(vec![link], || {
+                state
+                    .dispatch_with_power(job, &|_| unreachable!(), move |received| {
+                        assert_eq!(received.at, press);
+                        assert_eq!(received.generation, 7);
+                        if opt_out {
+                            // The UI can revoke lighting while the listener is draining.
+                            revoked.store(true, Ordering::Release);
+                        }
+                        !interrupted || current.get() < 2
+                    })
+                    .0
+            })
+        })?;
+        let cancelled = interrupted || opt_out;
+        assert_eq!(writes.get(), usize::from(!cancelled));
+        assert_eq!(reads.get(), if cancelled { 2 } else { 3 });
+        assert!(
+            matches!(reply, Reply::Backlight(KEYBOARD, result) if result.is_err() == cancelled)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn opt_out_during_shortcut_read_cancels_the_toggle() -> Result<()> {
     let mut state = Session::default();
     let unit = Unit::new(KEYBOARD, b"keyboard", 1);
     state.usb.push(KEYBOARD);
     state.arrivals.insert(KEYBOARD, unit);
     let link = revoke_on_read(&state, Rc::new(Cell::new(true)));
-    let job = Job::Backlight(backlight::Request {
-        pid: KEYBOARD,
-        action: backlight::Action::Toggle,
-        expected: Some(2),
-        identity: None,
-    });
+    let job = Job::Backlight(
+        backlight::Request {
+            pid: KEYBOARD,
+            action: backlight::Action::Toggle,
+            expected: Some(2),
+            identity: None,
+        },
+        ShortcutPress {
+            at: DevicePress::Key(PressTime::now()),
+            generation: 0,
+        },
+    );
     state.before_lighting_change(&job)?;
     let reply = on_unit(Some(unit), || {
         with_control_links(vec![link], || {

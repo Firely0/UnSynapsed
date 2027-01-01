@@ -688,9 +688,7 @@ mod tests {
     fn opening_customize_between_failed_sensor_reads_waits_unless_the_user_refreshes() {
         for manual in [false, true] {
             let ctx = Context::default();
-            let mut app = App::workspace(&ctx);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&ctx);
             app.page = Screen::Customize;
             app.pid = WIRED;
             app.online = true;
@@ -727,9 +725,7 @@ mod tests {
     fn a_deferred_mouse_scan_does_not_immediately_read_assignments_on_customize() {
         for pid in [WIRED, DONGLE, DOCK] {
             let ctx = Context::default();
-            let mut app = App::workspace(&ctx);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&ctx);
             app.page = Screen::Customize;
             app.pid = pid;
             app.online = true;

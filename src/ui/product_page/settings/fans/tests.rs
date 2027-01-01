@@ -1,5 +1,5 @@
-//! Exercise real pointer gestures without dispatching a worker job or
-//! allowing the local library to open any files.
+//! Exercise real pointer gestures with a scripted worker. Library writes
+//! are blocked unless the test provides a temporary profile directory.
 use super::*;
 
 const FIXED: Reading = Reading::Pad {
@@ -27,7 +27,7 @@ struct Pad {
 impl Pad {
     fn new(actual: Reading) -> Self {
         let ctx = Context::default();
-        let mut app = Box::new(App::workspace(&ctx));
+        let mut app = Box::new(App::scripted(&ctx).0);
         app.load_error = Some("No library access in offscreen tests".into());
         app.hardware.connected.push(PAD);
         app.hardware.selected = Some(PAD);
@@ -82,6 +82,30 @@ impl Pad {
             })
             .unwrap_or_else(|| panic!("Missing {label}"))
     }
+    // Read the preview from the visible preset on the next held frame.
+    // A drag must not appear as a local edit that can be saved separately.
+    fn preview(&mut self) -> Program {
+        let frame = self.draw(vec![]);
+        let mut preview = FIXED.initial(PAD);
+        preview.levels[1] = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) => t
+                    .galley
+                    .text()
+                    .strip_prefix("Medium\n")?
+                    .strip_suffix(" RPM")?
+                    .parse()
+                    .ok(),
+                _ => None,
+            })
+            .expect("medium speed preview");
+        assert!(
+            self.form.draft.is_empty() && self.sent.is_empty() && self.app.confirmation.is_none()
+        );
+        preview
+    }
     fn button(&mut self, pos: Pos2, pressed: bool) {
         self.draw(vec![
             Event::PointerMoved(pos),
@@ -104,6 +128,11 @@ impl Pad {
             self.app.desk.message
         );
     }
+    fn focus_speed(&mut self, rpm: bool) {
+        self.click(if rpm { "2200" } else { "81" });
+        self.draw(vec![]);
+        assert!(self.ctx.text_edit_focused());
+    }
     fn direct(&mut self, actual: Reading, desired: &Program) {
         assert!(self.app.confirmation.is_none() && self.form.draft.is_empty());
         let [Job::Fans(job)] = self.sent.as_slice() else {
@@ -113,6 +142,64 @@ impl Pad {
         assert_eq!(job.pid, PAD);
         assert_eq!(plans.channels[&1], *desired);
         assert_eq!(live[&1], actual);
+    }
+}
+
+#[test]
+fn tabbing_out_of_a_fan_name_saves_only_the_label() {
+    use crate::ui::test_input::{button, frame, key, label};
+    for (modifiers, interruption) in [
+        (Modifiers::NONE, None),
+        (Modifiers::SHIFT, None),
+        (Modifiers::SHIFT, Some(key(Key::Escape))),
+        (Modifiers::SHIFT, Some(Event::WindowFocused(false))),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let ctx = Context::default();
+            let (mut app, script) = App::scripted(&ctx);
+            app.test_desktop(&dir);
+            let p = &crate::catalog::PRODUCTS[&PWM];
+            let mut form = Form::default();
+            let mut plans = Plans {
+                names: BTreeMap::from([(1, "Left".into())]),
+                selected: Some(1),
+                ..Default::default()
+            };
+            form.saved
+                .insert(vent::key(PWM), Preference::Fans(Box::new(plans.clone())));
+            let revision = app.saves.revision();
+            let mut draw = |events| frame(&ctx, 620., events, |ui| app.fan_card(ui, p, &mut form));
+            let at = label(&draw(vec![]), "Left");
+            draw(vec![
+                Event::PointerMoved(at),
+                button(at, PointerButton::Primary, true),
+            ]);
+            draw(vec![button(at, PointerButton::Primary, false)]);
+            assert!(ctx.text_edit_focused());
+            draw(vec![key(Key::End), Event::Text(" rear".into())]);
+            draw(vec![Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            let commit = interruption.is_none();
+            draw(interruption.into_iter().collect());
+            draw(vec![]);
+            if commit {
+                plans.names.insert(1, "Left rear".into());
+            }
+            assert_eq!(
+                form.saved[&vent::key(PWM)],
+                Preference::Fans(Box::new(plans)),
+                "{modifiers:?}"
+            );
+            assert_eq!(app.saves.revision(), revision + u64::from(commit));
+            assert!(form.draft.is_empty() && app.confirmation.is_none());
+            assert!(script.next_request().is_none());
+        });
     }
 }
 
@@ -149,6 +236,7 @@ fn preset_off_step_and_reset_each_send_one_checked_command() {
     for (actual, label, mode, fixed, speed) in [
         (FIXED, "Low\n1600 RPM", Mode::Fixed, 0, 1600),
         (DUAL, "High\n2700 RPM", Mode::Fixed, 2, 2700),
+        (DUAL, "Medium\n2200 RPM", Mode::Fixed, 1, 2200),
         (FIXED, "Fan off", Mode::Off, 1, 2200),
         (OFF, "Fan off", Mode::Off, 1, 2200),
         (FIXED, "On device", Mode::Auto, 1, 2200),
@@ -162,8 +250,115 @@ fn preset_off_step_and_reset_each_send_one_checked_command() {
         desired.fixed = fixed;
         desired.levels[fixed as usize] = speed;
         pad.expect_local(&desired, false);
+        let at = pad.at(label);
+        pad.button(at, true);
+        pad.draw(vec![
+            Event::WindowFocused(false),
+            Event::WindowFocused(true),
+        ]);
+        pad.button(at, false);
+        assert!(pad.sent.is_empty() && pad.form.draft.is_empty(), "{label}");
         pad.click(label);
         pad.direct(actual, &desired);
+    }
+}
+
+#[test]
+fn a_cancelled_pad_speed_cannot_be_applied_by_the_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+        let mut pad = Pad::new(FIXED);
+        pad.app.test_desktop(&dir);
+        pad.app.load_error = None;
+        let at = pad.at("−") + vec2(115., 0.);
+        let moved = at + vec2(80., 0.);
+        pad.button(at, true);
+        pad.draw(vec![Event::PointerMoved(moved)]);
+        pad.draw(vec![crate::ui::test_input::key(Key::Escape)]);
+        pad.button(moved, false);
+        assert!(pad.sent.is_empty() && pad.app.confirmation.is_none());
+        let mut desired = FIXED.initial(PAD);
+        desired.levels[1] += 50;
+        pad.click("+");
+        pad.direct(FIXED, &desired);
+    });
+}
+
+#[test]
+fn a_disabled_pad_slider_cannot_save_an_interrupted_drag() {
+    let mut pad = Pad::new(FIXED);
+    let at = pad.at("−") + vec2(115., 0.);
+    let moved = at + vec2(80., 0.);
+    pad.button(at, true);
+    pad.draw(vec![Event::PointerMoved(moved)]);
+    assert_ne!(pad.preview(), FIXED.initial(PAD));
+    pad.app.stopped = true;
+    pad.button(moved, false);
+    assert!(pad.sent.is_empty() && pad.form.draft.is_empty() && pad.app.desk.message.is_none());
+}
+
+#[test]
+fn focused_pad_speed_cannot_be_reinterpreted_when_the_units_change() {
+    for (rpm, draft) in [(false, None), (false, Some("50")), (true, Some("75"))] {
+        let dir = tempfile::tempdir().unwrap();
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let mut pad = Pad::new(FIXED);
+            pad.app.test_desktop(&dir);
+            pad.app.load_error = None;
+            let mut plans = Plans {
+                channels: BTreeMap::from([(1, FIXED.initial(PAD))]),
+                show_rpm: rpm,
+                ..Default::default()
+            };
+            let key = vent::key(PAD);
+            pad.form
+                .saved
+                .insert(key.clone(), Preference::Fans(Box::new(plans.clone())));
+            pad.focus_speed(rpm);
+            if let Some(text) = draft {
+                pad.draw(vec![Event::Text(text.into())]);
+            }
+            pad.click(if rpm { "%" } else { "RPM" });
+            pad.draw(vec![]);
+            plans.show_rpm = !rpm;
+            assert!(pad.sent.is_empty() && pad.app.confirmation.is_none());
+            assert_eq!(pad.form.saved[&key], Preference::Fans(Box::new(plans)));
+            assert!(pad.form.draft.is_empty());
+            pad.focus_speed(!rpm);
+            pad.draw(vec![Event::Text(if rpm { "50" } else { "1350" }.into())]);
+            pad.draw(vec![crate::ui::test_input::key(Key::Enter)]);
+            let mut desired = FIXED.initial(PAD);
+            desired.levels[1] = 1350;
+            pad.direct(FIXED, &desired);
+        });
+    }
+}
+
+#[test]
+fn focused_pad_speed_cannot_follow_an_equal_speed_on_another_preset() {
+    for rpm in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let mut pad = Pad::new(FIXED);
+            pad.app.test_desktop(&dir);
+            pad.app.load_error = None;
+            let mut desired = FIXED.initial(PAD);
+            desired.levels[0] = desired.levels[1];
+            let plans = Plans {
+                channels: BTreeMap::from([(1, desired.clone())]),
+                show_rpm: rpm,
+                ..Default::default()
+            };
+            pad.form
+                .saved
+                .insert(vent::key(PAD), Preference::Fans(Box::new(plans)));
+            pad.focus_speed(rpm);
+            pad.draw(vec![Event::Text(if rpm { "1350" } else { "50" }.into())]);
+            desired.fixed = 0;
+            pad.click("Low\n2200 RPM");
+            pad.draw(vec![]);
+            pad.direct(FIXED, &desired);
+        });
     }
 }
 
@@ -180,14 +375,9 @@ fn changing_units_is_local_and_a_drag_waits_for_release_in_both_views() {
         pad.button(pos, true);
         let moved = pos + vec2(100., 0.);
         pad.draw(vec![Event::PointerMoved(moved)]);
-        let Some(Preference::Fans(plans)) = pad.form.draft.get(&vent::key(PAD)) else {
-            panic!("drag did not edit speed")
-        };
-        let desired = plans.channels[&1].clone();
+        let desired = pad.preview();
         assert_ne!(desired.levels[1], 2200);
         assert_eq!(desired.levels[1] % 50, 0);
-        assert_eq!(plans.show_rpm, rpm);
-        assert!(pad.sent.is_empty() && pad.app.confirmation.is_none());
         pad.expect_local(&desired, rpm);
         pad.button(moved, false);
         pad.draw(vec![]);
@@ -291,14 +481,101 @@ fn firmware_presets_and_the_software_selector_use_the_current_readback() {
 }
 
 #[test]
+fn a_cancelled_fan_touch_cannot_be_finished_by_tapping_elsewhere() {
+    use crate::ui::test_input::{button, touch};
+    let mut pad = Pad::new(OFF);
+    let at = pad.at("Fan off");
+    let outside = at + vec2(0., 100.);
+    for pos in [at, outside] {
+        pad.draw(vec![
+            touch(TouchPhase::Start, pos),
+            Event::PointerMoved(pos),
+            button(pos, PointerButton::Primary, true),
+        ]);
+        if pos == at {
+            pad.draw(vec![touch(TouchPhase::Cancel, pos), Event::PointerGone]);
+        } else {
+            pad.draw(vec![
+                touch(TouchPhase::End, pos),
+                button(pos, PointerButton::Primary, false),
+                Event::PointerGone,
+            ]);
+        }
+    }
+    assert!(pad.sent.is_empty() && pad.form.draft.is_empty());
+    pad.click("Fan off");
+    pad.direct(OFF, &OFF.initial(PAD));
+}
+
+#[test]
+fn moving_after_a_pad_refresh_requires_the_same_live_setting() {
+    let changed = Reading::Pad {
+        software: true,
+        mode: 1,
+        step: 46,
+    };
+    for refresh in [Some(FIXED), Some(changed), Some(DUAL), None] {
+        let mut pad = Pad::new(FIXED);
+        let pos = pad.at("−") + vec2(115., 0.);
+        pad.button(pos, true);
+        pad.draw(vec![Event::PointerMoved(pos + vec2(80., 0.))]);
+        let held = pad.preview();
+        assert_ne!(held, FIXED.initial(PAD));
+        pad.app.hardware.received(
+            PAD,
+            Ok(vec![(
+                Control::Vent(1),
+                refresh.map(Value::Vent).ok_or_else(|| "timeout".into()),
+            )]),
+        );
+        let moved = pos + vec2(195., 0.);
+        pad.draw(vec![Event::PointerMoved(moved)]);
+        if refresh == Some(FIXED) {
+            let desired = pad.preview();
+            assert_ne!(desired, held);
+            pad.expect_local(&desired, false);
+            pad.button(moved, false);
+            pad.direct(FIXED, &desired);
+        } else {
+            pad.button(moved, false);
+            assert!(pad.sent.is_empty() && pad.app.confirmation.is_none());
+            assert!(pad.form.draft.is_empty() && pad.app.desk.message.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_pad_slider_cannot_resume_after_its_reading_disappears_and_returns() {
+    let mut pad = Pad::new(FIXED);
+    let pos = pad.at("−") + vec2(115., 0.);
+    pad.button(pos, true);
+    pad.draw(vec![Event::PointerMoved(pos + vec2(80., 0.))]);
+    assert_ne!(pad.preview(), FIXED.initial(PAD));
+    pad.app.hardware.received(PAD, Err("timeout".into()));
+    pad.draw(vec![]);
+    pad.app
+        .hardware
+        .received(PAD, Ok(vec![(Control::Vent(1), Ok(Value::Vent(FIXED)))]));
+    let moved = pos + vec2(195., 0.);
+    pad.draw(vec![Event::PointerMoved(moved)]);
+    assert_eq!(pad.preview(), FIXED.initial(PAD));
+    pad.button(moved, false);
+    assert!(
+        pad.sent.is_empty() && pad.app.confirmation.is_none(),
+        "unexpected jobs: {}",
+        pad.sent.len()
+    );
+    assert!(pad.form.draft.is_empty() && pad.app.desk.message.is_none());
+}
+
+#[test]
 fn stale_drag_and_failed_reads_cannot_send_a_speed() {
     for refresh in [Some(DUAL), None] {
         let mut pad = Pad::new(FIXED);
         let pos = pad.at("−") + vec2(115., 0.);
         pad.button(pos, true);
         pad.draw(vec![Event::PointerMoved(pos + vec2(80., 0.))]);
-        assert!(!pad.form.draft.is_empty());
-        assert!(pad.sent.is_empty() && pad.app.confirmation.is_none());
+        assert_ne!(pad.preview(), FIXED.initial(PAD));
         pad.app.hardware.received(
             PAD,
             Ok(vec![(

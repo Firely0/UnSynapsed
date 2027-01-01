@@ -97,14 +97,21 @@ fn a_stand_macro_step_requires_its_original_watcher_name_and_revision() -> Resul
     app.macro_library_changed();
     assert_eq!(app.revisions()["Same steps"], revision);
     assert!(!second.current(&app));
+    // The missing name must stay reserved in both desktop and CLI imports.
+    let links = app.import_macro_links();
+    assert_eq!(links, BTreeSet::from(["Original".to_owned()]));
+    let saved = unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+        crate::ui::ImportTarget::current()?.macro_links()
+    })?;
+    assert_eq!(saved, links);
     Ok(())
 }
 
 #[test]
 fn saving_shortcuts_discards_earlier_stand_shortcuts_even_when_delivery_was_delayed() {
     let mut stand = State::default();
-    let task = |time, kind| Task {
-        time,
+    let task = |time: Instant, kind| Task {
+        time: time.into(),
         event: StandEvent::Lift,
         window: None,
         kind,
@@ -127,7 +134,7 @@ fn saving_shortcuts_discards_earlier_stand_shortcuts_even_when_delivery_was_dela
         stand
             .queue
             .iter()
-            .map(|t| (t.time, t.kind))
+            .map(|t| (t.time.instant(), t.kind))
             .collect::<Vec<_>>(),
         [(old, Kind::Macro), (fresh, Kind::Shortcut)]
     );

@@ -7,19 +7,27 @@ use crate::catalog::onboard::{Inventory, Request, Response, joystick::PID, keyma
 use crate::catalog::units::Unit;
 use anyhow::{bail, ensure};
 
+#[derive(Debug)]
+pub(super) struct Released;
+impl std::fmt::Display for Released {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keymap shortcut released")
+    }
+}
+impl std::error::Error for Released {}
+
 pub(super) struct Temporary {
     unit: Unit,
     inventory: Inventory,
     maps: Maps,
     before: u8,
-    trigger: u8,
+    trigger: HeldKey,
     start: Instant,
 }
 
 impl Temporary {
     pub fn pressed(&self) -> bool {
-        self.start.elapsed() < Duration::from_secs(120)
-            && crate::controls::pressed(self.trigger).unwrap_or(false)
+        self.start.elapsed() < Duration::from_secs(120) && self.trigger.pressed().unwrap_or(false)
     }
     fn restore(self, session: &mut Session) -> Result<u8> {
         // Request::Keymaps verifies both inventory and Maps immediately before
@@ -81,7 +89,7 @@ impl Session {
         pid: u16,
         slot: Slot,
         action: Action,
-        trigger: u8,
+        trigger: HeldKey,
     ) -> Result<Reply> {
         ensure!(
             pid == PID && self.usb.contains(&pid),
@@ -99,7 +107,7 @@ impl Session {
                     .context("Connect the keypad before switching keymaps.")
             })
             .transpose()?;
-        if momentary && !crate::controls::pressed(trigger)? {
+        if momentary && !trigger.pressed()? {
             return Ok(Reply::Acknowledged);
         }
         let device = self.extra.get(pid);
@@ -118,10 +126,14 @@ impl Session {
         let before = current.active;
         let ids = current.entries.iter().map(|e| e.id).collect::<Vec<_>>();
         let target = action.target(before, &ids)?;
-        if target == before || (momentary && !crate::controls::pressed(trigger)?) {
+        if target == before || (momentary && !trigger.pressed()?) {
             return Ok(Reply::Acknowledged);
         }
-        let reply = device.memory(&self.radios, Request::Keymaps(inv, Some((current, target))))?;
+        let reply =
+            match device.memory(&self.radios, Request::Keymaps(inv, Some((current, target)))) {
+                Err(e) if momentary && e.is::<Released>() => return Ok(Reply::Acknowledged),
+                result => result?,
+            };
         if let Some(unit) = unit {
             let Response::Keymaps(inventory, maps, true) = reply else {
                 bail!("No keymap confirmation")

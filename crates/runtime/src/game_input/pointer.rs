@@ -19,11 +19,9 @@ impl State {
             (true, true) => Button::RightTilt,
             (true, false) => Button::LeftTilt,
         } as u8;
-        let offset = &mut self.residual[usize::from(horizontal)];
-        if !self.routing.applies(b) {
-            *offset = 0;
+        let Some(offset) = self.routing.wheel_remainder(b, horizontal) else {
             return Change::Pass;
-        }
+        };
         if offset.signum() != delta.signum() {
             *offset = 0;
         }

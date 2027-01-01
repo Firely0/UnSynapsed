@@ -21,6 +21,22 @@ impl ModeRules<'_> {
         };
         if rules.active() { &rules.order } else { &[] }
     }
+
+    fn previous_default(&self, list: &List, headsets: &Headsets) -> Option<Entry> {
+        let output = list.available.iter().find(|e| e.key == list.active)?;
+        let mut entry = Entry::from(output);
+        entry.hs80 = headsets.contains_key(&entry.key);
+        if let Some(saved) = self.normal.order.iter().find(|e| e.key == entry.key) {
+            // Adapter discovery can fail while the OS still lists the endpoint.
+            // Never downgrade a saved receiver to an ordinary device, or use
+            // a stale product ID to request a link check for another adapter.
+            if (saved.pid.is_some() || saved.hs80) && saved.pid != entry.pid {
+                return None;
+            }
+            entry.hs80 |= saved.hs80;
+        }
+        Some(entry)
+    }
 }
 
 #[derive(Default)]
@@ -159,11 +175,25 @@ impl ModePolicy {
         if self.writing.is_some() {
             return None;
         }
+        // Adapter discovery can identify the original default after gaming
+        // starts. Remember the receiver for this session across endpoint
+        // gaps, but always require a current link reading for a restore.
+        if let Some(previous) = self.run.as_mut().and_then(|run| run.previous.as_mut()) {
+            previous.hs80 |= headsets.contains_key(&previous.key);
+        }
         if self
             .previous_switch
             .is_some_and(|c| c.current != list.active)
         {
             self.previous_switch = None;
+            if let Some(run) = &mut self.run
+                && let Some(owned) = run.owned.take()
+            {
+                // A different default ends ownership even on unplug. Only
+                // our own confirmed switch can reclaim a reconnected endpoint.
+                // A change while the old endpoint is present is a manual veto.
+                run.manual |= list.available.iter().any(|e| e.key == owned);
+            }
         }
         if !rules.gaming.active() {
             if self.run.is_some() {
@@ -176,28 +206,13 @@ impl ModePolicy {
                     return None;
                 }
                 Some(true) => {
-                    let run =
-                        self.run.get_or_insert_with(|| Session {
-                            previous: list.available.iter().find(|e| e.key == list.active).map(
-                                |e| {
-                                    let mut entry = Entry::from(e);
-                                    entry.hs80 = headsets.contains_key(&entry.key);
-                                    entry
-                                },
-                            ),
-                            owned: None,
-                            manual: false,
-                            restore: None,
-                        });
+                    let run = self.run.get_or_insert_with(|| Session {
+                        previous: rules.previous_default(list, headsets),
+                        owned: None,
+                        manual: false,
+                        restore: None,
+                    });
                     run.restore = None;
-                    if let Some(owned) = run.owned
-                        && owned != list.active
-                        && list.available.iter().any(|e| e.key == owned)
-                    {
-                        // A ready endpoint lost its default without our write.
-                        // Even if priorities later change, do not restore over it.
-                        run.manual = true;
-                    }
                     let next = self
                         .gaming
                         .observe(rules.gaming, list, &presence, headsets)?;
@@ -383,6 +398,135 @@ mod tests {
                 assert!(p.observe(&mode, &list(current), |_| None, &h).is_none());
             }
             assert!(!p.in_session());
+        }
+    }
+
+    fn switched_to_gaming<'a>(normal: &'a Rules, gaming: &'a Rules) -> (ModePolicy, ModeRules<'a>) {
+        let mode = ModeRules {
+            normal,
+            gaming,
+            keep: false,
+            active: Some(true),
+        };
+        let mut p = ModePolicy::default();
+        let h = Headsets::new();
+        assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
+        let next = p.observe(&mode, &list(1), |_| None, &h).unwrap();
+        assert_eq!(next.target, [2; 32]);
+        p.confirmed(switched(next.target));
+        (p, mode)
+    }
+
+    #[test]
+    fn gaming_restore_cannot_treat_a_saved_receiver_as_an_ordinary_endpoint() {
+        for hs80 in [true, false] {
+            let mut normal = rules(1);
+            normal.order[0].hs80 = hs80;
+            normal.order[0].pid = (!hs80).then_some(0x568);
+            let gaming = rules(2);
+            normal.order.extend_from_slice(&gaming.order);
+            // The OS still lists the old default, but the adapter lookup
+            // has failed since the first scan of the game.
+            let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+            let mut h = Headsets::new();
+            mode.active = Some(false);
+            assert_eq!(p.restore_pid(&mode), None);
+            for _ in 0..3 {
+                assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+            }
+            if hs80 {
+                h.insert([1; 32], Availability::Ready);
+                assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+                assert_eq!(
+                    p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
+                    [1; 32]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unselected_receiver_identified_late_cannot_stall_normal_routing() {
+        let mut normal = rules(3);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
+        let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+
+        // Only now did the OS identify the old default as an HS80. No
+        // active list authorizes a probe, so its status will remain unknown.
+        let h = Headsets::from([([1; 32], Availability::Unknown)]);
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(!p.in_session());
+        p.rearm(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        let next = p.observe(&mode, &list(2), |_| None, &h).unwrap();
+        assert_eq!(next.target, [3; 32]);
+    }
+
+    #[test]
+    fn a_late_headset_identification_survives_an_endpoint_gap_for_this_game() {
+        let mut normal = rules(3);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
+        let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+        let no_probe = |_| panic!("no receiver is selected");
+        let identified = Headsets::from([([1; 32], Availability::Unknown)]);
+        let empty = Headsets::new();
+        assert!(p.observe(&mode, &list(2), no_probe, &identified).is_none());
+        let mut unplugged = list(2);
+        unplugged.available.remove(0);
+        assert!(p.observe(&mode, &unplugged, no_probe, &empty).is_none());
+
+        // The OS lists the same endpoint again without its adapter details.
+        mode.active = Some(false);
+        assert_eq!(p.restore_pid(&mode), None);
+        for _ in 0..2 {
+            assert!(p.observe(&mode, &list(2), no_probe, &empty).is_none());
+        }
+        assert!(!p.in_session());
+
+        // A new session can still restore an ordinary default.
+        mode.active = Some(true);
+        assert!(p.observe(&mode, &list(1), no_probe, &empty).is_none());
+        let next = p.observe(&mode, &list(1), no_probe, &empty).unwrap();
+        assert_eq!(next.target, [2; 32]);
+        p.confirmed(switched(next.target));
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), no_probe, &empty).is_none());
+        let restore = p.observe(&mode, &list(2), no_probe, &empty).unwrap();
+        assert_eq!(restore.target, [1; 32]);
+    }
+
+    #[test]
+    fn only_a_confirmed_switch_reclaims_a_reconnected_gaming_endpoint() {
+        let mut normal = rules(1);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
+        for external in [true, false] {
+            let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+            let h = Headsets::new();
+            let mut unplugged = list(3);
+            unplugged.available.remove(1);
+            assert!(p.observe(&mode, &unplugged, |_| None, &h).is_none());
+            if !external {
+                assert!(p.observe(&mode, &list(3), |_| None, &h).is_none());
+                let next = p.observe(&mode, &list(3), |_| None, &h).unwrap();
+                assert_eq!(next.target, [2; 32]);
+                p.confirmed(Change {
+                    old: next.active,
+                    ..switched(next.target)
+                });
+            }
+            assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+            mode.active = Some(false);
+            assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+            let restore = p.observe(&mode, &list(2), |_| None, &h);
+            if external {
+                assert!(restore.is_none() && !p.in_session());
+            } else {
+                assert_eq!(restore.unwrap().target, [1; 32]);
+            }
         }
     }
 

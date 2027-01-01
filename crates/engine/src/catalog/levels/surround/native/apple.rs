@@ -1,9 +1,9 @@
 //! macOS playback monitor. A tap-only private aggregate contains no input
 //! subdevices, including when a physical output has a microphone. The only
 //! device opened directly for input is the explicit BlackHole 16ch loopback.
-//! https://existential.audio/blackhole/
-//! https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps
-//! https://developer.apple.com/documentation/coreaudio/catapdescription/init(excludingprocesses:deviceuid:stream:)
+//! <https://existential.audio/blackhole/>
+//! <https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps>
+//! <https://developer.apple.com/documentation/coreaudio/catapdescription/init(excludingprocesses:deviceuid:stream:)>
 use super::{Shared, Tap};
 use crate::catalog::levels::surround::system::Loopback;
 use anyhow::{Context, Result, bail, ensure};

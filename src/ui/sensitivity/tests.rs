@@ -2,6 +2,18 @@ use super::*;
 use crate::catalog::Value;
 
 #[test]
+fn only_primary_pointer_input_edits_the_dpi_axis() {
+    let ruler = Ruler::for_route(route(WIRED));
+    let track = rect(Pos2::ZERO, 120., 40., 300., 20.);
+    let options = AxisOptions::normal(false, false);
+    let draw = |ui: &mut Ui, dpi: &mut u16| {
+        axis(ui, track, (0, 0), dpi, ruler, options);
+    };
+    crate::ui::test_input::assert_primary_drag(800, 6., vec2(50., 0.), draw);
+    crate::ui::test_input::assert_disabled_drag_expires(800, 6., vec2(50., 0.), draw);
+}
+
+#[test]
 fn localized_stage_actions_stay_inside_their_button_and_clear_of_the_counter() {
     let old = Language::current();
     let ctx = Context::default();

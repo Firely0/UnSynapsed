@@ -290,8 +290,7 @@ mod platform {
             } else {
                 let p = CGEventGetLocation(event);
                 CFRelease(event);
-                (p.x.is_finite() && p.y.is_finite())
-                    .then_some((p.x.round() as i32, p.y.round() as i32))
+                crate::pointer::mac_coordinates([p.x.round(), p.y.round()]).map(|[x, y]| (x, y))
             };
             let mut displays = [0; 32];
             let mut count = 0;

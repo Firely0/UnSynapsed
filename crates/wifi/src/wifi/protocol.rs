@@ -67,6 +67,9 @@ fn decode(f: &[u8], class: u8, op: u8, fixed: bool) -> Result<Vec<u8>> {
         ensure!(f.len() == 90 && f[5] <= 80, "Invalid bridge response");
         usize::from(f[5])
     } else {
+        // In the variable FW25 dialect the outer length (bytes 2–3)
+        // includes both header and footer. Razer IoT SDK 2.0.10 uses
+        // that length minus 10, even when the byte at offset 5 differs.
         f.len() - 10
     };
     Ok(f[8..8 + len].to_vec())
@@ -75,6 +78,13 @@ fn decode(f: &[u8], class: u8, op: u8, fixed: bool) -> Result<Vec<u8>> {
 impl<T: Read + Write> Session<T> {
     pub(super) fn interrupted(&self) -> bool {
         self.broken
+    }
+    pub(super) fn check_connection(&self) -> Result<()> {
+        ensure!(
+            !self.broken,
+            "Connection interrupted. Read the device again."
+        );
+        Ok(())
     }
     pub(super) fn is_aether(&self) -> bool {
         self.dialect == Dialect::Variable
@@ -119,10 +129,7 @@ impl<T: Read + Write> Session<T> {
             }
             request.extend_from_slice(&report(class, op, payload, bridge)?);
         }
-        ensure!(
-            !self.broken,
-            "Connection interrupted. Read the device again."
-        );
+        self.check_connection()?;
         self.broken = true;
         self.channel.write_all(&request)?;
         drop(request);
@@ -211,8 +218,8 @@ impl<T: Read + Write> Session<T> {
 }
 
 // Aether Chroma Frame V2. Bytes 2–3 carry the full wire length. Byte 5 is
-// the low payload byte even for a chain longer than 83 LEDs. Keep that
-// exception out of TCP command validation.
+// the low payload byte even for a chain longer than 83 LEDs. Outgoing
+// TCP control commands still have the 255-byte payload limit in report().
 pub(super) fn frame_v2(region: u8, rows: u8, cols: u8, rgb: &[[u8; 3]]) -> Result<Vec<u8>> {
     ensure!(
         rows > 0

@@ -238,7 +238,7 @@ const SAMPLE: Duration = Duration::from_millis(16);
 
 impl Bank {
     pub fn sample_keys(&mut self) -> Option<Instant> {
-        self.0
+        self.players
             .values_mut()
             .filter(|player| player.game.is_none())
             .filter_map(|player| {

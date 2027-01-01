@@ -3,6 +3,7 @@
 //! The inactive setting stays on the controller.
 use super::{Link, Side, WriteGuard};
 use anyhow::{Result, bail, ensure};
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Trigger {
@@ -85,24 +86,30 @@ impl Selector {
         Ok(value)
     }
 
-    fn select(self, link: &mut Link, digital: bool, guard: WriteGuard) -> Result<()> {
+    fn select(
+        self,
+        link: &mut Link,
+        digital: bool,
+        guard: WriteGuard,
+        sent: &Cell<bool>,
+    ) -> Result<()> {
         guard.check(link)?;
-        link.request(
-            0,
-            12,
-            0x15,
-            3,
-            &[self.slot, self.side as u8, u8::from(digital)],
-        )?;
+        link.set_controller_report(0x15, &[self.slot, self.side as u8, u8::from(digital)], sent)?;
         link.confirm(|l| Ok(self.mode(l)? == digital), "Trigger mode")?;
         guard.check(link)
     }
 
-    fn set(self, link: &mut Link, target: Trigger, guard: WriteGuard) -> Result<()> {
+    fn set(
+        self,
+        link: &mut Link,
+        target: Trigger,
+        guard: WriteGuard,
+        sent: &Cell<bool>,
+    ) -> Result<()> {
         let [x, y] = target.data();
         let op = if target.digital() { 0x16 } else { 0x13 };
         guard.check(link)?;
-        link.request(0, 12, op, 4, &[self.slot, self.side as u8, x, y])?;
+        link.set_controller_report(op, &[self.slot, self.side as u8, x, y], sent)?;
         link.confirm(|l| Ok(self.read(l)? == target), "Trigger settings")?;
         guard.check(link)
     }
@@ -129,9 +136,16 @@ impl Selector {
             !change_mode || alternate.is_none_or(|old| previous == old),
             "The inactive trigger mode changed. Read controls again."
         );
+        // A concurrent editor can set our target during the preflight reads.
+        // Matching the target alone is never evidence that we wrote it.
+        let mode_sent = Cell::new(false);
+        let bank_sent = Cell::new(false);
         let change = (|| -> Result<()> {
             if change_mode {
-                self.select(link, target.digital(), guard)?;
+                // Reading the inactive bank can outlast an edit to the
+                // active one. Do not hide that edit behind a mode switch.
+                ensure!(self.read(link)? == before, "Trigger settings changed");
+                self.select(link, target.digital(), guard, &mode_sent)?;
             }
             let current = self.bank(link, target.digital())?;
             ensure!(
@@ -139,26 +153,29 @@ impl Selector {
                 "Trigger settings changed"
             );
             if current != target {
-                self.set(link, target, guard)?;
+                self.set(link, target, guard, &bank_sent)?;
             }
             Ok(())
         })();
         if let Err(err) = change {
+            if !mode_sent.get() && !bank_sent.get() {
+                return Err(err);
+            }
             let rollback = (|| -> Result<()> {
                 guard.check(link)?;
                 if self.mode(link)? == target.digital() {
                     let now = self.bank(link, target.digital())?;
                     ensure!(
-                        now == previous || now == target,
+                        now == previous || (bank_sent.get() && now == target),
                         "Trigger was edited by another controller"
                     );
                     // A factory digital bank can report zero until first use.
                     // Never issue an out-of-range restoration write for it.
                     if now != previous && previous.valid() {
-                        self.set(link, previous, guard)?;
+                        self.set(link, previous, guard, &Cell::default())?;
                     }
-                    if change_mode {
-                        self.select(link, before.digital(), guard)?;
+                    if mode_sent.get() {
+                        self.select(link, before.digital(), guard, &Cell::default())?;
                     }
                     if now != previous && !previous.valid() {
                         bail!("The inactive digital bank was uninitialized and could not be reset");
@@ -171,7 +188,7 @@ impl Selector {
                 Ok(())
             })();
             if let Err(restore) = rollback {
-                bail!("{err:#}. Trigger recovery incomplete. {restore:#}")
+                return Err(err.context(format!("Trigger recovery incomplete. {restore:#}")));
             }
             return Err(err);
         }

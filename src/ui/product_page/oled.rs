@@ -90,14 +90,14 @@ impl Preview {
                     };
                 }
                 if let Some(at) = &mut self.paused {
-                    ui.add(Slider::new(at, 0..=n - 1).show_value(false));
+                    ui.add(numeric_slider(at, 0..=n - 1, |field| {
+                        field.show_value(false)
+                    }));
                 }
                 ui.label(trf!("Frame {0} of {1}", index + 1, n));
-                ui.add(
-                    DragValue::new(&mut self.art.interval)
-                        .range(33..=1000)
-                        .suffix(" ms"),
-                );
+                ui.add(numeric_drag(&mut self.art.interval, 33..=1000, |field| {
+                    field.suffix(" ms")
+                }));
             });
             if self.paused.is_none() {
                 ui.ctx()

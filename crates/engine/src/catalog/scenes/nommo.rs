@@ -82,12 +82,13 @@ fn mode(l: &mut Link) -> Result<u8> {
 }
 
 fn set_mode(l: &mut Link, target: u8) -> Result<()> {
-    let ack = l.request(TX, 0, 4, 2, &[target, 0]);
-    if mode(l)? != target {
-        ack?;
-        bail!("The speaker did not confirm its lighting mode")
-    }
-    Ok(())
+    verified_set(l, TX, (0, 4), &[target, 0], |l| {
+        ensure!(
+            mode(l)? == target,
+            "The speaker did not confirm its lighting mode"
+        );
+        Ok(())
+    })
 }
 
 fn inspect(l: &mut Link, routes: &radio::Routes) -> Result<(Panel, u8)> {
@@ -280,7 +281,7 @@ mod tests {
             p.frame()?;
             s.borrow_mut().log.clear();
             let mut bank = Bank::default();
-            bank.0.insert(Output::Product(pid), p);
+            bank.players.insert(Output::Product(pid), p);
             adaptive::exercise_playback(unit, &mut bank)?;
             let writes = s.borrow().writes();
             assert_eq!(writes.len(), 2);
@@ -325,6 +326,16 @@ mod tests {
             }
             assert_eq!(s.borrow().brightness, 177);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_pro_mode_does_not_start_or_restore_another_stream() -> Result<()> {
+        let (mut p, s) = fixture(PRO)?;
+        p.link = matching_refusal(p.link, [0, 4]);
+        assert!(p.frame().is_err());
+        p.restore()?;
+        assert_eq!(s.borrow().writes(), [[2, 0, 4, 3, 0]]);
         Ok(())
     }
 
@@ -380,7 +391,7 @@ mod tests {
             old.nommo = None;
             old.restore()?;
             let mut bank = Bank::default();
-            bank.0.insert(Output::Product(pid), p);
+            bank.players.insert(Output::Product(pid), p);
             assert!(bank.animated());
             s.borrow_mut().fail_row = true;
             assert!(bank.tick().is_err());
@@ -415,7 +426,7 @@ mod tests {
                 }
                 let target = Output::Product(pid);
                 let mut bank = Bank::default();
-                bank.0.insert(target, p);
+                bank.players.insert(target, p);
                 bank.game(pid, &paint, true, &radio::Routes::new())?;
                 bank.tick()?;
                 let writes = s.borrow().writes();
@@ -431,7 +442,7 @@ mod tests {
                     s.borrow_mut().log.clear();
                     bank.stop(None, None, Some(pid))?;
                 }
-                assert!(bank.0.is_empty());
+                assert!(bank.players.is_empty());
                 assert_eq!(s.borrow().writes().len(), 1);
                 assert_eq!(s.borrow().mode, 0);
             }

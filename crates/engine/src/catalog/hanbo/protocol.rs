@@ -45,6 +45,7 @@ impl Wire for Sim {
                 out[2] = 1;
             }
             (0x16, []) => out[2..11].copy_from_slice(&self.points[0]),
+            (0xc0, [_, 0, _, 0]) => out[2] = 1,
             (0xc6, [0, 0]) => out[3..12].copy_from_slice(&self.points[1]),
             (0x18, [1, 0, ..]) | (0xc8, [0, 0, ..]) => {
                 let i = usize::from(cmd == 0xc8);
@@ -128,6 +129,58 @@ fn setpoints_and_temperature_slots_require_their_own_response() {
     assert_eq!(s.device.writes.len(), 8);
 }
 #[test]
+fn radiator_temperatures_require_the_same_curve_after_sampling() -> Result<()> {
+    let mut s = new();
+    let saved = s.preset(Part::Fan)?;
+    let current = Setting::new(Part::Fan, Mode::Advanced);
+    s.send_preset(Part::Fan, saved, current)?;
+    s.device.writes.clear();
+    let t = Temperatures {
+        cpu: Some(645),
+        gpu: Some(750),
+    };
+    s.temperature(current, t)?;
+    s.device.points[1][0] = 25;
+    assert!(s.temperature(current, t).is_err());
+    assert_eq!(s.device.writes, [vec![0xc0, 64, 0, 75, 0]]);
+    Ok(())
+}
+
+#[test]
+fn a_stale_feed_cannot_replace_an_external_radiator_curve() -> Result<()> {
+    let mut s = new();
+    let saved = s.preset(Part::Fan)?;
+    let current = Setting::new(Part::Fan, Mode::Advanced);
+    let mut external = current;
+    external.curve[0] = 25;
+    s.send_preset(Part::Fan, saved, external)?;
+    s.device.writes.clear();
+    s.feed = Some(Tracking {
+        sensor: Reader::new(Sensor::Both)?,
+        updated: Instant::now(),
+        saved,
+        current,
+    });
+    s.readings();
+    let err = s
+        .apply(Change {
+            pid: PID,
+            control: Control::Cooler(Part::Fan),
+            previous: Value::Cooler(external),
+            next: Value::Cooler(current),
+        })
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Select a built-in fan mode before starting a local curve."
+    );
+    s.stop()?;
+    assert_eq!(s.preset(Part::Fan)?, external);
+    assert!(s.device.writes.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_recent_change_or_different_device_cannot_reuse_read_authority() {
     let mut s = new();
     let _ = s.readings();
@@ -177,6 +230,51 @@ fn idle_and_global_brightness_respect_the_two_distinct_levels() -> Result<()> {
     levels.session.device.level[1] = 65;
     assert!(levels.release().is_err());
     assert_eq!(levels.session.device.level, [26, 65]);
+    Ok(())
+}
+
+#[test]
+fn a_dial_interrupted_during_a_cooler_read_cannot_change_either_level() -> Result<()> {
+    use crate::{
+        brightness::{Memory, Scope, Turns},
+        catalog::backlight::Action,
+        link::with_shortcut_write,
+    };
+    for dimmed in [false, true] {
+        let mut levels = Levels::new(new())?;
+        if dimmed {
+            levels.apply(0)?;
+        }
+        let mut turns = Turns::default();
+        turns.push(Action::Up);
+        let scope = Scope {
+            pid: PID,
+            slot: None,
+            turns: &turns,
+            origin: Default::default(),
+        };
+        let mut memory = Memory::default();
+        let sim = &mut levels.session.device;
+        let before = sim.writes.len();
+        let resumed = Arc::<AtomicBool>::default();
+        sim.handoff = Some((before, resumed.clone()));
+        let current = resumed.clone();
+        let result = with_shortcut_write(
+            PID,
+            move || {
+                ensure!(!current.load(Ordering::Acquire), "resumed");
+                Ok(())
+            },
+            || levels.adjust(&mut memory, scope),
+        );
+        assert!(resumed.load(Ordering::Acquire));
+        assert_eq!(levels.session.device.writes.len(), before);
+        assert_eq!(result.unwrap_err().to_string(), "resumed");
+        levels.release()?;
+        assert_eq!(levels.session.device.level, [25, 75]);
+        assert_eq!(levels.adjust(&mut memory, scope)?, 26);
+        assert_eq!(levels.session.device.level, [26, 76]);
+    }
     Ok(())
 }
 

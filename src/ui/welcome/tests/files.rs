@@ -245,7 +245,7 @@ fn setup_rejects_wrong_scope_and_nonlocal_paths_before_decoding() -> Result<()> 
     let read = |path: &Path, profiles, macros| {
         stage(
             path,
-            Library::default(),
+            Library::default().into(),
             route(WIRED).model,
             profiles,
             macros,
@@ -349,7 +349,7 @@ fn setup_cancel_wins_over_a_file_picker_ready_on_the_same_frame() -> Result<()> 
     click(&ctx, &mut app, "Device profiles");
     let prepared = stage(
         &path,
-        app.library.clone(),
+        app.library.clone().into(),
         route(app.pid).model,
         true,
         false,

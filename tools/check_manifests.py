@@ -335,6 +335,12 @@ WRIST_ORDER = ([(row, 0) for row in range(9, 13)]
                + [(row, 25) for row in range(12, 8, -1)])
 
 
+def led_position(cell, key="MatrixPos"):
+    coords = cell[key]
+    require(isinstance(coords, list) and len(coords) == 2, "invalid LED position")
+    return number(coords[0]), number(coords[1])
+
+
 def wrist_rest_matches(doc, edition):
     layouts = doc.get("ledConfig", {})
     if edition in (0, 128):
@@ -356,11 +362,11 @@ def wrist_rest_matches(doc, edition):
                 or (layout["DeviceMaxRow"], layout["DeviceMaxCol"],
                     layout["MatrixMaxRow"], layout["MatrixMaxCol"]) != (8, 24, 14, 26)):
             return False
-        rest = [(tuple(c["MatrixPos"]), tuple(c["DevicePos"])) for c in layout["LedMatrix"]
-                if c["MatrixPos"][0] >= 9 or c["DevicePos"][0] == 7]
+        cells = ((led_position(c), led_position(c, "DevicePos")) for c in layout["LedMatrix"])
+        rest = [(point, wire) for point, wire in cells if point[0] >= 9 or wire[0] == 7]
         if (len(rest) != len(expected) or set(rest) != expected
-                or any(c["MatrixPos"][0] >= 9 for c in layout.get("LedInputMap", []))
-                or any(c["MatrixPos"][0] >= 9 for r in layout.get("LedRegion", []) for c in r["RegionMatrix"])):
+                or any(led_position(c)[0] >= 9 for c in layout.get("LedInputMap", []))
+                or any(led_position(c)[0] >= 9 for r in layout.get("LedRegion", []) for c in r["RegionMatrix"])):
             return False
     return True
 
@@ -380,9 +386,7 @@ def light_positions(layout, size, wire, name, findings, skip=()):
     owners = {}
 
     def position(cell, key, bounds):
-        coords = cell[key]
-        require(isinstance(coords, list) and len(coords) == 2, "invalid LED position")
-        row, col = map(number, coords)
+        row, col = led_position(cell, key)
         if row >= bounds[0] or col >= bounds[1]:
             findings.add(f"{name} {key} outside {bounds[0]} x {bounds[1]}")
         return row, col
@@ -408,7 +412,7 @@ def board_headers(layout):
     positions = {(row, i) for row in zones.values() for i in range(80)}
     seen = set()
     for cell in layout.get("LedMatrix", []):
-        point, wire = tuple(cell["MatrixPos"]), tuple(cell["DevicePos"])
+        point, wire = led_position(cell), led_position(cell, "DevicePos")
         if point[0] in zones.values() or wire[0] in zones.values():
             if point != wire or point in seen:
                 return False

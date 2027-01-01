@@ -36,7 +36,10 @@ fn apply(target: Target, area: Area, sleep_off: bool) -> Job {
             },
             ..Default::default()
         }),
-        vec![],
+        crate::worker::ApplyInputs {
+            bank: (target == Target::Mouse).then(|| (DOCK, Slot::named(1, "Default"))),
+            ..Default::default()
+        },
     )
 }
 
@@ -48,7 +51,11 @@ fn edit(target: Target, disarm: bool) -> Job {
     };
     Job::Edit(
         DOCK,
-        EditTarget::Live(1),
+        if target == Target::Dock {
+            EditTarget::Dock(1)
+        } else {
+            EditTarget::Live(Slot::named(1, "Default"))
+        },
         Area::Lights,
         Box::new(Profile {
             target,
@@ -126,13 +133,35 @@ fn pending_sleep_keeps_the_other_output_and_original_dial_level() -> Result<()> 
         ));
         let mut turns = Turns::default();
         assert!(turns.push(backlight::Action::Toggle));
-        let report = s.global_brightness(Request {
+        let request = Request {
             targets: Targets {
                 dedicated: Some((DOCK, 1, s.arrival(DOCK).unwrap())),
                 ..Default::default()
             },
             turns,
-        });
+        };
+        let queued = crate::worker::Request {
+            id: RequestId(14),
+            arrival: None,
+            job: Job::GlobalBrightness(
+                request,
+                ShortcutPress {
+                    at: DevicePress::Brightness(PressTime::now()),
+                    generation: 0,
+                },
+            ),
+        };
+        let accepted = s
+            .preflight(queued, (true, 1), &|_, _| unreachable!())
+            .unwrap();
+        let Reply::GlobalBrightness(report) = s
+            .dispatch_with_power(accepted.job, &|_| unreachable!(), |press| {
+                press.generation == 0
+            })
+            .0?
+        else {
+            panic!("missing brightness report")
+        };
         assert_eq!(report.applied.len(), 1, "{}", report.message());
         assert_eq!(report.errors.len(), 1, "{}", report.message());
         assert!(report.message().ends_with(LIGHTING_PAUSED));
@@ -217,12 +246,18 @@ fn pending_sleep_rejects_keyboard_edits_but_allows_an_explicit_stop() -> Result<
             .desktop_power_event(&mut s.panels, true, false, false)?;
         assert_eq!(*writes.borrow(), [vec![15, 4, 0, 5, 0]]);
         let key = || {
-            Job::Backlight(backlight::Request {
-                pid: PID,
-                action: backlight::Action::Toggle,
-                expected: Some(2),
-                identity: Some([2; 16]),
-            })
+            Job::Backlight(
+                backlight::Request {
+                    pid: PID,
+                    action: backlight::Action::Toggle,
+                    expected: Some(2),
+                    identity: Some([2; 16]),
+                },
+                ShortcutPress {
+                    at: DevicePress::Key(PressTime::now()),
+                    generation: 0,
+                },
+            )
         };
         // Linux has no desktop power generation. Its logind transition is
         // recorded by the rules themselves before the request reaches us.
@@ -243,7 +278,7 @@ fn pending_sleep_rejects_keyboard_edits_but_allows_an_explicit_stop() -> Result<
         assert!(matches!(
             preflight(&s, Job::Switch(profiles::Switch {
                 pid: PID, overlay: None, from: None, target: slot,
-                mouse: false, resume_only: false, rule: None
+                mouse: false, temporary: false, resume_only: false, rule: None
             }), desktop),
             Some(Reply::Switched(Err(e))) if e == LIGHTING_PAUSED
         ));

@@ -322,6 +322,14 @@ impl Transport for Radio {
         self.send_observed(report, &std::cell::Cell::new(false))
     }
     fn send_observed(&mut self, report: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
+        self.send_guarded(report, written, None)
+    }
+    fn send_guarded(
+        &mut self,
+        report: &[u8; 90],
+        written: &std::cell::Cell<bool>,
+        check: Option<crate::link::WriteCheck<'_>>,
+    ) -> Result<()> {
         // Upper transaction bits select the dual-link endpoint. The low
         // five are request IDs. Never turn a receiver-specific operation
         // (0xe0) into a child command, or send it to the opposite endpoint.
@@ -355,7 +363,7 @@ impl Transport for Radio {
         if report[7] < 128 {
             crate::catalog::scenes::require_transport_management(self.pid)?;
         }
-        self.receiver.io.send_observed(report, written)
+        self.receiver.io.send_guarded(report, written, check)
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
         self.receiver.io.recv()
@@ -965,6 +973,47 @@ mod tests {
         assert!(device.borrow().forwarded.iter().all(|c| c.2 >= 128));
         Ok(())
     }
+    #[test]
+    fn a_shortcut_revoked_during_receiver_verification_never_reaches_the_keyboard() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let pid = 0x025c;
+        assert!(crate::catalog::backlight::supported(pid));
+        let device = Rc::new(RefCell::new(Device {
+            slots: [2, 0, 255, 255, 1, 2, 0x5c],
+            ..Default::default()
+        }));
+        let mut keyboard = Radio::attach(
+            Link {
+                pid: DOCK,
+                io: Box::new(Fake(device.clone(), [0; 90])),
+            },
+            pid,
+        )?;
+        let interrupted = Arc::new(AtomicBool::new(false));
+        device.borrow_mut().opt_out = Some(interrupted.clone());
+        let mut sent = false;
+        let check = interrupted.clone();
+        let result = crate::link::with_shortcut_write(
+            pid,
+            move || {
+                ensure!(!check.load(Ordering::Acquire), "shortcut expired");
+                Ok(())
+            },
+            || keyboard.set_tracked(0x9f, (15, 4), &[0, 5, 20], || sent = true),
+        );
+        assert!(interrupted.load(Ordering::Acquire));
+        assert!(device.borrow().forwarded.is_empty(), "SET after resume");
+        assert!(!sent);
+        assert_eq!(result.unwrap_err().to_string(), "shortcut expired");
+        // A later manual edit on the same handle remains independent.
+        keyboard.request(0x9f, 15, 4, 3, &[0, 5, 20])?;
+        assert_eq!(device.borrow().forwarded, [(0x9f, 15, 4)]);
+        Ok(())
+    }
+
     #[test]
     fn opt_out_during_child_verification_blocks_only_the_pending_lighting_job() -> Result<()> {
         use std::sync::{Arc, atomic::AtomicBool};

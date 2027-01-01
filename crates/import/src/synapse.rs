@@ -18,7 +18,7 @@ mod vendors;
 mod xml;
 use crate::{
     bindings::{MacroPart, Sequence, Step, keycodes::scan, parts::Layout},
-    model::{Library, Model},
+    model::Library,
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use prepared::Prepared;
@@ -347,12 +347,12 @@ fn convert(records: &[Value]) -> Result<Vec<Sequence>> {
         .collect()
 }
 
-/// Stage all changes on a copy, and only replace the editor state after an
-/// atomic save and read-back. Reimporting identical macros is a no-op.
+#[cfg(any(test, feature = "test-support"))]
 pub fn merge_preview(lib: &Library, group: Group) -> Result<(Library, String)> {
     merge_selected(lib, &group, &Default::default())
 }
 
+/// Stage on a copy. Reimporting identical macros is a no-op.
 pub fn merge_selected(
     lib: &Library,
     group: &Group,
@@ -393,18 +393,18 @@ pub fn merge_selected(
     Ok((next, report))
 }
 
-pub fn merge(lib: &mut Library, model: &Model, seqs: Group) -> Result<String> {
+/// Non-interactive imports must never silently save a partial batch.
+pub fn merge_complete(
+    lib: &Library,
+    seqs: Group,
+    choices: &crate::model::reuse::Choices,
+) -> Result<(Library, String)> {
     ensure!(
         seqs.skipped == 0,
         "Some macros could not be imported. Review the remaining macros in UnSynapsed before saving. {}",
         seqs.warnings.join("\n")
     );
-    let (next, report) = merge_preview(lib, seqs)?;
-    if next != *lib {
-        next.save(model, lib)?;
-        *lib = next;
-    }
-    Ok(report)
+    merge_selected(lib, &seqs, choices)
 }
 
 // Nested macros are saved by name. A source GUID must identify

@@ -441,21 +441,3 @@ fn interrupted_canceled_short_oversized_or_changed_download_preserves_install() 
     assert_eq!(fs::read(&file).unwrap(), b"old");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
-
-#[test]
-fn failed_start_rolls_back_and_external_changes_are_never_overwritten() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("app");
-    fs::write(&file, b"old").unwrap();
-    let new = offer(&sample("1.2.3", b"invalid binary")).unwrap().unwrap();
-    let stage = || {
-        new.stage(&file, &mut b"invalid binary".as_slice(), |_| Ok(()))
-            .unwrap()
-    };
-    assert!(stage().replace().is_err());
-    assert_eq!(fs::read(&file).unwrap(), b"old");
-    let mut ready = stage();
-    fs::write(&file, b"another build").unwrap();
-    assert!(ready.replace().is_err());
-    assert_eq!(fs::read(&file).unwrap(), b"another build");
-}

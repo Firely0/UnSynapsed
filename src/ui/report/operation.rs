@@ -571,7 +571,7 @@ impl Request {
                 }
                 (Catalog(plan.pid), "change lighting")
             }
-            Job::Backlight(plan) => (Catalog(plan.pid), "change backlight"),
+            Job::Backlight(plan, _) => (Catalog(plan.pid), "change backlight"),
             _ => return None,
         };
         if let Device::Mouse(id) = device
@@ -604,17 +604,13 @@ impl Request {
             {
                 return None;
             }
-            Job::Edit(pid, target, ..) => {
-                use crate::device::EditTarget;
+            Job::Edit(pid, target, ..)
                 if !app.online
                     || *pid != app.pid
-                    || target.slot() != app.snap.slot
-                    || matches!(target, EditTarget::Overlay(key) | EditTarget::Stored(key)
-                        if app.snap.active_key().as_ref() != Some(key))
-                    || device == Catalog(DOCK) && *pid != DOCK
-                {
-                    return None;
-                }
+                    || !target.matches_snapshot(&app.snap)
+                    || device == Catalog(DOCK) && *pid != DOCK =>
+            {
+                return None;
             }
             Job::Switch(s)
                 if s.from.as_ref().is_some_and(|from| {

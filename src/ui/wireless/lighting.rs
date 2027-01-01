@@ -2,10 +2,53 @@
 //! one operation on release, never the rest of the panel.
 use super::*;
 
+pub(super) fn interactive(ui: &Ui) -> bool {
+    ui.is_enabled() && !ui.input(edit_cancelled)
+}
+
 pub(super) fn ready(ui: &Ui) -> bool {
-    ui.is_enabled()
+    interactive(ui)
         && !ui.ctx().input(|i| i.pointer.primary_down())
         && ui.ctx().dragged_id().is_none()
+}
+
+// A light draft can be shared by setup and a device page. Resume it only
+// while the same editor has been interactive on every intervening frame.
+pub(super) fn begin_edit(ui: &mut Ui, editor: impl AsIdSalt) -> bool {
+    if !interactive(ui) {
+        return false;
+    }
+    let key = ui.id().with("light-editor").with(editor);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let held = ui.input(|i| {
+        !i.pointer.primary_pressed() && (i.pointer.primary_down() || i.pointer.primary_released())
+    });
+    let continued = ui.data_mut(|data| {
+        let active = data
+            .get_temp::<u64>(key)
+            .is_some_and(|last| last + 1 >= frame);
+        if active || !held {
+            data.insert_temp(key, frame);
+        }
+        active
+    });
+    if held && !continued {
+        // A button pressed before a focus change can still report a click
+        // on release. Wait for the held pointer to leave this gesture.
+        ui.disable();
+    }
+    continued
+}
+
+// A release can still reach a button on the frame that loses focus.
+pub(super) fn take_preview<T>(ui: &Ui, preview: &mut Option<T>) -> Option<T> {
+    if ready(ui) {
+        return preview.take();
+    }
+    if !interactive(ui) {
+        *preview = None;
+    }
+    None
 }
 
 pub(super) fn changed(setting: Setting, pid: u16, c: &Controls) -> bool {
@@ -72,7 +115,7 @@ pub(super) fn edit(
         *draft = None;
         return None;
     }
-    if !ui.input(|i| i.focused) {
+    if !begin_edit(ui, ("setup", pid)) {
         *draft = None;
     }
     if let Some(on) = c.power
@@ -146,11 +189,7 @@ pub(super) fn edit(
             *draft = Some(Setting::Effect(effects, next));
         }
     }
-    if ready(ui) {
-        draft.take().filter(|&s| changed(s, pid, c))
-    } else {
-        None
-    }
+    take_preview(ui, draft).filter(|&s| changed(s, pid, c))
 }
 
 #[test]

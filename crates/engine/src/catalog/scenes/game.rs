@@ -196,7 +196,7 @@ impl Bank {
                 && PRODUCTS
                     .get(&pid)
                     .is_some_and(|p| paint.frame.kind == crate::chroma::Kind::for_product(p))
-                && !self.0.contains_key(&target),
+                && !self.players.contains_key(&target),
             "Lighting connection changed"
         );
         let (elite, classic) = if pid == elite_lighting::PID {
@@ -208,7 +208,7 @@ impl Bank {
             (None, Some(classic::Playback::open(&mut link)?))
         };
         let (program, group) = initial(pid);
-        self.0.insert(
+        self.players.insert(
             target,
             Player {
                 link,
@@ -238,9 +238,9 @@ impl Bank {
 
     pub fn game_owner(&self, out: Output) -> Option<u64> {
         if out == cooler::TARGET {
-            return Some(self.1.as_ref()?.game.as_ref()?.owner);
+            return Some(self.cooler.as_ref()?.game.as_ref()?.owner);
         }
-        Some(self.0.get(&out)?.game.as_ref()?.paint.owner)
+        Some(self.players.get(&out)?.game.as_ref()?.paint.owner)
     }
 
     pub fn game(
@@ -273,7 +273,7 @@ impl Bank {
         }
         let key = Output::Product(product.model);
         if key == cooler::TARGET {
-            if let Some(c) = self.1.as_mut() {
+            if let Some(c) = self.cooler.as_mut() {
                 if c.game.is_some() {
                     c.game = Some(paint.clone());
                 } else if begin {
@@ -288,11 +288,11 @@ impl Bank {
                         .context("Check cooler lighting after interrupted game activation")?;
                     return Err(e);
                 }
-                self.1 = Some(Box::new(c));
+                self.cooler = Some(Box::new(c));
             }
             return Ok(());
         }
-        if let Some(p) = self.0.get_mut(&key) {
+        if let Some(p) = self.players.get_mut(&key) {
             ensure!(
                 p.link.pid == pid
                     && p.arrival == arrival
@@ -336,7 +336,7 @@ impl Bank {
             let panel = Panel::probe(pid, routes)?;
             let mut p = Player::prepare(open(pid, routes)?, routes, &panel, &group, program, None)?;
             p.attach_game(&panel, paint)?;
-            self.0.insert(key, p);
+            self.players.insert(key, p);
         }
         Ok(())
     }
@@ -354,19 +354,19 @@ impl Bank {
     ) -> Result<()> {
         let mut error = None;
         if !keep.contains(&cooler::TARGET)
-            && let Some(c) = self.1.as_mut()
+            && let Some(c) = self.cooler.as_mut()
             && c.game.take().is_some()
         {
             if c.token == 0 {
                 error = c.stop().err();
-                self.1 = None;
+                self.cooler = None;
             } else if let Err(e) = c.frame() {
                 error = Some(c.stop().err().unwrap_or(e));
-                self.1 = None;
+                self.cooler = None;
             }
         }
         let mut remove = Vec::new();
-        for (&target, p) in &mut self.0 {
+        for (&target, p) in &mut self.players {
             if keep.contains(&target) || p.game.is_none() {
                 continue;
             }
@@ -402,7 +402,7 @@ impl Bank {
             }
         }
         for t in remove {
-            if let Some(p) = self.0.remove(&t) {
+            if let Some(p) = self.players.remove(&t) {
                 let pid = p.link.pid;
                 if let Err(e) = p.restore() {
                     failed_restore(pid);

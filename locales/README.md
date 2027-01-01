@@ -28,7 +28,7 @@ English comes from the keys shared by every `locales/*.json` file. There is no `
 | A label or tooltip | Use `tr("Settings")`. Match the English key exactly, including case and punctuation. |
 | A phrase with values | Use `trf!("{0} · Slot {1}", name, slot)`. Translate the whole phrase before inserting values so each language can order them. |
 | A physical control | Use `input_caption` for input labels. A key marked `Delete` keeps its legend even when the Delete action is translated. |
-| A worker message | Keep the diagnostic in English for the CLI and logs. Pass it through `notice` once for display. Test the actual message, including any context and variable fields, in [messages.rs](../src/i18n/messages.rs). |
+| A worker message | Keep the diagnostic in English for the CLI and logs. Pass it through `notice` once for display. Test the actual message, including any context and variable fields, in the [message tests](../src/i18n/messages/tests.rs). |
 
 Translate at display time. Keep model names, profile and macro names, paths, hardware IDs and saved keys intact. A profile named `Save` must still be called `Save` in Japanese. Pass user text directly as an argument, even if it contains braces. Keep control logic independent of translated labels.
 
@@ -40,9 +40,21 @@ The app saves the first supported system language on first use, falling back to 
 
 Run `cargo test --locked -p unsynapsed` from the [repository root](../docs/guide.md#building). The [build](../build/locales.rs) checks the dictionaries, placeholders and line breaks, then embeds the translations. Rebuild to see edits. The tests cover language selection, persistence, the menu and bundled fonts.
 
-**If all dictionaries omit a new key, the build can pass and the UI will fall back to English.** Check the changed screen in another language. Include tooltips, empty states, warnings and confirmations. Try a long translation at a narrow width and a larger display scale. Check for clipped text and missing glyphs.
+**If all dictionaries omit a new key, the build can pass and the UI will fall back to English.** Check the changed screen in another language. Include tooltips, empty states, warnings and confirmations. Check for missing glyphs.
 
 Run `cargo test --locked -p unsynapsed dashboard_localizes` for a [screen test](../src/ui/desktop.rs) that needs no device. It renders the dashboard in every language and checks that translated labels and original names appear together. When a test asserts wording you've intentionally changed, update the expected text and keep the assertion.
+
+### Check a layout change
+
+Check the affected view at the [default window size](../CONTRIBUTING.md#open-a-pull-request) and its narrowest supported width. Resize across the point where controls wrap or stack. Repeat at a larger display scale, such as 150%. Try a long translation and a script with tall marks such as Thai. Check labels that change with state, such as **Mute** and **Muted**.
+
+For shared controls or clipping fixes, add or extend a nearby offscreen test.
+
+1. Render the actual control with `ui::offscreen_frame`. Loop over `Language::ALL`. Inside `Language::labels`, call `configure_fonts` before drawing. Include the reported width and scale.
+2. Find each expected label in the rendered output. Check `visual_bounding_rect()` against both its control and the shape’s `clip_rect`. A label can fit the panel and still overlap a neighboring button or icon. Check `galley.elided` for unintended truncation. Where shortening is intentional, keep the full value accessible.
+3. Switch languages or resize in the same window. Verify that the settings stay unchanged until you edit them. If controls wrap, click one on the next row and check that only its own action runs.
+
+The [mixer test](../src/ui/mixer/console.rs) checks both mute labels and the position of the level reading. Run `cargo test --locked -p unsynapsed translated_mute_buttons_fit`. In [hardware.rs](../src/ui/hardware.rs), use the test filters `numeric_choices_fit_narrow_cards` for display scaling and `wrapped_rate_clicks` for click targets.
 
 ## Add a language
 

@@ -5,6 +5,7 @@ use crossbeam_queue::ArrayQueue;
 use std::{
     collections::VecDeque,
     f32::consts::{FRAC_1_SQRT_2, TAU},
+    sync::OnceLock,
 };
 mod ambience;
 pub(super) mod console;
@@ -67,6 +68,13 @@ impl Frame {
         }
     }
 }
+
+/// Read once per input block. Implementations must be nonblocking.
+pub(super) trait CaptureGate: Send + Sync {
+    fn muted(&self) -> bool;
+    fn muted_peak(&self, peak: f32);
+}
+
 #[derive(Clone)]
 pub(super) struct Tap {
     // One callback produces samples while another consumes them. Sharing
@@ -75,6 +83,7 @@ pub(super) struct Tap {
     data: Arc<ArrayQueue<Frame>>,
     rate: u32,
     visualizer: visualizer::Fork,
+    gate: Arc<OnceLock<Box<dyn CaptureGate>>>,
 }
 impl Tap {
     pub(super) fn rate(&self) -> u32 {
@@ -86,7 +95,13 @@ impl Tap {
             rate,
             data: Arc::new(ArrayQueue::new((rate as usize / 4).max(2))),
             visualizer: Default::default(),
+            gate: Arc::default(),
         }
+    }
+    // Capture and output already have separate handles by the time the
+    // mixer knows the destination. Install its gate once, before startup.
+    pub(super) fn set_gate(&self, gate: impl CaptureGate + 'static) {
+        assert!(self.gate.set(Box::new(gate)).is_ok());
     }
     pub(super) fn latest(&self, buffer: &mut [Pair]) -> bool {
         self.latest_count(buffer) > 0
@@ -115,12 +130,24 @@ impl Tap {
             return;
         }
         let observer = self.visualizer.writer();
+        // Keep the capture clock running through mute. Silence occupies
+        // the same space in the queue and the interpolation window.
+        let muted = self.gate.get().filter(|gate| gate.muted());
+        let mut peak = 0f32;
         for offset in (0..n / channels).map(|j| j * channels) {
             let frame = Frame::from(channels, |c| read(offset + c));
-            self.data.force_push(frame);
+            if muted.is_some() {
+                peak = peak.max(frame.front[0].abs()).max(frame.front[1].abs());
+                self.data.force_push(Frame::default());
+            } else {
+                self.data.force_push(frame);
+            }
             if let Some(send) = &observer {
                 send(frame.front);
             }
+        }
+        if let Some(gate) = muted {
+            gate.muted_peak(peak);
         }
     }
 }

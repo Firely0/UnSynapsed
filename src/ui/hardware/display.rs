@@ -26,7 +26,8 @@ pub(super) fn editor(
         Panel::Gaming(g) => {
             let key = ui.id().with("custom-gaming");
             let last = *g;
-            if last.preset == 5 {
+            let start = RowGesture::held_start(ui);
+            if last.preset == 5 && start.is_none() {
                 ui.data_mut(|d| d.insert_temp(key, last));
             }
             choose(ui, tr("Preset"), &mut g.preset, &GAMES);
@@ -58,6 +59,16 @@ pub(super) fn editor(
             }
             if prev != *g {
                 g.preset = 5;
+                // Dragging back to the original level also restores its preset.
+                if let Some(Value::Panel(Panel::Gaming(original))) = start
+                    && *g
+                        == (Gaming {
+                            preset: 5,
+                            ..original
+                        })
+                {
+                    *g = original;
+                }
             }
         }
         Panel::Color { preset, gain } => {

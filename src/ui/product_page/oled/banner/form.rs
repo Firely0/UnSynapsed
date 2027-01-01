@@ -184,7 +184,9 @@ impl Panel {
                         ui.label(tr("Reading installed fonts…"));
                     }
                 });
-            ui.add(DragValue::new(&mut f.size).range(8..=50).suffix(" px"));
+            ui.add(numeric_drag(&mut f.size, 8..=50, |field| {
+                field.suffix(" px")
+            }));
             ui.toggle_value(&mut f.style.bold, RichText::new(tr("Bold")).strong());
             ui.toggle_value(&mut f.style.italic, RichText::new(tr("Italic")).italics());
             ui.toggle_value(

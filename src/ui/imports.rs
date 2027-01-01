@@ -100,6 +100,23 @@ enum Input {
     Database(PathBuf, Option<u16>),
 }
 
+/// Capture the desktop targets alongside the library. Every preview and
+/// reuse decision must resolve against the same destination.
+pub(super) struct Destination {
+    library: Library,
+    links: std::collections::BTreeSet<String>,
+}
+
+#[cfg(test)]
+impl From<Library> for Destination {
+    fn from(library: Library) -> Self {
+        Self {
+            library,
+            links: Default::default(),
+        }
+    }
+}
+
 impl Source {
     fn resolve(self, detect: impl FnOnce() -> Option<PathBuf>) -> Result<Input, Option<u16>> {
         let product = match self {
@@ -115,15 +132,14 @@ impl Source {
 }
 
 impl Input {
-    fn start(self, library: &Library, model: &'static Model) -> Dialog {
-        let before = library.clone();
+    fn start(self, before: Destination, model: &'static Model) -> Dialog {
         reading(move |cancel| self.read_cancellable(before, model, cancel))
     }
 
     #[cfg(test)]
     fn read(self, before: Library, model: &'static Model) -> Result<Change> {
         let cancel = AtomicBool::new(false);
-        match self.read_cancellable(before, model, &cancel)? {
+        match self.read_cancellable(before.into(), model, &cancel)? {
             Transfer::Checked(change) => Ok(*change),
             Transfer::MacroOptions(files) => files.read(&cancel),
             _ => unreachable!(),
@@ -132,7 +148,7 @@ impl Input {
 
     fn read_cancellable(
         self,
-        before: Library,
+        before: Destination,
         model: &'static Model,
         cancel: &AtomicBool,
     ) -> Result<Transfer> {
@@ -214,7 +230,7 @@ impl SetupRead {
 
     pub(super) fn profiles(
         path: &std::path::Path,
-        before: Library,
+        before: Destination,
         model: &'static Model,
     ) -> Result<Self> {
         let picker = files::Picker::open(path, None, Some((before, model)))?;
@@ -223,7 +239,7 @@ impl SetupRead {
 
     pub(super) fn macros(
         paths: &[PathBuf],
-        before: Library,
+        before: Destination,
         model: &'static Model,
         missing_profiles: bool,
         cancel: &AtomicBool,
@@ -544,11 +560,18 @@ impl App {
             || (self.load_error.is_some() && !self.imports.deferred)
     }
 
+    pub(super) fn import_destination(&self) -> Destination {
+        Destination {
+            library: self.library.clone(),
+            links: self.import_macro_links(),
+        }
+    }
+
     pub(super) fn import_source(&mut self, source: Source) {
         if self.load_error.is_some() {
             self.imports.deferred = false;
         } else if !self.import_modal() {
-            let before = self.library.clone();
+            let before = self.import_destination();
             let model = route(self.pid).model;
             self.imports.dialog = Some(reading(move |cancel| {
                 match source.resolve(|| synapse::default_store().ok()) {
@@ -633,13 +656,11 @@ impl App {
                         "The library changed while reading. Try again.".into(),
                     ));
                 }
+                let links = (!self.devices.desktop_unavailable).then(|| self.import_macro_links());
+                let target = ImportTarget::current();
                 Some(start(Phase::Writing, move || {
-                    change.apply_selection()?;
-                    change
-                        .after
-                        .folders
-                        .record_new(&change.before, &change.after.macros);
-                    change.after.save(change.model, &change.before)?;
+                    change.prepare_save(links.as_ref())?;
+                    target?.save(change.model, &change.before, &change.after)?;
                     Ok(Transfer::Saved(change))
                 }))
             }
@@ -768,7 +789,7 @@ impl App {
             if modal.inner != Action::Wait {
                 ctx.request_repaint();
             }
-            self.imports.dialog = Some(picker.next(modal.inner, &self.library, model));
+            self.imports.dialog = Some(picker.next(modal.inner, self, model));
         } else if let Action::Refresh = modal.inner
             && let Dialog::Confirm(change) = dialog
         {
@@ -791,7 +812,8 @@ impl App {
         } else if let Action::Import(dir) = modal.inner
             && let Dialog::Folder { product, .. } = &dialog
         {
-            self.imports.dialog = Some(Input::Database(dir, *product).start(&self.library, model));
+            self.imports.dialog =
+                Some(Input::Database(dir, *product).start(self.import_destination(), model));
             ctx.request_repaint();
         } else if let Dialog::Working(task, _) = &dialog
             && let Some(result) = task.poll(ctx)
@@ -816,6 +838,123 @@ impl App {
 mod tests {
     use super::*;
     use crate::bindings::Step as Event;
+
+    #[test]
+    fn ordinary_import_keeps_missing_shortcut_targets_absent() -> Result<()> {
+        use crate::catalog::onboard::local::desktop;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("macros.json");
+        let approved = Sequence {
+            name: "Tap".into(),
+            steps: vec![Event::Down(4), Event::Up(4)],
+        };
+        let revision = desktop::revision("Tap", std::slice::from_ref(&approved))?;
+        for changed in [false, true] {
+            let (mut app, _script) = App::scripted(&Context::default());
+            let desktop_dir = tempfile::tempdir()?;
+            app.test_desktop(&desktop_dir);
+            let links = ["Tap", "Tap (2)"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    serde_json::from_value(serde_json::json!({
+                        "chord": {"usage": 65 + i, "mods": 0}, "enabled": i == 0,
+                        "action": {"Macro": {"name": name, "revision": revision}}
+                    }))
+                })
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            assert!(app.save_global_links(links));
+            let mut tap = approved.clone();
+            if changed {
+                tap.steps.insert(1, Event::Delay(50));
+            }
+            let caller = Sequence {
+                name: "Caller".into(),
+                steps: vec![Event::Macro("Tap".into())],
+            };
+            std::fs::write(&path, serde_json::to_vec(&[tap, caller])?)?;
+            for repeat in [false, true] {
+                app.import_source(Source::Macros(vec![path.clone()]));
+                let Some(Dialog::Working(task, Phase::Reading)) = app.imports.dialog.take() else {
+                    panic!("expected an import preview");
+                };
+                let Transfer::Checked(mut change) =
+                    task.0.recv_timeout(Duration::from_secs(5))??
+                else {
+                    panic!("expected the staged macros");
+                };
+                assert_eq!(app.library, change.before);
+                assert!(change.can_save());
+                change.prepare_save(Some(&app.import_macro_links()))?;
+                let macros = &change.after.macros;
+                assert_eq!(macros.len(), 2);
+                assert_eq!(macros[0].name, "Tap (3)");
+                assert_eq!(macros[1].steps, [Event::Macro("Tap (3)".into())]);
+                assert_eq!(desktop::revision("Tap (3)", macros)? == revision, !changed);
+                assert!(desktop::revision("Tap", macros).is_err());
+                assert_eq!(change.before == change.after, repeat);
+                app.set_library(Ok(change.after));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_rechecks_shortcuts_saved_by_another_window_before_writing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let desktop = dir.path().join("desktop.json");
+        let source = dir.path().join("sample.json");
+        let seqs = [Sequence {
+            name: "Tap".into(),
+            steps: vec![Event::Down(4), Event::Up(4)],
+        }];
+        let revision = crate::catalog::onboard::local::desktop::revision("Tap", &seqs)?;
+        let reserved = serde_json::to_vec(&serde_json::json!({
+            "global": [{"enabled":true, "chord":{"usage":65,"mods":0},
+                        "action":{"Macro":{"name":"Tap","revision":revision}}}]
+        }))?;
+        std::fs::write(&source, serde_json::to_vec(&seqs)?)?;
+        unsynapsed_engine::simulation::with_library_root(dir.path(), || {
+            let (mut app, _script) = App::scripted(&Context::default());
+            app.test_desktop(&dir);
+            let model = route(app.pid).model;
+            let library = Library::path(model)?;
+            let edit = || Input::Macros(vec![source.clone()]).read(Library::default(), model);
+            let write = |app: &mut App, change: Change| -> Result<()> {
+                let Some(Dialog::Working(task, Phase::Writing)) =
+                    app.accept_step(Transfer::Accepted(Box::new(change)))
+                else {
+                    anyhow::bail!("expected the save task");
+                };
+                let Transfer::Saved(_) = task.0.recv_timeout(Duration::from_secs(5))?? else {
+                    anyhow::bail!("expected a saved import");
+                };
+                Ok(())
+            };
+            let change = edit()?;
+            assert!(app.import_macro_links().is_empty());
+            std::fs::write(&desktop, &reserved)?;
+            let error = write(&mut app, change).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("library or desktop settings changed"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&desktop)?, reserved);
+            assert!(!library.exists());
+
+            std::fs::write(&desktop, b"{}")?;
+            let lock = crate::storage::lock(&desktop)?;
+            assert!(write(&mut app, edit()?).is_err());
+            assert!(!library.exists());
+            drop(lock);
+            write(&mut app, edit()?)?;
+            assert_eq!(Library::load(model)?.macros, seqs);
+            assert_eq!(std::fs::read(desktop)?, b"{}");
+            Ok(())
+        })
+    }
 
     #[test]
     fn minimizing_during_import_does_not_cancel_the_dialog() {

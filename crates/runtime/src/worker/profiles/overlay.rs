@@ -76,6 +76,10 @@ impl Overlay {
     pub fn restored(&self) -> bool {
         matches!(self.stage, Stage::Restored(_))
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::worker) fn capturing(&self) -> bool {
+        matches!(self.stage, Stage::Capture(_))
+    }
     pub fn revoke(&self) {
         self.state.store(REVOKED, Ordering::Release);
     }

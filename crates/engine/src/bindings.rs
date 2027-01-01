@@ -22,6 +22,12 @@ pub fn key_action(mut report: [u8; 7]) -> [u8; 7] {
     report
 }
 
+pub(crate) fn assigned_macro(action: &[u8; 7]) -> Option<u16> {
+    ActionKind::from_report(action)
+        .is_some_and(ActionKind::is_macro)
+        .then(|| u16::from_be_bytes([action[2], action[3]]))
+}
+
 /// These discriminants are the stable numeric IDs used by saved profiles.
 /// They are independent of the device action codes in HID reports.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

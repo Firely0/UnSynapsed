@@ -1,32 +1,6 @@
 use super::*;
-use crate::wifi::tests::variable;
-use std::{
-    io::{Cursor, Read, Write},
-    net::Ipv4Addr,
-    sync::{Arc, Mutex},
-};
-type Writes = Arc<Mutex<Vec<Vec<u8>>>>;
-
-struct Script {
-    input: Cursor<Vec<u8>>,
-    writes: Writes,
-}
-impl Read for Script {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.input.read(b)
-    }
-}
-impl Write for Script {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if b[7] < 128 && b[6] != 0x12 {
-            self.writes.lock().unwrap().push(b[6..b.len() - 2].to_vec());
-        }
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+use crate::wifi::tests::{Script, Writes, session, variable};
+use std::net::Ipv4Addr;
 
 fn light(i: u8) -> Light {
     Light {
@@ -46,12 +20,6 @@ fn owner(script: &mut Vec<u8>, busy: bool) {
         [0; 8]
     };
     script.extend(variable(0, 0xc9, &bytes));
-}
-fn session(data: Vec<u8>, writes: &Writes) -> Result<Session<Script>> {
-    Session::start(Script {
-        input: Cursor::new(data),
-        writes: writes.clone(),
-    })
 }
 
 #[test]

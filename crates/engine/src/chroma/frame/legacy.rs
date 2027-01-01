@@ -1,8 +1,8 @@
 //! Older SDK clients submit a timed effect instead of a sequence of frames.
 //! Render these on the existing game clock, with the same per-app and
 //! per-device policy as a static frame. No input hook or device animation.
-//! https://github.com/tgraupmann/UnityRESTChromaSDK#chroma_breathing
-//! https://assets.razerzone.com/dev_portal/C%2B%2B/en/_rz_chroma_s_d_k_types_8h_source.html
+//! <https://github.com/tgraupmann/UnityRESTChromaSDK#chroma_breathing>
+//! <https://assets.razerzone.com/dev_portal/C%2B%2B/en/_rz_chroma_s_d_k_types_8h_source.html>
 use super::{Frame, Image, Kind, Rgb, Value, bgr};
 use crate::{chroma::Address, studio::rainbow};
 use std::{

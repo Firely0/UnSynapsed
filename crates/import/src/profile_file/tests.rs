@@ -556,6 +556,24 @@ fn profile_selection_carries_dependencies_and_never_slot_ids_or_launch_privilege
 }
 
 #[test]
+fn portable_import_renames_missing_shortcut_targets_and_relinks_the_whole_profile() -> Result<()> {
+    let mut source = sample();
+    source.profiles[0].maps.get_mut(&2).unwrap().value = 0;
+    let file = File::library(&source, WIRED)?;
+    let choices = crate::model::reuse::Choices::protecting(
+        ["Intro".into(), "Tap".into(), "Tap (2)".into()].into(),
+    );
+    let merge = |before: &Library| file.merge_selected(before, route(WIRED).model, &choices);
+    let (after, _) = merge(&Library::default())?;
+    assert_eq!(after.profiles[0].macro_names[&2], "Intro (2)");
+    let caller = after.macros.iter().find(|m| m.name == "Intro (2)").unwrap();
+    assert_eq!(caller.steps, [Step::Macro("Tap (3)".into())]);
+    assert_eq!(after.folders.entries["Tap (3)"], ["Favorites"]);
+    assert_eq!(merge(&after)?.0, after);
+    Ok(())
+}
+
+#[test]
 fn omitting_a_macro_drops_its_binding_and_unused_dependencies_on_either_side() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = sample();

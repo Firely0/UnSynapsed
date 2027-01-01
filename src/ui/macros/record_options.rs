@@ -155,12 +155,11 @@ impl App {
                 };
                 let mut secs = *value as f64 / 1000.;
                 let mut field = input(ui, rect(o, x, y - 13.5, 70., 27.), ("seconds", i));
-                let response = field.add(
-                    DragValue::new(&mut secs)
-                        .range(0.0..=if i == 0 { 999.999 } else { 5. })
-                        .speed(0.01)
-                        .max_decimals(3),
-                );
+                let response = field.add(numeric_drag(
+                    &mut secs,
+                    0.0..=if i == 0 { 999.999 } else { 5. },
+                    |field| field.speed(0.01).max_decimals(3),
+                ));
                 if response.changed() {
                     *value = (secs * 1000.).round() as u32;
                 }

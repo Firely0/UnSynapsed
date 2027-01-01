@@ -49,9 +49,11 @@ struct State {
     missing: Option<u8>,
     fail: Option<u8>,
     lose_mode_ack: bool,
+    denied: Option<(u8, u8)>,
     wrong: bool,
     pad: [u8; 3],
     short_pad: bool,
+    unsupported_pad_selector: bool,
     software_pad: Option<[u8; 3]>,
     power: [u8; 2],
     pad_reports: Vec<(u8, u8, u8)>,
@@ -70,6 +72,35 @@ struct Sim {
     last: [u8; 90],
 }
 impl Transport for Sim {
+    fn send_observed(&mut self, p: &[u8; 90], sent: &std::cell::Cell<bool>) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        if let Some((op, status)) = s.denied
+            && p[7] == op
+        {
+            s.denied = None;
+            // Another writer chooses the same value as the refused SET.
+            match (op, p[8]) {
+                (16, _) => s.pad.copy_from_slice(&p[8..11]),
+                (2, 0) => s.manual = p[10],
+                (1, 0) => s.rpm = u16::from_be_bytes([p[10], p[11]]),
+                (2, 1) => s.mode[0] = p[10],
+                (13, 1) => s.level[0] = p[10],
+                _ => panic!("Unexpected refusal"),
+            }
+            if status == 0 {
+                bail!("Refused before submission");
+            }
+            sent.set(true);
+            s.out.push((op, p[8..8 + usize::from(p[5])].to_vec()));
+            self.last = *p;
+            self.last[0] = status;
+            return Ok(());
+        }
+        drop(s);
+        sent.set(true);
+        self.send(p)
+    }
+
     fn send(&mut self, p: &[u8; 90]) -> Result<()> {
         self.last = *p;
         let b = &p[8..8 + usize::from(p[5])];
@@ -108,6 +139,7 @@ impl Transport for Sim {
                 }
                 v
             }
+            (13, 0x90, [1, 0, 0]) if s.unsupported_pad_selector => bail!("Unsupported selector"),
             (13, 0x90, [1, 0, 0]) => s.software_pad.unwrap_or(s.pad).to_vec(),
             (13, 0x90, [0, 0, 0]) => {
                 if s.short_pad && s.pad[1] >= 3 {
@@ -411,6 +443,140 @@ fn selecting_off_explicitly_stops_a_manual_target_even_with_a_stale_off_preset()
 }
 
 #[test]
+fn a_stale_firmware_preset_cannot_authorize_a_pad_edit() {
+    let plan = Program::default_for(PAD);
+    for unsupported in [false, true] {
+        let (mut session, request, state) = board_with_pad(PAD, &[1], plan.clone(), [0, 4, 0]);
+        let mut driver = hardware::Driver::new(1, request.start.unwrap().1[&1]);
+        {
+            let mut pad = state.lock().unwrap();
+            pad.unsupported_pad_selector = unsupported;
+            pad.stale = Some((0x90, vec![0, 4]));
+            pad.pad = [0, 5, 0];
+        }
+        let link = &mut session.0.as_mut().unwrap().0;
+        assert!(driver.apply(link, &plan, None).is_err());
+        let pad = state.lock().unwrap();
+        assert!(pad.out.is_empty());
+        assert_eq!(pad.pad, [0, 5, 0]);
+    }
+}
+
+#[test]
+fn a_changed_preset_cannot_hide_a_different_software_target() {
+    let plan = Program::default_for(PAD);
+    let (mut session, request, state) = board_with_pad(PAD, &[1], plan.clone(), [0, 4, 0]);
+    let mut driver = hardware::Driver::new(1, request.start.unwrap().1[&1]);
+    {
+        let mut pad = state.lock().unwrap();
+        pad.stale = Some((0x90, vec![0, 3]));
+        pad.software_pad = Some([1, 2, 54]);
+    }
+    let link = &mut session.0.as_mut().unwrap().0;
+    assert!(driver.apply(link, &plan, None).is_err());
+    let pad = state.lock().unwrap();
+    assert!(pad.out.is_empty());
+    assert_eq!(pad.software_pad, Some([1, 2, 54]));
+}
+
+#[test]
+fn a_delayed_preset_reply_must_keep_both_pad_targets() -> Result<()> {
+    let mut plan = Program::default_for(PAD);
+    plan.mode = Mode::Auto;
+    plan.index = 1;
+    let (mut session, _, state) = board_with_pad(PAD, &[1], plan.clone(), [0, 3, 0]);
+    {
+        let mut pad = state.lock().unwrap();
+        pad.software_pad = Some([1, 2, 54]);
+        pad.delay = true;
+    }
+    let link = &mut session.0.as_mut().unwrap().0;
+    let mut driver = hardware::Driver::new(1, read(link, 1)?);
+    assert_eq!(
+        driver.apply(link, &plan, None)?,
+        Reading::PadTargets {
+            firmware: [4, 0],
+            software: [2, 54],
+        }
+    );
+    assert_eq!(state.lock().unwrap().out, [(0x10, vec![0, 4, 0])]);
+    Ok(())
+}
+
+#[test]
+fn a_stale_manual_report_cannot_authorize_the_next_curve_step() -> Result<()> {
+    let mut plan = Program::default_for(PAD);
+    plan.mode = Mode::Curve;
+    let (mut session, request, state) = board_with_pad(PAD, &[1], plan.clone(), [0, 3, 0]);
+    let mut driver = hardware::Driver::new(1, request.start.unwrap().1[&1]);
+    let link = &mut session.0.as_mut().unwrap().0;
+    driver.apply(link, &plan, Some(1600))?;
+    {
+        let mut pad = state.lock().unwrap();
+        assert_eq!(pad.pad, [1, plan.fixed, 32]);
+        pad.stale = Some((0x90, pad.pad.to_vec()));
+        pad.pad = [0, 5, 0];
+    }
+    assert!(driver.apply(link, &plan, Some(1800)).is_err());
+    assert!(driver.restore(link).is_err());
+    let pad = state.lock().unwrap();
+    assert_eq!(pad.out, [(0x10, vec![1, plan.fixed, 32])]);
+    assert_eq!(pad.pad, [0, 5, 0]);
+    Ok(())
+}
+
+#[test]
+fn one_stale_original_speed_cannot_end_a_pad_lease() -> Result<()> {
+    let mut curve = Program::default_for(PAD);
+    curve.mode = Mode::Curve;
+    for (original, unsupported) in [([1, 0, 32], false), ([0, 0, 32], true)] {
+        let (mut session, request, state) = board_with_pad(PAD, &[1], curve.clone(), original);
+        state.lock().unwrap().unsupported_pad_selector = unsupported;
+        let mut driver = hardware::Driver::new(1, request.start.unwrap().1[&1]);
+        let link = &mut session.0.as_mut().unwrap().0;
+        driver.apply(link, &curve, Some(1800))?;
+        state.lock().unwrap().stale = Some((0x90, original.to_vec()));
+        driver.restore(link)?;
+        let pad = state.lock().unwrap();
+        assert_eq!(pad.pad, original);
+        assert_eq!(
+            pad.out,
+            [(0x10, vec![1, curve.fixed, 36]), (0x10, original.to_vec())]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn lost_pad_reply_cannot_restore_over_a_new_preset_or_another_owner() {
+    for (mode, target, external, software) in [
+        (Mode::Auto, [0, 4, 0], [0, 5, 0], None),
+        (Mode::Auto, [0, 4, 0], [0, 4, 0], Some([1, 2, 54])),
+        (Mode::Fixed, [1, 1, 44], [0, 5, 0], None),
+    ] {
+        let mut plan = Program::default_for(PAD);
+        plan.mode = mode;
+        plan.index = 1;
+        let (mut session, request, state) = board_with_pad(PAD, &[1], plan.clone(), [0, 3, 0]);
+        let mut driver = hardware::Driver::new(1, request.start.unwrap().1[&1]);
+        let link = &mut session.0.as_mut().unwrap().0;
+        state.lock().unwrap().lose_mode_ack = true;
+        assert!(driver.apply(link, &plan, None).is_err());
+        {
+            let mut pad = state.lock().unwrap();
+            assert_eq!(pad.pad, target);
+            pad.stale = Some((0x90, target.to_vec()));
+            pad.pad = external;
+            pad.software_pad = software;
+        }
+        assert!(driver.restore(link).is_err());
+        let pad = state.lock().unwrap();
+        assert_eq!(pad.out, [(0x10, target.to_vec())]);
+        assert_eq!((pad.pad, pad.software_pad), (external, software));
+    }
+}
+
+#[test]
 fn a_stale_off_report_is_not_confirmation_or_permission_to_resend() {
     let (mut s, request, state) = board_with_pad(PAD, &[1], Program::default_for(PAD), [0, 6, 0]);
     state.lock().unwrap().ignored = true;
@@ -664,6 +830,70 @@ fn delayed_fan_readback_never_replays_a_write() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_timed_out_fan_change_can_still_commit_after_a_stale_read() {
+    for pid in [PAD, PWM, CORE] {
+        let mut plan = Program::default_for(pid);
+        let expected = match pid {
+            PAD => {
+                plan.mode = Mode::Off;
+                [(16, vec![0, 6, 0]), (16, vec![1, 1, 44])]
+            }
+            PWM => {
+                plan.mode = Mode::Fixed;
+                [(2, vec![1, 5, 4, 0]), (2, vec![1, 5, 6, 0])]
+            }
+            _ => {
+                plan.mode = Mode::Curve;
+                plan.source = Source::Chassis;
+                [(2, vec![0, 6, 1, 0, 0, 0]), (2, vec![0, 6, 0, 0, 0, 0])]
+            }
+        };
+        let (mut session, request, shared) = board_with_pad(pid, &[1], plan, [1, 1, 44]);
+        {
+            let mut state = shared.lock().unwrap();
+            state.delay = true;
+            state.lose_mode_ack = true;
+        }
+        assert!(session::Rule::begin(&mut session, request).is_err());
+        let state = shared.lock().unwrap();
+        assert_eq!(state.out, expected, "{pid:04X}");
+        assert_eq!(state.mode, [6; 8]);
+        assert_eq!(state.manual, 0);
+        assert_eq!(state.pad, [1, 1, 44]);
+        assert!(state.stale.is_none());
+    }
+}
+
+#[test]
+fn a_refused_fan_write_cannot_claim_a_matching_external_change() {
+    for (pid, op) in [(PAD, 16), (PWM, 2), (PWM, 13), (CORE, 2), (CORE, 1)] {
+        for status in [0, 3, 5] {
+            let mut plan = Program::default_for(pid);
+            if pid == CORE {
+                plan.mode = Mode::Curve;
+                plan.source = Source::Chassis;
+            } else {
+                plan.mode = Mode::Fixed;
+            }
+            let (mut session, request, shared) = board(pid, &[1], plan);
+            shared.lock().unwrap().denied = Some((op, status));
+            let (start, _) =
+                crate::link::observe_edit(|| session::Rule::begin(&mut session, request));
+            assert!(start.is_err());
+            let state = shared.lock().unwrap();
+            assert!(state.denied.is_none());
+            let before = usize::from(matches!(op, 1 | 13));
+            assert_eq!(
+                state.out.len(),
+                before + usize::from(status != 0),
+                "{pid:04X}, op {op}, status {status}: {:?}",
+                state.out
+            );
+        }
+    }
 }
 
 #[test]

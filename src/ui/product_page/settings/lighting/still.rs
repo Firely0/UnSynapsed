@@ -77,7 +77,7 @@ fn picker(
     *ms = (*ms).min(end);
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Position"));
-        ui.add(Slider::new(ms, 0..=end).suffix(" ms"));
+        ui.add(numeric_slider(ms, 0..=end, |field| field.suffix(" ms")));
     });
     match Still::render(unit, actual, scene, *ms) {
         Ok(still) => {

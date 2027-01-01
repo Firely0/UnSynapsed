@@ -307,6 +307,21 @@ fn reject_an_unlit_ambiguous_foreign_or_non_reversible_audio_route_before_writin
 }
 
 #[test]
+fn refused_audio_setup_never_takes_over_a_matching_mode_or_selector() -> Result<()> {
+    for (cmd, writes) in [([0, 4], 1), ([15, 2], 2)] {
+        let h = Mock::new(0x059f);
+        let g = h.group()?;
+        let mut bank = Bank::default();
+        let result = with_control_links(vec![matching_refusal(h.link(), cmd)], || {
+            bank.start(&g, &radio::Routes::new(), &[(h.pid(), h.unit())].into())
+        });
+        assert!(result.is_err());
+        assert_eq!(h.take().len(), writes);
+    }
+    Ok(())
+}
+
+#[test]
 fn partial_activation_and_lost_acknowledgements_never_repeat_the_same_write() -> Result<()> {
     for failure in 1..=3 {
         let h = Mock::new(0x059f);

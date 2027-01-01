@@ -256,7 +256,7 @@ impl Session {
                             && tokens.as_ref().and_then(|v| v.get(&out)) == Some(token)
                     }
                     Job::PowerLight(r) => r.pid == pid,
-                    Job::Backlight(r) => r.pid == pid,
+                    Job::Backlight(r, _) => r.pid == pid,
                     Job::LightingRule(r) => r.pid == pid,
                     Job::QuickLighting(p) => p.pid == pid,
                     Job::Change(c) => c.pid == pid && c.control.device_lighting(),

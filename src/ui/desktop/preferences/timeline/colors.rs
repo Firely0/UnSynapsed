@@ -211,7 +211,7 @@ impl Stops {
                 .slider_width
                 .min((ui.available_size_before_wrap().x - 64.).max(40.));
             if ui
-                .add(Slider::new(&mut value, 0..=100))
+                .add(numeric_slider(&mut value, 0..=100, |field| field))
                 .labelled_by(label.id)
                 .on_hover_text(tr(
                     "Drag to darken or lighten the active color. 50 keeps the selected color.",
@@ -263,10 +263,11 @@ impl Stops {
                 .round()
                 .clamp(0., 1000.) as u16
         };
-        if response.drag_started() || response.clicked() {
+        let primary = primary_pointer(&response);
+        if primary && (response.drag_started() || response.clicked()) {
             let origin = ui
                 .input(|i| i.pointer.press_origin())
-                .or(response.interact_pointer_pos());
+                .or_else(|| edit_position(&response));
             if let Some(p) = origin
                 && let Some(&k) = l
                     .stops
@@ -282,13 +283,14 @@ impl Stops {
                     !matches!(self.selected, 0 | 1000) && (x(self.selected) - p.x).abs() <= 6.;
             }
         }
-        if self.dragging
-            && response.dragged()
-            && let Some(p) = response.interact_pointer_pos()
+        if primary
+            && self.dragging
+            && (response.dragged() || response.drag_stopped())
+            && let Some(p) = edit_position(&response)
         {
             self.move_to(l, time(p.x));
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        if !primary || !ui.input(|i| i.pointer.primary_down()) {
             self.dragging = false;
         }
         let p = ui.painter();
@@ -408,11 +410,9 @@ impl Stops {
             if ui
                 .add_enabled(
                     editable,
-                    DragValue::new(&mut value)
-                        .range(0.0..=100.)
-                        .fixed_decimals(1)
-                        .speed(0.1)
-                        .suffix("%"),
+                    numeric_drag(&mut value, 0.0..=100., |field| {
+                        field.fixed_decimals(1).speed(0.1).suffix("%")
+                    }),
                 )
                 .changed()
             {
@@ -449,6 +449,7 @@ impl Stops {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_input;
     fn draw_panel(
         ctx: &Context,
         stops: &mut Stops,
@@ -469,14 +470,6 @@ mod tests {
                 stops.show(ui, layer, 0, 0, swatches, preview_open);
             },
         )
-    }
-    fn pointer(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
-        Event::PointerButton {
-            pos,
-            button,
-            pressed,
-            modifiers: Modifiers::NONE,
-        }
     }
     fn text_pos(frame: &FullOutput, text: &str) -> Pos2 {
         frame
@@ -513,7 +506,10 @@ mod tests {
             layer,
             swatches,
             preview_open,
-            vec![Event::PointerMoved(pos), pointer(pos, button, true)],
+            vec![
+                Event::PointerMoved(pos),
+                test_input::button(pos, button, true),
+            ],
         );
         draw_panel(
             ctx,
@@ -521,7 +517,7 @@ mod tests {
             layer,
             swatches,
             preview_open,
-            vec![pointer(pos, button, false)],
+            vec![test_input::button(pos, button, false)],
         );
     }
     fn swatch_center(frame: &FullOutput, rgb: Rgb) -> Pos2 {
@@ -787,6 +783,66 @@ mod tests {
         assert!(stops.set_shade(0, &mut rgb, 75));
         assert_eq!(rgb, shaded([10, 20, 30], 75));
     }
+    #[test]
+    fn only_primary_drags_create_gradient_stops() {
+        let ctx = Context::default();
+        let mut layer = Layer::new(Kind::Gradient, 4000);
+        let mut stops = Stops::default();
+        let mut frame = |layer: &mut Layer, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(414.);
+                    stops.bar(ui, layer);
+                },
+            );
+        };
+        frame(&mut layer, vec![]);
+        let before = layer.stops.clone();
+        let from = pos2(107., 15.);
+        let to = pos2(147., 15.);
+        let [hover, press, moved, _] = test_input::drag(from, to, PointerButton::Primary);
+        frame(&mut layer, vec![hover, press]);
+        frame(&mut layer, vec![moved]);
+        let held = layer.stops.clone();
+        frame(
+            &mut layer,
+            vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+        );
+        frame(&mut layer, vec![Event::PointerMoved(from)]);
+        frame(
+            &mut layer,
+            vec![test_input::button(from, PointerButton::Primary, false)],
+        );
+        assert_eq!(layer.stops, held);
+        layer.stops.clone_from(&before);
+        for button in [
+            PointerButton::Secondary,
+            PointerButton::Middle,
+            PointerButton::Primary,
+        ] {
+            for event in test_input::drag(from, to, button) {
+                frame(&mut layer, vec![event]);
+            }
+            if button == PointerButton::Primary {
+                assert!(layer.stops.contains_key(&350));
+            } else {
+                assert_eq!(layer.stops, before);
+            }
+        }
+        let color = layer.stops[&350];
+        let end = pos2(247., 15.);
+        for events in drag_with_release_motion(to, end) {
+            frame(&mut layer, events);
+        }
+        assert_eq!(layer.stops.get(&600), Some(&color));
+        assert_eq!(layer.stops.len(), before.len() + 1);
+    }
+
     #[test]
     fn add_and_drag_preserve_endpoint_colors_and_never_overwrite_a_stop() {
         let mut l = Layer::new(Kind::Gradient, 4000);

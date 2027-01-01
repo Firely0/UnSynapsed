@@ -10,6 +10,7 @@ struct State {
     values: [Cell<u8>; 3],
     writes: RefCell<Vec<(u8, u8)>>,
     lose: Cell<u8>,
+    reject: Cell<Option<u8>>,
     bad_echo: Cell<bool>,
 }
 struct Mock {
@@ -46,6 +47,10 @@ impl Transport for Mock {
         Ok(())
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
+        if Some(self.response[7]) == self.state.reject.get() {
+            self.state.reject.set(None);
+            self.response[0] = 3;
+        }
         if self.response[7] == self.state.lose.get() {
             self.state.lose.set(0);
             bail!("Lost ack")
@@ -130,6 +135,51 @@ fn options() -> Options {
         ],
         ..Default::default()
     }
+}
+
+#[test]
+fn orientation_refusal_is_preserved_when_the_profile_changes_before_restore() -> Result<()> {
+    let (mut link, s) = device(joystick::PID);
+    s.values[0].set(5);
+    s.reject.set(Some(0x45));
+    let plan = options().review(&mut link, 2)?;
+    let error = plan
+        .commit(&mut link, |_| {
+            ensure!(
+                s.reject.get().is_some(),
+                "Device profiles changed. Review again"
+            );
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<crate::link::DeviceStatus>()
+            .and_then(|s| s.code_for(link.pid)),
+        Some(3),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("Could not restore"),
+        "{error:#}"
+    );
+    assert_eq!(*s.writes.borrow(), [(0x28, 3), (0x44, 1), (0x45, 1)]);
+    Ok(())
+}
+
+#[test]
+fn a_rejected_stick_orientation_is_not_ours_to_restore() -> Result<()> {
+    let (mut l, s) = device(joystick::PID);
+    s.values[0].set(5);
+    s.reject.set(Some(0x45));
+    let plan = options().review(&mut l, 2)?;
+    assert!(plan.commit(&mut l, |_| Ok(())).is_err());
+    assert_eq!(
+        *s.writes.borrow(),
+        [(0x28, 3), (0x44, 1), (0x45, 1), (0x44, 0), (0x28, 5)]
+    );
+    assert_eq!(s.values[2].get(), 1);
+    Ok(())
 }
 
 #[test]

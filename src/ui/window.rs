@@ -1,5 +1,6 @@
 //! Keep an ordinary window close separate from a deliberate app exit.
 use super::*;
+use crate::tray::HideReason;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Startup {
@@ -47,12 +48,11 @@ impl App {
             return;
         };
         self.startup = Startup::Normal;
-        if self.welcome.is_some()
+        if self.modal_input_blocked()
             || self.load_error.is_some()
             || self.tray.is_none()
-            || self.closing
             || !self.notice.is_empty()
-            || self.recorder.is_some()
+            || crate::tray::show_requested(ctx)
             || ctx.input(|i| {
                 i.viewport().close_requested()
                     || i.events.iter().any(|e| {
@@ -71,7 +71,7 @@ impl App {
         if start.elapsed() >= Duration::from_secs(2) {
             return;
         }
-        if since.is_none() || !self.hide_to_tray() {
+        if since.is_none() || !self.hide_to_tray(HideReason::Startup) {
             self.startup = Startup::ToTray(Some(start));
             ctx.request_repaint_after(Duration::from_millis(60));
         }
@@ -86,9 +86,10 @@ impl App {
     }
 
     // Revoke input consent before a pending write or a failed backup can
-    // defer or cancel Quit. Cancel a pending mixer surface as well, so its
-    // first report cannot open the microphone while the exit is waiting.
-    pub(super) fn close_audio_inputs(&mut self, to_tray: bool) {
+    // defer or cancel Quit. A queued lighting scene or mixer surface may
+    // reach its worker before another window focus update.
+    pub(super) fn close_live_inputs(&mut self, to_tray: bool) {
+        self.clear_button_playback();
         self.close_app_mic(to_tray);
         self.product.stop_mic_check();
         self.mixer.stop_live_desk();
@@ -108,7 +109,7 @@ impl App {
         self.stop_meter();
         self.stop_bridge();
         self.mixer.close_desk();
-        self.close_audio_inputs(to_tray);
+        self.close_live_inputs(to_tray);
         self.freyja.stop();
         self.product.stop_previews();
         self.studio.stop_ambient_preview();
@@ -120,8 +121,8 @@ impl App {
         }
     }
 
-    fn hide_to_tray(&mut self) -> bool {
-        if self.tray.as_ref().is_some_and(crate::tray::Tray::hide) {
+    fn hide_to_tray(&mut self, reason: HideReason) -> bool {
+        if self.tray.as_ref().is_some_and(|tray| tray.hide(reason)) {
             self.updates.hiding_window();
             self.end_capture(true);
             self.switching.last_menu = None;
@@ -170,12 +171,12 @@ impl App {
         // Queued edits are committed by the visible editor. Wait for it to
         // drain the queue before giving up the native surface.
         if self.edits_pending() {
-            self.close_audio_inputs(self.tray.as_ref().is_some_and(crate::tray::Tray::can_hide));
+            self.close_live_inputs(self.tray.as_ref().is_some_and(crate::tray::Tray::can_hide));
             self.close_after_edits = true;
             ctx.request_repaint();
             return;
         }
-        if !self.hide_to_tray() {
+        if !self.hide_to_tray(HideReason::Close) {
             self.request_exit(ctx);
         }
     }
@@ -194,7 +195,7 @@ impl App {
         if self.edits_pending() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.close_window(ctx);
-        } else if self.hide_to_tray() {
+        } else if self.hide_to_tray(HideReason::Close) {
             #[cfg(target_os = "linux")]
             if crate::tray::releasing_window(ctx) {
                 return;
@@ -227,7 +228,7 @@ impl App {
 
     fn advance_exit(&mut self, ctx: &Context, exit: bool) {
         if exit {
-            self.close_audio_inputs(false);
+            self.close_live_inputs(false);
             self.stop_bridge();
             self.product.stop_previews();
         }
@@ -413,12 +414,12 @@ mod tests {
                 .all(|i| i.action != Action::StopAppMic)
         );
         app.app_audio.insert(Capture, new());
-        assert!(app.hide_to_tray());
+        assert!(app.hide_to_tray(HideReason::Close));
         assert!(!app.app_audio[&Capture].opened());
 
         app.app_audio.insert(Capture, new());
         app.app_audio.get_mut(&Capture).unwrap().keep_mic = true;
-        assert!(app.hide_to_tray());
+        assert!(app.hide_to_tray(HideReason::Close));
         assert!(app.app_audio[&Capture].opened());
         app.hardware.refresh(Err("Scan failed".into()), false);
         assert!(app.hardware.inventory_failed());
@@ -600,9 +601,7 @@ mod tests {
         use crate::catalog::levels::surround::{Mode, Session};
         for mode in [Mode::Mic, Mode::Sidetone, Mode::Live] {
             let ctx = Context::default();
-            let mut app = App::workspace(&ctx);
-            let (worker, script) = Worker::scripted();
-            app.worker = worker;
+            let (mut app, script) = App::scripted(&ctx);
             app.seq.steps.push(Step::Delay(100));
             app.send(Job::StopPairing);
             let (id, Job::StopPairing, _) = script.next_request().unwrap() else {
@@ -714,6 +713,15 @@ mod tests {
         app.welcome = Some(welcome::Welcome::new());
         assert!(!run(&mut app));
         app.welcome = None;
+        app.startup = Startup::ToTray(Some(std::time::Instant::now()));
+        app.info("Read failed");
+        assert!(!run(&mut app));
+        app.desk.message = None;
+        assert!(!run(&mut app));
+        app.startup = Startup::ToTray(Some(std::time::Instant::now()));
+        app.tray.as_ref().unwrap().show();
+        assert!(!run(&mut app));
+        assert!(!run(&mut app));
         app.startup = Startup::AwaitFrame;
         assert!(!run(&mut app));
         assert!(app.startup == Startup::AwaitFrame);

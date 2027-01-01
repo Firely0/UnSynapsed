@@ -44,9 +44,9 @@ impl LocalState {
         ensure!(self.on_slot(key), "The active local profile changed");
         let mut check = link.prepare_apply(Area::Keys, &Profile::default())?;
         check.pin_live(link, key)?;
-        let mut change = LiveDpi::apply(link, key.id, dpi)?;
+        let mut change = LiveDpi::apply_for(link, key.id, Some(key), dpi)?;
         check.verify(link)?;
-        change.inherit(self.dpi);
+        change.inherit(&self.dpi);
         self.dpi = change;
         Ok(())
     }
@@ -115,7 +115,7 @@ impl LocalState {
         }
         check.verify(link)?;
         let change = match dpi {
-            Some(pair) => Some(LiveDpi::apply(link, slot.id, pair)?),
+            Some(pair) => Some(LiveDpi::apply_for(link, slot.id, Some(slot), pair)?),
             None => previous
                 .context("No active local profile")?
                 .dpi
@@ -135,7 +135,7 @@ impl LocalState {
         }
         let active = change.filter(|_| dpi.is_some()).map(|mut dpi| {
             if let Some(prev) = previous {
-                dpi.inherit(prev.dpi);
+                dpi.inherit(&prev.dpi);
             }
             Self {
                 slot: slot.clone(),

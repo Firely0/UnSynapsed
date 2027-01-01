@@ -149,8 +149,9 @@ impl Request {
         );
         hyperboost::check_host_model(self.pair().blade.pid)?;
         self.run(
-            |blade, pad| Ok(awake() && units::attached_pair(blade, pad)? && awake()),
+            units::attached_pair,
             |u| PRODUCTS[&u.pid].open_controls(),
+            awake,
         )
     }
 
@@ -170,10 +171,14 @@ impl Request {
         self,
         mut attached: impl FnMut(Unit, Unit) -> Result<bool>,
         mut open: impl FnMut(Unit) -> Result<Link>,
+        awake: impl Fn() -> bool,
     ) -> Result<Ready> {
         let pair = self.pair();
         let mut current = || {
-            ensure!(pair.valid() && attached(pair.blade, pair.pad)?, CHANGED);
+            ensure!(
+                pair.valid() && awake() && attached(pair.blade, pair.pad)? && awake(),
+                CHANGED
+            );
             Ok::<_, anyhow::Error>(())
         };
         current()?;
@@ -223,15 +228,15 @@ impl Request {
         if !matches!(self, Self::Next(_)) {
             return Ok(proof);
         }
-        // Pin both handles. Just before the one possible SET, verify that
-        // neither the EC nor another fan owner started a new session.
+        // Both ownership and the target can change during USB enumeration.
+        // Keep both handles pinned and recheck them after the last scan.
+        current()?;
         ensure!(
             hyperboost::shortcut_owner(&mut blade, &mut pad, tx)? == edition,
             CHANGED
         );
         ensure!(Self::observe(&mut pad, tx)? == setting, CONFLICT);
-        current()?;
-        let result = Driver::advance(&mut pad, tx, setting, proof.advance()?);
+        let result = Driver::advance(&mut pad, tx, setting, proof.advance()?, &awake);
         // Never replay or compensate a lost SET. Without a confirmed
         // single owner there is no approval for another shortcut.
         current()?;

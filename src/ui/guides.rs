@@ -85,6 +85,22 @@ pub(super) struct Guide {
     custom: Points,
     probe: f32,
 }
+#[test]
+fn the_custom_preview_follows_primary_drags() {
+    crate::ui::test_input::assert_primary_drag(
+        Points::preset(0),
+        5.,
+        vec2(0., -24.),
+        |ui, points| {
+            let mut g = Guide::new(Topic::Dynamic);
+            g.step = 3;
+            g.custom = *points;
+            g.graph(ui);
+            *points = g.custom;
+        },
+    );
+}
+
 impl Guide {
     fn new(topic: Topic) -> Self {
         Self {
@@ -175,9 +191,7 @@ impl Guide {
                 );
                 ui.painter()
                     .circle_filled(p, 5., if response.hovered() { INK } else { GREEN });
-                if response.dragged()
-                    && let Some(at) = response.interact_pointer_pos()
-                {
+                if let Some(at) = primary_drag_position(&response) {
                     let x = if i == 0 {
                         0.
                     } else {

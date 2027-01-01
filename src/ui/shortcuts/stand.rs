@@ -60,7 +60,7 @@ impl State {
         // revoked and saved again. Use the original event time.
         if let Some(changed) = self.shortcut_edit_at {
             self.queue
-                .retain(|t| t.kind != Kind::Shortcut || t.time > changed);
+                .retain(|t| t.kind != Kind::Shortcut || t.time.instant() > changed);
         }
     }
     pub(super) fn is_active(&self, id: &str) -> bool {
@@ -88,7 +88,7 @@ impl State {
     }
 }
 struct Task {
-    time: Instant,
+    time: PressTime,
     event: StandEvent,
     window: Option<Window>,
     kind: Kind,
@@ -239,7 +239,7 @@ impl App {
         let Some(task) = stand.queue.front() else {
             return;
         };
-        if task.time.elapsed() > Duration::from_secs(2) {
+        if !DevicePress::Stand(task.time).fresh() {
             stand.queue.clear();
             stand.message = "Device was busy. Try the action again.".into();
             return;

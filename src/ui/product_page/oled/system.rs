@@ -14,6 +14,12 @@ struct Token {
     origin: Option<usize>,
     field: Field,
 }
+#[derive(Clone, Copy)]
+struct Drag {
+    scope: Id,
+    layout: Slides,
+    token: Token,
+}
 impl Panel {
     pub(super) fn for_device(pid: u16) -> Self {
         // Match the hub's CPU / Memory tile. Both readings are available
@@ -63,6 +69,16 @@ impl Panel {
             ),
         );
         let mut change = None;
+        let scope = ui.id().with(pid);
+        let start = |response: &Response, token: Token| {
+            if primary_pointer(response) && response.drag_started() {
+                response.dnd_set_drag_payload(Drag {
+                    scope,
+                    layout: previous,
+                    token,
+                });
+            }
+        };
         ui.horizontal_wrapped(|ui| {
             for field in Field::ALL.into_iter().filter(|f| f.allowed(pid)) {
                 let token = Token {
@@ -70,7 +86,7 @@ impl Panel {
                     field,
                 };
                 let r = ui.add(Button::new(tr(field.name())).sense(Sense::click_and_drag()));
-                r.dnd_set_drag_payload(token);
+                start(&r, token);
                 if r.clicked() {
                     change = Some((self.target, token));
                 }
@@ -91,23 +107,32 @@ impl Panel {
                                     .sense(Sense::click_and_drag())
                                     .wrap(),
                             );
-                            r.dnd_set_drag_payload(Token {
-                                origin: Some(id),
-                                field,
-                            });
+                            start(
+                                &r,
+                                Token {
+                                    origin: Some(id),
+                                    field,
+                                },
+                            );
                             if r.clicked() {
                                 self.target = id;
                             }
-                            if r.dnd_hover_payload::<Token>().is_some() {
+                            // The drag payload can outlive its source editor.
+                            if r.enabled()
+                                && let Some(d) = r.dnd_hover_payload::<Drag>()
+                                && d.scope == scope
+                                && d.layout == self.layout
+                                && d.token.field.allowed(pid)
+                            {
                                 ui.painter().rect_stroke(
                                     r.rect,
                                     3,
                                     Stroke::new(1.4, GREEN),
                                     StrokeKind::Inside,
                                 );
-                            }
-                            if let Some(v) = r.dnd_release_payload::<Token>() {
-                                change = Some((id, *v));
+                                if primary_drop(ui) && r.dnd_release_payload::<Drag>().is_some() {
+                                    change = Some((id, d.token));
+                                }
                             }
                         }
                     });
@@ -315,6 +340,48 @@ fn kraken_hub_starts_with_the_advertised_readings_without_starting_a_monitor() {
     editor.device(0x2b3);
     assert_eq!(editor.system.layout, Slides::default());
     assert!(editor.system.sample.is_none());
+}
+
+#[test]
+fn slide_drops_require_the_original_editor_and_supported_reading() {
+    use crate::ui::test_input::{button, frame, label};
+    let pid = 0x2b3;
+    for (mouse_button, destination, hidden) in [
+        (PointerButton::Primary, pid, false),
+        (PointerButton::Primary, oled::RECEIVER, false),
+        (PointerButton::Secondary, pid, false),
+        (PointerButton::Primary, pid, true),
+    ] {
+        let ctx = Context::default();
+        let draw = |editor: &mut Panel, pid, events| {
+            frame(&ctx, 900., events, |ui| editor.slides(ui, pid))
+        };
+        let mut editor = Panel::for_device(pid);
+        let from = label(&draw(&mut editor, pid, vec![]), tr(Field::Keyboard.name()));
+        let press = button(from, mouse_button, true);
+        draw(&mut editor, pid, vec![Event::PointerMoved(from), press]);
+        let start = Event::PointerMoved(from + vec2(20., 0.));
+        draw(&mut editor, pid, vec![start]);
+        if hidden {
+            frame(&ctx, 900., vec![], |_| {});
+        }
+        if destination != pid {
+            editor = Panel::for_device(destination);
+        }
+        let to = label(
+            &draw(&mut editor, destination, vec![]),
+            tr(Field::Cpu.name()),
+        );
+        draw(&mut editor, destination, vec![Event::PointerMoved(to)]);
+        let release = button(to, mouse_button, false);
+        draw(&mut editor, destination, vec![release]);
+        let accepted = !hidden && mouse_button == PointerButton::Primary && destination == pid;
+        assert_eq!(
+            editor.layout.contains(Field::Keyboard),
+            accepted,
+            "{mouse_button:?} {destination:#x}"
+        );
+    }
 }
 
 #[test]

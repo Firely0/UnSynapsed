@@ -1,5 +1,5 @@
 //! Fixed, interleaved Float32 storage for AUHAL input and output.
-//! https://developer.apple.com/documentation/audiotoolbox/audiounitrender(_:_:_:_:_:_:)
+//! <https://developer.apple.com/documentation/audiotoolbox/audiounitrender(_:_:_:_:_:_:)>
 use super::audio;
 
 // At most 1 MiB of samples even for the explicit 16-channel loopback.

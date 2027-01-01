@@ -2,6 +2,7 @@
 //! during backup, verification and recovery, even for an asymmetric preset.
 use super::{Link, Setting, Value, WriteGuard};
 use anyhow::{Context, Result, bail, ensure};
+use std::cell::Cell;
 
 pub(super) const GAINS: [u8; 7] = [0, 17, 33, 50, 67, 83, 100];
 const MOTOR: [u8; 4] = [5, 6, 7, 8]; // High right, high left, low right, low left.
@@ -24,12 +25,19 @@ pub(super) fn read(link: &mut Link, slot: u8) -> Result<[u8; 4]> {
     }
     Ok(result)
 }
-fn put(link: &mut Link, slot: u8, id: u8, step: u8, guard: WriteGuard) -> Result<()> {
+fn put(
+    link: &mut Link,
+    slot: u8,
+    id: u8,
+    step: u8,
+    guard: WriteGuard,
+    sent: &Cell<bool>,
+) -> Result<()> {
     let v = GAINS
         .get(usize::from(step))
         .context("Invalid motor intensity")?;
     guard.check(link)?;
-    link.request(0, 12, 6, 3, &[slot, id, *v])?;
+    link.set_controller_report(6, &[slot, id, *v], sent)?;
     ensure!(
         get(link, slot, id)? == step,
         "Controller motor {id} did not confirm"
@@ -50,7 +58,7 @@ fn restore(
         return Ok(());
     }
     ensure!(found == attempted, "Motor setting changed again");
-    put(link, slot, id, old, guard)
+    put(link, slot, id, old, guard, &Cell::default())
 }
 fn patch(
     link: &mut Link,
@@ -60,7 +68,7 @@ fn patch(
     guard: WriteGuard,
 ) -> Result<()> {
     ensure!(after.iter().all(|&v| v <= 6), "Invalid motor intensity");
-    let mut pending = Vec::new();
+    let sent = [const { Cell::new(false) }; MOTOR.len()];
     let edit = (|| -> Result<()> {
         for (i, id) in MOTOR.into_iter().enumerate() {
             if before[i] == after[i] {
@@ -70,8 +78,7 @@ fn patch(
                 get(link, slot, id)? == before[i],
                 "Motor {id} changed. Refresh controls"
             );
-            pending.push((id, i));
-            put(link, slot, id, after[i], guard)?;
+            put(link, slot, id, after[i], guard, &sent[i])?;
         }
         ensure!(
             read(link, slot)? == after,
@@ -81,15 +88,15 @@ fn patch(
     })();
     if let Err(e) = edit {
         let mut failed = Vec::new();
-        for (id, i) in pending.into_iter().rev() {
-            if restore(link, slot, id, before[i], after[i], guard).is_err() {
+        for (i, id) in MOTOR.into_iter().enumerate().rev() {
+            if sent[i].get() && restore(link, slot, id, before[i], after[i], guard).is_err() {
                 failed.push(id);
             }
         }
         if !failed.is_empty() {
-            bail!(
-                "{e:#}. Check vibration motors {failed:?} in profile {slot}. Recovery could not be verified"
-            )
+            return Err(e.context(format!(
+                "Check vibration motors {failed:?} in profile {slot}. Recovery could not be verified"
+            )));
         }
         return Err(e);
     }
