@@ -272,6 +272,7 @@ impl App {
             Some(Job::Wheel(id, ..)) => Some(*id),
             Some(Job::ControllerLed(r)) => Some(r.unit().pid),
             Some(Job::ReturnXbox(r)) => Some(r.unit().pid),
+            Some(Job::PlayFire(review, _)) => Some(review.unit().pid),
             Some(Job::QuickLighting(v)) => Some(v.pid),
             _ => None,
         };
@@ -383,6 +384,7 @@ impl App {
         let review = match self.confirmation.as_ref() {
             Some(Job::Change(c)) if c.control.device_lighting() => Some(c.pid),
             Some(Job::ControllerLed(r)) => Some(r.unit().pid),
+            Some(Job::PlayFire(review, _)) => Some(review.unit().pid),
             Some(Job::QuickLighting(plan)) => Some(plan.pid),
             Some(Job::PowerLight(request)) => Some(request.pid),
             _ => None,

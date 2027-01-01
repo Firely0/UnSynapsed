@@ -4634,6 +4634,7 @@
   "KEYBOARD FUNCTION": "ฟังก์ชันแป้นพิมพ์",
   "Keep": "เก็บไว้",
   "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.": "เปิด UnSynapsed ค้างไว้เพื่อส่งสีอย่างต่อเนื่อง เมื่อหยุดจะกลับไปวนสีแบบในตัว ไม่สามารถอ่านค่าสีกลับจากอุปกรณ์ได้ ปิดแอป RGB อื่นก่อน",
+  "Keep UnSynapsed running for animation. Stopping can leave the last frame on the device. Choose a Quick Effect to replace it.": "เปิด UnSynapsed ไว้เพื่อเล่นภาพเคลื่อนไหว เมื่อหยุดเล่น เฟรมสุดท้ายอาจยังค้างอยู่บนอุปกรณ์ เลือกเอฟเฟกต์ด่วนเพื่อเปลี่ยนภาพที่ค้างอยู่",
   "Keep UnSynapsed running to use this shortcut.": "เปิด UnSynapsed ทิ้งไว้เพื่อใช้ทางลัดนี้",
   "Keep UnSynapsed running. Stopping restores the previous settings on channels still under its control.": "เปิด UnSynapsed ไว้ เมื่อหยุดทำงาน ช่องที่แอปยังควบคุมอยู่จะกลับไปใช้การตั้งค่าเดิม",
   "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.": "เปิด UnSynapsed ไว้ ระบบจะปล่อยปุ่มหลังผ่านไป 30 มิลลิวินาที แล้วเริ่มเลื่อนหลังจากนั้นอีก 30 มิลลิวินาที และเลื่อนซ้ำขณะกดปุ่มที่กำหนดค้างไว้",

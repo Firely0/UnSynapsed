@@ -114,6 +114,10 @@ impl Session {
                 self.lighting_request(|s| s.play_group(request, &arrivals))
                     .map_err(|e| format!("{e:#}")),
             ),
+            Job::PlayFire(review, token) => {
+                let result = self.lighting_request(|s| s.panels.start_fire(review, token, write));
+                Reply::Scene(result.map_err(|e| device_error(e, status)))
+            }
             Job::ReviewHeadsetLighting(unit, generation) => {
                 let result = self.lighting_request(|s| {
                     s.check_headset(unit)?;

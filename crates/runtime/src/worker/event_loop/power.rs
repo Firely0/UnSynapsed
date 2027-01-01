@@ -179,6 +179,10 @@ impl EventLoop<'_> {
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let power_blocked = false;
         self.power.blocked = power_blocked;
+        state.panels.fire_power(
+            power_blocked || self.pairing.is_some(),
+            self.power.desktop.1,
+        );
         if power_blocked || self.pairing.is_some() {
             state.games.reactive = None;
         }

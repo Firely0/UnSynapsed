@@ -462,6 +462,10 @@ impl App {
         if let Job::ActivateButtons(request) = &mut job {
             request.approve();
         }
+        if let Job::PlayFire(review, token) = job {
+            self.confirm_fire(review, token);
+            return;
+        }
         if let Job::QuickLighting(plan) = &mut job {
             plan.approve_review();
         }

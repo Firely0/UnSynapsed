@@ -237,6 +237,7 @@ pub(super) struct Page {
     saved_lighting: SavedLighting,
     // A sampled Studio picture is a one-off, unlinked hardware gesture.
     still_choice: Option<(String, u32)>,
+    fire_speed: Option<(crate::catalog::units::Unit, u8)>,
     profile_name: String,
     keymap_name: String,
     pub(super) preview: bool,

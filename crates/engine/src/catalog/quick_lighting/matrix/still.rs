@@ -1,6 +1,6 @@
-//! One explicitly reviewed Studio picture for a standard 03/0A controller.
-//! The preview never opens a device. Never feed these coordinates to a
-//! game, streaming player, linked profile, reconnect or sleep/wake rule.
+//! Reviewed, write-only matrix output. Only a single Studio picture or
+//! the manually started Fire preset can use these rows. Never give them
+//! to games, imported players, linked profiles, reconnect or wake rules.
 //!
 //! Razer DeviceManifest LED MatrixPos → DevicePos, rzDevice25LedMatrix
 //! and rzDevice25Legacy setChromaFrameLightingEngine, SDK 2.5 class 03.
@@ -8,6 +8,7 @@
 //! razerkbd_driver.c, razermouse_driver.c and razeraccessory_driver.c.
 //! Use the manifest's linear bar transport on the two Nagas. The separate
 //! 03/0D stored effect and the driver's 0F/03 alternative are never used.
+pub mod fire;
 use super::*;
 use crate::{
     catalog::{
@@ -104,9 +105,14 @@ static MAPS: LazyLock<BTreeMap<(u16, u8), Map>> = LazyLock::new(|| {
 /// A single time sample of explicit, per-cell layers. Neither a global
 /// fallback nor a layer that depends on private live data can enroll a unit.
 pub struct Still {
-    unit: Unit,
+    picture: Frame,
     pub(in crate::catalog::quick_lighting) approved: bool,
+}
+
+struct Frame {
+    unit: Unit,
     id: u8,
+    edition: Option<u8>,
     before: Vec<(Control, Value)>,
     cells: BTreeMap<u16, Rgb>,
 }
@@ -152,46 +158,93 @@ impl Still {
         scene.validate()?;
         let id =
             Self::layout(pid, scene).context("Check the lighting layout and live frame support")?;
-        let layout = layout::design::find(pid, id).context("Missing lighting layout")?;
-        let before = guard(pid, actual).context("Read controls first")?;
-        ensure!(
-            before
-                .iter()
-                .all(|(_, v)| matches!(v, Value::Brightness(1..))),
-            "All lighting zones are off"
-        );
-        let timeline = scene.selected(Output::Product(pid));
-        let mut cells = BTreeMap::new();
-        for cell in layout.visible() {
-            let rgb = timeline.pixel(ms, cell.region, layout, cell, 0.)?;
-            let color = rgb.map(|c| ((c as u16 * timeline.level as u16 + 50) / 100) as u8);
-            cells.insert(cell.id, color);
-        }
+        let before = levels(pid, actual)?;
+        let mut picture = Frame::new(unit, id, before);
+        picture.render(&scene.selected(Output::Product(pid)), ms)?;
         Ok(Self {
-            unit,
+            picture,
             approved: false,
-            id,
-            before,
-            cells,
         })
     }
 
     pub fn preview(&self) -> impl Iterator<Item = ([u16; 4], Rgb)> + '_ {
-        layout::design::find(self.unit.pid, self.id)
+        layout::design::find(self.picture.unit.pid, self.picture.id)
             .unwrap()
             .visible()
-            .map(|cell| (cell.bounds, self.cells[&cell.id]))
+            .map(|cell| (cell.bounds, self.picture.cells[&cell.id]))
     }
 
     pub fn review(self) -> super::super::Plan {
         super::super::Plan::temporary(
-            self.unit.pid,
+            self.picture.unit.pid,
             super::super::WriteOnly::Picture(Box::new(self)),
         )
     }
 
     pub(in crate::catalog::quick_lighting) fn confirmation(&self) -> String {
         "\nStill picture from Studio\n\nThis replaces the device lighting. The previous effect cannot be read or restored automatically. Close other RGB apps first.\n\nSend this frame once. Check the lights on the device. Apply a Quick Effect to change them again.".into()
+    }
+
+    pub(in crate::catalog::quick_lighting) fn apply(
+        &self,
+        link: &mut Link,
+        actual: &[(Control, Value)],
+        evidence: &mut Option<WriteEvidence>,
+    ) -> Result<()> {
+        self.picture.available(link)?;
+        ensure!(
+            guard(link.pid, actual).as_ref() == Some(&self.picture.before),
+            "Lighting changed since the last read"
+        );
+        self.picture.send(link, evidence)
+    }
+}
+
+fn levels(pid: u16, actual: &[(Control, Value)]) -> Result<Vec<(Control, Value)>> {
+    let before = guard(pid, actual).context("Read controls first")?;
+    ensure!(
+        before
+            .iter()
+            .all(|(_, v)| matches!(v, Value::Brightness(1..))),
+        "All lighting zones are off"
+    );
+    Ok(before)
+}
+
+fn keyboard_layout(link: &mut Link, tx: u8) -> Result<(u8, u8)> {
+    let raw = link.request(tx, 0, 0x86, 3, &[])?;
+    let &[layout, edition, _] = raw.as_slice() else {
+        bail!("Lighting layout changed");
+    };
+    let id = layout & 0x7f;
+    ensure!(
+        MAPS.get(&(link.pid, id))
+            .is_some_and(|m| m.editions.contains(&edition)),
+        "Lighting layout changed"
+    );
+    Ok((id, edition))
+}
+
+impl Frame {
+    fn new(unit: Unit, id: u8, before: Vec<(Control, Value)>) -> Self {
+        Self {
+            unit,
+            id,
+            before,
+            edition: None,
+            cells: BTreeMap::new(),
+        }
+    }
+
+    fn render(&mut self, timeline: &Timeline, ms: u32) -> Result<()> {
+        let layout =
+            layout::design::find(self.unit.pid, self.id).context("Missing lighting layout")?;
+        for cell in layout.visible() {
+            let rgb = timeline.pixel(ms, cell.region, layout, cell, 0.)?;
+            let color = rgb.map(|c| ((c as u16 * timeline.level as u16 + 50) / 100) as u8);
+            self.cells.insert(cell.id, color);
+        }
+        Ok(())
     }
 
     fn available(&self, link: &Link) -> Result<()> {
@@ -210,10 +263,9 @@ impl Still {
     fn check(&self, link: &mut Link, route: Route) -> Result<()> {
         self.available(link)?;
         if let Route::Keys(tx) = route {
-            let raw = link.request(tx, 0, 0x86, 3, &[])?;
+            let (layout, edition) = keyboard_layout(link, tx)?;
             ensure!(
-                matches!(raw.as_slice(), &[layout, edition, _]
-                if layout & 0x7f == self.id && MAPS[&(link.pid, self.id)].editions.contains(&edition)),
+                layout == self.id && self.edition.is_none_or(|e| e == edition),
                 "Lighting layout changed"
             );
         }
@@ -226,19 +278,9 @@ impl Still {
         self.available(link)
     }
 
-    pub(in crate::catalog::quick_lighting) fn apply(
-        &self,
-        link: &mut Link,
-        actual: &[(Control, Value)],
-        evidence: &mut Option<WriteEvidence>,
-    ) -> Result<()> {
-        self.available(link)?;
+    fn send(&self, link: &mut Link, evidence: &mut Option<WriteEvidence>) -> Result<()> {
         let pid = link.pid;
         let route = route(pid).context("Wrong lighting connection")?;
-        ensure!(
-            guard(pid, actual).as_ref() == Some(&self.before),
-            "Lighting changed since the last read"
-        );
         self.check(link, route)?;
         if let Route::Solid = route {
             let (tx, _, mask) = endpoint(pid).context("Wrong lighting connection")?;
@@ -259,17 +301,21 @@ impl Still {
             Route::Solid => unreachable!(),
         };
         for (row, ids) in map.order.chunks_exact(cols as usize).enumerate() {
-            let mut data = if op == 11 {
-                vec![0xff, row as u8, 0, cols - 1]
-            } else {
-                vec![0, cols - 1]
-            };
-            for id in ids {
-                data.extend(id.map_or([0; 3], |id| self.cells[&id]));
+            let mut row_data = [0; 4 + 3 * 22];
+            let header = if op == 11 { 4 } else { 2 };
+            let data = &mut row_data[..header + 3 * ids.len()];
+            if op == 11 {
+                data[0..2].copy_from_slice(&[0xff, row as u8]);
+            }
+            data[header - 1] = cols - 1;
+            for (out, id) in data[header..].chunks_exact_mut(3).zip(ids) {
+                if let Some(id) = id {
+                    out.copy_from_slice(self.cells.get(id).context("Missing lighting layout")?);
+                }
             }
             self.available(link)?;
             *evidence = None;
-            link.request(tx, 3, op, data.len() as u8, &data)?;
+            link.request(tx, 3, op, data.len() as u8, data)?;
         }
         // Preserve partial-failure uncertainty. No activation on a lost
         // row, changed layout or level. No retry, guessed state or rollback.

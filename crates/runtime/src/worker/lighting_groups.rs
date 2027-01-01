@@ -63,6 +63,7 @@ impl Job {
             | Self::Scene(..)
             | Self::TestHeadsetColors(..)
             | Self::PlayHeadset { .. }
+            | Self::PlayFire(..)
             | Self::StartupScene(..)
             | Self::QuickLighting(_)
             | Self::Emote(Some(_))
@@ -696,6 +697,7 @@ impl Session {
             Job::LightingRule(r) if r.target.is_some() => self.require_app_lighting(r.pid)?,
             Job::Emote(Some(_)) => self.require_app_lighting(crate::catalog::emote::PID)?,
             Job::Switchblade(unit, _) => self.require_app_lighting(unit.pid)?,
+            Job::PlayFire(review, _) => self.require_app_lighting(review.unit().pid)?,
             Job::QuickLighting(plan) => self.require_app_lighting(plan.pid)?,
             Job::Change(c) if c.control.device_lighting() => self.require_app_lighting(c.pid)?,
             Job::Memory(Memory::Store(review)) if review.settings.has_lighting() => {
@@ -743,7 +745,11 @@ impl Session {
             }
         } else if matches!(
             job,
-            Job::QuickLighting(_) | Job::Change(_) | Job::LightingRule(_) | Job::Backlight(..)
+            Job::QuickLighting(_)
+                | Job::PlayFire(..)
+                | Job::Change(_)
+                | Job::LightingRule(_)
+                | Job::Backlight(..)
         ) && job.writes_lighting()
             && let Some(pid) = job.lighting_pid(self.link.as_ref().map(|l| l.pid))
             && let Some(unit) = self.lighting_unit(pid)
@@ -816,6 +822,7 @@ impl Session {
             }
             Job::Switch(t) if !t.mouse && !t.resume_only => t.pid,
             Job::Memory(req) if matches!(req, Memory::Store(_) | Memory::Activate(..)) => req.pid(),
+            Job::PlayFire(review, _) => review.unit().pid,
             Job::QuickLighting(plan) => plan.pid,
             _ => return Ok(()),
         };

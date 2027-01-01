@@ -4634,6 +4634,7 @@
   "KEYBOARD FUNCTION": "ФУНКЦІЯ КЛАВІАТУРИ",
   "Keep": "Залишити",
   "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.": "Залиште UnSynapsed відкритим для передавання кольорів. Зупиніть передавання, щоб повернутися до вбудованого циклу. Зчитати кольори з пристрою неможливо. Спочатку закрийте інші програми RGB.",
+  "Keep UnSynapsed running for animation. Stopping can leave the last frame on the device. Choose a Quick Effect to replace it.": "Для відтворення анімації залиште UnSynapsed запущеним. Після зупинки на пристрої може залишитися останній кадр. Щоб замінити його, виберіть швидкий ефект.",
   "Keep UnSynapsed running to use this shortcut.": "Щоб використовувати це сполучення клавіш, залиште UnSynapsed запущеним.",
   "Keep UnSynapsed running. Stopping restores the previous settings on channels still under its control.": "Не закривайте UnSynapsed. У разі зупинки попередні налаштування відновляться на каналах, якими програма ще керує.",
   "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.": "Залиште UnSynapsed запущеною. Клавіша відпускається через 30 мс. Ще через 30 мс починається прокручування, яке триває, доки ви утримуєте призначену кнопку.",

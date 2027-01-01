@@ -4634,6 +4634,7 @@
   "KEYBOARD FUNCTION": "键盘功能",
   "Keep": "保留",
   "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.": "请保持 UnSynapsed 运行以持续传输颜色。停止后将恢复内置颜色循环。颜色无法从设备回读。请先关闭其他 RGB 应用。",
+  "Keep UnSynapsed running for animation. Stopping can leave the last frame on the device. Choose a Quick Effect to replace it.": "播放动画时，请保持 UnSynapsed 运行。停止播放后，设备可能会保留最后一帧。选择快速效果即可替换。",
   "Keep UnSynapsed running to use this shortcut.": "要使用此快捷键，请保持 UnSynapsed 运行。",
   "Keep UnSynapsed running. Stopping restores the previous settings on channels still under its control.": "请保持 UnSynapsed 运行。停止时，仍由它控制的通道会恢复为之前的设置。",
   "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.": "请保持 UnSynapsed 运行。按键会在 30 毫秒后松开。再过 30 毫秒开始滚动，按住分配的按钮即可持续滚动。",

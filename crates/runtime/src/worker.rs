@@ -107,6 +107,10 @@ pub enum Job {
     Panel(u16),
     // Scenes can span multiple physical devices, including receiver children.
     Scene(Group, BTreeMap<u16, crate::catalog::units::Unit>),
+    PlayFire(
+        crate::catalog::quick_lighting::matrix::still::fire::Review,
+        u64,
+    ),
     ReviewHeadsetLighting(crate::catalog::units::Unit, u64),
     TestHeadsetColors(headset_lighting::Review),
     PlayHeadset {
@@ -602,6 +606,7 @@ impl Job {
             Self::ReviewHeadsetLighting(unit, _) => Some(unit.pid),
             Self::TestHeadsetColors(review) => Some(review.unit().pid),
             Self::PlayHeadset { sample, .. } => Some(sample.unit().pid),
+            Self::PlayFire(review, _) => Some(review.unit().pid),
             Self::QuickLighting(p) => Some(p.pid),
             Self::Cooling(r) => Some(r.pid),
             Self::PowerLight(r) => Some(r.pid),
@@ -1144,9 +1149,11 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::ReadSlots(pid) => Reply::Slots(pid, Err(reason)),
         Job::ReadMacroStorage(pid) => Reply::MacroStorage(pid, Err(reason)),
         Job::Switch(_) => Reply::Switched(Err(reason)),
-        Job::Scene(..) | Job::StartupScene(..) | Job::StopScene(..) | Job::PlayHeadset { .. } => {
-            Reply::Scene(Err(reason))
-        }
+        Job::Scene(..)
+        | Job::StartupScene(..)
+        | Job::StopScene(..)
+        | Job::PlayFire(..)
+        | Job::PlayHeadset { .. } => Reply::Scene(Err(reason)),
         Job::ReviewHeadsetLighting(unit, _) => Reply::HeadsetLighting(unit.pid, Err(reason)),
         Job::TestHeadsetColors(review) => Reply::HeadsetTest(review.unit().pid, Err(reason)),
         #[cfg(windows)]
@@ -1502,6 +1509,8 @@ impl Session {
                     | Job::PlayHeadset { .. }
             ) {
                 "Check headset lighting again."
+            } else if matches!(request.job, Job::PlayFire(..)) {
+                "The request expired. Confirm again."
             } else if matches!(request.job, Job::CameraView { .. }) {
                 "Camera shortcut expired"
             } else if matches!(request.job, Job::PadShortcut { .. }) {
@@ -1538,6 +1547,14 @@ impl Session {
         if let Job::RecheckBluetooth(unit) = request.job {
             // A request must never install its own scope via on_unit.
             return request.arrival.is_none() && discovery::paired_editor(unit);
+        }
+        if let Job::PlayFire(review, _) = &request.job {
+            let unit = review.unit();
+            return request.arrival == Some(unit)
+                && self.arrival(unit.pid) == Some(unit)
+                && self.usb.iter().filter(|&&id| id == unit.pid).count() == 1
+                && !self.radios.contains_key(&unit.pid)
+                && !unit.bluetooth;
         }
         if let Some(unit) = request.job.headset_unit() {
             return request.arrival == Some(unit) && self.paired_headset(unit);
@@ -2430,6 +2447,7 @@ impl Job {
         let generation = match self {
             Self::ReviewHeadsetLighting(_, generation) => *generation,
             Self::TestHeadsetColors(review) => review.generation(),
+            Self::PlayFire(review, _) => review.generation(),
             Self::PlayHeadset { sample, .. } => sample.generation(),
             Self::Sensitivity(r) if !matches!(r.trigger, sensitivity::Trigger::Focus(..)) => {
                 r.power_generation

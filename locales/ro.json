@@ -4634,6 +4634,7 @@
   "KEYBOARD FUNCTION": "FUNCȚIA TASTATURĂ",
   "Keep": "Păstrează",
   "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.": "Păstrați UnSynapsed deschis pentru a transmite culori în flux. Opriți pentru a reveni la ciclul încorporat. Culorile nu pot fi citite înapoi. Închideți mai întâi alte aplicații RGB.",
+  "Keep UnSynapsed running for animation. Stopping can leave the last frame on the device. Choose a Quick Effect to replace it.": "Lasă UnSynapsed deschis pentru a reda animația. După oprire, ultimul cadru poate rămâne pe dispozitiv. Alege un efect rapid pentru a-l înlocui.",
   "Keep UnSynapsed running to use this shortcut.": "Continuați să ruleze UnSynapsed pentru a utiliza această comandă rapidă.",
   "Keep UnSynapsed running. Stopping restores the previous settings on channels still under its control.": "Continuați să ruleze UnSynapsed. Oprirea restabilește setările anterioare pe canalele aflate încă sub controlul său.",
   "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.": "Lăsați UnSynapsed să ruleze. Tasta este eliberată după 30 ms. Derularea începe după încă 30 ms și se repetă cât timp țineți apăsat butonul asociat.",

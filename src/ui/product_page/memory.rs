@@ -118,6 +118,7 @@ impl App {
             Job::ControllerLed(r) => r.unit().pid,
             Job::ControllerPulse(r) => r.unit().pid,
             Job::SampleSurface(r) => r.pid,
+            Job::PlayFire(review, _) => review.unit().pid,
             Job::QuickLighting(plan) => plan.pid,
             Job::TestHeadsetColors(review) => review.unit().pid,
             Job::PlayHeadset { sample, .. } => sample.unit().pid,

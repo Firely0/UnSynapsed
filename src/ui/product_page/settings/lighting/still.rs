@@ -92,7 +92,7 @@ fn picker(
 }
 
 impl App {
-    fn still_unit(&self, pid: u16) -> Option<Unit> {
+    pub(super) fn still_unit(&self, pid: u16) -> Option<Unit> {
         let unit = self.hardware.lighting_arrival(pid)?;
         (unit.pid == pid
             && !self.catalog_preview(pid)
@@ -116,7 +116,7 @@ impl App {
         CollapsingHeader::new(tr(TITLE))
             .id_salt(("still-controls", pid))
             .show(ui, |ui| {
-                crate::ui::style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA.show_inline(ui);
+                crate::ui::style::FeatureDisclosure::UNOFFICIAL_NATIVE_BETA.show(ui);
                 caption(ui, tr(INTRO));
                 if command(ui, tr("Open Studio")).clicked() {
                     self.open_studio(Output::Product(pid));

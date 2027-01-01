@@ -4634,6 +4634,7 @@
   "KEYBOARD FUNCTION": "KLAVYE İŞLEVİ",
   "Keep": "Koru",
   "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.": "Renk akışı için UnSynapsed’i açık tutun. Dahili döngüye dönmek için akışı durdurun. Renkler geri okunamaz. Önce diğer RGB uygulamalarını kapatın.",
+  "Keep UnSynapsed running for animation. Stopping can leave the last frame on the device. Choose a Quick Effect to replace it.": "Animasyon için UnSynapsed açık kalsın. Durdurduğunuzda son kare cihazda kalabilir. Değiştirmek için bir Hızlı Efekt seçin.",
   "Keep UnSynapsed running to use this shortcut.": "Bu kısayolu kullanmak için UnSynapsed çalışır durumda kalmalıdır.",
   "Keep UnSynapsed running. Stopping restores the previous settings on channels still under its control.": "UnSynapsed çalışmaya devam etsin. Durdurulduğunda hâlâ denetlediği kanalların önceki ayarları geri yüklenir.",
   "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.": "UnSynapsed açık kalsın. Tuş 30 ms sonra bırakılır. 30 ms daha geçince kaydırma başlar ve atanan düğmeyi basılı tuttuğunuz sürece tekrarlanır.",

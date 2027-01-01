@@ -258,6 +258,7 @@ impl Session {
                     Job::PowerLight(r) => r.pid == pid,
                     Job::Backlight(r, _) => r.pid == pid,
                     Job::LightingRule(r) => r.pid == pid,
+                    Job::PlayFire(review, _) => review.unit().pid == pid,
                     Job::QuickLighting(p) => p.pid == pid,
                     Job::Change(c) => c.pid == pid && c.control.device_lighting(),
                     Job::Switch(t) => !t.resume_only && !t.mouse && t.pid == pid,

@@ -241,7 +241,7 @@ impl App {
         CollapsingHeader::new(tr(TITLE))
             .id_salt(("headset", unit))
             .show(ui, |ui| {
-                FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show_inline(ui);
+                FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show(ui);
                 caption(ui, tr(CHOOSE));
                 if command(ui, tr("Open Studio")).clicked() {
                     self.studio.headset = Default::default();

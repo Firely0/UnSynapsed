@@ -4634,6 +4634,7 @@
   "KEYBOARD FUNCTION": "FUNZIONE DELLA TASTIERA",
   "Keep": "Mantieni",
   "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.": "Tieni aperto UnSynapsed per trasmettere i colori. Interrompi per tornare al ciclo integrato. I colori non possono essere riletti. Prima chiudi le altre app RGB.",
+  "Keep UnSynapsed running for animation. Stopping can leave the last frame on the device. Choose a Quick Effect to replace it.": "Lascia UnSynapsed in esecuzione per l’animazione. Quando la interrompi, l’ultimo fotogramma potrebbe rimanere sul dispositivo. Scegli un effetto rapido per sostituirlo.",
   "Keep UnSynapsed running to use this shortcut.": "Lascia UnSynapsed in esecuzione per usare questa scorciatoia.",
   "Keep UnSynapsed running. Stopping restores the previous settings on channels still under its control.": "Lascia UnSynapsed in esecuzione. All’arresto vengono ripristinate le impostazioni precedenti sui canali ancora sotto il suo controllo.",
   "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.": "Lascia UnSynapsed in esecuzione. Il tasto viene rilasciato dopo 30 ms. Lo scorrimento inizia dopo altri 30 ms e si ripete finché tieni premuto il pulsante assegnato.",

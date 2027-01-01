@@ -848,6 +848,44 @@ impl App {
             self.studio.pending = Some(Pending::Start(token, run));
         }
     }
+    pub(in crate::ui) fn review_fire(
+        &mut self,
+        review: crate::catalog::quick_lighting::matrix::still::fire::Review,
+    ) {
+        let token = self.studio.token.wrapping_add(1).max(1);
+        self.confirmation = Some(Job::PlayFire(review, token));
+    }
+
+    pub(super) fn confirm_fire(
+        &mut self,
+        mut review: crate::catalog::quick_lighting::matrix::still::fire::Review,
+        token: u64,
+    ) {
+        if !self.scene_ready()
+            || !self.fire_current(&review)
+            || token != self.studio.token.wrapping_add(1).max(1)
+        {
+            self.info("Live lighting changed. Refresh and review again.");
+            return;
+        }
+        let unit = review.unit();
+        let output = Output::Product(unit.pid);
+        let run = Run {
+            startup: None,
+            title: tr("Fire").to_owned(),
+            targets: BTreeMap::from([(output, Program::Preset(review.preset()))]),
+            routes: BTreeMap::from([(output, (unit.pid, unit))]),
+            game: false,
+            start: Instant::now(),
+        };
+        self.studio.token = token;
+        review.approve();
+        self.send(Job::PlayFire(review, token));
+        if self.pending.is_some() {
+            self.studio.pending = Some(Pending::Start(token, run));
+        }
+    }
+
     fn stop_scene(&mut self, id: u64, only: Option<Output>) {
         if self.pending.is_some() || self.studio.pending.is_some() {
             return;

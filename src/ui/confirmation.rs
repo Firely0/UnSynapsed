@@ -110,6 +110,7 @@ impl App {
         match job {
             Job::StoreButton(plan) => self.current_button_store(plan),
             Job::ActivateButtons(_) => activation_current,
+            Job::PlayFire(review, _) => self.fire_current(review),
             Job::ReturnXbox(_) | Job::ControllerLed(_) => self.controller_confirmation_ready(job),
             Job::SampleRate(..)
             | Job::Screen(_)
@@ -172,6 +173,7 @@ impl App {
             Job::Polling(..) => {
                 tr("This rule lasts until you quit UnSynapsed or disconnect the device.").to_owned()
             }
+            Job::PlayFire(review, _) => product_page::settings::fire_confirmation(review),
             Job::QuickLighting(plan) => hardware::review(plan.confirmation()),
             Job::Cooling(r) => notice(r.confirmation()),
             Job::Fans(r) => hardware::review(r.confirmation()),

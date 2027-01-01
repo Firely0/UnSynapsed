@@ -11,6 +11,8 @@ use crate::studio::Output;
 use crate::ui::preset::Editor;
 mod controller_led;
 
+mod fire;
+pub(in crate::ui) use fire::fire_confirmation;
 mod still;
 pub(in crate::ui) use still::draw_still;
 

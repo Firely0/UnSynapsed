@@ -48,6 +48,7 @@ pub(super) mod wired;
 use super::ble::headset_lighting;
 use super::elite_lighting;
 use super::hanbo;
+use super::quick_lighting::matrix::still::fire;
 use super::strips;
 use super::units::{Scope, Unit};
 use super::{Control, Link, PRODUCTS, Readings, Session, Value, effect_control, onboard, regions};
@@ -1926,11 +1927,35 @@ impl Player {
 #[derive(Default)]
 pub struct Bank {
     players: BTreeMap<Output, Player>,
+    fire: BTreeMap<u16, fire::Player>,
     cooler: Option<Box<cooler::Cooler>>,
     dock_readings: BTreeMap<u16, dock::Reading>,
     headset: Option<Box<headset_lighting::Player>>,
 }
 impl Bank {
+    // No effect readback. Only an explicit, device-scoped review can
+    // claim these outputs. Never add them to Panel, Group or game routes.
+    pub fn start_fire(
+        &mut self,
+        request: fire::Review,
+        token: u64,
+        evidence: &mut Option<super::WriteEvidence>,
+    ) -> Result<()> {
+        *evidence = Some(super::WriteEvidence::NotSent);
+        let pid = request.unit().pid;
+        ensure!(
+            !self.active_pids().any(|p| p == pid),
+            "Another lighting session is active"
+        );
+        let player = fire::Player::start(request, token, evidence)?;
+        self.fire.insert(pid, player);
+        Ok(())
+    }
+    pub fn fire_power(&mut self, blocked: bool, generation: u64) {
+        self.fire
+            .retain(|_, p| !blocked && p.generation == generation);
+    }
+
     // Manual only. Keep the paired editor receipt out of Panel and Group
     // so no profile, startup rule, game or imported scene can start GATT.
     fn check_headset(&self, pid: u16) -> Result<()> {
@@ -2126,6 +2151,7 @@ impl Bank {
             );
         }
         self.players.clear();
+        self.fire.clear();
         self.headset = None;
         if let Some(mut cooler) = self.cooler.take() {
             cooler.relinquish();
@@ -2150,12 +2176,18 @@ impl Bank {
             .values()
             .map(|p| p.link.pid)
             .chain(self.cooler.iter().map(|_| hanbo::PID))
+            .chain(self.fire.keys().copied())
             .chain(self.headset.iter().map(|p| p.unit().pid))
     }
     pub fn tokens(&self) -> impl Iterator<Item = (Output, u64)> + '_ {
         self.players
             .iter()
             .map(|(t, p)| (*t, p.token))
+            .chain(
+                self.fire
+                    .iter()
+                    .map(|(&pid, p)| (Output::Product(pid), p.token)),
+            )
             .chain(self.cooler.iter().map(|c| (cooler::TARGET, c.token)))
             .chain(
                 self.headset
@@ -2199,7 +2231,13 @@ impl Bank {
             }
         });
         let paired = (self.headset.is_some()).then_some(headset_lighting::INTERVAL);
-        FrameDeadline::interval(cooler.into_iter().chain(players).chain(paired))
+        FrameDeadline::interval(
+            cooler
+                .into_iter()
+                .chain(players)
+                .chain(paired)
+                .chain((!self.fire.is_empty()).then_some(crate::live_effects::FRAME)),
+        )
     }
 
     /// Only a bank of direct, rate-controlled Quick Effects can count USB
@@ -2209,6 +2247,7 @@ impl Bank {
     pub fn fast_matrix(&self) -> bool {
         self.cooler.is_none()
             && self.headset.is_none()
+            && self.fire.is_empty()
             && !self.players.is_empty()
             && self.players.values().all(|p| {
                 p.direct_quick() && p.program.frame_interval() < crate::live_effects::FRAME
@@ -2219,7 +2258,7 @@ impl Bank {
     /// after the previous tick's *start* can be just too early and lose a
     /// whole frame. Never shorten USB quiet time or delay another effect.
     pub(crate) fn frame_deadline(&self, earliest: Instant) -> FrameDeadline {
-        if self.cooler.is_some() {
+        if self.cooler.is_some() || !self.fire.is_empty() {
             return FrameDeadline::ordinary(earliest);
         }
         FrameDeadline::native(
@@ -2236,7 +2275,8 @@ impl Bank {
         )
     }
     pub fn animated(&self) -> bool {
-        self.cooler.is_some()
+        !self.fire.is_empty()
+            || self.cooler.is_some()
             || self.headset.is_some()
             || self.players.values().any(|p| {
                 p.game.is_some()
@@ -2247,6 +2287,7 @@ impl Bank {
             })
     }
     pub fn retain(&mut self, ids: &[u16]) {
+        self.fire.retain(|id, _| ids.contains(id));
         self.headset.take_if(|p| !ids.contains(&p.unit().pid));
         self.players.retain(|_, p| {
             let keep = ids.contains(&p.link.pid);
@@ -2431,6 +2472,11 @@ impl Bank {
         pid: Option<u16>,
     ) -> Result<()> {
         let mut error = None;
+        self.fire.retain(|&id, player| {
+            target.is_some_and(|t| t != Output::Product(id))
+                || token.is_some_and(|t| t != player.token)
+                || pid.is_some_and(|p| p != id)
+        });
         if target.is_none_or(|t| t == cooler::TARGET)
             && pid.is_none_or(|n| n == hanbo::PID)
             && let Some(mut l) = self.cooler.take_if(|p| token.is_none_or(|t| p.token == t))
@@ -2467,7 +2513,10 @@ impl Bank {
         self.tick_in(&mut AmbientBatch::default())
     }
     pub fn tick_in(&mut self, batch: &mut AmbientBatch) -> Result<()> {
-        let solo = self.cooler.is_none() && self.headset.is_none() && self.players.len() == 1;
+        let solo = self.cooler.is_none()
+            && self.fire.is_empty()
+            && self.headset.is_none()
+            && self.players.len() == 1;
         let mut error = None;
         let mut restore_failure = None;
         if let Some(l) = self.cooler.as_mut()
@@ -2524,6 +2573,18 @@ impl Bank {
                 }
             }
         }
+        self.fire.retain(|&pid, player| match player.frame() {
+            Ok(()) => true,
+            Err(e) => {
+                error.get_or_insert_with(|| {
+                    e.context(format!(
+                        "Stopped lighting for {}",
+                        Output::Product(pid).name()
+                    ))
+                });
+                false
+            }
+        });
         if let Err(failure) = self.check_headset_timer() {
             restore_failure = Some(failure);
         }

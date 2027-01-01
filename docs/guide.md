@@ -1316,6 +1316,16 @@ For BlackWidow Chroma (`0203`), TE (`0209`), Overwatch (`0211`), X (`0216`) and 
 
 Check the result on the device. A failed transfer can leave a partial picture. After a fresh read, apply a **Quick Effect** to replace it. The picture has no automatic playback, reconnect or game control. See [layout exceptions and verification](catalog-audit.md#reviewed-studio-pictures).
 
+### Play Fire on older Chroma devices
+
+The five BlackWidow variants, three mice and Firefly listed [above](#send-one-picture-from-studio) can play **Fire** while UnSynapsed runs. The Blade Stealth here has only one shared light. Keep a note of your previous effect and close other RGB controllers first.
+
+1. Open the connected device’s **Lighting** page. Read its controls and check that all brightness levels are above zero.
+2. Expand **Fire** under **Device controls**, choose **Slow**, **Medium** or **Fast**, then **Review**. Confirm the device and speed to start. You do not need a saved timeline.
+3. Use **Stop** to end playback. The device can keep the last frame. Read the controls again and choose a **Quick Effect** to replace it.
+
+These devices cannot report their previous effect. UnSynapsed cannot restore it or check the displayed colors. After a disconnect, sleep or a failed transfer, start again manually. The effect does not run from onboard memory or start with a linked game.
+
 ### Edit a Studio effect
 
 In **Chroma Studio > Studio**, select a timeline or start a new one. Use **•••** beside the timeline selector to rename, copy, remove, import or export. Each layer has its own **•••** menu.

@@ -134,6 +134,7 @@ impl State {
             #[cfg(windows)]
             Job::LightingOwner(pid, _) => *pid,
             Job::Change(c) if c.control.device_lighting() => c.pid,
+            Job::PlayFire(review, _) => review.unit().pid,
             Job::QuickLighting(p) => p.pid,
             Job::Backlight(r, _) => r.pid,
             Job::PowerLight(r) => r.pid,

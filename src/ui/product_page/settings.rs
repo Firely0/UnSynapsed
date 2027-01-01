@@ -26,8 +26,8 @@ pub(super) mod instructions;
 mod keyboard;
 mod layout;
 mod lighting;
-pub(in crate::ui) use lighting::draw_still;
 pub(in crate::ui) use lighting::profile_brightness;
+pub(in crate::ui) use lighting::{draw_still, fire_confirmation};
 #[cfg(windows)]
 pub(super) mod loupedeck;
 mod performance;
@@ -2757,6 +2757,7 @@ impl App {
                             self.quick_lighting_apply(ui, p.pid, &mut form, lighting_profile);
                         }
                         if still_action {
+                            self.fire_controls(ui, p.pid);
                             self.still_lighting(ui, p.pid);
                         }
                         if headset_action {
@@ -2850,6 +2851,9 @@ pub(in crate::ui) fn experimental(
     }
     if app.hardware.allows_lighting(pid) {
         if crate::catalog::quick_lighting::matrix::still::supported(pid) {
+            if crate::catalog::quick_lighting::matrix::still::fire::supported(pid) {
+                rows.push(("Fire", Badge::UNOFFICIAL_SOFTWARE_BETA));
+            }
             rows.push(("Still picture from Studio", Badge::UNOFFICIAL_NATIVE_BETA));
         }
         if app.headset_unit(pid).is_some() {

@@ -4634,6 +4634,7 @@
   "KEYBOARD FUNCTION": "キーボード機能",
   "Keep": "維持",
   "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.": "色を送信するには UnSynapsed を開いたままにしてください。停止すると内蔵のカラーサイクルに戻ります。色は読み戻せません。先に他の RGB アプリを閉じてください。",
+  "Keep UnSynapsed running for animation. Stopping can leave the last frame on the device. Choose a Quick Effect to replace it.": "アニメーション中は UnSynapsed を起動しておいてください。停止すると、最後のフレームがデバイスに残る場合があります。変更するにはクイックエフェクトを選択してください。",
   "Keep UnSynapsed running to use this shortcut.": "このショートカットを使うには UnSynapsed を起動したままにしてください。",
   "Keep UnSynapsed running. Stopping restores the previous settings on channels still under its control.": "UnSynapsed を起動したままにしてください。停止すると、引き続き制御しているチャンネルの設定が元に戻ります。",
   "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.": "UnSynapsed を起動したままにしてください。30 ミリ秒後にキーが離され、さらに 30 ミリ秒後にスクロールが始まります。割り当てたボタンを押している間はスクロールが続きます。",

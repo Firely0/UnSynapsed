@@ -497,3 +497,111 @@ fn lighting_handoff_rejects_display_pushes_but_allows_stopping() -> Result<()> {
     assert!(matches!(reply?, Reply::Emote(Ok(link)) if link.upgrade().is_none()));
     Ok(())
 }
+
+#[test]
+fn manual_fire_requires_the_same_unit_and_yields_to_quick_lighting() -> Result<()> {
+    use crate::catalog::quick_lighting::matrix::still::fire;
+    const PID: u16 = 0x0221;
+    let unit = Unit::new(PID, b"legacy keyboard", 4);
+    let rows = [(
+        Control::Brightness {
+            tx: 0xff,
+            extended: false,
+            zone: 5,
+        },
+        Value::Brightness(72),
+    )];
+    let request = || {
+        let mut review = fire::Review::new(unit, &rows, 3, 5).unwrap();
+        review.approve();
+        Request {
+            id: RequestId(42),
+            job: Job::PlayFire(review, 21),
+            arrival: Some(unit),
+        }
+    };
+    let _guard = scenes::install_device_lighting(Default::default());
+    let mut state = Session {
+        usb: vec![PID],
+        arrivals: [(PID, unit)].into(),
+        ..Default::default()
+    };
+    state.reconcile_device_lighting();
+    assert!(request().job.writes_lighting());
+    assert_eq!(request().job.arrival_pid(), Some(PID));
+    for power in [(true, 5), (false, 6)] {
+        assert!(
+            state
+                .preflight(request(), power, &|_, reply| {
+                    assert!(matches!(reply, Reply::Scene(Err(_))));
+                })
+                .is_none()
+        );
+    }
+    state.usb.push(PID);
+    assert!(!state.current_request(&request()));
+    state.usb.pop();
+    state
+        .arrivals
+        .insert(PID, Unit::new(PID, b"legacy keyboard", 5));
+    assert!(!state.current_request(&request()));
+    state.arrivals.insert(PID, unit);
+    let mut missing = request();
+    missing.arrival = None;
+    assert!(!state.current_request(&missing));
+
+    struct Matrix([u8; 90], Rc<Cell<usize>>);
+    impl Transport for Matrix {
+        fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+            self.0 = *d;
+            self.0[0] = 2;
+            match &d[5..] {
+                [3, 0, 0x86, ..] => self.0[8] = 1,
+                [3, 3, 0x83, 1, 5, ..] => self.0[10] = 72,
+                [70, 3, 11, 255, _, 0, 21, ..] | [2, 3, 10, 5, 0, ..] => {
+                    self.1.set(self.1.get() + 1)
+                }
+                _ => panic!("unexpected command {:02X?}", &d[1..13]),
+            }
+            self.0[88] = self.0[2..88].iter().fold(0, |a, b| a ^ b);
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            Ok(self.0)
+        }
+    }
+    let writes = Rc::new(Cell::new(0));
+    let link = Link {
+        pid: PID,
+        io: Box::new(Matrix([0; 90], writes.clone())),
+    };
+    let checked = state
+        .preflight(request(), (false, 5), &|_, _| panic!())
+        .unwrap();
+    state.before_lighting_change(&checked.job)?;
+    let (reply, _, write) = with_control_links(vec![link], || {
+        on_unit(checked.arrival, || {
+            state.dispatch_editor(checked.job, &|_| panic!())
+        })
+    });
+    let Reply::Scene(result) = reply? else {
+        panic!()
+    };
+    assert_eq!(result, Ok(()));
+    assert_eq!(write, Some(WriteEvidence::Sent));
+    assert_eq!(
+        state
+            .scene_tokens()
+            .get(&crate::studio::Output::Product(PID)),
+        Some(&21)
+    );
+    assert_eq!(writes.get(), 7);
+    state.panels.tick()?;
+    assert_eq!(writes.get(), 14);
+    let quick = Plan::build(PID, &rows, None, Some(Value::Effect(1, [29, 30, 31])))?;
+    state.before_lighting_change(&Job::QuickLighting(quick))?;
+    assert!(state.scene_tokens().is_empty());
+    state.panels.tick()?;
+    assert_eq!(writes.get(), 14);
+    Ok(())
+}

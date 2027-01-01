@@ -388,3 +388,191 @@ fn a_stale_ambiguous_or_unreviewed_picture_sends_nothing() {
         assert!(!supported(pid));
     }
 }
+
+fn fire_link(pid: u16, state: &Rc<RefCell<Capture>>) -> Link {
+    Link {
+        pid,
+        io: Box::new(Device {
+            pid,
+            state: state.clone(),
+            reply: [0; 90],
+        }),
+    }
+}
+
+fn fire_request(pid: u16, speed: u8) -> fire::Review {
+    let mut review = fire::Review::new(unit(pid), &rows(pid), speed, 3).unwrap();
+    review.approve();
+    review
+}
+
+#[test]
+fn fire_uses_only_the_reviewed_rows_on_every_supported_layout() -> Result<()> {
+    let mut count = 0;
+    for (&(pid, layout), map) in MAPS.iter() {
+        assert!(fire::supported(pid));
+        for &edition in &map.editions {
+            count += 1;
+            let state = Rc::new(RefCell::new(Capture {
+                layout,
+                edition,
+                ..Default::default()
+            }));
+            let mut bank = scenes::Bank::default();
+            let mut evidence = None;
+            let target = Output::Product(pid);
+            units::Scope::Device(unit(pid)).run(|| -> Result<()> {
+                crate::simulation::with_control_links(vec![fire_link(pid, &state)], || {
+                    bank.start_fire(fire_request(pid, 3), 91, &mut evidence)
+                })?;
+                assert_eq!(evidence, Some(WriteEvidence::Sent));
+                assert_eq!(bank.tokens().collect::<Vec<_>>(), [(target, 91)]);
+                assert!(bank.animated() && !bank.fast_matrix());
+                assert_eq!(bank.frame_interval(), crate::live_effects::FRAME);
+                assert!(
+                    bank.start_fire(fire_request(pid, 1), 92, &mut evidence)
+                        .is_err()
+                );
+                assert_eq!(evidence, Some(WriteEvidence::NotSent));
+                bank.stop(Some(91), Some(Output::Mouse), None)?;
+                bank.stop(Some(90), None, None)?;
+                bank.stop(None, None, Some(0x123))?;
+                bank.tick()?;
+                bank.stop(Some(91), Some(target), None)?;
+                assert!(!bank.animated() && bank.active_pids().next().is_none());
+                bank.tick()
+            })?;
+            let trace = state.take();
+            let len = if layout == 0 { 2 } else { 7 };
+            assert_eq!(trace.writes.len(), 2 * len);
+            let tx = if matches!(pid, 0x221 | 0x50 | 0x53) {
+                0x3f
+            } else {
+                0xff
+            };
+            for frame in trace.writes.chunks_exact(len) {
+                let (last, data) = frame.split_last().unwrap();
+                assert_eq!(last, &[tx, 2, 3, 10, 5, 0]);
+                let mut pixels = Vec::new();
+                for (i, row) in data.iter().enumerate() {
+                    if layout == 0 {
+                        assert_eq!(
+                            &row[..6],
+                            &[
+                                tx,
+                                (2 + map.order.len() * 3) as u8,
+                                3,
+                                12,
+                                0,
+                                map.order.len() as u8 - 1
+                            ]
+                        );
+                        pixels.extend(row[6..].chunks_exact(3));
+                    } else {
+                        assert_eq!(&row[..8], &[tx, 70, 3, 11, 255, i as u8, 0, 21]);
+                        pixels.extend(row[8..].chunks_exact(3));
+                    }
+                }
+                assert_eq!(pixels.len(), map.order.len());
+                assert!(pixels.iter().any(|p| p[0] > 0));
+                for (id, rgb) in map.order.iter().zip(pixels) {
+                    if id.is_none() {
+                        assert_eq!(rgb, [0; 3]);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(count, 103);
+    Ok(())
+}
+
+#[test]
+fn fire_speed_uses_the_studio_clock_and_never_borrows_the_single_light() -> Result<()> {
+    for (speed, period) in [(1, 2000), (2, 4000), (3, 8000)] {
+        let mut frame = Frame::new(unit(0x221), 12, rows(0x221));
+        let scene = fire_request(0x221, speed)
+            .preset()
+            .preset_timeline()
+            .unwrap();
+        assert_eq!(scene.layers[0].kind, Kind::Fire);
+        assert_eq!(scene.layers[0].motion.period, Some(period));
+        frame.render(&scene, 0)?;
+        let start = frame.cells.clone();
+        frame.render(&scene, 100)?;
+        assert_ne!(frame.cells, start);
+        frame.render(&scene, period)?;
+        assert_eq!(frame.cells, start);
+    }
+    assert!(!fire::supported(0x0239));
+    assert!(fire::Review::new(unit(0x239), &rows(0x239), 3, 0).is_err());
+    assert!(fire::Review::new(unit(0x221), &rows(0x221), 4, 0).is_err());
+    assert!(fire::Review::new(unit(0x221), &[], 3, 0).is_err());
+    let mut dark = rows(0x221);
+    dark[0].1 = Value::Brightness(0);
+    assert!(fire::Review::new(unit(0x221), &dark, 3, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn fire_never_starts_without_a_current_review_or_restarts_after_interruption() -> Result<()> {
+    let pid = 0x221;
+    let scope = units::Scope::Device(unit(pid));
+    let mut evidence = None;
+    let mut bank = scenes::Bank::default();
+    crate::simulation::with_control_links(vec![], || {
+        let mut reject = |review, token| {
+            assert!(bank.start_fire(review, token, &mut evidence).is_err());
+            assert_eq!(evidence, Some(WriteEvidence::NotSent));
+            assert!(!bank.animated());
+        };
+        scope.run(|| {
+            reject(fire::Review::new(unit(pid), &rows(pid), 3, 3).unwrap(), 21);
+            reject(fire_request(pid, 3), 0);
+        });
+        units::Scope::Device(Unit::new(pid, b"standard USB", 14))
+            .run(|| reject(fire_request(pid, 3), 21));
+    });
+    for stop in 0..=9 {
+        let state = Rc::new(RefCell::new(Capture {
+            layout: 1,
+            ..Default::default()
+        }));
+        scope.run(|| -> Result<()> {
+            let blocked = state.borrow().blocked.clone();
+            scenes::with_management(&blocked, || -> Result<()> {
+                crate::simulation::with_control_links(vec![fire_link(pid, &state)], || {
+                    bank.start_fire(fire_request(pid, 2), 21, &mut evidence)
+                })?;
+                assert_eq!(state.borrow().writes.len(), 7);
+                bank.fire_power(false, 3);
+                assert!(bank.animated());
+                match stop {
+                    0 => bank.fire_power(true, 3),
+                    1 => bank.fire_power(false, 5),
+                    2 => bank.retain(&[]),
+                    3 => bank.relinquish(),
+                    4 => state.borrow_mut().stale = true,
+                    5 => state.borrow_mut().edition = 129, // Also valid on 0221, but not our edition.
+                    6 => state.borrow_mut().revoke = true,
+                    7 => state.borrow_mut().lose = Some(9),
+                    8 => state.borrow_mut().lose = Some(14),
+                    _ => state.borrow_mut().layout = 2,
+                }
+                assert_eq!(bank.tick().is_err(), stop >= 4);
+                assert!(!bank.animated());
+                bank.tick()?;
+                bank.stop(None, None, None)?;
+                Ok(())
+            })
+        })?;
+        let extra = match stop {
+            6 => 1,
+            7 => 2,
+            8 => 7,
+            _ => 0,
+        };
+        assert_eq!(state.borrow().writes.len(), 7 + extra);
+    }
+    Ok(())
+}

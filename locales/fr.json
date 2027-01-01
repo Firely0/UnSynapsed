@@ -4634,6 +4634,7 @@
   "KEYBOARD FUNCTION": "FONCTION DU CLAVIER",
   "Keep": "Conserver",
   "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.": "Gardez UnSynapsed ouvert pour transmettre les couleurs en continu. Arrêtez la diffusion pour revenir au cycle intégré. Les couleurs ne peuvent pas être relues. Fermez d’abord les autres applications RGB.",
+  "Keep UnSynapsed running for animation. Stopping can leave the last frame on the device. Choose a Quick Effect to replace it.": "Laissez UnSynapsed ouvert pour que l’animation continue. À l’arrêt, la dernière image peut rester affichée sur l’appareil. Sélectionnez un effet rapide pour la remplacer.",
   "Keep UnSynapsed running to use this shortcut.": "Laissez UnSynapsed ouvert pour utiliser ce raccourci.",
   "Keep UnSynapsed running. Stopping restores the previous settings on channels still under its control.": "Laissez UnSynapsed en cours d’exécution. À l’arrêt, les réglages précédents sont rétablis sur les canaux qu’il contrôle encore.",
   "Keep UnSynapsed running. The key releases after 30 ms. Scrolling starts 30 ms later and repeats while held.": "Laissez UnSynapsed ouvert. La touche est relâchée après 30 ms. Le défilement débute 30 ms plus tard et se répète tant que vous maintenez le bouton assigné.",
