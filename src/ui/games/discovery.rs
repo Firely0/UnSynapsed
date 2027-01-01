@@ -4,13 +4,16 @@ use super::*;
 use crate::games::installed::{self, HiddenGame, HiddenGames, Identity, Install, Results};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+mod index;
+pub(super) use index::Listings;
+
 const REFRESH: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(super) struct State {
-    pending: Option<Receiver<Results>>,
+    pending: Option<Receiver<Listings>>,
     last: Option<Instant>,
-    pub(super) games: Vec<Install>,
+    pub(super) games: Listings,
     pub(super) art: covers::DiscoveryCache,
     pub(super) failed: bool,
     pub(super) truncated: bool,
@@ -33,7 +36,7 @@ impl State {
         match std::thread::Builder::new()
             .name("game-discovery".into())
             .spawn(move || {
-                let _ = tx.send(installed::discover_games());
+                let _ = tx.send(installed::discover_games().into());
                 wake.request_repaint();
             }) {
             Ok(_) => self.pending = Some(rx),
@@ -48,10 +51,10 @@ impl State {
                     self.pending = None;
                     self.last = Some(Instant::now());
                     self.truncated = results.truncated;
-                    if self.games != results.games {
+                    if *self.games != *results {
                         self.art = Default::default();
                     }
-                    self.games = results.games;
+                    self.games = results;
                     if self
                         .store
                         .is_some_and(|store| !self.games.iter().any(|g| g.store == store))
@@ -66,7 +69,7 @@ impl State {
                 }
             }
         }
-        if self.last.is_none() || visible && self.last.is_some_and(|t| t.elapsed() >= REFRESH) {
+        if visible && self.last.is_none_or(|t| t.elapsed() >= REFRESH) {
             self.refresh(ctx);
         }
         if visible && self.pending.is_none() {
@@ -86,12 +89,10 @@ impl State {
     ) -> Vec<usize> {
         let filter = filter.trim().to_lowercase();
         self.games
-            .iter()
-            .enumerate()
-            .filter(|(_, game)| {
-                let id = game.discovery_id();
-                !hidden.contains_key(&id)
-                    && store.is_none_or(|store| game.store == store)
+            .available(saved, hidden)
+            .filter(|&i| {
+                let game = &self.games[i];
+                store.is_none_or(|store| game.store == store)
                     && (filter.is_empty()
                         || game.title.to_lowercase().contains(&filter)
                         || game.store.to_lowercase().contains(&filter)
@@ -110,87 +111,18 @@ impl State {
                             Identity::Riot(id) => *id == filter,
                             _ => false,
                         })
-                    && !saved
-                        .iter()
-                        .any(|(key, rule)| self.same_installation(game, &id, key, rule))
             })
-            .map(|(index, _)| index)
             .collect()
     }
 
-    fn same_installation(&self, game: &Install, id: &str, key: &str, rule: &Game) -> bool {
-        use crate::programs::same_path;
-        if rule.discovery_id.as_deref() == Some(id) {
-            return true;
-        }
-        // Even removed and name-only rules reserve their original target.
-        if let Some(program) = &game.executable
-            && rule.program.as_ref().map_or_else(
-                || {
-                    program
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case(key))
-                },
-                |saved| same_path(saved, program),
-            )
-        {
-            return true;
-        }
-        // Explicit provenance separates games sharing the same directory.
-        if rule.discovery_id.is_some() {
-            return false;
-        }
-        let Some(program) = &rule.program else {
-            return false;
-        };
-        // Legacy links may use a manually chosen executable rather than the
-        // manifest's launcher. Match only a unique title in the same folder,
-        // or an unambiguous folder-only suggestion. Never retarget the rule.
-        let inside = program
-            .ancestors()
-            .skip(1)
-            .any(|parent| same_path(parent, &game.folder));
-        if !inside {
-            return false;
-        }
-        let same_folder = self
-            .games
-            .iter()
-            .filter(|other| same_path(&other.folder, &game.folder));
-        if game.executable.is_none() && same_folder.clone().count() == 1 {
-            return true;
-        }
-        rule.title(key).eq_ignore_ascii_case(&game.title)
-            && same_folder
-                .filter(|other| other.title.eq_ignore_ascii_case(&game.title))
-                .count()
-                == 1
-    }
-
     pub(super) fn source_for(&self, key: &str, rule: &Game) -> Option<&Install> {
-        if let Some(id) = &rule.discovery_id {
-            return self
-                .games
-                .iter()
-                .find(|game| game.discovery_id() == id.as_str());
-        }
-        let mut matching = self
-            .games
-            .iter()
-            .filter(|game| self.same_installation(game, "", key, rule));
-        let first = matching.next()?;
-        matching.next().is_none().then_some(first)
+        self.games.unique_match(key, rule).map(|i| &self.games[i])
     }
 
     pub(super) fn matching_discovery(&self, key: &str, rule: &Game) -> Option<String> {
-        let mut matches = self.games.iter().filter_map(|game| {
-            let id = rule.discovery_id.as_ref().map(|_| game.discovery_id());
-            self.same_installation(game, id.as_deref().unwrap_or(""), key, rule)
-                .then(|| id.unwrap_or_else(|| game.discovery_id()))
-        });
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
+        self.games
+            .unique_match(key, rule)
+            .map(|i| self.games.id(i).to_owned())
     }
 
     pub(super) fn mark_removed(&self, key: &str, rule: &mut Game) {
@@ -210,8 +142,7 @@ impl State {
         };
         let entry = self
             .games
-            .iter()
-            .find(|game| game.discovery_id() == id)
+            .get_id(&id)
             .map(hidden_game)
             .unwrap_or_else(|| HiddenGame {
                 // A saved game may be deleted while its storefront is offline.
@@ -244,9 +175,8 @@ impl App {
 
     pub(super) fn edit_discovered_game(&mut self, ctx: &Context, game: Install) {
         self.edit_game(None);
+        self.games.draft.rule.category = Some(gallery::discovery_category(&game));
         self.games.draft.choose_install(ctx, game);
-        // Automatic discovery has already filtered ordinary Windows apps.
-        self.games.draft.rule.category = Some(Category::Game);
     }
 }
 
@@ -254,6 +184,14 @@ impl App {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn listings(games: Vec<Install>) -> Listings {
+        Results {
+            games,
+            ..Default::default()
+        }
+        .into()
+    }
 
     fn game(title: &str, id: u32, exe: Option<&str>) -> Install {
         Install {
@@ -268,12 +206,89 @@ mod tests {
     }
 
     #[test]
+    fn full_gallery_uses_one_snapshot_and_rechecks_saved_targets() {
+        let games = (0..2048)
+            .map(|i| {
+                game(
+                    &format!("Game {i}"),
+                    i + 1,
+                    Some(&format!("Games/Shared/{i}.exe")),
+                )
+            })
+            .collect();
+        let state = State {
+            games: listings(games),
+            ..Default::default()
+        };
+        let mut saved = (0..512)
+            .map(|i| {
+                let name = format!("{i}.exe");
+                let mut rule = Game {
+                    removed: i % 2 == 0,
+                    ..Game::new_link()
+                };
+                if i % 3 != 0 {
+                    rule.program = Some(format!("Games/Shared/{name}").into());
+                }
+                if i % 3 == 2 {
+                    rule.discovery_id = Some(state.games.id(i).into());
+                }
+                assert_eq!(state.source_for(&name, &rule), Some(&state.games[i]));
+                (name, rule)
+            })
+            .collect();
+        let hidden =
+            HiddenGames::from([(state.games.id(513).into(), hidden_game(&state.games[513]))]);
+        let remaining = state.visible(&saved, &hidden, "", None);
+        assert_eq!(remaining.len(), 2048 - 512 - 1);
+        assert_eq!(&remaining[..2], &[512, 514]);
+        saved.remove("0.exe");
+        assert_eq!(state.visible(&saved, &hidden, "Game 0", None), [0]);
+        assert_eq!(state.visible(&saved, &hidden, "2048", None), [2047]);
+    }
+
+    #[test]
+    fn ambiguous_folders_and_exact_copies_keep_independent_targets() {
+        let state = State {
+            games: listings(vec![
+                game("Edition", 1, None),
+                game("Edition", 2, None),
+                game("Third", 3, Some("Games/Shared/third.exe")),
+            ]),
+            ..Default::default()
+        };
+        let mut rule = Game {
+            title: "Edition".into(),
+            program: Some("Games/Shared/custom.exe".into()),
+            ..Game::new_link()
+        };
+        assert!(state.matching_discovery("custom.exe", &rule).is_none());
+        rule.program = state.games[2].executable.clone();
+        assert_eq!(state.source_for("third.exe", &rule), Some(&state.games[2]));
+        rule.discovery_id = Some(state.games.id(1).to_owned());
+        assert_eq!(state.source_for("third.exe", &rule), Some(&state.games[1]));
+        let saved = BTreeMap::from([("third.exe".into(), rule)]);
+        assert_eq!(state.visible(&saved, &HiddenGames::new(), "", None), [0]);
+    }
+
+    #[test]
+    fn steam_tools_keep_their_category_when_opened_from_a_suggestion() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.edit_discovered_game(&ctx, game("Wallpaper", 431960, Some("Apps/tool.exe")));
+        assert!(app.games.draft.rule.category == Some(Category::Program));
+        assert!(app.game_links().is_empty());
+    }
+
+    #[test]
     fn exact_programs_and_removed_links_are_not_duplicated() {
         let state = State {
-            games: vec![
+            games: listings(vec![
                 game("First", 1, Some("Games/Shared/one.exe")),
                 game("Second", 2, Some("Games/Shared/two.exe")),
-            ],
+            ]),
             ..Default::default()
         };
         let saved = BTreeMap::from([(
@@ -297,15 +312,18 @@ mod tests {
     fn refreshed_snapshot_removes_uninstalled_suggestions_only() {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut state = State {
-            games: vec![game("First", 1, None), game("Second", 2, None)],
+            games: listings(vec![game("First", 1, None), game("Second", 2, None)]),
             pending: Some(rx),
             store: Some("Other"),
             ..Default::default()
         };
-        tx.send(Results {
-            games: vec![game("Second", 2, None)],
-            ..Default::default()
-        })
+        tx.send(
+            Results {
+                games: vec![game("Second", 2, None)],
+                ..Default::default()
+            }
+            .into(),
+        )
         .unwrap();
         state.poll(&Context::default(), false);
         assert_eq!(state.games.len(), 1);
@@ -317,7 +335,7 @@ mod tests {
     #[test]
     fn shared_folder_does_not_hide_unrelated_titles_or_add_links() {
         let state = State {
-            games: vec![game("First", 1, None), game("Second", 2, None)],
+            games: listings(vec![game("First", 1, None), game("Second", 2, None)]),
             ..Default::default()
         };
         let saved = BTreeMap::from([(
@@ -337,10 +355,10 @@ mod tests {
     #[test]
     fn old_manual_executable_matches_the_unique_store_title_without_retargeting() {
         let state = State {
-            games: vec![
+            games: listings(vec![
                 game("First", 1, Some("Games/Shared/launcher.exe")),
                 game("Second", 2, Some("Games/Shared/other.exe")),
-            ],
+            ]),
             ..Default::default()
         };
         let mut rule = Game {
@@ -385,10 +403,13 @@ mod tests {
         install.title = "Renamed storefront title".into();
         let (tx, rx) = mpsc::sync_channel(1);
         app.games.discovery.pending = Some(rx);
-        tx.send(Results {
-            games: vec![install.clone(), game("Second", 2, None)],
-            ..Default::default()
-        })
+        tx.send(
+            Results {
+                games: vec![install.clone(), game("Second", 2, None)],
+                ..Default::default()
+            }
+            .into(),
+        )
         .unwrap();
         app.games.discovery.poll(&ctx, false);
         assert_eq!(install.discovery_id(), id);
@@ -402,7 +423,7 @@ mod tests {
 
         let mut restarted = App::workspace(&ctx);
         restarted.test_desktop(&dir);
-        restarted.games.discovery.games = app.games.discovery.games.clone();
+        restarted.games.discovery.games = listings(app.games.discovery.games.to_vec());
         assert_eq!(restarted.game_links(), &saved);
         assert_eq!(
             restarted.games.discovery.visible(
@@ -449,7 +470,7 @@ mod tests {
         restarted.test_desktop(&dir);
         assert_eq!(restarted.hidden_discoveries()[&id].title, "First");
         assert!(restarted.games.discovery.games.is_empty());
-        restarted.games.discovery.games = vec![first.clone(), second.clone()];
+        restarted.games.discovery.games = listings(vec![first.clone(), second.clone()]);
         assert_eq!(
             restarted.games.discovery.visible(
                 restarted.game_links(),
@@ -460,12 +481,12 @@ mod tests {
             [1]
         );
         // Restoration also works when the game is not installed or the scan failed.
-        restarted.games.discovery.games.clear();
+        restarted.games.discovery.games = Listings::default();
         assert!(restarted.restore_discovered_game(&id));
         let mut restored = App::workspace(&ctx);
         restored.test_desktop(&dir);
         assert!(restored.hidden_discoveries().is_empty());
-        restored.games.discovery.games = vec![first, second];
+        restored.games.discovery.games = listings(vec![first, second]);
         assert_eq!(
             restored.games.discovery.visible(
                 restored.game_links(),
@@ -490,7 +511,7 @@ mod tests {
         let mut hidden = HiddenGames::new();
         state.remember_removed(&mut hidden, "game.exe", &rule);
         let state = State {
-            games: vec![first, game("Second", 2, None)],
+            games: listings(vec![first, game("Second", 2, None)]),
             ..Default::default()
         };
         assert_eq!(state.visible(&BTreeMap::new(), &hidden, "", None), [1]);

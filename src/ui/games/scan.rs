@@ -1,7 +1,8 @@
 //! Scan is explicit and temporary. Selecting an installation opens the same
 //! editor as choosing an executable manually, without saving a game link.
 use super::*;
-use crate::games::installed::{self, Identity, Install, PackageApp, Results};
+use crate::games::installed::{self, Identity, Install, PackageApp};
+use discovery::Listings;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 fn label(game: &Install, previous: Option<&PackageApp>) -> String {
@@ -50,8 +51,8 @@ fn location(game: &Install) -> String {
 
 #[derive(Default)]
 pub(super) struct Search {
-    pending: Option<Receiver<Results>>,
-    results: Option<Results>,
+    pending: Option<Receiver<Listings>>,
+    results: Option<Listings>,
     query: String,
     category: Option<Category>,
     failed: bool,
@@ -71,7 +72,7 @@ impl Search {
         if std::thread::Builder::new()
             .name("add-games".into())
             .spawn(move || {
-                let _ = tx.send(installed::discover_picker());
+                let _ = tx.send(installed::discover_picker().into());
                 ctx.request_repaint();
             })
             .is_ok()
@@ -85,7 +86,7 @@ impl Search {
         &mut self,
         ui: &mut Ui,
         previous: Option<&PackageApp>,
-    ) -> std::result::Result<Option<Install>, String> {
+    ) -> std::result::Result<Option<(Install, Category)>, String> {
         if self.failed {
             self.failed = false;
             return Err("Game scan stopped. Try again or browse for a program.".into());
@@ -109,7 +110,7 @@ impl Search {
                 }
             }
         }
-        let Some(results) = &mut self.results else {
+        let Some(results) = &self.results else {
             return Ok(None);
         };
         let mut picked = None;
@@ -120,7 +121,7 @@ impl Search {
                 tr("Windows apps unavailable. Browse or choose a running program."),
             );
         }
-        if results.games.is_empty() {
+        if results.is_empty() {
             caption(
                 ui,
                 tr(
@@ -130,7 +131,7 @@ impl Search {
         } else {
             ui.horizontal_wrapped(|ui| {
                 overline(ui, tr("INSTALLED GAMES"));
-                ui.label(results.games.len().to_string());
+                ui.label(results.len().to_string());
             });
             ui.add(
                 TextEdit::singleline(&mut self.query)
@@ -139,7 +140,6 @@ impl Search {
             );
             let query = self.query.trim().to_lowercase();
             let mut rows = results
-                .games
                 .iter()
                 .enumerate()
                 .filter(|(_, g)| {
@@ -161,11 +161,14 @@ impl Search {
                     for i in range {
                         let (index, g) = rows[i];
                         let row = ui
-                            .add_sized(
-                                [ui.available_width(), 26.],
-                                Button::selectable(false, label(g, previous)).truncate(),
-                            )
-                            .on_hover_text(location(g));
+                            .push_id(results.id(index), |ui| {
+                                ui.add_sized(
+                                    [ui.available_width(), 26.],
+                                    Button::selectable(false, label(g, previous)).truncate(),
+                                )
+                                .on_hover_text(location(g))
+                            })
+                            .inner;
                         if row.clicked() {
                             picked = Some(index);
                         }
@@ -183,7 +186,7 @@ impl Search {
             );
         }
         ui.separator();
-        Ok(picked.map(|index| results.games.swap_remove(index)))
+        Ok(picked.map(|index| (results[index].clone(), results.category(index))))
     }
 }
 impl Draft {
@@ -204,7 +207,7 @@ impl Draft {
         }) {
             caption(ui, format!("Windows · {}\n{}", app.aumid, app.full_name));
         }
-        let game = match self.search.show(ui, self.rule.package.as_ref()) {
+        let (game, category) = match self.search.show(ui, self.rule.package.as_ref()) {
             Ok(Some(game)) => game,
             Ok(None) => return,
             Err(e) => {
@@ -212,6 +215,9 @@ impl Draft {
                 return;
             }
         };
+        if self.original.is_none() && self.rule.category.is_none() {
+            self.rule.category = Some(category);
+        }
         self.choose_install(ui.ctx(), game);
     }
 
@@ -276,41 +282,6 @@ impl Draft {
         true
     }
 }
-// Saved and removed links keep their identity reserved. A manual name-only
-// rule also reserves that basename, but different exact paths can coexist.
-fn already_added(game: &Install, saved: &crate::games::Games) -> bool {
-    let id = game.discovery_id();
-    saved.iter().any(|(key, rule)| {
-        rule.discovery_id.as_deref() == Some(id.as_str())
-            || (rule.discovery_id.is_none()
-                && game.store != "Applications"
-                && rule.title(key).eq_ignore_ascii_case(&game.title)
-                && rule.program.as_ref().is_some_and(|file| {
-                    file.ancestors()
-                        .skip(1)
-                        .any(|p| crate::programs::same_path(p, &game.folder))
-                }))
-            || game.executable.as_ref().is_some_and(|file| {
-                rule.program.as_ref().map_or_else(
-                    || {
-                        file.file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.eq_ignore_ascii_case(key))
-                    },
-                    |path| crate::programs::same_path(path, file),
-                )
-            })
-    })
-}
-
-fn picker_category(game: &Install, results: &Results) -> Category {
-    if installed::is_program(game) && !results.game_packages.contains(&game.discovery_id()) {
-        Category::Program
-    } else {
-        Category::Game
-    }
-}
-
 impl App {
     pub(super) fn open_add_game(&mut self, ctx: &Context) {
         self.edit_game(None);
@@ -334,8 +305,8 @@ impl App {
     }
 
     pub(super) fn add_game_dialog(&mut self, ctx: &Context) {
-        let saved = self.game_links().clone();
-        let hidden = self.hidden_discoveries().clone();
+        let saved = self.desk.game_links();
+        let hidden = self.desk.hidden_discoveries();
         let artwork = &self.artwork;
         let cache = &mut self.games.discovery.art;
         let draft = &mut self.games.draft;
@@ -360,6 +331,9 @@ impl App {
         let modal = Modal::new(Id::new("add-games-programs")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 72.).clamp(280., 820.));
             heading(ui, tr("Add Games & Programs"));
+            ScrollArea::vertical().id_salt("add-games-body")
+                .max_height((ctx.content_rect().height() - 140.).max(130.))
+                .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(28., 28.), Sense::hover());
                 if search.pending.is_some() {
@@ -402,13 +376,11 @@ impl App {
             if search.failed {
                 caption(ui, tr("Game scan stopped. Try again or browse for a program."));
             }
-            if let Some(results) = &search.results {
+            if let Some(results) = &search.results && draft.files.kind().is_none() {
                 let filter = search.query.trim().to_lowercase();
-                let rows: Vec<_> = results.games.iter().filter(|game| {
-                    let category = picker_category(game, results);
-                    !hidden.contains_key(&game.discovery_id())
-                        && !already_added(game, &saved)
-                        && search.category.is_none_or(|c| c == category)
+                let rows: Vec<_> = results.available(saved, hidden).filter(|&i| {
+                    let game = &results[i];
+                    search.category.is_none_or(|c| c == results.category(i))
                         && (filter.is_empty() || game.title.to_lowercase().contains(&filter)
                             || location(game).to_lowercase().contains(&filter)
                             || game.store.to_lowercase().contains(&filter))
@@ -423,9 +395,11 @@ impl App {
                     .max_height((ctx.content_rect().height() - 300.).clamp(100., 440.))
                     .show_rows(ui, 50., rows.len(), |ui, range| {
                         for i in range {
-                            let game = rows[i];
-                            let (rect, response) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 50.), Sense::click());
+                            let index = rows[i];
+                            let game = &results[index];
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 50.), Sense::hover());
+                            let response = hit(ui, rect, ("add-game-install", results.id(index), &game.executable));
                             ui.painter().rect_filled(rect, 4, if response.hovered() { PANEL } else { BG });
                             let icon = Rect::from_center_size(rect.left_center() + vec2(26., 0.), vec2(38., 38.));
                             let mut drawn = false;
@@ -442,12 +416,12 @@ impl App {
                                 drawn = true;
                             }
                             if !drawn && !gallery::discovery_art(ui, icon, cache, Some(game), None) {
-                                artwork.symbol(ui, if picker_category(game, results) == Category::Game {
+                                artwork.symbol(ui, if results.category(index) == Category::Game {
                                     "games"
                                 } else { "grid" }, icon.center(), 28.);
                             }
                             let labels = Rect::from_min_max(rect.min + vec2(52., 3.), rect.max - vec2(7., 4.));
-                            let mut row = child(ui, labels, ("add-game-row", i));
+                            let mut row = child(ui, labels, ("add-game-row", results.id(index)));
                             row.set_max_width(labels.width());
                             row.spacing_mut().item_spacing.y = 2.;
                             row.add(Label::new(RichText::new(&game.title).color(if response.hovered() { GREEN } else { Color32::WHITE })).truncate());
@@ -456,7 +430,7 @@ impl App {
                                 .on_hover_text(format!("{}\n{}", game.title, location(game))).clicked()
                                 && search.pending.is_none()
                             {
-                                picked = Some((game.clone(), picker_category(game, results)));
+                                picked = Some((game.clone(), results.category(index)));
                             }
                         }
                     });
@@ -477,6 +451,7 @@ impl App {
             if !draft.error.is_empty() {
                 ui.colored_label(Color32::LIGHT_RED, notice(&draft.error));
             }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                 manual = ui.add_enabled(!draft.name.trim().is_empty(), Button::new(tr("Continue"))).clicked();
                 cancel = command(ui, tr("Cancel")).clicked();
@@ -486,16 +461,12 @@ impl App {
             self.desk.games_open = false;
             self.games.draft = Default::default();
         } else if let Some((game, category)) = picked {
-            // Recheck the live saved snapshot before turning a suggestion into
-            // a draft. The normal Save path also validates duplicates.
-            if !already_added(&game, self.game_links())
-                && !self.hidden_discoveries().contains_key(&game.discovery_id())
-            {
-                let draft = &mut self.games.draft;
-                draft.add_picker = false;
-                draft.rule.category = Some(category);
-                draft.choose_install(ctx, game);
-            }
+            // The row and the draft use the same immutable snapshot for this
+            // frame. The final Save checks the current library again.
+            let draft = &mut self.games.draft;
+            draft.add_picker = false;
+            draft.rule.category = Some(category);
+            draft.choose_install(ctx, game);
         } else if let Some(file) = path {
             self.choose_picker_path(file);
         } else if manual {
@@ -538,15 +509,17 @@ mod tests {
                 ..Game::new_link()
             },
         )]);
-        assert!(already_added(&game, &saved));
+        let results = Listings::from(installed::Results {
+            games: vec![game],
+            ..Default::default()
+        });
+        let hidden = installed::HiddenGames::new();
+        assert_eq!(results.available(&saved, &hidden).count(), 0);
         saved.get_mut("editor.exe").unwrap().program = Some("Other/editor.exe".into());
-        assert!(!already_added(&game, &saved));
+        assert_eq!(results.available(&saved, &hidden).count(), 1);
         saved.get_mut("editor.exe").unwrap().program = None;
-        assert!(already_added(&game, &saved));
-        assert_eq!(
-            picker_category(&game, &Results::default()),
-            Category::Program
-        );
+        assert_eq!(results.available(&saved, &hidden).count(), 0);
+        assert_eq!(results.category(0), Category::Program);
     }
 
     #[test]

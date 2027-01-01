@@ -1483,7 +1483,7 @@ impl App {
         self.commit_game_links_with_hidden(games, consumed, self.hidden_discoveries().clone())
     }
     pub(in crate::ui) fn hidden_discoveries(&self) -> &crate::games::installed::HiddenGames {
-        &self.desk.prefs.data.hidden_discoveries
+        self.desk.hidden_discoveries()
     }
     pub(in crate::ui) fn save_hidden_discoveries(
         &mut self,
@@ -3472,6 +3472,9 @@ impl App {
 }
 
 impl Desktop {
+    pub(in crate::ui) fn hidden_discoveries(&self) -> &crate::games::installed::HiddenGames {
+        &self.prefs.data.hidden_discoveries
+    }
     pub(in crate::ui) fn game_links(&self) -> &crate::games::Games {
         &self.prefs.data.games
     }

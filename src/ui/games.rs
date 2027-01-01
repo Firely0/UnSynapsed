@@ -176,10 +176,10 @@ pub(super) struct State {
     discovery: discovery::State,
     availability: availability::State,
     view: gallery::View,
+    gallery_loaded: bool,
     order: gallery::Order,
     profile: Option<devices::Filter>,
-    profile_pick: Option<devices::ProfilePick>,
-    device_gallery_selection: Option<(u16, devices::Source)>,
+    device_browser: Option<devices::BrowserState>,
     // Exactly one opportunity per activation, even if a user subsequently changes
     // profile. A failed switch is never retried in a background loop.
     requested: BTreeMap<u16, (String, u16, Slot)>,
@@ -587,7 +587,15 @@ impl App {
             if rule.discovery_id.is_some() {
                 return None;
             }
-            self.games.discovery.matching_discovery(key, rule)
+            self.games
+                .discovery
+                .matching_discovery(key, rule)
+                .filter(|id| {
+                    !self
+                        .game_links()
+                        .values()
+                        .any(|other| other.discovery_id.as_ref() == Some(id))
+                })
         });
         let mut rule = name
             .as_ref()
@@ -717,8 +725,6 @@ impl App {
             .iter()
             .filter_map(|key| self.linked_dpi(key).map(|(_, pair)| (key, pair)))
             .collect();
-        let mut games = self.game_links().clone();
-        let mut hidden = self.hidden_discoveries().clone();
         let lighting = lighting::choices(self, &self.games.draft.rule);
         let rule = &self.games.draft.rule;
         let input_error = if rule.local_inputs().nth(1).is_some() {
@@ -816,8 +822,6 @@ impl App {
         let cache = &mut self.games.covers;
         let discovery_art = &mut self.games.discovery.art;
         let d = &mut self.games.draft;
-        let adding =
-            d.original.is_none() && d.discovery_pick.is_none() && d.rule.discovery_id.is_none();
         if let Err(e) = d.cover.poll(ctx) {
             d.error = format!("Could not load cover. {e:#}");
         }
@@ -845,24 +849,18 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.add(Label::new(RichText::new(d.rule.title(&d.name)).strong().size(16.)).wrap());
                                 let status = if d.rule.removed {
-                                    tr("Removed")
+                                    Some("Removed")
                                 } else if d.original.as_ref().is_some_and(|key| d.name == d.rule.executable(key)) {
-                                    tr(availability.label())
-                                } else if source.as_ref().and_then(|install| install.executable.as_ref())
-                                    .is_some_and(|file| d.name == file.display().to_string()) {
-                                    tr("Installed")
+                                    (availability != availability::Availability::Unknown).then(|| availability.label())
                                 } else {
-                                    tr("Unknown")
+                                    source.as_ref().and_then(|install| install.executable.as_ref())
+                                        .filter(|file| d.name == file.display().to_string()).map(|_| "Installed")
                                 };
-                                if let Some(store) = store {
-                                    if status == tr("Unknown") {
-                                        caption(ui, store);
-                                    } else {
-                                        caption(ui, format!("{store} · {status}"));
-                                    }
-                                } else {
-                                    caption(ui, status);
-                                }
+                                match (store, status) {
+                                    (Some(store), Some(status)) => caption(ui, format!("{store} · {}", tr(status))),
+                                    (Some(store), None) => caption(ui, store),
+                                    (None, status) => caption(ui, tr(status.unwrap_or("Unknown"))),
+                                };
                                 gallery::linked_icons(ui, artwork, &d.rule, library);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(tr("Category"));
@@ -901,7 +899,7 @@ impl App {
                         program(ui, &mut d.name);
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if adding && small(ui, if d.search.open() { tr("Hide games") } else { tr("Scan for games") })
+                        if small(ui, if d.search.open() { tr("Hide games") } else { tr("Scan for games") })
                             .on_hover_text(if cfg!(target_os = "linux") {
                                 tr("Read local Steam, Lutris and Faugus Launcher installations")
                             } else if cfg!(windows) {
@@ -922,9 +920,6 @@ impl App {
                             (tr("Running programs"), Kind::Running),
                             (tr("Choose cover…"), Kind::Cover),
                         ] {
-                            if !adding && kind == Kind::Running {
-                                continue;
-                            }
                             let label = if d.files.kind() != Some(kind) { label }
                             else if kind == Kind::Running { tr("Hide list") } else { tr("Cancel") };
                             if small(ui, label).clicked() {
@@ -938,9 +933,7 @@ impl App {
                             d.rule.cover = None;
                         }
                     });
-                    if adding {
-                        d.installed(ui);
-                    }
+                    d.installed(ui);
                     if d.files.kind() == Some(Kind::Program) {
                         caption(ui, tr("Choose the application that stays open while you play."));
                     }
@@ -1197,6 +1190,8 @@ impl App {
             });
         });
         if save || remove || forget {
+            let mut games = self.desk.game_links().clone();
+            let mut hidden = self.desk.hidden_discoveries().clone();
             if let Some(old) = &d.original {
                 if remove {
                     if let Some(item) = games.get_mut(old) {
@@ -1276,7 +1271,15 @@ impl App {
                     return;
                 }
                 if item.discovery_id.is_none() {
-                    item.discovery_id = self.games.discovery.matching_discovery(&name, &item);
+                    item.discovery_id = self
+                        .games
+                        .discovery
+                        .matching_discovery(&name, &item)
+                        .filter(|id| {
+                            !games
+                                .values()
+                                .any(|other| other.discovery_id.as_ref() == Some(id))
+                        });
                 }
                 if let Some(id) = &item.discovery_id {
                     hidden.remove(id);

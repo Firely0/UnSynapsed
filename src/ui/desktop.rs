@@ -918,21 +918,20 @@ impl App {
         }
         // Keep the gallery controls on the same row as the centered tabs.
         // Narrow windows retain the wrapped toolbar in the scrollable page.
-        let tab_width = tabs.iter().map(|t| t.2 + 20.).sum::<f32>() - 20.;
-        let game_filter_width = self.game_gallery_filter_width(ui) + 16.;
-        if group == Workspace::Games
-            && self.page == Screen::Games
-            && (w - tab_width) / 2. >= game_filter_width + 16.
-        {
-            self.desk.game_toolbar_in_header = true;
-            let mut actions = child(ui, rect(o, 8., 86., 280., 32.), "game-header-actions");
-            actions.horizontal(|ui| self.game_gallery_actions(ui));
-            let mut filters = child(
-                ui,
-                rect(o, w - game_filter_width - 8., 83., game_filter_width, 39.),
-                "game-header-filters",
-            );
-            filters.horizontal(|ui| self.game_gallery_filters(ui));
+        if group == Workspace::Games && self.page == Screen::Games {
+            let tab_width = tabs.iter().map(|t| t.2 + 20.).sum::<f32>() - 20.;
+            let game_filter_width = self.game_gallery_filter_width(ui) + 16.;
+            if (w - tab_width) / 2. >= game_filter_width.max(280.) + 16. {
+                self.desk.game_toolbar_in_header = true;
+                let mut actions = child(ui, rect(o, 8., 86., 280., 32.), "game-header-actions");
+                actions.horizontal(|ui| self.game_gallery_actions(ui));
+                let mut filters = child(
+                    ui,
+                    rect(o, w - game_filter_width - 8., 83., game_filter_width, 39.),
+                    "game-header-filters",
+                );
+                filters.horizontal(|ui| self.game_gallery_filters(ui));
+            }
         }
         if matches!(group, Workspace::Mouse | Workspace::Dock) {
             self.artwork.symbol(ui, "layers", o + vec2(21., 101.), 21.);
@@ -1444,12 +1443,18 @@ impl App {
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         match self.page {
             Screen::LinkedDevices => {
-                let extent = self.linked_devices(ui);
-                if self.profile_games_active() {
-                    return;
-                }
-                ui.horizontal_top(|ui| {
-                    // Same left inset and occupied width as the device cards.
+                self.linked_devices(ui);
+            }
+            Screen::Shortcuts => self.shortcuts(ui),
+            _ => {
+                self.general_connection_settings(ui);
+                self.about_settings(ui);
+            }
+        }
+    }
+    pub(super) fn linked_device_polling(&mut self, ui: &mut Ui, extent: f32) {
+        ui.horizontal_top(|ui| {
+                    // Align with the device cards and leave room for polling controls.
                     ui.spacing_mut().item_spacing.x = 0.;
                     ui.add_space(12.);
                     ui.allocate_ui_with_layout(
@@ -1487,14 +1492,8 @@ impl App {
                         },
                     );
                 });
-            }
-            Screen::Shortcuts => self.shortcuts(ui),
-            _ => {
-                self.general_connection_settings(ui);
-                self.about_settings(ui);
-            }
-        }
     }
+
     fn general_connection_settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             heading(ui, tr("Connection status"));

@@ -45,7 +45,14 @@ impl<'a> Rows<'a> {
         ui.push_id(("device-links", id), |ui| {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                ui.label(game.title(id)).on_hover_text(game.executable(id));
+                if ui
+                    .add_enabled_ui(self.current, |ui| command(ui, game.title(id)))
+                    .inner
+                    .on_hover_text(game.executable(id))
+                    .clicked()
+                {
+                    edit = Some(Edit::Open(Some(id.to_owned())));
+                }
                 if game.removed {
                     ui.label(tr("Paused"));
                 } else if self.app.games.in_focus(id, game) {
@@ -95,7 +102,7 @@ impl<'a> Rows<'a> {
                                 .games
                                 .profile
                                 .as_ref()
-                                .is_some_and(|filter| match &part {
+                                .is_none_or(|filter| match &part {
                                     Part::Input(key, _) => key.device_model() == filter.model,
                                     Part::Slot(model, _) | Part::Audio(model, ..) => {
                                         *model == filter.model

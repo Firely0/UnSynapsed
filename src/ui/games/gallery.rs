@@ -25,20 +25,30 @@ pub(super) enum Order {
 }
 
 impl View {
+    const ALL: [Self; 8] = [
+        Self::All,
+        Self::Games,
+        Self::Programs,
+        Self::Unavailable,
+        Self::Linked,
+        Self::Unlinked,
+        Self::Discovered,
+        Self::Removed,
+    ];
+    pub(super) const DEVICE: [Self; 4] = [Self::All, Self::Linked, Self::Unlinked, Self::Removed];
+
+    pub(super) fn width(ui: &Ui, choices: &[Self]) -> f32 {
+        choices
+            .iter()
+            .map(|v| label_width(ui, v.label()) + 32.)
+            .fold(150., f32::max)
+    }
+
     pub(super) fn from_label(label: &str) -> Self {
-        [
-            Self::All,
-            Self::Games,
-            Self::Programs,
-            Self::Unavailable,
-            Self::Linked,
-            Self::Unlinked,
-            Self::Discovered,
-            Self::Removed,
-        ]
-        .into_iter()
-        .find(|v| v.label() == label)
-        .unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|v| v.label() == label)
+            .unwrap_or_default()
     }
 
     pub(super) fn label(self) -> &'static str {
@@ -172,7 +182,7 @@ impl State {
     }
 }
 
-fn discovery_category(game: &crate::games::installed::Install) -> Category {
+pub(super) fn discovery_category(game: &crate::games::installed::Install) -> Category {
     use crate::games::installed::Identity;
     if matches!(&game.identity, Identity::Steam(431960 | 227260 | 993090)) {
         Category::Program
@@ -199,13 +209,15 @@ impl App {
         if self.page == Screen::Games && self.desk.game_toolbar_in_header {
             return;
         }
-        let linked_devices = self.page == Screen::LinkedDevices;
-        let wide = ui.available_width() >= if linked_devices { 480. } else { 780. };
         ui.horizontal_wrapped(|ui| {
             self.game_gallery_actions(ui);
-            let menu_width = self.game_gallery_filter_width(ui);
-            if wide && ui.available_width() > menu_width {
-                ui.add_space(ui.available_width() - menu_width);
+            // A wrapping row's available_width includes already used space.
+            // Leave the two filters together, even when Search is expanded.
+            let remaining = ui.available_size_before_wrap().x - self.game_gallery_filter_width(ui);
+            if remaining < 0. {
+                ui.end_row();
+            } else {
+                ui.add_space(remaining);
             }
             self.game_gallery_filters(ui);
         });
@@ -214,10 +226,11 @@ impl App {
 
     pub(in crate::ui) fn game_gallery_actions(&mut self, ui: &mut Ui) {
         let linked_devices = self.page == Screen::LinkedDevices;
-        let search_id = Id::new(("linked-games-search-open", linked_devices));
+        let search_id = Id::new("linked-games-search-open");
         let mut search_open = ui
             .data(|d| d.get_temp::<bool>(search_id))
-            .unwrap_or(!self.desk.game_filter.is_empty());
+            .unwrap_or_default()
+            || !self.desk.game_filter.is_empty();
         let (bounds, response) = ui.allocate_exact_size(vec2(32., 30.), Sense::click());
         if response.hovered() {
             ui.painter().rect_filled(bounds, 4, PANEL);
@@ -293,37 +306,29 @@ impl App {
         if self.page == Screen::LinkedDevices {
             order
         } else {
-            order + label_width(ui, "Views") + 204.
+            order + label_width(ui, "Views") + View::width(ui, &View::ALL) + 24.
         }
     }
 
     pub(in crate::ui) fn game_gallery_filters(&mut self, ui: &mut Ui) {
         let linked_devices = self.page == Screen::LinkedDevices;
-        if !linked_devices
-            && let Some((view, order)) = self.game_gallery_preference("linked_games_gallery")
-        {
-            self.games.view = View::from_label(&view);
-            self.games.order = Order::from_label(&order);
+        if !self.games.gallery_loaded {
+            if let Some((view, order)) = self.game_gallery_preference("linked_games_gallery") {
+                self.games.view = View::from_label(&view);
+                self.games.order = Order::from_label(&order);
+            }
+            self.games.gallery_loaded = true;
         }
         let previous = (self.games.view, self.games.order);
 
         if !linked_devices {
             ui.label(tr("Views"));
             ComboBox::from_id_salt("game-views")
-                .width(180.)
+                .width(View::width(ui, &View::ALL).min(ui.available_width().max(1.)))
                 .truncate()
                 .selected_text(tr(self.games.view.label()))
                 .show_ui(ui, |ui| {
-                    for view in [
-                        View::All,
-                        View::Games,
-                        View::Programs,
-                        View::Linked,
-                        View::Unlinked,
-                        View::Discovered,
-                        View::Unavailable,
-                        View::Removed,
-                    ] {
+                    for view in View::ALL {
                         ui.selectable_value(&mut self.games.view, view, tr(view.label()));
                     }
                 });
@@ -347,7 +352,7 @@ impl App {
                     }
                 }
             });
-        if !linked_devices && previous != (self.games.view, self.games.order) {
+        if previous != (self.games.view, self.games.order) {
             self.save_game_gallery_preference(
                 "linked_games_gallery",
                 self.games.view.label(),
@@ -542,17 +547,17 @@ impl App {
                         .sense(Sense::hover()),
                     );
                     let (state, color) = if rule.removed {
-                        (tr("Removed"), SOFT)
+                        (Some("Removed"), SOFT)
                     } else if availability == Availability::Missing {
-                        (tr("Unavailable"), SOFT)
+                        (Some("Unavailable"), SOFT)
                     } else if self.games.in_focus(name, &rule) {
-                        (tr("In focus"), GREEN)
+                        (Some("In focus"), GREEN)
                     } else if self.games.monitor.running.contains(name) {
-                        (tr("Running"), GREEN)
+                        (Some("Running"), GREEN)
                     } else if rule.linked() {
-                        (tr("Linked"), GREEN)
+                        (Some("Linked"), GREEN)
                     } else {
-                        (tr("No links"), SOFT)
+                        (None, SOFT)
                     };
                     let category =
                         if let Some(source) = self.games.discovery.source_for(name, &rule) {
@@ -565,11 +570,10 @@ impl App {
                         };
                     ui.add(
                         Label::new(
-                            RichText::new(if state == tr("No links") {
-                                category.to_owned()
-                            } else {
-                                format!("{category} · {state}")
-                            })
+                            RichText::new(state.map_or_else(
+                                || category.to_owned(),
+                                |s| format!("{category} · {}", tr(s)),
+                            ))
                             .size(12.)
                             .color(color),
                         )
@@ -787,14 +791,7 @@ impl App {
         game: &crate::games::installed::HiddenGame,
     ) {
         ui.painter().rect_filled(b, 4, PANEL);
-        if let Some(source) = self
-            .games
-            .discovery
-            .games
-            .iter()
-            .find(|g| g.discovery_id() == id)
-            .cloned()
-        {
+        if let Some(source) = self.games.discovery.games.get_id(id).cloned() {
             self.discovery_picture(ui, cover_bounds(b), &source);
         } else {
             self.artwork
@@ -1299,6 +1296,47 @@ mod tests {
         assert!(!mouse.contains("Second bank"));
         assert!(other.contains("Second bank"));
         assert!(!other.contains("GameOnly"));
+    }
+
+    #[test]
+    fn search_and_sort_fit_the_visible_game_and_device_rows() {
+        use crate::i18n::Language;
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.desk.game_filter = "Example".into();
+        let original = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for page in [Screen::Games, Screen::LinkedDevices] {
+                app.page = page;
+                for width in [920., 1280.] {
+                    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, 350.));
+                    let output = crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            screen_rect: Some(bounds),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            app.game_gallery_menus(ui);
+                            assert!(ui.min_rect().right() <= bounds.right() + 1.);
+                        },
+                    );
+                    for label in [app.games.order.label(), app.games.view.label()] {
+                        if page == Screen::LinkedDevices && label == app.games.view.label() {
+                            continue;
+                        }
+                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                            Shape::Text(t) if t.galley.text() == tr(label) && !t.galley.elided
+                                && shape.clip_rect.expand(1.).contains_rect(t.visual_bounding_rect()))),
+                            "{} {label} at {width}", language.code());
+                    }
+                }
+            }
+        }
+        original.activate();
     }
 
     #[test]

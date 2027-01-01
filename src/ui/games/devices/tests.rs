@@ -183,8 +183,11 @@ fn profile_count_opens_exact_matches_and_removed_siblings_under_separate_heading
                 .iter()
                 .any(|s| s == &tr("Removed games").to_uppercase())
         );
-        // The modal now also lists other games so they can be linked
-        // directly. The scoped list itself is still filtered above.
+        assert!(
+            !labels
+                .iter()
+                .any(|s| s == "Direct" || s == "Other" || s == "External")
+        );
         assert!(!app.desk.games_open);
         app.desk.game_filter = "NaMe".into();
         app.go(Screen::Games);
@@ -215,9 +218,10 @@ fn editing_one_link_keeps_siblings_and_only_retires_inputs_when_they_change() {
         assert_eq!(game.local_approval, approval);
         assert_eq!(Part::all(game), std::slice::from_ref(&mouse));
         assert!(game.local_dpi);
-        let mut draft = app.game_links()[id].clone();
-        assert!(lighting.add(&mut draft));
-        assert_eq!(draft.profile_lighting.len(), 1);
+        app.edit_part(Edit::Add(Some(id.into()), lighting));
+        assert!(app.desk.games_open);
+        assert_eq!(app.games.draft.rule.profile_lighting.len(), 1);
+        app.desk.games_open = false;
         assert!(app.game_links()[id].profile_lighting.is_empty());
         app.edit_part(Edit::Remove(id.into(), mouse));
         let game = &app.game_links()[id];
@@ -392,23 +396,99 @@ fn a_discovered_profile_requires_a_current_install_and_an_exact_program() {
     with_library_root(dir.path(), || {
         let mut app = fixture(&dir);
         let filter = app.games.profile.clone().unwrap();
+        // A real local file is required even for a read-only suggestion.
+        let file = dir.path().join("new.exe");
+        #[cfg(windows)]
+        std::fs::write(&file, b"MZfixture").unwrap();
+        #[cfg(target_os = "linux")]
+        std::fs::write(&file, b"\x7fELFfixture").unwrap();
+        #[cfg(target_os = "macos")]
+        std::fs::write(&file, b"\xfe\xed\xfa\xcffixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let install = Install {
             title: "New game".into(),
             store: "Steam",
             identity: Identity::Steam(123),
             folder: dir.path().to_owned(),
-            executable: Some(dir.path().join("new.exe")),
+            executable: Some(file.clone()),
             cover: None,
             icon: None,
         };
-        let mut pick = ProfilePick::new(&Context::default(), filter, install.clone());
+        let part = app.additions(&filter).into_iter().next().unwrap();
+        let mut pick = ProfilePick::new(&Context::default(), filter, part, install.clone());
         let before = app.game_links().clone();
         assert!(app.save_discovered_profile(&pick).is_err()); // stale scan
-        app.games.discovery.games.push(install);
+        app.games.discovery.games = crate::games::installed::Results {
+            games: vec![install],
+            ..Default::default()
+        }
+        .into();
         pick.path = "new.exe".into(); // a name alone must not create a link
         assert!(app.save_discovered_profile(&pick).is_err());
         assert_eq!(*app.game_links(), before);
         assert!(!app.desk.games_open);
+        pick.path = file.display().to_string();
+        let choice = pick.part.clone();
+        pick.part = Part::Slot(NAGA_V2, Slot::named(2, "Other"));
+        assert!(app.save_discovered_profile(&pick).is_err());
+        assert_eq!(*app.game_links(), before);
+        pick.part = choice;
+        app.save_discovered_profile(&pick).unwrap();
+        let saved = app.game_links().clone();
+        assert_eq!(saved.len(), before.len() + 1);
+        assert!(
+            saved
+                .iter()
+                .any(|(id, g)| !before.contains_key(id) && Part::all(g) == [pick.part.clone()])
+        );
+        assert!(app.save_discovered_profile(&pick).is_err());
+        assert_eq!(*app.game_links(), saved);
+    });
+}
+
+#[test]
+fn dock_card_checks_the_actual_mouse_route_before_editing_a_game() {
+    let dir = tempfile::tempdir().unwrap();
+    with_library_root(dir.path(), || {
+        let mut app = fixture(&dir);
+        app.hardware.connected = vec![DOCK];
+        app.hardware.paired_routes.insert(DOCK);
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"dock", 1));
+        let inventory = |data| crate::pairing::Inventory::read(&mut dock(data)).unwrap();
+        let original = [2, 1, 0, DONGLE as u8, 0, 255, 255];
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, inventory(original));
+        let source = Source::for_card(&app, WIRED, WIRED);
+        assert_ne!(source, Source::for_card(&app, DOCK, DOCK));
+        let filter = Filter {
+            model: WIRED,
+            source,
+            name: "Work".into(),
+        };
+        assert!(app.source_current(&filter));
+        let initial = app.game_links().clone();
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, inventory([2, 0, 255, 255, 1, 0, DONGLE as u8]));
+        assert!(!app.save_profile_toggle(&filter, "external.exe"));
+        app.hardware
+            .receiver_slots
+            .insert(DOCK, inventory(original));
+        app.hardware.paired_routes.clear();
+        assert!(!app.save_profile_toggle(&filter, "external.exe"));
+        app.hardware.paired_routes.insert(DOCK);
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"dock", 2));
+        assert!(!app.save_profile_toggle(&filter, "external.exe"));
+        assert_eq!(*app.game_links(), initial);
     });
 }
 
