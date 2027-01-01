@@ -336,7 +336,7 @@ pub(super) fn scan(results: &mut Results) {
                 results.truncated = true;
                 return;
             }
-            if !entry.extension().is_some_and(|e| e == "desktop")
+            if entry.extension().is_none_or(|e| e != "desktop")
                 || !seen.insert(entry.file_name().map(ToOwned::to_owned))
             {
                 continue;
