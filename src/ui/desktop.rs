@@ -26,6 +26,8 @@ pub(super) struct Desktop {
     wayland_setup: wayland::Setup,
     back: Vec<Location>,
     forward: Vec<Location>,
+    /// Going back or forward, and whether the focused field was released.
+    leaving_field: Option<(bool, bool)>,
     arriving: bool,
     pub(super) positions: std::collections::BTreeMap<u16, product_page::Position>,
     arranging: bool,
@@ -626,6 +628,7 @@ impl App {
             }
         }
         self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
+        let refresh_key = self.refresh_key(ui);
         let refresh = hit(
             ui,
             rect(o, 83., 45., 30., 30.),
@@ -639,7 +642,11 @@ impl App {
         refresh.widget_info(|| WidgetInfo::labeled(WidgetType::Button, refresh.enabled(), label));
         if refresh
             .on_hover_ui(|ui| {
-                ui.label(label);
+                if self.refresh_shortcut_enabled() {
+                    ui.label(format!("{label} · F5"));
+                } else {
+                    ui.label(label);
+                }
                 if self.page == Screen::Dashboard && self.devices.current.is_none() {
                     ui.weak(format!(
                         "{} > {}",
@@ -649,6 +656,7 @@ impl App {
                 }
             })
             .clicked()
+            || refresh_key
         {
             match self.page {
                 Screen::Macro => self.refresh_macros(),

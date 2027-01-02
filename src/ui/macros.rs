@@ -136,7 +136,7 @@ pub(super) struct Editor {
     phase: phases::State,
     pub(super) record_at: Option<f64>,
     pub(super) take_movement: Movement,
-    listening: bool,
+    pub(super) listening: bool,
     game_name: Option<String>,
     game_keys: Vec<u8>,
     game_scroll: bool,
@@ -1215,6 +1215,11 @@ impl App {
             }
         }
         self.editor.capture_key || self.editor.listening
+    }
+
+    /// A field here is waiting for the next key or mouse button.
+    pub(super) fn macro_waits_for_input(&self, ctx: &Context) -> bool {
+        self.editor.capture_key || self.editor.listening || key_binds::picking(ctx)
     }
 
     fn can_edit_rows(&self, ui: &Ui) -> bool {

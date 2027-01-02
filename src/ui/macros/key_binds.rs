@@ -41,6 +41,15 @@ impl DesktopPlayback {
         }
     }
 }
+fn picking_id() -> Id {
+    Id::new("picking-key")
+}
+/// A selector is waiting for one key in this window.
+pub(super) fn picking(ctx: &Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(picking_id()))
+        .is_some_and(|last| frame.saturating_sub(last) <= 1)
+}
 #[derive(Clone, Default)]
 struct Choice {
     map: maps::Navigation,
@@ -119,6 +128,7 @@ impl Choice {
                 self.press = None;
             } else {
                 self.press = Some((frame, deadline));
+                ui.data_mut(|d| d.insert_temp(picking_id(), frame));
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(250));
                 let key = ui.input(|input| {

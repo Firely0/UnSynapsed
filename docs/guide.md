@@ -1515,6 +1515,9 @@ Use **Settings > General** for sign-in launch, tray startup, language and notice
 | Close tab | Ctrl+W | Command+W |
 | Reopen most recently closed available tab | Ctrl+Shift+T | Command+Shift+T |
 | Back or forward in page history | Alt+Left / Right | Option+Left / Right |
+| Refresh the current page | F5 | F5 |
+
+The mouse's back and forward buttons also move through page history, even when keyboard navigation is off. F5 follows the keyboard navigation setting and pauses during a drag.
 
 Ctrl+Tab and Ctrl+Shift+Tab also cycle through tabs. The window remembers tab order and closures between launches. Back and forward history stays in this session. It follows the exact numbered editor, device connection and subpage you used, so reconnecting a device can make an old entry unavailable.
 
