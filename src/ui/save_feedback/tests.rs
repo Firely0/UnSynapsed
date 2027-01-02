@@ -180,12 +180,13 @@ fn only_the_reviewed_catalog_unit_can_gain_an_onboard_profile_link() {
                 None,
                 Reply::Memory(
                     pid,
-                    Ok(Response::Stored(
-                        plan.inventory.clone(),
-                        name.clone(),
-                        1,
-                        None,
-                    )),
+                    Ok(Response::Stored {
+                        inventory: plan.inventory.clone(),
+                        name: name.clone(),
+                        slot: 1,
+                        keymap: None,
+                        partial: false,
+                    }),
                 ),
             );
             app.replies();
@@ -202,7 +203,13 @@ fn only_the_reviewed_catalog_unit_can_gain_an_onboard_profile_link() {
                 Some(id),
                 Reply::Memory(
                     pid,
-                    Ok(Response::Stored(plan.inventory, name.clone(), 1, None)),
+                    Ok(Response::Stored {
+                        inventory: plan.inventory,
+                        name: name.clone(),
+                        slot: 1,
+                        keymap: None,
+                        partial: false,
+                    }),
                 ),
             );
             app.replies();

@@ -56,7 +56,7 @@ pub(super) fn different(pid: u16, id: u8, a: [u8; 7], b: [u8; 7]) -> bool {
 // numbers. For example, reading input 57 can return RazerKey 89. Accept a
 // complete record only on its own switch and only as read evidence. This
 // does not make an arbitrary RazerKey editable or exportable as a shortcut.
-fn factory_button(pid: u16, id: u8, action: [u8; 7]) -> bool {
+pub(super) fn factory_button(pid: u16, id: u8, action: [u8; 7]) -> bool {
     let [17, 1, key, 0, 0, 0, 0] = action else {
         return false;
     };

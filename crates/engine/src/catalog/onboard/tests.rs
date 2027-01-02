@@ -185,8 +185,10 @@ impl Transport for Device {
             (0x67, 15, _) => 0x1f,
             _ => self.spec.tx,
         };
-        if (matches!(self.pid, 0x0067 | 0x008f | 0x0090 | 0x00a7 | 0x00a8)
-            || (self.pid == 0x0099 && req[8] == 0))
+        if (matches!(
+            self.pid,
+            0x0067 | 0x008f | 0x0090 | 0x00a7 | 0x00a8 | 0x00e3
+        ) || (self.pid == 0x0099 && req[8] == 0))
             && (class, op) == (2, 0x8c)
         {
             assert!(req[1] < 31);
@@ -299,6 +301,7 @@ impl Transport for Device {
                 vec![if a[0] == 3 { 3 } else { 0 }, a[1], 3, 0, 0, 0]
             }
             (2, 0xa8) => vec![u8::from(s.function_row.unwrap().1)],
+            (2, 0x84) if self.pid == 0x00e3 => vec![7, 1, 14, 52, 57, 96, 106, 128],
             (2, 0x84) if self.pid == 0x0067 => vec![4, 11, 52, 53, 64],
             (2, 0x84) if self.pid == 0x85 => vec![2, 4, 5],
             (2, 0x84) if matches!(self.pid, 0xa7 | 0xa8) && s.plate == 4 => vec![2, 80, 81],
@@ -711,6 +714,80 @@ fn catalog_store_stops_before_the_next_assignment_on_a_replaced_inactive_bank() 
         "{error:#}"
     );
     assert_eq!(state.borrow().writes, [(2, 12)]);
+    Ok(())
+}
+
+#[test]
+fn basilisk_receiver_only_restores_the_explicit_cycle_pair_in_the_selected_slot() -> Result<()> {
+    for change in [false, true] {
+        let (mut link, state) = device(0xe3);
+        let mut source = sample(link.pid);
+        source.settings.clear();
+        {
+            let mut s = state.borrow_mut();
+            s.driver = false;
+            s.slots
+                .insert(2, onboard_meta::new_header("Second")?.to_vec());
+            s.keys.insert([1, 14, 0], vec![7, 1, 4, 0, 0, 0, 0]);
+            s.keys.insert([1, 14, 1], vec![0; 7]);
+            s.fixed_echo = Some(0);
+            s.replace_after_first_key = change;
+        }
+        let p = &PRODUCTS[&link.pid];
+        let profile = "DKM_SB_01";
+        let get = |name, shift| crate::product::defaults::assignment(p, name, shift).unwrap();
+        source.layers[0].insert(profile.into(), get(profile, false));
+        // The active slot distinguishes both layers. That never grants
+        // permission to fill in a missing assignment in another slot.
+        let err = Review::read(&mut link, source.clone(), 2).unwrap_err();
+        assert!(err.to_string().contains("both layers"), "{err}");
+        for name in [
+            "RepeatScrollLeft",
+            "DKM_HYPERSHIFT",
+            "DKM_SB_03",
+            "DKM_M_106",
+            "DKM_AI_PROMPT",
+        ] {
+            source.layers[0].insert(name.into(), get(name, false));
+        }
+        source.layers[1].insert(profile.into(), get(profile, true));
+        let plan = Review::read(&mut link, source, 2)?;
+        assert!(plan.restores_cycle());
+        assert_eq!(plan.key_count(), 2);
+        assert_eq!(plan.skipped.len(), 5);
+        assert!(state.borrow().writes.is_empty());
+        let result = crate::simulation::with_control_links(vec![link], || {
+            crate::catalog::Session::default()
+                .memory(&Default::default(), Request::Store(Box::new(plan)))
+        });
+        if change {
+            assert!(result.is_err());
+        } else {
+            let Response::Stored {
+                inventory,
+                slot: 2,
+                partial: true,
+                ..
+            } = result?
+            else {
+                panic!("Expected a partial save in the reviewed slot");
+            };
+            assert_eq!(inventory.active, 1);
+        }
+        let s = state.borrow();
+        assert_eq!(s.writes, vec![(2, 12); if change { 1 } else { 2 }]);
+        for layer in 0..=1 {
+            assert_eq!(s.keys[&[1, 14, layer]][0], if layer == 0 { 7 } else { 0 });
+            assert_eq!(
+                s.keys[&[2, 14, layer]],
+                if change && layer == 1 {
+                    vec![0; 7]
+                } else {
+                    vec![7, 1, 4, 0, 0, 0, 0]
+                }
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2025,7 +2102,7 @@ fn lighting_handoff_during_a_profile_store_stops_the_next_brightness_write() -> 
         });
         assert!(revoked.load(Ordering::Acquire));
         if remaining == 0 {
-            assert!(matches!(result?, Response::Stored(..)));
+            assert!(matches!(result?, Response::Stored { partial: false, .. }));
             assert_eq!(state.borrow().writes, [(4, 5)]);
         } else {
             assert!(state.borrow().writes.is_empty());

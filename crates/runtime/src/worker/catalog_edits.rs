@@ -82,7 +82,7 @@ impl Session {
             Some(&self.lighting_revoked),
         );
         if matches!(&result, Ok(Response::Switched(_)))
-            || matches!(&result, Ok(Response::Stored(inv, _, slot, _)) if *slot == inv.active)
+            || matches!(&result, Ok(Response::Stored {inventory: inv, slot, ..}) if *slot == inv.active)
         {
             self.extra.local.remove(&pid);
         }

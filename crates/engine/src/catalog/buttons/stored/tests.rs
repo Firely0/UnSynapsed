@@ -2,6 +2,8 @@ use super::*;
 use crate::{bindings::Binding, link::Transport};
 use std::{cell::RefCell, rc::Rc};
 
+mod cycle;
+
 const MOUSE_PID: u16 = 0xa7;
 const KEYBOARD_PID: u16 = 0x257;
 type AlterRead = fn(usize, &mut [u8; 90]);
@@ -23,6 +25,8 @@ struct State {
     bad_layer: bool,
     via: Option<u16>,
     allow_live: bool,
+    lose_ack: bool,
+    reads_after_loss: usize,
     extra_ids: Vec<u8>,
 }
 
@@ -135,11 +139,17 @@ impl Transport for Device {
                 assert!(address[0] != 0 || state.allow_live);
                 state.writes.push(cmd[8..18].try_into()?);
                 state.actions.insert(address, cmd[11..18].try_into()?);
+                if state.lose_ack {
+                    self.reply[0] = 4;
+                }
                 if state.clobber_sibling {
                     let [slot, id, layer] = address;
                     state.actions.entry([slot, id, layer ^ 1]).or_default()[2] ^= 1;
                 }
             } else {
+                if state.lose_ack && !state.writes.is_empty() {
+                    state.reads_after_loss += 1;
+                }
                 state.reads.push((cmd[1], address));
                 let record = state.actions.get(&address).copied().unwrap_or_default();
                 self.reply[11..18].copy_from_slice(&record);

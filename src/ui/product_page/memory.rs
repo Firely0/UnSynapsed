@@ -406,7 +406,13 @@ impl App {
                 maps = Some(current);
                 (inv, message)
             }
-            Ok(Response::Stored(inv, name, slot, map)) => {
+            Ok(Response::Stored {
+                inventory: inv,
+                name,
+                slot,
+                keymap: map,
+                partial,
+            }) => {
                 if slot == inv.active {
                     self.switching.clear_local(pid);
                 }
@@ -434,10 +440,14 @@ impl App {
                     }
                     ""
                 };
-                (
-                    inv,
-                    format!("Saved and verified “{name}” in slot {slot}.{note}"),
-                )
+                let message = if partial {
+                    format!(
+                        "Saved and verified the reviewed changes for “{name}” in slot {slot}. Excluded items stayed local.{note}"
+                    )
+                } else {
+                    format!("Saved and verified “{name}” in slot {slot}.{note}")
+                };
+                (inv, message)
             }
             Ok(Response::Switched(inv)) => {
                 let p = &PRODUCTS[&pid];
@@ -787,7 +797,7 @@ pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool 
     }
     crate::ui::onboard::standalone_heading(ui);
     ui.label(trf!(
-        "{0} assignments · {1} settings",
+        "Assignments {0} · Settings {1}",
         review.key_count(),
         review.settings.len() + usize::from(review.dial.is_some()) + review.tuning.included().len()
     ));
@@ -805,6 +815,9 @@ pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool 
     }
     for item in &review.settings.included {
         ui.label(notice(item));
+    }
+    if review.restores_cycle() {
+        ui.strong(tr("Cycle up will replace both the Standard and HyperShift assignments on the profile button."));
     }
     if review.key_count() > 0 {
         ui.collapsing(tr("Button assignments"), |ui| {

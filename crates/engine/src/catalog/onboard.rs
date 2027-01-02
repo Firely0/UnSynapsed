@@ -798,6 +798,9 @@ impl Review {
             && !self.bank.is_some_and(|f| f.hidden(p, input, shift))
             && self.keys.includes(input, shift)
     }
+    pub fn restores_cycle(&self) -> bool {
+        self.keys.restores_cycle()
+    }
     pub fn key_count(&self) -> usize {
         self.keys.len()
     }
@@ -1017,7 +1020,13 @@ pub enum Response {
     Keymaps(Inventory, keymap::Maps, bool),
     Thumbstick(joystick::State),
     Preview(Box<Review>),
-    Stored(Inventory, String, u8, Option<u8>),
+    Stored {
+        inventory: Inventory,
+        name: String,
+        slot: u8,
+        keymap: Option<u8>,
+        partial: bool,
+    },
     Switched(Inventory),
 }
 
@@ -1209,8 +1218,13 @@ impl super::Session {
                 let now = plan
                     .store_managed(l, revoked)
                     .context("Profile storage could not be verified. Partial changes may remain. Refresh before retrying")?;
-                let keymap = plan.keymap();
-                Response::Stored(now, plan.source.name, plan.slot, keymap)
+                Response::Stored {
+                    inventory: now,
+                    slot: plan.slot,
+                    keymap: plan.keymap(),
+                    partial: !plan.skipped.is_empty() || !plan.settings.skipped.is_empty(),
+                    name: plan.source.name,
+                }
             }
             Request::Activate(inv, id) => match inv.activate(l, id) {
                 Ok(now) => Response::Switched(now),
@@ -1228,7 +1242,7 @@ impl super::Session {
             Response::Inventory(inv)
             | Response::Exported(inv, ..)
             | Response::Switched(inv)
-            | Response::Stored(inv, ..)
+            | Response::Stored { inventory: inv, .. }
             | Response::Keymaps(inv, ..) => inv,
             Response::Preview(plan) => &plan.inventory,
             Response::Thumbstick(_) => {

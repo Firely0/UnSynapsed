@@ -638,6 +638,37 @@ fn shortcut_recovery_localizes_both_diagnostics() {
 }
 
 #[test]
+fn partial_onboard_save_keeps_the_profile_name_and_explains_exclusions() {
+    let original = Language::current();
+    for &language in Language::ALL {
+        language.activate();
+        let result = notice(
+            "Saved and verified the reviewed changes for “Settings” in slot 2. Excluded items stayed local.\nChoose Activate to use it.",
+        );
+        assert_eq!(
+            result,
+            format!(
+                "{}\n{}",
+                trf!(
+                    "Saved and verified the reviewed changes for “{0}” in slot {1}. Excluded items stayed local.",
+                    "Settings",
+                    2
+                ),
+                tr("Choose Activate to use it.")
+            ),
+            "{language:?}"
+        );
+        for text in [
+            "To restore profile cycling on both layers, set the profile button to Cycle up on Standard and HyperShift, then review again.",
+            "Both replies already show Cycle up. The profile button will stay unchanged.",
+        ] {
+            assert_eq!(notice(text), tr(text));
+        }
+    }
+    original.activate();
+}
+
+#[test]
 fn skipped_unverified_button_uses_the_localized_control_name() {
     let original = Language::current();
     for &language in Language::ALL {
