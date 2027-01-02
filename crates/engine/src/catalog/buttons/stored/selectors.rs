@@ -25,12 +25,12 @@ pub(super) fn bank_proof(link: &Link, slot: u8) -> bool {
         // Naga X (#53, product 150) and Basilisk V3 (product 153).
         0x0096 => slot == 1,
         0x0099 => slot == 0,
-        // #17: the Basilisk V4 Pro receiver echoed Standard on a shifted
-        // profile-button GET. Product 226's 7846.ae8d7fabde5fd1d432b8
-        // decodes getSingleButtonAssignment with the requested mode.
-        // The same bank limits apply to the Lancehead TE (#77).
-        // Never borrow evidence from the active bank for a stored slot.
-        0x0060 | 0x00e3 => spec(link.pid).is_some_and(|s| (1..=s.slots).contains(&slot)),
+        // #17, 00E3: live input 57 and stored input 14 returned
+        // Standard for HyperShift. Product 226's getSingleButtonAssignment
+        // uses the requested layer. Check each bank independently.
+        0x00e3 => spec(link.pid).is_some_and(|s| slot <= s.slots),
+        // Lancehead TE: numbered slots only.
+        0x0060 => spec(link.pid).is_some_and(|s| (1..=s.slots).contains(&slot)),
         _ => false,
     }
 }
@@ -43,11 +43,35 @@ pub(super) fn paired(link: &Link, slot: u8) -> bool {
 // A length byte or leftover padding is not independent evidence. A
 // recognized but unresolved macro opcode can distinguish two selectors,
 // never authorize allocating or replacing a macro.
-pub(super) fn different(a: [u8; 7], b: [u8; 7]) -> bool {
+pub(super) fn different(pid: u16, id: u8, a: [u8; 7], b: [u8; 7]) -> bool {
     if a[0] != b[0] {
-        return [a, b].iter().all(|v| ActionKind::from_report(v).is_some());
+        return [a, b]
+            .iter()
+            .all(|v| ActionKind::from_report(v).is_some() || factory_button(pid, id, *v));
     }
     matches!((Binding::from_report(&a), Binding::from_report(&b)), (Some(x), Some(y)) if x != y)
+}
+
+// Synapse's model-specific RazerKey tables call the same switch by two
+// numbers. For example, reading input 57 can return RazerKey 89. Accept a
+// complete record only on its own switch and only as read evidence. This
+// does not make an arbitrary RazerKey editable or exportable as a shortcut.
+fn factory_button(pid: u16, id: u8, action: [u8; 7]) -> bool {
+    let [17, 1, key, 0, 0, 0, 0] = action else {
+        return false;
+    };
+    let model = PRODUCTS[&pid].model;
+    match model {
+        226 => matches!(
+            (id, key),
+            (14, 80) | (96, 82) | (106, 84) | (57, 89) | (128, 210)
+        ),
+        167 => matches!((id, key), (14, 80) | (96, 82) | (109, 87)),
+        153 => matches!((id, key), (14, 80) | (15, 81) | (96, 82) | (106, 84)),
+        150 => (id, key) == (96, 82),
+        96 => (id, key) == (14, 80),
+        _ => false,
+    }
 }
 
 // If the first Standard read after HyperShift repeats the last reply,
@@ -56,13 +80,16 @@ pub(super) fn different(a: [u8; 7], b: [u8; 7]) -> bool {
 // and require both original, unmodified records again in both directions.
 // Every GET goes through the original observer (including macro scans).
 pub(super) fn confirm_reverse(
+    pid: u16,
+    id: u8,
     layer: u8,
     [normal, shifted]: [Record; 2],
     reverse: Record,
     mut sample: impl FnMut(u8) -> Result<Record>,
 ) -> Result<bool> {
     let expected = if layer == 0 { normal } else { shifted };
-    let delayed = layer == 0 && reverse == shifted && different(normal.action, shifted.action);
+    let delayed =
+        layer == 0 && reverse == shifted && different(pid, id, normal.action, shifted.action);
     let size_only = reverse.reported == expected.reported
         && reverse.matches(expected)
         && Binding::from_report(&expected.action).is_some();
@@ -124,7 +151,7 @@ impl BankCheck {
             // switch. Other mice require one consistent bank-wide mode.
             let mode = (!link.direct_lancehead_te()).then_some(a.reported);
             let key = (link.pid, slot, mode);
-            if self.0 != Some(key) && !different(a.action, b.action) {
+            if self.0 != Some(key) && !different(link.pid, id, a.action, b.action) {
                 let proven = witness(route, link, slot, id, a.reported, &[])?;
                 ensure!(
                     route.observe_layers(link, slot, id, |_, _, _| Ok(()))? == pair,
@@ -188,7 +215,7 @@ fn witness(
         // the Lancehead TE can use another switch with a different echo.
         if a.reported != b.reported
             || (!any_mode && a.reported != mode)
-            || !different(a.action, b.action)
+            || !different(link.pid, other, a.action, b.action)
         {
             continue;
         }
@@ -220,7 +247,9 @@ pub(super) fn projected(
     let [a, b] = old else {
         bail!("Missing mouse layer")
     };
-    if different(actions[0], actions[1]) || !different(a.action, b.action) {
+    if different(link.pid, id, actions[0], actions[1])
+        || !different(link.pid, id, a.action, b.action)
+    {
         return Ok(());
     }
     // The target might be the last distinguishable pair. Verify another

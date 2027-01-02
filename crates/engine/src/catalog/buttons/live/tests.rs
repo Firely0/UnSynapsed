@@ -446,6 +446,11 @@ fn restoring_a_factory_hypershift_action_keeps_all_five_parameters() -> Result<(
             let mut mouse = state.borrow_mut();
             mouse.switches = [(57, 0), (4, 0)];
             mouse.values = [old, TWO];
+            if pid == 0xe3 {
+                // A fixed echo on input 57 (#17). Another live switch
+                // distinguishes both layers even when 57 is disabled.
+                mouse.fixed_siblings = Some([[0; 7]; 2]);
+            }
             mouse.slot = 2;
         }
         let mut active = BTreeMap::new();

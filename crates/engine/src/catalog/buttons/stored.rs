@@ -258,9 +258,14 @@ impl Route {
                     continue;
                 }
                 ensure!(
-                    v2 && selectors::confirm_reverse(layer, [*normal, *shifted], reverse, |i| {
-                        sample([slot, id, i])
-                    })?,
+                    v2 && selectors::confirm_reverse(
+                        self.pid,
+                        id,
+                        layer,
+                        [*normal, *shifted],
+                        reverse,
+                        |i| { sample([slot, id, i]) }
+                    )?,
                     "Unstable layer replies for input {id} in slot {slot}"
                 );
                 // The fresh pass already ended with HyperShift then Standard.
@@ -674,7 +679,7 @@ pub(crate) fn review_profile(
                 // its two actions are the same. Do not approve a batch
                 // whose edits depend on each other's old differences.
                 if selectors::bank_proof(link, slot)
-                    && !matches!(actions, [Some(a), Some(b)] if selectors::different(a,b))
+                    && !matches!(actions, [Some(a), Some(b)] if selectors::different(link.pid, id, a,b))
                 {
                     lost_differences.push(id);
                 }

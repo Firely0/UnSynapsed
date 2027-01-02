@@ -88,7 +88,7 @@ impl Session {
                     Ok([a, b])
                         if super::selectors::bank_proof(&link, slot)
                             && a.reported == b.reported
-                            && !super::selectors::different(a.action, b.action) =>
+                            && !super::selectors::different(link.pid, id, a.action, b.action) =>
                     {
                         "fixed mode, no independent difference"
                     }
@@ -96,6 +96,19 @@ impl Session {
                     Ok(_) => "verified",
                     Err(_) => "unverified",
                 };
+                if let Ok([a, b]) = result.as_deref()
+                    && a.reported == b.reported
+                {
+                    let layers = if super::selectors::different(link.pid, id, a.action, b.action) {
+                        "different actions"
+                    } else {
+                        "no independent difference"
+                    };
+                    rows.push(format!(
+                        "Input {id}, slot {slot}: fixed mode {}, {layers}",
+                        a.reported
+                    ));
+                }
                 for (layer, samples) in replies.iter().enumerate() {
                     let address = [slot, id, layer as u8];
                     rows.push(format!(

@@ -84,7 +84,7 @@ impl Transport for Device {
                 && (matches!(self.pid, TRINITY | 0x8f | 0x90 | MOUSE_PID | 0xa8)
                     || (matches!(
                         (self.pid, cmd[8]),
-                        (0x60, 1..=5) | (0x96, 1) | (0x99, 0) | (0xe3, 1..=5)
+                        (0x60, 1..=5) | (0x96, 1) | (0x99, 0) | (0xe3, 0..=5)
                     ) && state.via.is_none()))
             {
                 assert!(cmd[1] < 31);
@@ -100,7 +100,12 @@ impl Transport for Device {
                     self.reply[8..21].copy_from_slice(&[12, 1, 2, 3, 4, 5, 6, 7, 11, 12, 14, 9, 10])
                 }
                 TRINITY => self.reply[8..14].copy_from_slice(&[5, 1, 11, 12, 52, 53]),
-                0xe2 | 0xe3 => self.reply[8..12].copy_from_slice(&[3, 1, 3, 14]),
+                0xe2 | 0xe3 => {
+                    let mut ids = vec![1, 3, 14];
+                    ids.extend_from_slice(&state.extra_ids);
+                    self.reply[8] = ids.len() as u8;
+                    self.reply[9..9 + ids.len()].copy_from_slice(&ids);
+                }
                 0x8f | 0x90 | 0x99 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 9, 10]),
                 0x96 | MOUSE_PID | 0xa8 => {
                     let mut ids = if self.pid == 0x96 {
@@ -306,6 +311,110 @@ fn basilisk_v4_receiver_rechecks_evidence_in_the_same_saved_bank() -> Result<()>
 }
 
 #[test]
+fn basilisk_v4_live_hypershift_uses_only_the_live_bank() -> Result<()> {
+    use crate::catalog::buttons::Target;
+    let (mut link, state) = device(0xe3);
+    let key = Target {
+        pid: link.pid,
+        id: 57,
+        shift: false,
+    };
+    let old = [17, 1, 89, 0, 0, 0, 0];
+    let other = [2, 2, 0, 127, 0, 0, 0];
+    {
+        let mut st = state.borrow_mut();
+        st.extra_ids.push(57);
+        st.alter_read = Some(zero_mode);
+        st.actions.insert([0, 57, 0], old);
+        st.actions.insert([0, 57, 1], old);
+        st.actions.insert([1, 3, 1], other);
+    }
+    // #17 reported [0,57,1] -> [0,57,0]. Actions are synthetic.
+    assert_eq!(key.inspect(&mut link)?, old);
+    assert_eq!(key.unowned_change(&mut link, old)?, None);
+    assert!(key.live_read(&mut link).is_err());
+    assert!(key.unowned_change(&mut link, other).is_err());
+    state.borrow_mut().actions.insert([0, 3, 1], other);
+    assert_eq!(key.live_read(&mut link)?.action, old);
+    state.borrow_mut().actions.remove(&[0, 3, 1]);
+    assert!(key.live_read(&mut link).is_err());
+    {
+        let st = state.borrow();
+        assert!(st.reads.iter().all(|(tx, a)| *tx < 31 && a[0] == 0));
+        assert!(st.writes.is_empty());
+    }
+    state.borrow_mut().actions.insert([0, 57, 1], other);
+    let reading = key.live_read(&mut link)?;
+    assert_eq!(reading.action, old);
+    assert_eq!(reading.other, Some(other));
+    let report = crate::catalog::Session::from_controls(link, vec![], Some(1))
+        .button_layer_diagnostic()
+        .unwrap();
+    assert!(report.contains("Input 57, slot 0: fixed mode 0, different actions"));
+    assert!(report.contains("Input 57 layer 0: live format recognized"));
+    assert!(report.contains("Input 14, slot 1: fixed mode 0"));
+    assert!(!report.contains("127"));
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn factory_button_evidence_is_bound_to_model_and_input() {
+    let profiles = edit("DKM_SB_01", ActionKind::Profile, 4);
+    let (mut link, state) = device(0xe3);
+    {
+        let mut st = state.borrow_mut();
+        st.alter_read = Some(zero_mode);
+        st.extra_ids.extend([57, 96, 106, 128]);
+    }
+    for (pid, id, key) in [
+        (0xe3, 14, 80),
+        (0xe3, 57, 89),
+        (0xe3, 96, 82),
+        (0xe3, 106, 84),
+        (0xe3, 128, 210),
+        (0xa7, 14, 80),
+        (0xa8, 109, 87),
+        (0x99, 15, 81),
+        (0x96, 96, 82),
+        (0x60, 14, 80),
+    ] {
+        let raw = [17, 1, key, 0, 0, 0, 0];
+        assert!(selectors::different(pid, id, raw, [0; 7]));
+        assert!(!selectors::different(pid, 3, raw, [0; 7]));
+        assert!(!selectors::different(
+            pid,
+            id,
+            [17, 2, key, 0, 0, 0, 0],
+            [0; 7]
+        ));
+        assert!(!selectors::different(
+            pid,
+            id,
+            [17, 1, key, 0, 0, 1, 0],
+            [0; 7]
+        ));
+        assert!(!selectors::different(pid, id, raw, raw));
+    }
+    assert!(!selectors::different(
+        0x96,
+        14,
+        [17, 1, 80, 0, 0, 0, 0],
+        [0; 7]
+    ));
+    // A factory action on a different button can verify the same bank.
+    for (id, valid) in [(3, false), (57, true)] {
+        state
+            .borrow_mut()
+            .actions
+            .insert([2, id, 0], [17, 1, 89, 0, 0, 0, 0]);
+        assert_eq!(review_stored(&mut link, 0x1f, 2, &profiles).is_ok(), valid);
+        state.borrow_mut().actions.clear();
+    }
+    assert!(state.borrow().writes.is_empty());
+}
+
+#[test]
 fn basilisk_v4_button_check_reports_only_the_selectors() {
     let (link, state) = device(0xe3);
     let mut st = state.borrow_mut();
@@ -324,8 +433,14 @@ fn basilisk_v4_button_check_reports_only_the_selectors() {
 }
 
 #[test]
-fn basilisk_v4_receiver_does_not_relax_live_wired_or_relayed_reads() -> Result<()> {
-    for (pid, slot, via) in [(0xe3, 0, None), (0xe2, 1, None), (0xe3, 1, Some(0xf1))] {
+fn basilisk_v4_receiver_does_not_relax_wired_relayed_or_out_of_range_reads() -> Result<()> {
+    for (pid, slot, via) in [
+        (0xe2, 0, None),
+        (0xe2, 1, None),
+        (0xe3, 6, None),
+        (0xe3, 0, Some(0xf1)),
+        (0xe3, 1, Some(0xf1)),
+    ] {
         let (mut link, state) = device(pid);
         let route = Route::new(&PRODUCTS[&pid], *spec(pid).unwrap())?;
         let mut st = state.borrow_mut();
