@@ -2689,6 +2689,7 @@
   "Devices": "Urządzenia",
   "Devices & Modules": "Urządzenia i moduły",
   "Devices sharing a receiver use the same lighting preference.": "Urządzenia korzystające z jednego odbiornika mają wspólne ustawienie podświetlenia.",
+  "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.": "Urządzenia przyciągają się do sąsiednich. Przytrzymaj Alt, aby umieszczać je dowolnie. Klawisze strzałek przesuwają wybrane urządzenie.",
   "Diagnostic refused a DSP edit": "Diagnostyka odrzuciła zmianę DSP",
   "Diagnostic refused a write": "Diagnostyka odrzuciła zapis",
   "Dial": "Pokrętło",

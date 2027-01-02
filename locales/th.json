@@ -2689,6 +2689,7 @@
   "Devices": "อุปกรณ์",
   "Devices & Modules": "อุปกรณ์และโมดูล",
   "Devices sharing a receiver use the same lighting preference.": "อุปกรณ์ที่ใช้ตัวรับสัญญาณร่วมกันจะใช้การตั้งค่าแสงเดียวกัน",
+  "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.": "อุปกรณ์จะจัดแนวเข้ากับอุปกรณ์ข้างเคียง กด Alt ค้างไว้เพื่อวางได้อย่างอิสระ ปุ่มลูกศรใช้ย้ายอุปกรณ์ที่เลือก",
   "Diagnostic refused a DSP edit": "การวินิจฉัยปฏิเสธการแก้ไข DSP",
   "Diagnostic refused a write": "การวินิจฉัยปฏิเสธการเขียนข้อมูล",
   "Dial": "ปุ่มหมุน",

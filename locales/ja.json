@@ -2689,6 +2689,7 @@
   "Devices": "デバイス",
   "Devices & Modules": "デバイスとモジュール",
   "Devices sharing a receiver use the same lighting preference.": "同じレシーバーを共有するデバイスには同じライティング設定が適用されます。",
+  "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.": "デバイスは隣のデバイスに吸着します。Alt を押している間は自由に配置できます。矢印キーで選択中のデバイスを移動します。",
   "Diagnostic refused a DSP edit": "診断が DSP の編集を拒否しました",
   "Diagnostic refused a write": "診断が書き込みを拒否しました",
   "Dial": "ダイヤル",

@@ -2689,6 +2689,7 @@
   "Devices": "Пристрої",
   "Devices & Modules": "Пристрої та модулі",
   "Devices sharing a receiver use the same lighting preference.": "Пристрої зі спільним приймачем використовують одне налаштування підсвічування.",
+  "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.": "Пристрої притягуються до сусідніх. Утримуйте Alt, щоб розміщувати їх вільно. Клавіші зі стрілками переміщують вибраний пристрій.",
   "Diagnostic refused a DSP edit": "Діагностика відхилила зміну DSP",
   "Diagnostic refused a write": "Діагностика відхилила запис",
   "Dial": "Регулятор",

@@ -1061,6 +1061,29 @@ fn rotating_a_board_moves_real_contours_and_the_center_picker_together() {
 }
 
 #[test]
+fn holding_an_arrow_key_in_move_is_one_edit() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    e.canvas.tool = Tool::Move;
+    run(&ctx, &mut e, vec![], plain);
+    let before = e.draft.clone();
+    for _ in 0..3 {
+        run(&ctx, &mut e, vec![key(Key::ArrowLeft, plain)], plain);
+    }
+    assert!(e.history.is_empty());
+    let release = Event::Key {
+        key: Key::ArrowLeft,
+        physical_key: Some(Key::ArrowLeft),
+        pressed: false,
+        repeat: false,
+        modifiers: plain,
+    };
+    run(&ctx, &mut e, vec![release], plain);
+    assert_eq!(e.history, [before]);
+    assert_eq!(e.draft.positions[&Output::Product(619)][0], -15);
+}
+#[test]
 fn move_rotates_only_the_selected_device_and_undo_restores_its_dimensions() {
     use crate::studio::Orientation;
     let target = Output::Product(619);

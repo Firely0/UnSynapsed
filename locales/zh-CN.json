@@ -2689,6 +2689,7 @@
   "Devices": "设备",
   "Devices & Modules": "设备和模块",
   "Devices sharing a receiver use the same lighting preference.": "共享同一接收器的设备使用相同的灯光设置。",
+  "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.": "设备会与相邻设备对齐。按住 Alt 可自由放置。方向键可移动所选设备。",
   "Diagnostic refused a DSP edit": "诊断已拒绝 DSP 编辑",
   "Diagnostic refused a write": "诊断已拒绝写入",
   "Dial": "旋钮",

@@ -2689,6 +2689,7 @@
   "Devices": "Dispositivos",
   "Devices & Modules": "Dispositivos e módulos",
   "Devices sharing a receiver use the same lighting preference.": "Dispositivos que compartilham um receptor usam a mesma preferência de iluminação.",
+  "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.": "Os dispositivos se alinham aos vizinhos. Segure Alt para posicioná-los livremente. As teclas de seta movem o dispositivo selecionado.",
   "Diagnostic refused a DSP edit": "O diagnóstico recusou uma alteração no DSP",
   "Diagnostic refused a write": "O diagnóstico recusou uma gravação",
   "Dial": "Seletor",

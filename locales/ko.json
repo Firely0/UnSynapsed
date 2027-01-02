@@ -2689,6 +2689,7 @@
   "Devices": "장치",
   "Devices & Modules": "장치 및 모듈",
   "Devices sharing a receiver use the same lighting preference.": "수신기를 공유하는 장치는 동일한 조명 설정을 사용합니다.",
+  "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.": "장치가 옆 장치에 맞춰 정렬됩니다. 자유롭게 배치하려면 Alt 키를 누르고 있으세요. 화살표 키로 선택한 장치를 이동합니다.",
   "Diagnostic refused a DSP edit": "진단에서 DSP 변경을 거부함",
   "Diagnostic refused a write": "진단에서 쓰기를 거부함",
   "Dial": "다이얼",

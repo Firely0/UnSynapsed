@@ -878,7 +878,9 @@ impl Editor {
     ) -> (bool, bool, Option<controls::Intent>, Timeline, bool) {
         // A tab/device change can interrupt a gesture while the Studio is
         // hidden. Commit that edit once, but never reorder on a later click.
-        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+            && !self.canvas.nudging(ui)
+        {
             self.moving = None;
             if let Some(old) = self.edit_start.take() {
                 self.remember(old);
@@ -1134,7 +1136,8 @@ impl Editor {
             self.zone_preview(ui, target, items, battery);
         }
 
-        self.record_edit(original, ui.input(|i| i.pointer.primary_down()));
+        let held = ui.input(|i| i.pointer.primary_down()) || self.canvas.nudging(ui);
+        self.record_edit(original, held);
         save
     }
 

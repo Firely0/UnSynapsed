@@ -2689,6 +2689,7 @@
   "Devices": "Cihazlar",
   "Devices & Modules": "Cihazlar ve modüller",
   "Devices sharing a receiver use the same lighting preference.": "Aynı alıcıyı paylaşan cihazlar aynı aydınlatma tercihini kullanır.",
+  "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.": "Cihazlar yanındaki cihazlara hizalanır. Serbestçe yerleştirmek için Alt tuşunu basılı tutun. Ok tuşları seçili cihazı taşır.",
   "Diagnostic refused a DSP edit": "Tanılama, DSP değişikliğini reddetti",
   "Diagnostic refused a write": "Tanılama, yazma işlemini reddetti",
   "Dial": "Kadran",
