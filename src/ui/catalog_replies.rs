@@ -37,6 +37,7 @@ impl App {
 
     pub(super) fn power_changed(&mut self, pid: u16, changes: Vec<(Control, Value)>) {
         if self.hardware.selected != Some(pid) {
+            self.hardware.forget_reading(pid);
             return;
         }
         for (control, next) in changes {
@@ -74,6 +75,7 @@ impl App {
             return;
         }
         self.hardware.fan_rules.remove(&pid);
+        self.hardware.forget_reading(pid);
         if self.hardware.selected == Some(pid) {
             for (control, read, draft) in &mut self.hardware.readings {
                 if matches!(control, Control::PerformanceMode | Control::SystemFans) {

@@ -29,7 +29,7 @@ impl Rates {
         let owns_rule = active.is_none_or(|s| app.editing_rate_owner(s));
         let manual = app
             .hardware
-            .readings
+            .display_rows()
             .iter()
             .filter_map(|(c, old, _)| {
                 if let Ok(Value::Polling(hz)) = old {
@@ -58,7 +58,7 @@ impl Rates {
             self.receiver
                 .map(|rx| (rx, rx == crate::model::DOCK && self.shared_dock)),
             hardware
-                .readings
+                .display_rows()
                 .iter()
                 .filter_map(|(c, result, _)| result.as_ref().ok().map(|v| (*c, v))),
         )

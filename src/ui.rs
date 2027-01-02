@@ -638,7 +638,7 @@ impl App {
                 | Job::StopRate(..)
                 | Job::Wheel(..)
         );
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.remembered_write(&job) {
             let message = "Another device operation is in progress. Try again after it finishes.";
             if browser {
                 self.hardware.message = message.into()
@@ -1228,6 +1228,8 @@ impl App {
                 },
                 Reply::SampleRate(pid, profile, result) => self.received_rate(pid, profile, result),
                 Reply::Pod(result) => {
+                    self.hardware
+                        .forget_reading(crate::catalog::onboard::pod::PID);
                     if self.hardware.selected == Some(crate::catalog::onboard::pod::PID) {
                         self.hardware.readings.clear();
                         self.hardware.message.clear();

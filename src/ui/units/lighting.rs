@@ -210,6 +210,7 @@ impl Window {
                     if let Some(app) = self.lighting_owner(unit) {
                         app.prepare_lighting_release(Some(unit), Some(pid));
                         app.studio.refresh_panel(pid);
+                        app.hardware.forget_reading(pid);
                         if app.hardware.selected == Some(pid) {
                             app.hardware
                                 .readings

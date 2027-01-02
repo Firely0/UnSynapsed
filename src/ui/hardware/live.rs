@@ -26,21 +26,21 @@ impl<'a> Layout<'a> {
     ) -> Self {
         let keyboard_backlight = crate::catalog::quick_lighting::single_backlight(
             pid,
-            hardware.readings.iter().map(|(c, _, _)| *c),
+            hardware.display_rows().iter().map(|(c, _, _)| *c),
         )
         .is_some();
         // The 35K needs both logo and wheel levels plus the master zone.
         let hide_stored_basilisk = live_brightness
             && matches!(pid, 0x00cc | 0x00cd)
             && [1, 4, 10].into_iter().all(|zone| {
-                hardware.readings.iter().any(|(c, result, _)| {
+                hardware.display_rows().iter().any(|(c, result, _)| {
                     *c == (Control::Zone { tx: 0x1f, zone })
                         && matches!(result, Ok(Value::Brightness(_)))
                 })
             });
         let hide_stored_argb = live_brightness
             && pid == crate::catalog::strips::USB
-            && complete_argb_live_brightness(pid, &hardware.readings);
+            && complete_argb_live_brightness(pid, hardware.display_rows());
         Self {
             pid,
             card,

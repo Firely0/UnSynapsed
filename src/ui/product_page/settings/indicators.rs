@@ -126,7 +126,11 @@ impl App {
                 && unit.pid == pid
                 && self.hardware.connected.contains(&pid)
                 && self.hardware.selected == Some(pid)
-                && self.hardware.readings.iter().any(|(_, v, _)| v.is_ok())
+                && self
+                    .hardware
+                    .display_rows()
+                    .iter()
+                    .any(|(_, v, _)| v.is_ok())
         }) else {
             caption(ui, tr("Read controls first"));
             return;

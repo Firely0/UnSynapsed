@@ -27,7 +27,7 @@ impl App {
             && !self.catalog_preview(p.pid)
             && self.hardware.selected == Some(p.pid)
             && self.hardware.connected.contains(&p.pid)
-            && self.hardware.readings.iter().any(|(k, r, _)| {
+            && self.hardware.display_rows().iter().any(|(k, r, _)| {
                 matches!(
                     (k, r),
                     (

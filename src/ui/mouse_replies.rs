@@ -83,6 +83,7 @@ impl App {
             return;
         }
         if self.hardware.selected != Some(change.pid) {
+            self.hardware.forget_reading(change.pid);
             return;
         }
         if !self.fly_controls_pid(change.pid) {

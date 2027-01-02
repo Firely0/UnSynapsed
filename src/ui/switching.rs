@@ -285,6 +285,7 @@ impl App {
             return true;
         }
         let backward = cycle.backward;
+        self.hardware.forget_reading(pid);
         if self.hardware.selected == Some(pid) {
             self.hardware.readings.clear();
             self.product.invalidate_live();

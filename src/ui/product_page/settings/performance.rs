@@ -438,7 +438,7 @@ impl App {
         }
         let live = connected
             .then(|| {
-                self.hardware.readings.iter().find_map(|(_, v, _)| {
+                self.hardware.display_rows().iter().find_map(|(_, v, _)| {
                     if let Ok(Value::PerformanceMode(s)) = v {
                         Some(*s)
                     } else {
@@ -606,7 +606,7 @@ impl App {
             let rpm = controller.as_ref().and_then(|s| s.readings).or_else(|| {
                 connected
                     .then(|| {
-                        self.hardware.readings.iter().find_map(|(_, v, _)| {
+                        self.hardware.display_rows().iter().find_map(|(_, v, _)| {
                             if let Ok(Value::SystemFans(s)) = v {
                                 Some(*s)
                             } else {
@@ -788,7 +788,7 @@ impl App {
                 tr("Power source changed. Refreshing performance and fan settings."),
             );
         } else if connected
-            && let Some(err) = self.hardware.readings.iter().find_map(|(c, r, _)| {
+            && let Some(err) = self.hardware.display_rows().iter().find_map(|(c, r, _)| {
                 (*c == Control::PerformanceMode)
                     .then(|| r.as_ref().err())
                     .flatten()

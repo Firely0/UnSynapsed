@@ -347,7 +347,7 @@ impl App {
         let online = self.hardware.connected.contains(&p.pid) && !self.catalog_preview(p.pid);
         let row = self
             .hardware
-            .readings
+            .display_rows()
             .iter()
             .find(|(c, _, _)| *c == Control::Ports)
             .filter(|_| online && self.hardware.selected == Some(p.pid));

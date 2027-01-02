@@ -199,7 +199,7 @@ impl App {
             && !self.catalog_preview(pid);
         let live = self
             .hardware
-            .readings
+            .display_rows()
             .iter()
             .filter_map(|(c, v, _)| {
                 if !reading || !follow::supported(*c) {

@@ -495,18 +495,18 @@ impl App {
             return Vec::new();
         }
         let incomplete =
-            self.hardware.readings.iter().any(|(c, v, _)| {
+            self.hardware.display_rows().iter().any(|(c, v, _)| {
                 matches!(c, Control::Zone { .. } | Control::Chroma(_)) && v.is_err()
             });
         let standalone = static_frame::supported(pid)
             || (matrix::supported(pid)
                 && !self
                     .hardware
-                    .readings
+                    .display_rows()
                     .iter()
                     .any(|(c, _, _)| matches!(c, Control::Effect { mask, .. } if *mask != 0)));
         self.hardware
-            .readings
+            .display_rows()
             .iter()
             // A partial discovery must never enable a subset of a linked
             // zone edit. The separate matrix endpoint needs no Chroma data.
@@ -523,7 +523,7 @@ impl App {
         }
         let actual = self.live_rows(pid);
         if crate::catalog::strips::spec(pid).is_some()
-            && !hardware::complete_argb_live_brightness(pid, &self.hardware.readings)
+            && !hardware::complete_argb_live_brightness(pid, self.hardware.display_rows())
         {
             return None;
         }
@@ -558,7 +558,7 @@ impl App {
         // unavailable control owns this page's Read controls action.
         let Some((control, Err(reason), _)) = self
             .hardware
-            .readings
+            .display_rows()
             .iter()
             .find(|(c, r, _)| matches!(c, Control::Effect { .. }) && r.is_err())
         else {
@@ -611,10 +611,14 @@ impl App {
             }
         });
         if !available {
-            let problem = self.hardware.readings.iter().find_map(|row| match row {
-                (Control::Effect { .. }, Err(error), _) => Some(error.as_str()),
-                _ => None,
-            });
+            let problem = self
+                .hardware
+                .display_rows()
+                .iter()
+                .find_map(|row| match row {
+                    (Control::Effect { .. }, Err(error), _) => Some(error.as_str()),
+                    _ => None,
+                });
             caption(ui, notice(problem.unwrap_or("Read controls first")));
         }
         if let Some((name, plan)) = selected {

@@ -207,7 +207,7 @@ impl App {
             && !self.hardware.pending_read(p.pid)
         {
             self.hardware
-                .readings
+                .display_rows()
                 .iter()
                 .find_map(|(c, value, _)| match (c, value) {
                     (Control::Ports, Ok(Value::Ports(ports))) if ports.limits(p.pid).is_ok() => {

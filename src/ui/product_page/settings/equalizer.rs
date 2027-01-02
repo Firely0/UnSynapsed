@@ -177,10 +177,11 @@ impl App {
             && self.hardware.connected.contains(&p.pid);
         let row = self
             .hardware
-            .readings
+            .display_rows()
             .iter()
             .find(|r| r.0 == control)
-            .filter(|_| online);
+            // An old curve must not seed the editor.
+            .filter(|_| online && !self.hardware.recalled());
         let linked = online && !self.catalog_preview(p.pid);
         let waiting = linked && (self.hardware.pending_read(p.pid) || self.pending.is_some());
         let ready = linked && !waiting && self.confirmation.is_none();

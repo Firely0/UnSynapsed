@@ -178,12 +178,16 @@ impl App {
             && matches!(g.name, "Dim Lighting" | "Wireless Power Saving")
             && g.hardware.is_some()
             && self.hardware.selected == Some(p.pid)
-            && self.hardware.readings.iter().any(|(c, result, next)| {
-                c.tab_for(p.pid) == section
-                    && hardware::control_group(*c) == g.name
-                    && matches!(result, Ok(crate::catalog::Value::Toggle(_)))
-                    && matches!(next, Some(crate::catalog::Value::Toggle(_)))
-            })
+            && self
+                .hardware
+                .display_rows()
+                .iter()
+                .any(|(c, result, next)| {
+                    c.tab_for(p.pid) == section
+                        && hardware::control_group(*c) == g.name
+                        && matches!(result, Ok(crate::catalog::Value::Toggle(_)))
+                        && matches!(next, Some(crate::catalog::Value::Toggle(_)))
+                })
         {
             hardware::idle_power_heading(ui, tr(title));
         } else {

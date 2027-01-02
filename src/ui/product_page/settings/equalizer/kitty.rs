@@ -64,7 +64,7 @@ impl App {
         let mut import = None;
         let row = self
             .hardware
-            .readings
+            .display_rows()
             .iter()
             .find(|r| r.0 == control)
             .filter(|_| linked);
@@ -72,10 +72,14 @@ impl App {
             caption(ui, tr("Waiting for the device…"));
         } else if let Some((_, Ok(Value::BluetoothEq(live)), _)) = row
             && live.side().control() == control
-            && self.hardware.readings.iter().any(|(other, value, _)| {
-                matches!(value, Ok(Value::BluetoothEq(v))
+            && self
+                .hardware
+                .display_rows()
+                .iter()
+                .any(|(other, value, _)| {
+                    matches!(value, Ok(Value::BluetoothEq(v))
                     if v.side().control() == *other && live.paired_with(*v))
-            })
+                })
         {
             let live = *live;
             let local = eq.preferences().keys().any(|k| form.get(k).is_some());

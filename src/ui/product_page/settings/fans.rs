@@ -152,7 +152,7 @@ impl App {
         let mut rpm = BTreeMap::new();
         let mut errors = BTreeMap::new();
         if connected {
-            for (c, result, _) in &self.hardware.readings {
+            for (c, result, _) in self.hardware.display_rows() {
                 match (c, result) {
                     (Control::Vent(i), Ok(Value::Vent(v))) => {
                         live.insert(*i, *v);

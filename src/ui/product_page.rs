@@ -1127,7 +1127,9 @@ impl App {
                     area.min.x += inset;
                     ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
                         self.input_layout(ui, p);
-                        self.setting_cards(ui, p, section, true);
+                        self.with_last_reading(ui, p.pid, |app, ui| {
+                            app.setting_cards(ui, p, section, true);
+                        });
                     });
                 } else {
                     self.input_layout(ui, p);
@@ -1163,7 +1165,9 @@ impl App {
                 {
                     self.switch_panel(ui, p, true, false);
                 }
-                self.setting_cards(ui, p, section, mapping);
+                self.with_last_reading(ui, p.pid, |app, ui| {
+                    app.setting_cards(ui, p, section, mapping);
+                });
                 return;
             }
             ui.add_space(18.);

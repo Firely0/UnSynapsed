@@ -567,7 +567,7 @@ fn registered(app: Option<&App>, p: &Product, section: &str) -> Vec<Group> {
     let local_dim = section == "Lighting" && app.is_some_and(|a| a.prefer_local_dimming(p));
     let readings = app
         .filter(|a| a.hardware.selected == Some(p.pid))
-        .map_or(&[][..], |a| a.hardware.readings.as_slice());
+        .map_or(&[][..], |a| a.hardware.display_rows());
     let mut include = |c: crate::catalog::Control| {
         if c.original_receiver_only() && app.is_some_and(|a| a.hardware.radios.contains_key(&p.pid))
         {
@@ -1451,7 +1451,7 @@ impl App {
         // and ordinary polling remain separate engine paths.
         let reading = self
             .hardware
-            .readings
+            .display_rows()
             .iter()
             .find(|(c, _, _)| c.polling_control())
             .filter(|_| self.hardware.selected == Some(p.pid))
@@ -1688,7 +1688,7 @@ impl App {
         if !self.system_levels_visible(p) {
             return None;
         }
-        let automatic = self.hardware.readings.iter().any(|(control, r, _)| {
+        let automatic = self.hardware.display_rows().iter().any(|(control, r, _)| {
             *control == Control::Processor(Dsp::Automatic)
                 && matches!(r, Ok(Value::Processor(Processor::Switch(true))))
         });
@@ -2214,7 +2214,7 @@ impl App {
         (self.hardware.selected == Some(p.pid)
             && self
                 .hardware
-                .readings
+                .display_rows()
                 .iter()
                 .any(|(c, _, _)| matches!(c, Control::Zone { .. })))
             || p.controls
@@ -2260,7 +2260,7 @@ impl App {
             return None;
         }
         self.hardware
-            .readings
+            .display_rows()
             .iter()
             .find_map(|(control, value, _)| {
                 (value.is_err()
@@ -2331,7 +2331,7 @@ impl App {
             );
         } else if self.hardware.reading == Some(p.pid) {
             ui.spinner();
-        } else if self.hardware.readings.is_empty() {
+        } else if self.hardware.display_rows().is_empty() {
             caption(
                 ui,
                 if self.hardware.connected.contains(&p.pid) {
@@ -2535,7 +2535,7 @@ impl App {
                 };
                 let needs_read = live
                     && (self.hardware.selected != Some(p.pid)
-                        || self.hardware.readings.is_empty()
+                        || self.hardware.display_rows().is_empty()
                         || unread.is_some());
                 let review =
                     section == "Mic" && !crate::catalog::levels::rates::rates(p.pid).is_empty();

@@ -260,7 +260,7 @@ impl App {
         let may_change = online && self.pending.is_none();
         if laptop
             && online
-            && !self.hardware.readings.is_empty()
+            && !self.hardware.display_rows().is_empty()
             && ui
                 .add_enabled_ui(may_change && !self.hardware.pending_read(p.pid), |ui| {
                     small(ui, tr("Refresh display modes"))

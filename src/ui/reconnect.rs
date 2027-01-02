@@ -1063,6 +1063,7 @@ impl App {
                         }
                         return;
                     }
+                    self.hardware.forget_reading(pid);
                     if self.hardware.selected == Some(pid) {
                         // A stop reply must not briefly present the old
                         // rule's desktop rate as the incoming live value.
