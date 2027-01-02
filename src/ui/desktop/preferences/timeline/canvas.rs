@@ -11,6 +11,7 @@ type Set = BTreeSet<u16>;
 
 mod arrange;
 pub(super) mod desk;
+mod paint;
 #[cfg(test)]
 mod tests;
 /// Canvas shortcut rows, listed on hover over the toolbar's shortcuts icon.
@@ -1380,7 +1381,7 @@ impl Canvas {
         let dragging = primary && response.dragged();
         let k = base * self.navigate(ui, &response, size * base, panning);
         let view = art::View::centered(frame.center() + self.pan, bounds, k, turn);
-        art.outline(&p, view);
+        paint::body(&p, &art, view, Some(bounds));
         let rects = display_cells(b.layout, view);
         let hit_at = |pt: Pos2| hit_cell(&rects, &art, pt, view);
         let pointer = edit_position(&response);
@@ -1576,6 +1577,7 @@ impl Canvas {
                 },
             ))
         });
+        let lights = paint::Lights::new(b.layout);
         for (c, r) in rects {
             if !r.intersects(frame) {
                 continue;
@@ -1593,12 +1595,7 @@ impl Canvas {
             } else {
                 Stroke::NONE
             };
-            if !art.draw(&p, c.id, view, color, border) {
-                p.rect_filled(r, 2, color);
-                if border != Stroke::NONE {
-                    p.rect_stroke(r, 2, border, StrokeKind::Inside);
-                }
-            }
+            lights.draw(&p, &art, view, (c, r), color, border);
             if r.height() > 12.
                 && let Some(key) = c.key
             {
@@ -1655,7 +1652,9 @@ impl Canvas {
                         Align2::CENTER_CENTER,
                         label,
                         font,
-                        if lum >= 118000 {
+                        if lights.is_cap(c, r) {
+                            paint::ink(color)
+                        } else if lum >= 118000 {
                             Color32::BLACK
                         } else {
                             Color32::WHITE

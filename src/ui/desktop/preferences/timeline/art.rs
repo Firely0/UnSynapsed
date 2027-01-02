@@ -8,6 +8,8 @@ type Path = Vec<Pos2>;
 #[derive(Default)]
 struct Art {
     shell: Vec<Path>,
+    /// The parts of the shell that enclose the device.
+    body: Vec<Area>,
     light: BTreeMap<u16, Area>,
     hits: BTreeMap<u16, Area>,
     pub bounds: Option<Rect>,
@@ -18,6 +20,23 @@ struct Area {
     bounds: Rect,
 }
 impl Area {
+    fn size(&self) -> f32 {
+        let strips = self.strips.iter();
+        strips
+            .map(|[a, b, c, d]| ((b.x - a.x) + (c.x - d.x)) * 0.5 * (d.y - a.y))
+            .sum()
+    }
+    fn fill(&self, p: &Painter, v: View, color: Color32) {
+        let mut mesh = Mesh::default();
+        for strip in &self.strips {
+            let n = mesh.vertices.len() as u32;
+            for &q in strip {
+                mesh.colored_vertex(v.point(q), color);
+            }
+            mesh.indices.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
+        }
+        p.add(Shape::mesh(mesh));
+    }
     fn contains(&self, p: Pos2) -> bool {
         if !self.bounds.contains(p) {
             return false;
@@ -102,6 +121,18 @@ impl Area {
     }
 }
 
+/// The height these parts cover together.
+fn spanned(parts: &[Area]) -> f32 {
+    let mut ranges: Vec<_> = parts.iter().map(|a| a.bounds.y_range()).collect();
+    ranges.sort_by(|a, b| a.min.total_cmp(&b.min));
+    let (mut sum, mut end) = (0., f32::NEG_INFINITY);
+    for r in ranges {
+        sum += (r.max - r.min.max(end)).max(0.);
+        end = end.max(r.max);
+    }
+    sum
+}
+
 impl Art {
     fn parse(data: &str) -> Self {
         let mut a = Self::default();
@@ -138,6 +169,24 @@ impl Art {
         }
         if bounds.is_positive() {
             a.bounds = Some(bounds)
+        }
+        // Closed paths that span the device make up its silhouette. The others
+        // are seams, buttons and logos.
+        let body: Vec<_> = a
+            .shell
+            .iter()
+            .filter(|path| {
+                path.len() > 3
+                    && path[0].distance(path[path.len() - 1]) < 24.
+                    && Rect::from_points(path).width() > bounds.width() * 0.6
+            })
+            .map(|path| Area::new(vec![path.clone()], true))
+            .collect();
+        // A keyboard and its wrist rest are two parts. Other outlines close
+        // only around one part, and filling just that looks wrong.
+        let filled: f32 = body.iter().map(Area::size).sum();
+        if spanned(&body) > bounds.height() * 0.8 && filled > bounds.area() * 0.4 {
+            a.body = body;
         }
         a
     }
@@ -277,6 +326,17 @@ impl Drawing<'_> {
     pub fn bounds(&self) -> Option<Rect> {
         self.base.bounds
     }
+    /// This light has its own contour instead of a plain rectangle.
+    pub fn shaped(&self, id: u16) -> bool {
+        self.base.light.contains_key(&id)
+    }
+    /// Fill the silhouette. False when the outline doesn't enclose the device.
+    pub fn fill(&self, p: &Painter, v: View, color: Color32) -> bool {
+        for area in &self.base.body {
+            area.fill(p, v, color);
+        }
+        !self.base.body.is_empty()
+    }
     pub fn outline(&self, p: &Painter, v: View) {
         for path in &self.base.shell {
             p.add(Shape::line(
@@ -289,15 +349,7 @@ impl Drawing<'_> {
         let Some(shape) = self.light(id) else {
             return false;
         };
-        let mut mesh = Mesh::default();
-        for strip in &shape.strips {
-            let n = mesh.vertices.len() as u32;
-            for &q in strip {
-                mesh.colored_vertex(v.point(q), color);
-            }
-            mesh.indices.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
-        }
-        p.add(Shape::mesh(mesh));
+        shape.fill(p, v, color);
         let stroke = if stroke == Stroke::NONE {
             Stroke::new(0.68, color)
         } else {
@@ -403,6 +455,47 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn a_device_is_filled_only_inside_its_own_outline() {
+        // The first Firefly has no outline.
+        for (model, filled) in [(0x226, true), (0xaa, true), (0xc08, true), (0xc00, false)] {
+            let (_, map) = layout::design::variants(model).next().unwrap();
+            assert_eq!(!get(map.outline).body.is_empty(), filled, "{model:04X}");
+        }
+    }
+    #[test]
+    fn a_filled_body_covers_nearly_the_whole_device() {
+        // Their outline closes only around a part.
+        for model in [
+            0x78, 0x91, 0x7a, 0x65, 0x0f1d, 0x0f6a, 0x0f12, 0x0f28, 0x0f35,
+        ] {
+            let (_, map) = layout::design::variants(model).next().unwrap();
+            assert!(get(map.outline).body.is_empty(), "{model:04X}");
+        }
+        let mut filled = 0;
+        for model in layout::design::models() {
+            for (_, map) in layout::design::variants(model) {
+                let art = get(map.outline);
+                let Some(bounds) = art.bounds.filter(|_| !art.body.is_empty()) else {
+                    continue;
+                };
+                filled += 1;
+                // At most heights some of the width is filled.
+                let covered = (0..50).filter(|i| {
+                    let y = bounds.top() + bounds.height() * (*i as f32 + 0.5) / 50.;
+                    art.body.iter().any(|part| {
+                        let inside = |s: &&[Pos2; 4]| s[0].y <= y && y < s[2].y;
+                        let width = |s: &[Pos2; 4]| (s[1].x - s[0].x).max(s[2].x - s[3].x);
+                        let strips = part.strips.iter().filter(inside);
+                        strips.map(width).sum::<f32>() > bounds.width() * 0.3
+                    })
+                });
+                let covered = covered.count();
+                assert!(covered >= 34, "{model:04X}: {covered} of 50");
+            }
+        }
+        assert!(filled > 200, "{filled}");
     }
     #[test]
     fn regional_enter_keys_leave_the_lower_left_corner_to_their_neighbor() {
