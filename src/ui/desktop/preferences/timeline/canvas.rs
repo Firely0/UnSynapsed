@@ -156,6 +156,12 @@ impl Picks {
             l.select_all();
         }
     }
+    /// Exactly these lights, for an effect of this kind.
+    pub(super) fn cover(&self, kind: Kind) -> Layer {
+        let mut l = Layer::new(kind, 1);
+        self.apply(&mut l);
+        l
+    }
 }
 #[derive(Default)]
 pub(super) struct Canvas {
@@ -164,6 +170,8 @@ pub(super) struct Canvas {
     picks_shown: bool,
     /// Delete or Backspace was pressed for the selection.
     clear: bool,
+    /// An effect was dropped here, for the lights of this layer.
+    dropped: Option<(Kind, Layer)>,
     // Preview only the canvas pointer. No keyboard input in the editor.
     pulse: Option<(Output, u16, Instant, Rgb)>,
     pub(super) simulated_buttons: Option<crate::studio::trigger::Button>,
@@ -805,7 +813,7 @@ impl Board<'_> {
         let whole = cells == all && !self.layout.preview_only();
         let mut cover = Layer::new(Kind::Static, 1);
         if whole && !self.pixels {
-            cover.target = Some(self.target);
+            cover = whole_device(Some(self.target));
         } else {
             // Name every light, even all of them. Moving colors and the
             // center of an effect need single lights.
@@ -1030,6 +1038,11 @@ fn snapshot<'a>(
         items,
     })
 }
+fn whole_device(target: Option<Output>) -> Layer {
+    let mut l = Layer::new(Kind::Static, 1);
+    l.target = target;
+    l
+}
 fn chip(cell: &Cell, view: art::View) -> Rect {
     let [x, y, w, h] = cell.bounds.map(f32::from);
     let [w, h] = view.turn.size([w, h]);
@@ -1221,6 +1234,32 @@ impl Canvas {
         }
         scene
     }
+    /// Give a desk-wide drop its own target. A miss between two devices
+    /// must never turn into an edit of every light with Auto apply on.
+    fn all_devices_drop(&mut self, ui: &mut Ui) {
+        let dragging = eframe::egui::DragAndDrop::has_payload_of_type::<Kind>(ui.ctx());
+        let target = Frame::new()
+            .inner_margin(eframe::egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| ui.weak(tr("All devices")))
+            .response;
+        if !dragging {
+            return;
+        }
+        let over = target.dnd_hover_payload::<Kind>().is_some();
+        let stroke = if over {
+            Stroke::new(2., GREEN)
+        } else {
+            Stroke::new(1., SOFT)
+        };
+        ui.painter()
+            .rect_stroke(target.rect, 4, stroke, StrokeKind::Inside);
+        if over
+            && primary_drop(ui)
+            && let Some(kind) = target.dnd_release_payload::<Kind>()
+        {
+            self.dropped = Some((*kind, whole_device(None)));
+        }
+    }
     fn overview(
         &mut self,
         ui: &mut Ui,
@@ -1239,14 +1278,15 @@ impl Canvas {
             if ui.checkbox(&mut show, tr("Device names")).changed() {
                 self.no_names = !show;
             }
-            ui.weak(tr("All devices"));
+            self.all_devices_drop(ui);
         });
         let drawings = arrange::Drawing::all(t, &origins);
         let n = drawings.len();
         let h = self.display_height(ui);
         self.drawn_preview_height = Some(h);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+        let (r, room) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
         ui.painter().rect_filled(r, 5, Color32::from_gray(11));
+        let mut landing = None;
         let cols = n.min(4);
         let rows = n.div_ceil(cols);
         let half = vec2(
@@ -1261,7 +1301,17 @@ impl Canvas {
             let at = area.center() + vec2(xy[0] as f32, xy[1] as f32) * unit;
             let rect = Rect::from_center_size(at, half * 2.);
             let handle = ui.interact(rect, ui.id().with(("overview", drawing)), Sense::click());
-            let on = handle.hovered();
+            let effect = handle.dnd_hover_payload::<Kind>();
+            if let Some(kind) = &effect {
+                let mut cover = whole_device(Some(id));
+                cover.instance = drawing.extra(t);
+                // Name its single lights, as All does on the open device.
+                let picks = snapshot(self, t, zones, maps, id)
+                    .and_then(|s| s.board(s.id, self.offline_keys))
+                    .and_then(|b| b.pick(&cover, b.layout.all()));
+                landing = Some(picks.map_or(cover, |p| p.cover(**kind)));
+            }
+            let on = handle.hovered() || effect.is_some();
             ui.painter()
                 .rect_filled(rect, 4, Color32::from_gray(if on { 42 } else { 30 }));
             ui.painter().rect_stroke(
@@ -1347,6 +1397,12 @@ impl Canvas {
                 );
             }
             handle.on_hover_text(drawing.name());
+        }
+        if let Some(cover) = landing
+            && primary_drop(ui)
+            && let Some(kind) = room.dnd_release_payload::<Kind>()
+        {
+            self.dropped = Some((*kind, cover));
         }
     }
 
@@ -1566,6 +1622,28 @@ impl Canvas {
                 layer.selection_cleared() || layer.pixels.is_some() || !layer.mask.is_empty(),
             )
         };
+        // An effect from the list lands on the selected lights, or on the whole
+        // device.
+        let mut onto_picks = false;
+        if response.dnd_hover_payload::<Kind>().is_some() {
+            onto_picks = ui
+                .input(|i| i.pointer.interact_pos())
+                .and_then(hit_at)
+                .is_some_and(|c| b.picked(&self.picks).contains(&c.id));
+            if !onto_picks {
+                p.rect_stroke(frame, 2, Stroke::new(2., GREEN), StrokeKind::Inside);
+            }
+            if primary_drop(ui)
+                && let Some(kind) = response.dnd_release_payload::<Kind>()
+            {
+                let picks = match &self.picks {
+                    Some(picks) if onto_picks => Some(picks.clone()),
+                    _ => b.pick(layer, b.layout.all()),
+                };
+                let cover = picks.map_or_else(|| whole_device(Some(b.target)), |p| p.cover(*kind));
+                self.dropped = Some((*kind, cover));
+            }
+        }
         self.picks_shown = select && !selected.is_empty();
         let scene = self.preview(ui, t.selected(b.target));
         let next = hot
@@ -1606,6 +1684,8 @@ impl Canvas {
             let active = hover.contains(&c.id);
             let border = if active {
                 Stroke::new(2., Color32::WHITE)
+            } else if onto_picks && selected.contains(&c.id) {
+                Stroke::new(2.5, GREEN)
             } else if explicit && selected.contains(&c.id) {
                 Stroke::new(1., GREEN)
             } else {
@@ -1749,6 +1829,12 @@ impl Editor {
         snap.board(snap.id, self.canvas.offline_keys)
     }
     pub(super) fn canvas(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
+        self.stage(ui, zones, maps, battery);
+        if let Some((kind, cover)) = self.canvas.dropped.take() {
+            self.place(kind, 0, None, &cover);
+        }
+    }
+    fn stage(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
         let c = &mut self.canvas;
         c.input(ui, &mut self.draft, &mut self.selected);
         c.picks_shown = false;

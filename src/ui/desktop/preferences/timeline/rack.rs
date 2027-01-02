@@ -8,6 +8,10 @@ pub(super) struct Rack {
     pub(super) closed: BTreeSet<String>,
     pub(super) rename: Option<(String, String)>,
     pub(super) width: f32,
+    /// Height of the effects list. None fits every effect.
+    pub(super) effects: Option<u16>,
+    /// Height of the buttons below the layers in the last frame.
+    pub(super) buttons: f32,
     pub(super) open_ambient: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -24,6 +28,7 @@ enum Action {
     Ungroup,
     Leave,
     Drop(Entry, bool),
+    Add(Kind, bool),
 }
 fn choices() -> impl Iterator<Item = Kind> {
     Kind::ALL
@@ -47,8 +52,7 @@ const TILES: [Option<Kind>; 11] = [
 ];
 /// Effects outside Synapse's eleven, kept behind the More effects disclosure.
 const MORE: [Kind; 3] = [Kind::Gradient, Kind::Tidal, Kind::Battery];
-fn badge(ui: &Ui, center: Pos2, kind: Kind) {
-    let p = ui.painter();
+fn badge(p: &Painter, center: Pos2, kind: Kind) {
     let col = match kind {
         Kind::Fire => [255, 97, 35],
         Kind::Tidal => [60, 173, 241],
@@ -119,6 +123,21 @@ fn badge(ui: &Ui, center: Pos2, kind: Kind) {
             }
         }
     }
+}
+/// The effect under the pointer while it is dragged.
+fn ghost(ui: &Ui, kind: Kind, name: &str) {
+    let Some(at) = ui.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    let p = ui
+        .ctx()
+        .layer_painter(LayerId::new(Order::Tooltip, Id::new("effect-drag")));
+    let name = p.layout_no_wrap(name.to_owned(), FontId::proportional(13.), INK);
+    let r = Rect::from_min_size(at + vec2(10., 6.), vec2(name.size().x + 34., 28.));
+    p.rect_filled(r, 6, Color32::from_gray(52));
+    badge(&p, r.left_center() + vec2(14., 0.), kind);
+    p.galley(r.left_center() + vec2(26., -name.size().y / 2.), name, INK);
 }
 fn eye(ui: &Ui, rect: Rect, visible: bool) {
     let p = ui.painter();
@@ -260,7 +279,7 @@ fn row(
         if group.is_some() {
             start.x += 16.;
         }
-        badge(ui, start, layer.kind);
+        badge(p, start, layer.kind);
     }
     let galley = input_line(ui, name, 14., area.right() - start.x - 16., color);
     p.galley(start + vec2(15., -galley.size().y / 2.), galley, color);
@@ -273,9 +292,9 @@ fn row(
     if primary_pointer(&body) {
         body.dnd_set_drag_payload(item);
     }
-    if let Some(drag) = body.dnd_hover_payload::<Entry>()
-        && *drag != item
-    {
+    let entry = body.dnd_hover_payload::<Entry>().filter(|e| **e != item);
+    let effect = body.dnd_hover_payload::<Kind>();
+    if entry.is_some() || effect.is_some() {
         let below = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > r.center().y));
         let y = if below { r.bottom() - 1. } else { r.top() + 1. };
         line(ui, pos2(r.left(), y), pos2(r.right(), y), GREEN);
@@ -283,8 +302,17 @@ fn row(
         if r.top() < clip.top() + 8. || r.bottom() > clip.bottom() - 8. {
             ui.scroll_to_rect(r.expand(16.), None);
         }
-        if primary_drop(ui) && body.dnd_release_payload::<Entry>().is_some() {
-            action = Some(Action::Drop(*drag, below));
+        if primary_drop(ui) {
+            if let Some(entry) = entry
+                && body.dnd_release_payload::<Entry>().is_some()
+            {
+                action = Some(Action::Drop(*entry, below));
+            }
+            if let Some(kind) = effect
+                && body.dnd_release_payload::<Kind>().is_some()
+            {
+                action = Some(Action::Add(*kind, below));
+            }
         }
     }
     let select = !item.folder && (body.clicked() || body.secondary_clicked());
@@ -321,7 +349,37 @@ fn row(
     ));
     (select, action)
 }
+/// Where something dropped on this row goes, and in which folder.
+fn beside(item: Entry, below: bool, group: Option<Folder>) -> (usize, Option<Folder>) {
+    match (item.folder, below) {
+        (true, false) => (item.index, None),
+        (true, true) => (item.index, group),
+        (false, _) => (item.index + usize::from(below), group),
+    }
+}
 impl Editor {
+    /// What a new effect covers: the selected lights, or else the same as the
+    /// selected layer.
+    fn coverage(&self, kind: Kind) -> Layer {
+        match &self.canvas.picks {
+            Some(picks) => picks.cover(kind),
+            None => self.draft.layers[self.selected].clone(),
+        }
+    }
+    /// Add an effect at this place in the list, for the lights of `cover`.
+    pub(super) fn place(&mut self, kind: Kind, at: usize, folder: Option<Folder>, cover: &Layer) {
+        if self.draft.layers.len() >= 32 {
+            return;
+        }
+        if let Some(f) = &folder {
+            self.rack.closed.remove(&f.name);
+        }
+        let mut l = Layer::new(kind, self.draft.length);
+        l.copy_selection(cover);
+        l.folder = folder;
+        self.draft.layers.insert(at, l);
+        self.selected = at;
+    }
     fn act(&mut self, item: Entry, action: Action) {
         let i = item.index;
         let t = &mut self.draft;
@@ -350,22 +408,17 @@ impl Editor {
                         if below { other.end } else { other.start },
                         t.layers[src.index].folder.clone(),
                     )
-                } else if item.folder && !below {
-                    (i, None)
                 } else {
-                    (
-                        if item.folder {
-                            i
-                        } else {
-                            i + usize::from(below)
-                        },
-                        group,
-                    )
+                    beside(item, below, group)
                 };
                 if let Some(f) = &into {
                     self.rack.closed.remove(&f.name);
                 }
                 self.selected = t.move_layers(moved, gap, into);
+            }
+            Action::Add(kind, below) => {
+                let (at, into) = beside(item, below, group);
+                self.place(kind, at, into, &self.coverage(kind));
             }
             Action::Leave => self.selected = t.move_layers(range, t.folder_range(i).end, None),
             Action::Ungroup => t.group(range, None),
@@ -447,7 +500,62 @@ impl Editor {
             ui.weak(tr("Choose a unique folder name."));
         }
     }
+    /// Share this side between the layers and the effects. Drag the line
+    /// between them, or double-click it to start over.
+    fn divide(&mut self, ui: &Ui, all: Rect) -> (Rect, Rect) {
+        const GRIP: f32 = 13.;
+        // The title, the buttons and at least one layer always fit above.
+        let rename = if self.rack.rename.is_some() { 85. } else { 0. };
+        let above = (80. + self.rack.buttons + rename).max(110.);
+        let most = (all.height() - GRIP - above).max(64.);
+        // Leave the heading and two rows accessible when the panel is tall enough.
+        let least = (HEADING_INSET + 32. + 2. * (31. + ui.spacing().item_spacing.y)).min(most);
+        let fit = |height: f32| height.clamp(least, most);
+        let place = |height: f32| {
+            let line = all.bottom() - height;
+            Rect::from_x_y_ranges(all.x_range(), line - GRIP..=line)
+        };
+        let rows = TILES.len().div_ceil(2) as f32;
+        let every = HEADING_INSET + rows * (31. + ui.spacing().item_spacing.y) + 64.;
+        let mut grip = place(fit(self.rack.effects.map_or(every, f32::from)));
+        let hit = ui
+            .interact(grip, ui.id().with("effects-grip"), Sense::click_and_drag())
+            .on_hover_and_drag_cursor(CursorIcon::ResizeVertical);
+        if hit.double_clicked() {
+            self.rack.effects = None;
+        } else if primary_pointer(&hit)
+            && hit.dragged()
+            && let Some(at) = hit.interact_pointer_pos()
+        {
+            let height = fit(all.bottom() - at.y - GRIP / 2.);
+            self.rack.effects = Some(height as u16);
+            grip = place(height);
+        }
+        let ink = if hit.hovered() || hit.dragged() {
+            GREEN
+        } else {
+            Color32::from_gray(72)
+        };
+        let p = ui.painter();
+        p.hline(all.x_range(), grip.center().y, Stroke::new(1., ink));
+        let knob = Rect::from_center_size(grip.center(), vec2(34., 4.));
+        p.rect_filled(knob, 2, ink);
+        (all.with_max_y(grip.top()), all.with_min_y(grip.bottom()))
+    }
     pub(super) fn layer_panel(&mut self, ui: &mut Ui, height: f32) {
+        let all = ui.available_rect_before_wrap();
+        let all = Rect::from_min_size(all.min, vec2(all.width(), (height - 20.).max(1.)));
+        let (upper, lower) = self.divide(ui, all);
+        self.layers(&mut child(ui, upper, "studio-layers"));
+        ScrollArea::vertical()
+            .id_salt("effects")
+            .auto_shrink([false, false])
+            .show(&mut child(ui, lower, "studio-effects"), |ui| {
+                self.effects(ui);
+            });
+        ui.advance_cursor_after_rect(all);
+    }
+    fn layers(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let (title, _) =
                 ui.allocate_exact_size(vec2(ui.available_width().max(1.), 32.), Sense::hover());
@@ -455,42 +563,45 @@ impl Editor {
         });
         self.rename_group(ui);
         let mut action = None;
-        ScrollArea::vertical()
+        // Only the rows scroll. The buttons follow them and stay in view.
+        let below = self.rack.buttons + ui.spacing().item_spacing.y;
+        let room = ui.max_rect().bottom() - ui.cursor().top() - below;
+        let rows = ScrollArea::vertical()
             .id_salt("layers")
             .auto_shrink([false, true])
-            .max_height((height * 0.40).clamp(64., 180.))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.;
-                let mut prior = None;
-                for (i, l) in self.draft.layers.iter().enumerate() {
-                    let new = l.folder.is_some() && l.folder.as_ref() != prior;
-                    prior = l.folder.as_ref();
-                    for folder in [true, false] {
-                        if (folder && !new)
-                            || (!folder
-                                && prior.is_some_and(|f| self.rack.closed.contains(&f.name)))
-                        {
-                            continue;
-                        }
-                        let item = Entry { index: i, folder };
-                        let (select, what) = ui
-                            .push_id((i, folder), |ui| {
-                                row(ui, item, &self.draft, self.selected, &mut self.rack)
-                            })
-                            .inner;
-                        if select {
-                            self.selected = i;
-                        }
-                        if let Some(a) = what {
-                            action = Some((item, a));
-                        }
+            .min_scrolled_height(0.)
+            .max_height(room.max(24.));
+        rows.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.;
+            let mut prior = None;
+            for (i, l) in self.draft.layers.iter().enumerate() {
+                let new = l.folder.is_some() && l.folder.as_ref() != prior;
+                prior = l.folder.as_ref();
+                for folder in [true, false] {
+                    if (folder && !new)
+                        || (!folder && prior.is_some_and(|f| self.rack.closed.contains(&f.name)))
+                    {
+                        continue;
+                    }
+                    let item = Entry { index: i, folder };
+                    let (select, what) = ui
+                        .push_id((i, folder), |ui| {
+                            row(ui, item, &self.draft, self.selected, &mut self.rack)
+                        })
+                        .inner;
+                    if select {
+                        self.selected = i;
+                    }
+                    if let Some(a) = what {
+                        action = Some((item, a));
                     }
                 }
-            });
+            }
+        });
         if let Some((item, a)) = action {
             self.act(item, a);
         }
-        ui.horizontal_wrapped(|ui| {
+        let buttons = ui.horizontal_wrapped(|ui| {
             let n = self.draft.layers.len();
             let active = Entry {
                 index: self.selected,
@@ -516,8 +627,14 @@ impl Editor {
                 self.act(active, Action::Delete);
             }
         });
-        ui.separator();
-        overline(ui, tr("ADD EFFECT"));
+        let height = buttons.response.rect.height();
+        if self.rack.buttons != height {
+            self.rack.buttons = height;
+            ui.ctx().request_repaint();
+        }
+    }
+    fn effects(&mut self, ui: &mut Ui) {
+        panel_heading(ui, tr("ADD EFFECT"));
         ui.horizontal_wrapped(|ui| {
             for kind in TILES {
                 if kind.is_none_or(|kind| choices().any(|k| k == kind)) {
@@ -552,18 +669,30 @@ impl Editor {
         let size = vec2(width, (galley.size().y + 3.).max(31.));
         let (r, response) = ui.allocate_exact_size(
             size,
-            if enabled {
+            if enabled && kind.is_some() {
+                Sense::click_and_drag()
+            } else if enabled {
                 Sense::click()
             } else {
                 Sense::hover()
             },
         );
+        // Another button or an interrupted press never carries an effect away.
+        let held = kind.filter(|_| enabled && primary_pointer(&response));
+        if let Some(kind) = held {
+            response.dnd_set_drag_payload(kind);
+        }
         if response.hovered() {
             ui.painter().rect_filled(r, 2, Color32::from_gray(46));
         }
         let center = r.left_center() + vec2(10., 0.);
         if let Some(kind) = kind {
-            badge(ui, center, kind);
+            badge(ui.painter(), center, kind);
+            if response.dragged()
+                && eframe::egui::DragAndDrop::has_payload_of_type::<Kind>(ui.ctx())
+            {
+                ghost(ui, kind, label);
+            }
         } else {
             let stroke = Stroke::new(1.4, GREEN);
             ui.painter().rect_stroke(
@@ -587,7 +716,7 @@ impl Editor {
             .on_hover_text(if kind.is_none() {
                 tr("Blend Ambient over this timeline").to_owned()
             } else {
-                trf!("Add {0}", label)
+                trf!("Add {0}. Or drag it to a layer or device", label)
             })
             .clicked()
         {
@@ -595,18 +724,8 @@ impl Editor {
                 self.rack.open_ambient = true;
                 return;
             };
-            let mut l = Layer::new(kind, self.draft.length);
-            let current = &self.draft.layers[self.selected];
-            // A new effect lands on the selected lights.
-            match &self.canvas.picks {
-                Some(picks) => picks.apply(&mut l),
-                None => l.copy_selection(current),
-            }
-            l.folder = current.folder.clone();
-            if let Some(f) = &l.folder {
-                self.rack.closed.remove(&f.name);
-            }
-            self.draft.layers.insert(self.selected, l);
+            let folder = self.draft.layers[self.selected].folder.clone();
+            self.place(kind, self.selected, folder, &self.coverage(kind));
         }
     }
 }
@@ -750,6 +869,17 @@ mod tests {
                     },
                 );
                 let mut found = 0;
+                let title = frame.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == tr("ADD EFFECT") => {
+                        Some((t.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                });
+                let (bounds, clip) = title.expect("Effects heading");
+                assert!(
+                    clip.expand(0.5).contains_rect(bounds),
+                    "{language:?} at {width}: {bounds:?} outside {clip:?}"
+                );
                 for s in &frame.shapes {
                     if let Shape::Text(t) = &s.shape
                         && GUIDE_TILES.iter().any(|k| t.galley.text() == tr(k))
@@ -828,6 +958,160 @@ mod tests {
         draw(&mut e, vec![Event::PointerMoved(at), pointer(at, true)]);
         draw(&mut e, vec![pointer(at, false)]);
         assert_eq!(e.draft.layers.len(), 32);
+    }
+    #[test]
+    fn an_effect_dropped_on_the_list_covers_the_same_as_a_click() {
+        use crate::ui::test_input;
+        let ctx = Context::default();
+        let mut e = Editor::default();
+        let target = Output::Product(619);
+        let layer = &mut e.draft.layers[0];
+        layer.name = "First".into();
+        layer.target = Some(target);
+        layer.pixels = Some(crate::studio::layout::Selection {
+            layout: 1,
+            cells: [0x0102].into(),
+        });
+        let covered = layer.clone();
+        let draw = |e: &mut Editor, events| {
+            test_input::frame(&ctx, 420., events, |ui| e.layer_panel(ui, 600.))
+        };
+        draw(&mut e, vec![]);
+        let frame = draw(&mut e, vec![]);
+        let from = test_input::label(&frame, "Wave");
+        let to = test_input::label(&frame, "First") + vec2(0., 8.);
+        for event in test_input::drag(from, to, PointerButton::Primary) {
+            draw(&mut e, vec![event]);
+        }
+        assert_eq!(e.draft.layers.len(), 2);
+        assert_eq!(e.draft.layers[1].kind, Kind::Wave);
+        for l in &e.draft.layers {
+            assert_eq!(l.target, covered.target);
+            assert_eq!(l.pixels, covered.pixels);
+        }
+    }
+    #[test]
+    fn the_title_and_buttons_stay_in_view_while_the_layers_scroll() {
+        use crate::i18n::Language;
+        let saved = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            for (width, height) in [(230., 344.), (430., 720.)] {
+                let ctx = Context::default();
+                crate::ui::configure_fonts(&ctx);
+                let mut e = Editor::default();
+                e.draft.layers = (0..32)
+                    .map(|i| {
+                        let mut l = Layer::new(Kind::Static, e.draft.length);
+                        l.name = format!("L{i}");
+                        l
+                    })
+                    .collect();
+                let mut now = 0.;
+                let mut draw = |e: &mut Editor, events: Vec<Event>| {
+                    now += 0.1;
+                    crate::ui::offscreen_frame(
+                        &ctx,
+                        RawInput {
+                            time: Some(now),
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| e.layer_panel(ui, height),
+                    )
+                };
+                // Shapes outside their clip rectangle are not on screen.
+                let shown = |f: &FullOutput, name: &str| {
+                    f.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == name => {
+                            let r = t.visual_bounding_rect();
+                            s.clip_rect.expand(0.5).contains_rect(r).then_some(r)
+                        }
+                        _ => None,
+                    })
+                };
+                let fixed = |f: &FullOutput| {
+                    ["EFFECT LAYERS", "Add Group", "Copy", "Trash"].map(|name| {
+                        shown(f, tr(name))
+                            .unwrap_or_else(|| panic!("{language:?} {width}: {name} is hidden"))
+                    })
+                };
+                draw(&mut e, vec![]);
+                draw(&mut e, vec![]);
+                let first = draw(&mut e, vec![]);
+                let at = shown(&first, "L0").expect("the first layer").center();
+                assert!(shown(&first, "L31").is_none());
+                let before = fixed(&first);
+                for _ in 0..30 {
+                    draw(
+                        &mut e,
+                        vec![
+                            Event::PointerMoved(at),
+                            Event::MouseWheel {
+                                unit: eframe::egui::MouseWheelUnit::Point,
+                                delta: vec2(0., -120.),
+                                phase: eframe::egui::TouchPhase::Move,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                let last = draw(&mut e, vec![]);
+                assert!(shown(&last, "L0").is_none() && shown(&last, "L31").is_some());
+                assert_eq!(fixed(&last), before, "{language:?} {width}");
+            }
+        }
+        saved.activate();
+    }
+    #[test]
+    fn dragging_the_line_resizes_the_effects_list() {
+        let ctx = Context::default();
+        let mut e = Editor::default();
+        let draw = |e: &mut Editor, events: Vec<Event>| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 700.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| e.layer_panel(ui, 700.),
+            )
+        };
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let title = |f: &FullOutput| row_rects(f, "ADD EFFECT")[0].top();
+        let frame = draw(&mut e, vec![]);
+        let before = title(&frame);
+        let draft = e.draft.clone();
+        // The line is there before the pointer finds it.
+        let line = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::LineSegment { points, .. } if points[0].y == points[1].y => Some(points[0]),
+                _ => None,
+            })
+            .find(|p| p.y < before && p.y > before - 24.)
+            .expect("A line above the effects")
+            + vec2(60., 0.);
+        let up = line - vec2(0., 100.);
+        draw(&mut e, vec![Event::PointerMoved(line), pointer(line, true)]);
+        draw(&mut e, vec![Event::PointerMoved(up)]);
+        draw(&mut e, vec![pointer(up, false)]);
+        let after = title(&draw(&mut e, vec![]));
+        assert!((before - after - 100.).abs() < 9., "{before} {after}");
+        assert!(e.rack.effects.is_some());
+        assert_eq!(e.draft, draft);
+        // Opening other lighting keeps it.
+        let height = e.rack.effects;
+        e.load("Other", Timeline::default());
+        assert_eq!(e.rack.effects, height);
     }
     #[test]
     fn each_layer_row_has_a_misc_button_right_of_the_name_inside_the_panel() {

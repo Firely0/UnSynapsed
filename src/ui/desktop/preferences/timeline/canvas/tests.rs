@@ -1172,6 +1172,160 @@ fn selecting_changes_no_effect_until_a_button_or_a_new_effect_uses_it() {
     e.draft.validate().unwrap();
 }
 #[test]
+fn effects_can_be_dragged_to_the_selection_the_device_or_a_layer() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let f = run(&ctx, &mut e, vec![], plain);
+    let (w, a) = (label(&f, "W"), label(&f, "A"));
+    let drag = |e: &mut Editor, name: &str, to: Pos2| {
+        let f = run(&ctx, e, vec![], plain);
+        let from = label(&f, name);
+        run(
+            &ctx,
+            e,
+            vec![Event::PointerMoved(from), pointer(from, true, plain)],
+            plain,
+        );
+        run(
+            &ctx,
+            e,
+            vec![Event::PointerMoved(from.lerp(to, 0.5))],
+            plain,
+        );
+        run(&ctx, e, vec![Event::PointerMoved(to)], plain);
+        run(&ctx, e, vec![pointer(to, false, plain)], plain);
+    };
+    click(&ctx, &mut e, w, plain);
+    drag(&mut e, "Wave", w);
+    assert_eq!(e.draft.layers.len(), 2);
+    assert_eq!(e.draft.layers[0].kind, Kind::Wave);
+    assert_eq!(selected(&e), [26]);
+    // Outside the selection it covers the whole device.
+    drag(&mut e, "Fire", a);
+    let layer = &e.draft.layers[0];
+    assert_eq!(layer.kind, Kind::Fire);
+    assert_eq!(layer.target, Some(Output::Product(619)));
+    let all = layout::find(619, 1).unwrap().all();
+    assert_eq!(layer.pixels.as_ref().unwrap().cells, all);
+    assert_eq!(picked(&e), [26], "the selection stays");
+    // On a layer it takes that place in the list.
+    let f = run(&ctx, &mut e, vec![], plain);
+    let row = label(&f, "Gradient") + vec2(0., 6.);
+    drag(&mut e, "Static", row);
+    let kinds: Vec<_> = e.draft.layers.iter().map(|l| l.kind).collect();
+    assert_eq!(
+        kinds,
+        [Kind::Fire, Kind::Wave, Kind::Gradient, Kind::Static]
+    );
+    assert_eq!(e.selected, 3);
+    // Letting go beside every target adds nothing.
+    drag(&mut e, "Starlight", pos2(1025., 1195.));
+    assert_eq!(e.draft.layers.len(), 4);
+    e.draft.validate().unwrap();
+}
+#[test]
+fn escape_cancels_an_effect_drag() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let f = run(&ctx, &mut e, vec![], plain);
+    let (from, to) = (label(&f, "Wave"), label(&f, "W"));
+    let before = e.draft.clone();
+    for cancel in [true, false] {
+        let mut steps = vec![
+            vec![Event::PointerMoved(from), pointer(from, true, plain)],
+            vec![Event::PointerMoved(from.lerp(to, 0.5))],
+            vec![Event::PointerMoved(to)],
+        ];
+        if cancel {
+            steps.push(vec![key(Key::Escape, plain)]);
+        }
+        steps.extend([vec![pointer(to, false, plain)], vec![]]);
+        for events in steps {
+            run(&ctx, &mut e, events, plain);
+        }
+        assert_eq!(e.draft == before, cancel);
+    }
+    assert_eq!(e.draft.layers[0].kind, Kind::Wave);
+}
+#[test]
+fn dropping_an_effect_requires_a_device_or_the_all_devices_target() {
+    let ctx = Context::default();
+    let (keys, mat) = (Output::Product(0x226), Output::Product(0x0c00));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (mat, vec![(0, "All zones")]),
+    ]);
+    let maps = Maps::new();
+    let mut e = Editor::default();
+    let frame = |e: &mut Editor, events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                events,
+                ..Default::default()
+            },
+            |ui| e.draw(ui, &zones, &maps, None),
+        )
+    };
+    frame(&mut e, vec![]);
+    let shown = frame(&mut e, vec![]);
+    let from = label(&shown, tr("Wave"));
+    let card = label(&shown, output_name(keys));
+    // Another mouse button never carries an effect away.
+    let before = e.draft.clone();
+    for event in crate::ui::test_input::drag(from, card, PointerButton::Secondary) {
+        frame(&mut e, vec![event]);
+    }
+    assert_eq!(e.draft, before);
+    // The corner of the canvas is free of devices.
+    let beside = shown
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == Color32::from_gray(11) && r.rect.contains(card) => {
+                Some(r.rect.min + vec2(5., 5.))
+            }
+            _ => None,
+        })
+        .expect("The canvas");
+    for event in crate::ui::test_input::drag(from, beside, PointerButton::Primary) {
+        frame(&mut e, vec![event]);
+    }
+    assert_eq!(e.draft, before, "a miss must leave the entire desk alone");
+    let names = label(&shown, tr("Device names"));
+    let all = shown
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t)
+                if t.galley.text() == tr("All devices")
+                    && (t.visual_bounding_rect().center().y - names.y).abs() < 6. =>
+            {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("all-device drop area next to Device names");
+    for (to, target, kind) in [(card, Some(keys), Kind::Wave), (all, None, Kind::Fire)] {
+        // The first layer covers every device, so all of them are shown.
+        let count = e.draft.layers.len();
+        e.selected = count - 1;
+        frame(&mut e, vec![]);
+        let from = label(&frame(&mut e, vec![]), tr(kind.label()));
+        for event in crate::ui::test_input::drag(from, to, PointerButton::Primary) {
+            frame(&mut e, vec![event]);
+        }
+        assert_eq!(e.draft.layers.len(), count + 1);
+        assert_eq!(e.draft.layers[0].kind, kind);
+        assert_eq!(e.draft.layers[0].target, target);
+    }
+}
+#[test]
 fn a_whole_keyboard_keeps_its_single_lights_for_moving_effects() {
     let ctx = Context::default();
     let plain = Modifiers::NONE;
@@ -1254,6 +1408,50 @@ fn a_keyboard_with_an_unknown_layout_plays_as_a_whole() {
         assert_eq!(layer.target, Some(target), "{name}");
         assert!(layer.pixels.is_none() && layer.mask.is_empty(), "{name}");
         assert!(!layer.selection_cleared(), "{name}");
+        assert_eq!(e.draft.matrix_layout(), None);
+    }
+}
+#[test]
+fn an_effect_dropped_on_a_keyboard_with_an_unknown_layout_covers_it_whole() {
+    let ctx = Context::default();
+    let (keys, mat) = (Output::Product(619), Output::Product(0x0c00));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (mat, vec![(0, "All zones")]),
+    ]);
+    let mut maps = Maps::new();
+    let map = StudioMap {
+        id: None,
+        frames: Err(FrameIssue::UnknownLayout),
+        ports: None,
+    };
+    maps.insert(keys, map);
+    // On its card among all devices, and on the open device.
+    for target in [None, Some(keys)] {
+        let mut e = Editor::default();
+        e.draft.layers[0].target = target;
+        let frame = |e: &mut Editor, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| e.draw(ui, &zones, &maps, None))
+        };
+        frame(&mut e, vec![]);
+        let shown = frame(&mut e, vec![]);
+        let to = match target {
+            None => label(&shown, output_name(keys)),
+            Some(_) => label(&shown, "W"),
+        };
+        let from = label(&shown, "Wave");
+        for event in crate::ui::test_input::drag(from, to, PointerButton::Primary) {
+            frame(&mut e, vec![event]);
+        }
+        let layer = &e.draft.layers[0];
+        assert_eq!((layer.kind, layer.target), (Kind::Wave, Some(keys)));
+        assert!(layer.pixels.is_none() && layer.mask.is_empty());
+        assert!(!layer.selection_cleared());
         assert_eq!(e.draft.matrix_layout(), None);
     }
 }

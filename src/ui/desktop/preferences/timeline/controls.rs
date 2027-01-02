@@ -634,6 +634,10 @@ impl App {
         let mut save = false;
         let mut copy = false;
         let mut applied = false;
+        // The size is saved when the line is let go.
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+            self.desk.prefs.studio.rack.effects = self.desk.prefs.data.studio_effects_height;
+        }
         let mut auto = self.desk.prefs.data.studio_auto_apply;
         let apply = {
             let state = &self.desk.prefs.studio;
@@ -761,6 +765,14 @@ impl App {
                 }
                 crate::ui::focus::reveal(ui);
             });
+        let effects = self.desk.prefs.studio.rack.effects;
+        if effects != self.desk.prefs.data.studio_effects_height
+            && !ui.input(|i| i.pointer.primary_down())
+        {
+            let mut next = self.desk.prefs.data.clone();
+            next.studio_effects_height = effects;
+            self.store_preferences(next);
+        }
         self.follow_edits(ui);
     }
 
@@ -1586,6 +1598,58 @@ mod tests {
             settle(&mut app);
             assert!(app.studio.test_pending());
         }
+    }
+
+    #[test]
+    fn the_height_of_the_effects_list_survives_a_restart_and_old_settings_have_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("desktop.json");
+        std::fs::write(&file, br#"{"schema_version":1,"future_flag":true}"#).unwrap();
+        let ctx = Context::default();
+        let open = || {
+            let mut app = App::workspace(&ctx);
+            app.test_desktop(&dir);
+            app.open_studio(Output::Product(0x28d));
+            app
+        };
+        let frame = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            )
+        };
+        let top = |f: &FullOutput| crate::ui::test_input::label(f, tr("ADD EFFECT"));
+        let mut app = open();
+        assert_eq!(app.desk.prefs.data.studio_effects_height, None);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let before = top(&frame(&mut app, vec![]));
+        // Just showing it saves nothing.
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("effects_height")
+        );
+        let line = before - vec2(0., 15.);
+        for event in crate::ui::test_input::drag(line, line + vec2(0., 60.), PointerButton::Primary)
+        {
+            frame(&mut app, vec![event]);
+        }
+        let after = top(&frame(&mut app, vec![]));
+        assert!(after.y > before.y + 30., "{before:?} {after:?}");
+        let height = app.desk.prefs.data.studio_effects_height;
+        assert!(height.is_some());
+        let mut app = open();
+        assert_eq!(app.desk.prefs.data.studio_effects_height, height);
+        assert!(app.desk.prefs.data.extensions.contains_key("future_flag"));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!((top(&frame(&mut app, vec![])).y - after.y).abs() < 2.);
     }
 
     #[test]

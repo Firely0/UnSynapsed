@@ -39,7 +39,7 @@ impl Drawing {
             format!("{name} #{}", self.number)
         }
     }
-    fn extra(self, t: &Timeline) -> Option<Instance> {
+    pub(super) fn extra(self, t: &Timeline) -> Option<Instance> {
         (self.number != 1)
             .then(|| {
                 t.layers
