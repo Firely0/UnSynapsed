@@ -69,11 +69,12 @@ fn device_title(name: &str) -> String {
     format!("RAZER {}", name.to_uppercase())
 }
 
-const MODULES: [&str; 4] = [
+const MODULES: [&str; 5] = [
     "ADD WIFI DEVICE",
     "UnSynapsed PROFILE MIGRATION",
     "LINKED GAMES",
     "MACRO",
+    "CHROMA STUDIO",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -544,7 +545,8 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(r, 0, BG);
         ui.painter().rect_filled(rect(o, 0., 0., w, 40.), 0, BLACK);
-        ui.painter().rect_filled(rect(o, 0., 124., w, 2.), 0, BLACK);
+        let end = if self.page.in_studio() { 82. } else { 124. };
+        ui.painter().rect_filled(rect(o, 0., end, w, 2.), 0, BLACK);
         let x = self.workspace_tabs(ui, o, w);
         let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let drag = ui.interact(
@@ -696,6 +698,7 @@ impl App {
             Workspace::Dock => device_title(self.profile_device_name(Target::Dock)),
             Workspace::Mouse => device_title(self.profile_device_name(Target::Mouse)),
             Workspace::Dashboard => crate::APP_NAME.into(),
+            Workspace::Studio => tr("CHROMA STUDIO").into(),
             Workspace::Macros => tr("MACRO").into(),
             Workspace::Games => tr("LINKED GAMES").into(),
             Workspace::Settings => tr("SETTINGS").into(),
@@ -703,7 +706,7 @@ impl App {
         let title = if let Some((unit, n)) = self.devices.current {
             if matches!(
                 self.page.group(),
-                Workspace::Settings | Workspace::Games | Workspace::Macros
+                Workspace::Settings | Workspace::Games | Workspace::Macros | Workspace::Studio
             ) {
                 format!("{title} · {} ({n})", PRODUCTS[&unit.pid].name)
             } else {
@@ -866,10 +869,10 @@ impl App {
             }
             Workspace::Dashboard => tabs.extend([
                 (Screen::Dashboard, "DASHBOARD", 90.),
-                (Screen::GamerRoom, "CHROMA STUDIO", 122.),
                 (Screen::Devices, "DEVICES & MODULES", 136.),
                 (Screen::Shortcuts, "APP SHORTCUTS", 120.),
             ]),
+            Workspace::Studio => return,
             Workspace::Macros => {
                 self.macro_header(ui, o);
                 return;
@@ -916,12 +919,7 @@ impl App {
             Workspace::Settings | Workspace::Games => 8.,
             _ => 357.,
         };
-        let active = if self.page.in_studio() {
-            Screen::GamerRoom
-        } else {
-            self.page
-        };
-        if let Some(page) = page_tabs(ui, o, w, min_x, &mut tabs, active) {
+        if let Some(page) = page_tabs(ui, o, w, min_x, &mut tabs, self.page) {
             self.go(page);
         }
         // Keep the gallery controls on the same row as the centered tabs.
@@ -1251,6 +1249,7 @@ impl App {
                         ("profiles", Screen::Profiles),
                         ("games", Screen::Games),
                         ("macro", Screen::Macro),
+                        ("studio", Screen::GamerRoom),
                     ][i];
                     self.artwork.symbol(ui, icon, center, 101.);
                     response.widget_info(|| {
@@ -2282,7 +2281,8 @@ mod tests {
             for source in ["DEVICES", "MODULES"].into_iter().chain(MODULES) {
                 let label = tr(source);
                 assert!(visible.iter().any(|s| s == label), "{language:?}: {source}");
-                if language == Language::Japanese {
+                // The product name stays the same in every language.
+                if language == Language::Japanese && source != "CHROMA STUDIO" {
                     assert_ne!(label, source);
                 }
             }
@@ -2615,7 +2615,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_navigation_groups_lighting_under_chroma_studio() {
+    fn chroma_studio_has_its_own_tab_and_the_dashboard_keeps_its_pages() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         let frame = |app: &mut App, events| {
@@ -2646,6 +2646,7 @@ mod tests {
         frame(&mut app, vec![Event::PointerGone]);
         for label in [
             "GAMER ROOM",
+            "CHROMA STUDIO",
             "WI-FI LIGHTS",
             "LIGHTING SCENES",
             "SYNC LIGHTING",
@@ -2658,10 +2659,10 @@ mod tests {
             );
         }
         for (label, page) in [
-            ("CHROMA STUDIO", Screen::GamerRoom),
             ("DEVICES & MODULES", Screen::Devices),
             ("APP SHORTCUTS", Screen::Shortcuts),
             ("DASHBOARD", Screen::Dashboard),
+            ("STUDIO", Screen::GamerRoom),
         ] {
             let pos = frame(&mut app, vec![])
                 .shapes
@@ -2682,6 +2683,23 @@ mod tests {
             frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
             frame(&mut app, vec![button(false)]);
             assert_eq!(app.page, page, "{label}");
+        }
+        // Its scene editors belong to the same tab and have no sub-tabs.
+        for page in [
+            Screen::GamerRoom,
+            Screen::LightingScenes,
+            Screen::SyncLighting,
+        ] {
+            app.go(page);
+            let studio = frame(&mut app, vec![]);
+            let shown = |label: &str| {
+                studio.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                    Shape::Text(t) if t.galley.text() == label)
+                })
+            };
+            assert!(shown("STUDIO") && shown("CHROMA STUDIO"), "{page:?}");
+            assert!(!shown("DASHBOARD"), "{page:?}");
         }
     }
 }

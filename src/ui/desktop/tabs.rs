@@ -244,6 +244,13 @@ impl App {
                 group == Workspace::Dashboard,
             ),
             Item::module(
+                Screen::GamerRoom,
+                tr("STUDIO"),
+                "studio",
+                104.,
+                group == Workspace::Studio,
+            ),
+            Item::module(
                 Screen::Macro,
                 tr("MACRO"),
                 "macro",
@@ -613,9 +620,12 @@ mod tests {
         let mut app = workspace();
         app.test_desktop(&dir);
         app.tab_command(Command::Select(true));
-        assert_eq!(app.page, Screen::Macro);
+        assert_eq!(app.page, Screen::GamerRoom);
         app.tab_command(Command::Move(false));
         assert!(!app.desk.tabs.custom_order());
+        app.tab_command(Command::Close);
+        app.tab_command(Command::Select(true));
+        assert_eq!(app.page, Screen::Macro);
         app.tab_command(Command::Move(true));
         app.tab_command(Command::Select(false));
         assert_eq!(app.page, Screen::Games);
@@ -660,8 +670,8 @@ mod tests {
         frame(vec![]);
         for label in [
             crate::APP_NAME.to_owned(),
-            tr("MACRO").to_owned(),
-            trf!("Close {0}", tr("MACRO")),
+            tr("STUDIO").to_owned(),
+            trf!("Close {0}", tr("STUDIO")),
         ] {
             let key = |pressed| Event::Key {
                 key: Key::Tab,
@@ -722,13 +732,13 @@ mod tests {
         let closed = app.desk.tabs.take_changes().unwrap();
         let mut restored = workspace();
         restored.desk.tabs = closed;
-        assert_eq!(restored.window_items().len(), 3);
+        assert_eq!(restored.window_items().len(), 4);
         assert!(restored.desk.tabs.take_changes().is_none());
         restored.go(Screen::Macro);
-        assert_eq!(restored.window_items().len(), 4);
+        assert_eq!(restored.window_items().len(), 5);
         assert!(restored.desk.tabs.take_changes().unwrap().closed.is_empty());
         restored.go(Screen::Dashboard);
-        assert_eq!(restored.window_items().len(), 4);
+        assert_eq!(restored.window_items().len(), 5);
     }
 
     #[test]
@@ -740,12 +750,38 @@ mod tests {
         app.close_active_tab(active.key.unwrap());
         assert_eq!(app.page, Screen::Dashboard);
         assert_eq!(device_pids(&app.hardware), [0xc0]);
-        assert_eq!(app.window_items().len(), 4);
-        app.hardware.discovered(Ok(vec![0xc1]));
-        assert_eq!(app.window_items().len(), 4);
-        app.open_product(0xc1);
         assert_eq!(app.window_items().len(), 5);
+        app.hardware.discovered(Ok(vec![0xc1]));
+        assert_eq!(app.window_items().len(), 5);
+        app.open_product(0xc1);
+        assert_eq!(app.window_items().len(), 6);
         assert!(app.desk.tabs.closed.is_empty());
+    }
+
+    #[test]
+    fn closing_the_studio_keeps_its_view_and_back_opens_its_tab_again() {
+        let mut app = workspace();
+        app.go(Screen::GamerRoom);
+        app.open_ambient_tab();
+        let view = app.room_scroll_key();
+        app.go(Screen::LightingScenes);
+        let open = app.window_items().into_iter().find(|i| i.selected).unwrap();
+        assert_eq!(open.destination, Open::Module(Screen::GamerRoom));
+        assert_eq!(open.icon, "studio");
+        let studio = |app: &mut App| {
+            app.window_items()
+                .iter()
+                .any(|i| i.destination == open.destination)
+        };
+        app.tab_command(Command::Close);
+        assert_eq!(app.page, Screen::Dashboard);
+        assert!(!studio(&mut app));
+        app.jump(false);
+        assert_eq!(app.page, Screen::LightingScenes);
+        assert!(studio(&mut app));
+        assert!(app.desk.tabs.closed.is_empty());
+        app.go(Screen::GamerRoom);
+        assert_eq!(app.room_scroll_key(), view);
     }
 
     #[test]
@@ -829,14 +865,14 @@ mod tests {
         app.hardware
             .discovered(Ok(vec![0x46, 0xc0, 0xc1, 0xbe, 0xbf, 0xc4, 0xa8, 0xa7]));
         let mut items = app.window_items();
-        assert_eq!(items.len(), 9);
+        assert_eq!(items.len(), 10);
         for item in &mut items {
             item.width = 140.;
             item.selected = item.destination == Open::Device(0xc4);
         }
         let (shown, hidden) = split(items, 770.);
         assert!(shown.iter().any(|i| i.selected));
-        assert_eq!(shown.len() + hidden.len(), 9);
+        assert_eq!(shown.len() + hidden.len(), 10);
         assert!(shown.iter().map(|v| v.width + 3.).sum::<f32>() + 42. <= 770.);
     }
     #[test]
@@ -892,17 +928,17 @@ fn separate_raptor_cards_and_tabs_follow_the_physical_stand() {
     app.hardware.raptors.usb = vec!["1-1".into(), "1-2".into()];
     assert_eq!(device_tiles(&app.hardware).len(), 2);
     let list = app.window_items();
-    assert_eq!(list.len(), 6);
-    assert_ne!(list[4].destination, list[5].destination);
-    assert_eq!(list[4].text, "RAPTOR 27 (165HZ) (1)");
-    assert_eq!(list[5].text, "RAPTOR 27 (165HZ) (2)");
+    assert_eq!(list.len(), 7);
+    assert_ne!(list[5].destination, list[6].destination);
+    assert_eq!(list[5].text, "RAPTOR 27 (165HZ) (1)");
+    assert_eq!(list[6].text, "RAPTOR 27 (165HZ) (2)");
     app.hardware.raptors.usb.remove(0);
     assert_eq!(device_tiles(&app.hardware).len(), 1);
-    assert_eq!(app.window_items()[4].key, list[5].key);
-    app.desk.tabs.close(list[5].key.clone().unwrap());
-    assert_eq!(app.window_items().len(), 4);
+    assert_eq!(app.window_items()[5].key, list[6].key);
+    app.desk.tabs.close(list[6].key.clone().unwrap());
+    assert_eq!(app.window_items().len(), 5);
     app.hardware.raptors.usb.push("1-3".into());
     let tabs = app.window_items();
-    assert_eq!(tabs.len(), 5);
-    assert_eq!(tabs[4].key.as_deref(), Some("stand-1-3"));
+    assert_eq!(tabs.len(), 6);
+    assert_eq!(tabs[5].key.as_deref(), Some("stand-1-3"));
 }

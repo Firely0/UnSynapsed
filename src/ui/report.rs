@@ -74,7 +74,7 @@ impl App {
         let selected = self.hardware.selected.map(|pid| self.catalog_device(pid));
         match self.page.group() {
             Workspace::Dock => Some(Device::Catalog(DOCK)),
-            Workspace::Product | Workspace::Dashboard => selected,
+            Workspace::Product | Workspace::Dashboard | Workspace::Studio => selected,
             Workspace::Mouse if self.online => Some(Device::Mouse(self.pid)),
             _ => {
                 // Opening can fail before the editor ever receives a snapshot.

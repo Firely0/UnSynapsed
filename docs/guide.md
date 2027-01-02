@@ -1245,7 +1245,7 @@ For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Li
 
 ### Chroma Studio
 
-Choose **Chroma Studio** for **Studio**, **Quick Effects** or **Ambient**. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three tabs.
+Open the **Studio** tab in the top bar, or **Chroma Studio** under Modules on the dashboard, for **Studio**, **Quick Effects** or **Ambient**. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three views.
 
 In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. The device card shows the running effect until you play a different one or stop it. An effect is dimmed if none of the checked devices can play it. A verified LED layout lets Studio render Wave, Dual breathing, Fire, Tidal and, where supported, Audio Meter while the app runs. Reactive uses the device’s own effect when available or follows key presses on supported per-key layouts. Battery Level needs a compatible live battery source.
 

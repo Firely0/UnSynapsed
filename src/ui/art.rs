@@ -22,7 +22,7 @@ const DEVICE_LAYERS: &[&str] = &[
 ];
 
 // The order matches the dashboard row and the two control rows in interface.svg.
-const MODULES: &[&str] = &["wifi", "profiles", "games", "macro"];
+const MODULES: &[&str] = &["wifi", "profiles", "games", "macro", "studio"];
 const SYMBOLS: &[&str] = &[
     "delay",
     "keys",

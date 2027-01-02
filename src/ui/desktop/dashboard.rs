@@ -120,7 +120,7 @@ impl Card {
                 let unit = Unit::new(crate::catalog::display::FAST, id.as_bytes(), 0);
                 format!("display-{}", unit.folder())
             }
-            Tile::Module(i) => ["wifi", "profiles", "games", "macro"][i].to_owned(),
+            Tile::Module(i) => ["wifi", "profiles", "games", "macro", "studio"][i].to_owned(),
         };
         Self {
             tile,

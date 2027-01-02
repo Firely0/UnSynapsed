@@ -180,7 +180,7 @@ fn keyboard_moves_save_independently_collapse_survives_and_reset_clears_both() {
     frame(&ctx, &mut app, 1280., vec![key(Key::ArrowLeft)]);
     assert_eq!(
         app.dashboard_layout().order[1],
-        ["wifi", "profiles", "macro", "games"]
+        ["wifi", "profiles", "macro", "games", "studio"]
     );
     frame(&ctx, &mut app, 1280., vec![key(Key::Escape)]);
     assert!(!app.desk.arranging);
@@ -242,7 +242,7 @@ fn drag_splices_one_section_only_and_aborts_after_a_hotplug() {
     drag(&mut app, false, PointerButton::Primary, vec![]);
     assert_eq!(
         app.dashboard_layout().order[1],
-        ["macro", "wifi", "profiles", "games"]
+        ["macro", "wifi", "profiles", "games", "studio"]
     );
     assert!(app.dashboard_layout().order[0].is_empty());
     assert_eq!(app.page, Screen::Dashboard);

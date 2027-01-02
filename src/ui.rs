@@ -1957,7 +1957,9 @@ impl App {
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
         window::resize_edges(&ctx, r);
-        let mut header = child(root, r.with_max_y(r.top() + 126.), "header");
+        // The Studio has no row of sub-tabs and uses that space itself.
+        let top = r.top() + if self.page.in_studio() { 84. } else { 126. };
+        let mut header = child(root, r.with_max_y(top), "header");
         if self.page_blocked() {
             header.disable();
         }
@@ -1969,7 +1971,7 @@ impl App {
         if dock {
             std::mem::swap(&mut self.p, &mut self.desk.dock);
         }
-        let mut body = child(root, r.with_min_y(r.top() + 126.), ("page", self.page));
+        let mut body = child(root, r.with_min_y(top), ("page", self.page));
         if self.page_blocked() {
             body.disable();
         }
@@ -2250,6 +2252,17 @@ mod frame_tests {
             assert_eq!(app.desk.dock, dock);
             assert!(!app.edits_pending() && script.next_request().is_none());
         }
+    }
+
+    #[test]
+    fn the_studio_uses_the_space_of_the_missing_sub_tabs() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.go(Screen::GamerRoom);
+        let out = frame(&ctx, 1280., vec![], |ui| app.draw_window(ui));
+        let view = label(&out, "Ambient");
+        assert!((84. ..126.).contains(&view.y), "{view:?}");
     }
 
     #[test]

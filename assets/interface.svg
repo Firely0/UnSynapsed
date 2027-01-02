@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="768" height="320" viewBox="0 0 768 320">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="320" viewBox="0 0 960 320">
   <g id="dashboard-wifi" transform="translate(0 0) scale(1.92)">
     <circle cx="50" cy="50" r="50" fill="#4ce537"/><g transform="translate(21.3 21.3) scale(2.3916666666666666)"><g fill="none" stroke="#0b100c" stroke-width="2.15" stroke-linejoin="round" stroke-linecap="round"><path d="M2 7.7Q11.5 0 22 7.2M5 11.8Q9.5 7.8 15.2 9.4M8.2 15.4Q9.3 14.4 10.5 14.3M18 13V21M14 17H22"/><circle cx="10" cy="19" r="1.35" fill="#0b100c" stroke="none"/></g></g>
   </g>
@@ -10,6 +10,9 @@
   </g>
   <g id="dashboard-macro" transform="translate(576 0) scale(1.92)">
     <circle cx="50" cy="50" r="50" fill="#4ce537"/><g transform="translate(21.3 21.3) scale(2.3916666666666666)"><g fill="none" stroke="#0b100c" stroke-width="2.15" stroke-linejoin="round" stroke-linecap="round"><path d="M3 16V9A5 5 0 0 1 8 4H18M15 1L18 4L15 7M21 8V15A5 5 0 0 1 16 20H6M9 17L6 20L9 23"/><path d="M10 8L16 12L10 16Z" stroke-width="1.2" fill="#0b100c"/></g></g>
+  </g>
+  <g id="dashboard-studio" transform="translate(768 0) scale(1.92)">
+    <circle cx="50" cy="50" r="50" fill="#4ce537"/><g transform="translate(21.3 21.3) scale(2.3916666666666666)"><path d="M20.35 19.7H1.95L11.15 3.05L11.82 4.23M13.75 7.45H17.37M12.4 10.57H19.7M14.28 13.72H19.06M16.26 16.62H22.12" fill="none" stroke="#0b100c" stroke-width="2.02" stroke-linecap="round" stroke-linejoin="round"/></g>
   </g>
   <g id="macro-delay" transform="translate(0 192) scale(2.6666666666666665)">
     <g fill="none" stroke="#bbc1c0" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M9 2H15M12 2V5M19 7L21 5M12 9V14L15 15"/><circle cx="12" cy="13.5" r="8.5"/></g>

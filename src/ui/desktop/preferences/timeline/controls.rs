@@ -807,6 +807,54 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_card_reopens_a_closed_studio_tab_with_its_unsaved_edit() {
+        use crate::ui::{
+            desktop::tabs::Command,
+            test_input::{button, frame, label},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // A module order saved before the Studio had a card.
+        let order = serde_json::json!([[], ["macro", "games", "wifi", "profiles"]]);
+        let saved = serde_json::json!({
+            "welcome_complete": true,
+            "dashboard": { "order": order },
+        });
+        let file = dir.path().join("desktop.json");
+        std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let ctx = Context::default();
+        crate::ui::style::configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.open_studio(Output::Dock);
+        app.desk.prefs.studio.draft.level = 88;
+        app.tab_command(Command::Close);
+        assert_eq!(app.page, Screen::Dashboard);
+        assert!(!app.desk.tabs.closed.is_empty());
+
+        let draw = |app: &mut App, events| frame(&ctx, 1280., events, |ui| app.draw_window(ui));
+        draw(&mut app, vec![]);
+        let out = draw(&mut app, vec![]);
+        // The saved order stays and the new card comes after it.
+        let at = |name| label(&out, name);
+        let card = at("CHROMA STUDIO");
+        assert!(at("UnSynapsed PROFILE MIGRATION").y < card.y);
+        draw(&mut app, vec![Event::PointerMoved(card)]);
+        for pressed in [true, false] {
+            let event = button(card, PointerButton::Primary, pressed);
+            draw(&mut app, vec![event]);
+        }
+        let out = draw(&mut app, vec![]);
+        label(&out, "STUDIO");
+        assert_eq!(app.page, Screen::GamerRoom);
+        assert!(app.desk.tabs.closed.is_empty());
+        assert_eq!(app.desk.prefs.studio.draft.level, 88);
+        assert!(app.studio_dirty());
+        let now: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(now["dashboard"]["order"], order);
+    }
+
+    #[test]
     fn a_new_timeline_can_be_named_and_saved_from_the_switch_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Context::default();
