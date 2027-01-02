@@ -1959,6 +1959,7 @@ impl App {
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
         window::resize_edges(&ctx, r);
+        self.reopen_last_tab();
         // The Studio has no row of sub-tabs and uses that space itself.
         let top = r.top() + if self.page.in_studio() { 84. } else { 126. };
         let mut header = child(root, r.with_max_y(top), "header");

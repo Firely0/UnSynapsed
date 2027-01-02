@@ -7683,6 +7683,7 @@
   "Reopen the Hanbo before retrying": "Hanbo を開き直してから再試行してください",
   "Reopen the cooler and check its settings": "クーラーの画面を開き直し、設定を確認してください",
   "Reopen the correct fan controller": "該当するファンコントローラーを開き直してください",
+  "Reopen the last tab on startup": "起動時に前回のタブを開く",
   "Reopen this assignment or return to the original slot.": "この割り当てを開き直すか、元のスロットに戻ってください。",
   "Reorder EQ presets": "イコライザーのプリセットを並べ替える",
   "Repair profile links": "プロファイルのリンクを修復",

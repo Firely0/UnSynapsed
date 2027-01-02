@@ -4,6 +4,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
+pub(in crate::ui) mod last;
+
 #[derive(Clone, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Layout {
@@ -32,6 +34,7 @@ pub(super) enum Command {
 pub(in crate::ui) struct Visibility {
     pub(super) closed: BTreeSet<String>,
     pub(super) layout: Layout,
+    last: last::Last,
     changed: bool,
     drag: Option<Drag>,
     // Keep the tab just dropped visible without reordering the overflow.
@@ -596,6 +599,7 @@ impl App {
 
     pub(super) fn workspace_tabs(&mut self, ui: &mut Ui, o: Pos2, w: f32) -> f32 {
         let mut items = self.window_items();
+        self.note_tab(&items);
         let font = FontId::proportional(12.);
         for item in &mut items {
             let width = ui
@@ -781,6 +785,7 @@ impl App {
             return x;
         }
         if let Some(action) = action {
+            self.desk.tabs.last.stop_waiting();
             self.open_tab(action);
         }
         x

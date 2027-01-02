@@ -195,6 +195,22 @@ pub(super) struct Position {
     edit_locally: bool,
 }
 
+impl Position {
+    pub(super) fn remembered(pid: u16, [section, view, layer]: [usize; 3]) -> Self {
+        Self {
+            pid,
+            section,
+            view,
+            layer,
+            preview: false,
+            edit_locally: false,
+        }
+    }
+    pub(super) fn place(&self) -> [usize; 3] {
+        [self.section, self.view, self.layer]
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Page {
     pid: Option<u16>,
