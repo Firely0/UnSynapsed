@@ -916,16 +916,19 @@ impl Editor {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            self.canvas.tools(
-                ui,
-                self.draft.layers[self.selected].target.is_none() && zones.len() > 1,
-            );
+            let all = self
+                .canvas
+                .covers_several(&self.draft, self.selected, zones);
+            self.canvas.tools(ui, all);
             if let Some(board) = self.quick_board(zones, maps) {
                 board.quick(
                     ui,
                     &mut self.draft.layers[self.selected],
                     &mut self.canvas.picks,
                 );
+            } else if self.canvas.overview_visible(all) {
+                let layer = &mut self.draft.layers[self.selected];
+                canvas::desk::quick(ui, layer, &self.canvas.picks);
             }
             ui.separator();
             if ui
