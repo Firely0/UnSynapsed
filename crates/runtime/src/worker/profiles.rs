@@ -471,7 +471,10 @@ impl Session {
         if let Some(p) = rules
             && warning.is_none()
         {
-            let focus = p.smart.then(foreground::polling_active).flatten();
+            let focus = p
+                .smart
+                .then(|| foreground::polling_active_for(&p.games))
+                .flatten();
             let incoming = RatePolicy::standalone(selected.clone(), p);
             match activate_rate(l, &incoming, &snap, focus, &mut self.policy) {
                 Ok(rate) => {

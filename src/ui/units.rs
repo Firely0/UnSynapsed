@@ -1143,10 +1143,8 @@ impl Window {
             // one OS default per direction and one worker checking priorities.
             let audio_ready =
                 allow_startup && !self.peers.values().any(|app| app.blocks_automatic_audio());
-            self.primary.run(|| {
-                self.main
-                    .poll_automatic_audio(ctx, audio_ready, &self.peers)
-            });
+            self.primary
+                .run(|| self.main.poll_automatic_audio(ctx, audio_ready));
             self.poll_notices(ctx);
             self.configure_chroma();
             let enabled = self.main.game_lighting_enabled();

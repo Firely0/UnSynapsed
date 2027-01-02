@@ -464,6 +464,7 @@ impl Session {
             | Job::InputMode(_)
             | Job::Turns(_)
             | Job::AudioGames(_)
+            | Job::GamingGames(_)
             | Job::InspectDock(_)
             | Job::DockLight(..)
             | Job::Pair(..)

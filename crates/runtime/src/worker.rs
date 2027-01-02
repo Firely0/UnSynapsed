@@ -130,6 +130,7 @@ pub enum Job {
     InputMode(input_mode::Command),
     Turns(Vec<(crate::catalog::units::Unit, crate::catalog::turn::Rule)>),
     AudioGames(bool),
+    GamingGames(bool),
     WirelessPresence(crate::catalog::units::Unit),
     RestoreSettings(Box<crate::catalog::restore::Request>),
     GamePresets(crate::catalog::game_audio::Request),
@@ -2382,7 +2383,7 @@ impl Session {
         if let (Some(policy), Some(before)) = (&self.policy, self.rate) {
             let p = &policy.profile;
             let (full, app) = if p.smart {
-                match foreground::polling_active() {
+                match foreground::polling_active_for(&p.games) {
                     Some(state) => state,
                     None if p.eco
                         && charging.active() == Some(false)

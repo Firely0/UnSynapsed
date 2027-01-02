@@ -1,15 +1,19 @@
 //! Desktop operations use only foreground identity and fullscreen state.
 //! Window titles and the contents of other applications are never read.
 pub mod gaming;
+#[cfg(any(windows, test))]
+mod polling_session;
 
 use std::path::PathBuf;
 
-/// A single foreground sample. The executable is optional and requested
-/// only for fullscreen Gaming Mode folder exclusions.
+/// A single foreground sample. The executable is optional for ordinary
+/// observations and required for a process-lifetime polling session.
 pub struct FullscreenObservation {
     pub full: bool,
     pub name: String,
     pub executable: Option<PathBuf>,
+    #[cfg(windows)]
+    process: Option<polling_session::Process>,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -22,7 +26,7 @@ impl FullscreenObservation {
 pub fn polling_observation(with_path: bool) -> Option<FullscreenObservation> {
     #[cfg(windows)]
     {
-        windows_observation(true, with_path)
+        windows_observation(true, with_path, false)
     }
     #[cfg(target_os = "linux")]
     {
@@ -39,20 +43,41 @@ pub fn active() -> Option<(bool, String)> {
     windows_active(false)
 }
 
-/// Fullscreen detection for Smart Polling, using the shared exceptions.
+/// Smart Polling and automatic audio share the same fullscreen sessions.
 pub fn polling_active() -> Option<(bool, String)> {
-    let observation = polling_observation(gaming::has_folders())?;
-    let full = gaming::decision(Some(&observation))?;
-    Some((full, observation.name))
+    polling_active_for("")
+}
+
+/// The dedicated mouse may have an additional exact app-name filter.
+pub fn polling_active_for(apps: &str) -> Option<(bool, String)> {
+    #[cfg(windows)]
+    {
+        polling_session::active(apps)
+    }
+    #[cfg(not(windows))]
+    {
+        let observation = polling_observation(gaming::has_folders())?;
+        let full = gaming::decision(Some(&observation))?;
+        let matches = apps.trim().is_empty()
+            || apps.split(',').any(|app| {
+                !observation.name.is_empty() && app.trim().eq_ignore_ascii_case(&observation.name)
+            });
+        Some((full && matches, observation.name))
+    }
 }
 
 #[cfg(windows)]
 fn windows_active(polling: bool) -> Option<(bool, String)> {
-    windows_observation(polling, false).map(FullscreenObservation::raw)
+    windows_observation(polling, false, false).map(FullscreenObservation::raw)
 }
 
 #[cfg(windows)]
-fn windows_observation(polling: bool, with_path: bool) -> Option<FullscreenObservation> {
+fn windows_observation(
+    polling: bool,
+    with_path: bool,
+    track: bool,
+) -> Option<FullscreenObservation> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
         Foundation::*, Graphics::Gdi::*, System::Threading::*, UI::WindowsAndMessaging::*,
     };
@@ -65,6 +90,7 @@ fn windows_observation(polling: bool, with_path: bool) -> Option<FullscreenObser
                 full: false,
                 name: String::new(),
                 executable: None,
+                process: None,
             });
         }
         if GetWindowRect(w, &mut r) == 0 {
@@ -84,24 +110,33 @@ fn windows_observation(polling: bool, with_path: bool) -> Option<FullscreenObser
                 full: false,
                 name: String::new(),
                 executable: None,
+                process: None,
             });
         }
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let access =
+            PROCESS_QUERY_LIMITED_INFORMATION | if track { PROCESS_SYNCHRONIZE } else { 0 };
+        let mut raw = OpenProcess(access, 0, pid);
+        let tracked = track && !raw.is_null();
+        if track && raw.is_null() {
+            // Keep the ordinary observation available even if a protected
+            // process cannot be held for a fullscreen session.
+            raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        }
+        let handle = (!raw.is_null()).then(|| OwnedHandle::from_raw_handle(raw));
         let mut data = [0u16; 1024];
         let mut n = data.len() as u32;
         let mut name = String::new();
         let mut executable = None;
-        if !h.is_null() {
-            if QueryFullProcessImageNameW(h, 0, data.as_mut_ptr(), &mut n) != 0 {
-                let path = String::from_utf16_lossy(&data[..n as usize]);
-                name = path.rsplit('\\').next().unwrap_or("").to_owned();
-                if with_path {
-                    executable = String::from_utf16(&data[..n as usize])
-                        .ok()
-                        .map(PathBuf::from);
-                }
+        if let Some(handle) = &handle
+            && QueryFullProcessImageNameW(handle.as_raw_handle(), 0, data.as_mut_ptr(), &mut n) != 0
+        {
+            let path = String::from_utf16_lossy(&data[..n as usize]);
+            name = path.rsplit('\\').next().unwrap_or("").to_owned();
+            if with_path {
+                executable = String::from_utf16(&data[..n as usize])
+                    .ok()
+                    .map(PathBuf::from);
             }
-            CloseHandle(h);
         }
         let a = m.rcMonitor;
         let full = if polling {
@@ -132,10 +167,26 @@ fn windows_observation(polling: bool, with_path: bool) -> Option<FullscreenObser
         } else {
             r.left <= a.left && r.top <= a.top && r.right >= a.right && r.bottom >= a.bottom
         };
+        let full = full && !name.eq_ignore_ascii_case("explorer.exe");
+        if track {
+            let mut current_pid = 0;
+            if GetForegroundWindow() != w
+                || GetWindowThreadProcessId(w, &mut current_pid) == 0
+                || current_pid != pid
+            {
+                return None;
+            }
+        }
+        let process = if full && tracked && !name.is_empty() && executable.is_some() {
+            handle.map(|handle| polling_session::Process { pid, handle })
+        } else {
+            None
+        };
         Some(FullscreenObservation {
-            full: full && !name.eq_ignore_ascii_case("explorer.exe"),
+            full,
             name,
             executable,
+            process,
         })
     }
 }

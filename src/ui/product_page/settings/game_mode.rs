@@ -642,10 +642,10 @@ impl App {
             }
             return;
         }
-        if self.hybrid_startup_remembered(pid)
+        if self.hybrid_startup_remembered(pid, profile)
             && command(ui, tr("Stop Advanced Shortcut Control")).clicked()
         {
-            self.revoke_hybrid_startup(pid);
+            self.revoke_hybrid_startup(pid, profile);
         }
         if !ready
             || !self.shortcut_session_allowed()
@@ -699,9 +699,9 @@ impl App {
             .push_id((id, "remember"), |ui| {
                 ui.add(
                     Button::new(tr(if blocking {
-                        "Start on all keyboards now and on future launches"
+                        "Start automatically on all keyboards for this profile"
                     } else {
-                        "Start now and on future launches"
+                        "Start automatically for this profile"
                     }))
                     .wrap()
                     .corner_radius(4),
@@ -759,9 +759,9 @@ impl App {
             return;
         }
         let game = if active.fullscreen {
-            crate::foreground::gaming::active() == Some(true)
+            crate::foreground::gaming::automatic_active() == Some(true)
         } else {
-            self.games.game_open()
+            self.games.keyboard_game_open()
         };
         if let Some(s) = self.game_keys.blocks.as_mut()
             && let Err(e) = s.poll(game)
@@ -1185,13 +1185,13 @@ mod hybrid_ui_tests {
                 assert_eq!(
                     before
                         .iter()
-                        .any(|s| s == tr("Start on all keyboards now and on future launches")),
+                        .any(|s| s == tr("Start automatically on all keyboards for this profile")),
                     blocking
                 );
                 assert_eq!(
                     before
                         .iter()
-                        .any(|s| s == tr("Start now and on future launches")),
+                        .any(|s| s == tr("Start automatically for this profile")),
                     !blocking
                 );
                 let warning = trf!(

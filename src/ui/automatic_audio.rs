@@ -8,7 +8,7 @@ mod tests;
 
 use super::*;
 use crate::catalog::{
-    PRODUCTS, audio_presence,
+    audio_presence,
     levels::{
         Flow,
         outputs::{
@@ -33,6 +33,8 @@ const INTERVAL: Duration = Duration::from_secs(2);
 const PROBE_INTERVAL: Duration = Duration::from_secs(4);
 const FRESH: Duration = Duration::from_secs(8);
 const COOLDOWN: Duration = Duration::from_secs(4);
+const FULLSCREEN_INTERVAL: Duration = Duration::from_millis(500);
+const FULLSCREEN_FRESH: Duration = Duration::from_secs(1);
 
 enum Observation {
     Scan(Headsets, BTreeSet<Key>),
@@ -67,12 +69,23 @@ struct Pending {
     links: Vec<LinkSample>,
     mode: Option<bool>,
     cancelled: Arc<AtomicBool>,
+    // Only a mode transition may still report an already verified SET.
+    // Explicit cancellation always clears this permission.
+    mode_cancelled: std::cell::Cell<bool>,
     reply: Receiver<AudioResult>,
 }
 
 impl Pending {
     fn cancel(&self) {
+        self.mode_cancelled.set(false);
         self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn cancel_for_mode(&self) {
+        if !self.cancelled.load(Ordering::Acquire) {
+            self.mode_cancelled.set(true);
+            self.cancelled.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -82,16 +95,102 @@ impl Drop for Pending {
     }
 }
 
-fn combine_modes(states: impl Iterator<Item = Option<bool>>) -> Option<bool> {
-    let mut result = Some(false);
-    for state in states {
-        match state {
-            Some(true) => return Some(true),
-            None => result = None,
-            Some(false) => {}
+// One desktop-wide reader, independent of keyboard inventory and Gaming Mode.
+// Keep native foreground queries off the UI thread (X11/AX can block).
+struct FullscreenReader {
+    request: mpsc::Sender<()>,
+    reply: Receiver<Option<bool>>,
+}
+
+impl FullscreenReader {
+    fn start(ctx: &Context) -> Option<Self> {
+        let (request, requests) = mpsc::channel();
+        let (results, reply) = mpsc::channel();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("audio fullscreen".into())
+            .spawn(move || {
+                while requests.recv().is_ok() {
+                    // Keep the shared polling session active across Alt+Tab on Windows.
+                    let mode = crate::foreground::polling_active().map(|(full, _)| full);
+                    if results.send(mode).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .ok()?;
+        Some(Self { request, reply })
+    }
+}
+
+#[derive(Default)]
+struct FullscreenWatch {
+    reader: Option<FullscreenReader>,
+    // At most one query in flight. Revoked replies are drained, never reused.
+    pending: Option<(Instant, bool)>,
+    sample: Option<(Instant, Option<bool>)>,
+    next: Option<Instant>,
+}
+
+impl FullscreenWatch {
+    fn invalidate(&mut self) {
+        self.sample = None;
+        self.next = None;
+        if let Some((_, valid)) = &mut self.pending {
+            *valid = false;
         }
     }
-    result
+
+    fn poll(&mut self, ctx: &Context, enabled: bool, now: Instant) -> Option<bool> {
+        if !enabled {
+            self.invalidate();
+        }
+        if let Some((started, valid)) = self.pending
+            && let Some(reader) = &self.reader
+        {
+            match reader.reply.try_recv() {
+                Ok(mode) => {
+                    self.pending = None;
+                    if valid && now.saturating_duration_since(started) < FULLSCREEN_FRESH {
+                        self.sample = Some((started, mode));
+                    } else {
+                        self.sample = None;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.reader = None;
+                    self.pending = None;
+                    self.sample = None;
+                }
+            }
+        }
+        if !enabled {
+            return None;
+        }
+        ctx.request_repaint_after(FULLSCREEN_INTERVAL);
+        if self.pending.is_none() && self.next.is_none_or(|next| now >= next) {
+            self.next = Some(now + FULLSCREEN_INTERVAL);
+            if self.reader.is_none() {
+                self.reader = FullscreenReader::start(ctx);
+            }
+            if self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.request.send(()).is_ok())
+            {
+                self.pending = Some((now, true));
+            } else {
+                self.reader = None;
+                self.sample = None;
+            }
+        }
+        // An unknown or stale read is not a fullscreen exit.
+        self.sample
+            .filter(|(started, _)| now.saturating_duration_since(*started) < FULLSCREEN_FRESH)
+            .and_then(|(_, mode)| mode)
+    }
 }
 
 fn receiver_keys(entries: &[Entry]) -> BTreeSet<Key> {
@@ -141,6 +240,9 @@ impl Direction {
     fn refresh_mode(&mut self, mode: Option<bool>) {
         if self.mode != mode {
             self.mode = mode;
+            if mode == Some(true) {
+                self.policy.begin_gaming();
+            }
             self.display_headsets.clear();
             self.next = None;
             self.last_observation = None;
@@ -205,6 +307,7 @@ impl Direction {
                     links,
                     mode,
                     cancelled,
+                    mode_cancelled: std::cell::Cell::new(false),
                     reply: rx,
                 })
             }
@@ -233,8 +336,11 @@ impl Direction {
             Err(TryRecvError::Disconnected) => Err("Audio device scan interrupted.".into()),
         };
         let revoked = pending.cancelled.load(Ordering::Acquire);
+        let verified_mode_reply = write
+            && pending.mode_cancelled.get()
+            && matches!(&result, Ok((_, Observation::Switched(_))));
         self.pending = None;
-        if revoked {
+        if revoked && !verified_mode_reply {
             self.next = None;
             self.policy.interrupted();
             if write {
@@ -303,15 +409,24 @@ impl Direction {
         let active =
             !rules.effective_order().is_empty() || self.policy.in_session() && mode == Some(false);
         let enabled = allowed && active;
-        if let Some(pending) = &self.pending
-            && ((!pending.manual && pending.mode != mode)
-                || (pending.guarded && (!allowed || !pending.manual && !enabled))
-                || pending
-                    .links
-                    .iter()
-                    .any(|sample| !sample.matches(presence(sample.unit.pid))))
-        {
-            pending.cancel();
+        if let Some(pending) = &self.pending {
+            let mode_changed = !pending.manual && pending.mode != mode;
+            if (pending.guarded && (!allowed || !pending.manual && !enabled && !mode_changed))
+                || pending.links.iter().any(|sample| {
+                    let current = presence(sample.unit.pid);
+                    // The new mode invalidates old receiver samples. A
+                    // missing sample must not discard a verified SET reply,
+                    // but a known link change still revokes ownership.
+                    (!mode_changed || current.is_some()) && !sample.matches(current)
+                })
+            {
+                pending.cancel();
+            } else if mode_changed {
+                // Stop old work, but a verified SET that already completed
+                // before cancellation is still our own change. Its reply
+                // can authorize a restore after a fresh endpoint check.
+                pending.cancel_for_mode();
+            }
         }
         let manual = self.pending.as_ref().is_some_and(|p| p.manual);
         let scanned = self.poll(ctx);
@@ -414,6 +529,7 @@ pub(super) struct State {
     samples: BTreeMap<Unit, (Instant, Option<bool>)>,
     probe: Option<(RequestId, Unit, Instant)>,
     save_failed: bool,
+    fullscreen: FullscreenWatch,
     mode: Option<bool>,
     mode_since: Option<Instant>,
     visible: Option<Instant>,
@@ -425,6 +541,7 @@ impl State {
     pub(super) fn cancel(&mut self) {
         self.playback.cancel();
         self.capture.cancel();
+        self.fullscreen.invalidate();
     }
 
     pub(super) fn presence(
@@ -461,6 +578,12 @@ impl State {
         let shared = old.gaming_enabled() != new.gaming_enabled()
             || old.keep_after_gaming != new.keep_after_gaming;
         let [playback, capture] = new.gaming_rules();
+        if shared
+            || old.gaming_playback != new.gaming_playback
+            || old.gaming_capture != new.gaming_capture
+        {
+            self.fullscreen.invalidate();
+        }
         for (direction, normal, gaming, override_rules) in [
             (
                 &mut self.playback,
@@ -516,79 +639,6 @@ impl App {
             .filter(|unit| unit.pid == pid && !unit.bluetooth)
     }
 
-    // Identical keyboards get separate workers and disappear from the
-    // primary USB list. Read each through its own current arrival. A
-    // detached editor can stay open, but must not keep a session alive.
-    fn audio_gaming_mode(&self, peers: &BTreeMap<Unit, Box<App>>) -> Option<bool> {
-        if !self.inventory_available() || !self.hardware.inventory_current || self.switching_busy()
-        {
-            return None;
-        }
-        let numbered = self
-            .hardware
-            .units
-            .iter()
-            .filter(|unit| {
-                PRODUCTS.get(&unit.pid).is_some_and(|p| {
-                    crate::catalog::gaming::control(p).is_some()
-                        || crate::catalog::gaming::software(p)
-                })
-            })
-            .map(|unit| {
-                peers
-                    .get(unit)
-                    .filter(|a| {
-                        a.devices.current.is_some_and(|(u, _)| u == *unit)
-                            && a.hardware.arrival(unit.pid) == Some(*unit)
-                    })
-                    .and_then(|a| a.editor_gaming_mode())
-            });
-        combine_modes(std::iter::once(self.editor_gaming_mode()).chain(numbered))
-    }
-
-    // A configured preference is not proof of Gaming Mode. Use the existing
-    // worker watch and only confirmed, scoped samples or an active block session.
-    fn editor_gaming_mode(&self) -> Option<bool> {
-        use crate::catalog::gaming;
-        if !self.inventory_available() || !self.hardware.inventory_current || self.switching_busy()
-        {
-            return None;
-        }
-        if self.game_keys.blocks.as_ref().is_some_and(|session| {
-            session.active()
-                && self.hardware.connected.contains(&session.pid)
-                && PRODUCTS.get(&session.pid).is_some_and(|p| {
-                    let profile = self
-                        .library
-                        .products
-                        .get(&p.model)
-                        .map_or("Default", |s| s.selected.as_str());
-                    session.profile == profile
-                })
-        }) {
-            return Some(true);
-        }
-        let mut unknown = false;
-        for &pid in &self.hardware.connected {
-            if PRODUCTS
-                .get(&pid)
-                .is_none_or(|p| gaming::control(p).is_none())
-            {
-                continue;
-            }
-            let Some((unit, slot)) = self.gaming_indicator_target(pid) else {
-                unknown = true;
-                continue;
-            };
-            match self.worker.gaming_sample(pid, unit, slot) {
-                Some((_, true)) => return Some(true),
-                Some((_, false)) => {}
-                None => unknown = true,
-            }
-        }
-        (!unknown).then_some(false)
-    }
-
     pub(super) fn blocks_automatic_audio(&self) -> bool {
         self.mixer.session.is_some()
             || self.routing_audio()
@@ -597,12 +647,7 @@ impl App {
             || self.confirmation.is_some()
     }
 
-    pub(super) fn poll_automatic_audio(
-        &mut self,
-        ctx: &Context,
-        window_ready: bool,
-        peers: &BTreeMap<Unit, Box<App>>,
-    ) {
+    pub(super) fn poll_automatic_audio(&mut self, ctx: &Context, window_ready: bool) {
         if self.devices.current.is_some()
             || self.closing
             || self.exit_after_io
@@ -634,12 +679,10 @@ impl App {
             && !self.blocks_automatic_audio();
         let [gaming_playback, gaming_capture] = settings.gaming_rules();
         let gaming = gaming_playback.active() || gaming_capture.active();
-        let mode = if gaming && allowed {
-            ctx.request_repaint_after(Duration::from_millis(500));
-            self.audio_gaming_mode(peers)
-        } else {
-            None
-        };
+        let mode = self
+            .automatic_audio
+            .fullscreen
+            .poll(ctx, gaming && allowed, now);
         let playback = ModeRules {
             normal: &settings.playback,
             gaming: gaming_playback,

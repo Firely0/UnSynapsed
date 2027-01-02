@@ -44,6 +44,8 @@ pub struct ModePolicy {
     normal: Policy,
     gaming: Policy,
     run: Option<Session>,
+    // Only a confirmed gaming default may be held after leaving the game.
+    keeping: Option<Entry>,
     writing: Option<Write>,
     previous_switch: Option<Change>,
 }
@@ -83,7 +85,20 @@ impl ModePolicy {
         }
     }
 
+    pub fn keeping(&self) -> bool {
+        self.keeping.is_some()
+    }
+
+    /// A confirmed new gaming mode takes precedence over an earlier Keep.
+    /// Reset that hold even if the game ends before the next device scan.
+    pub fn begin_gaming(&mut self) {
+        if self.keeping.take().is_some() {
+            self.normal = Policy::default();
+        }
+    }
+
     pub fn rearm(&mut self, gaming: bool) {
+        self.keeping = None;
         if gaming {
             self.gaming = Policy::default();
         } else {
@@ -94,6 +109,7 @@ impl ModePolicy {
     /// Forget ownership immediately on opt-out, even when the user turns
     /// gaming back on before the next OS device scan.
     pub fn disable_gaming(&mut self) {
+        self.keeping = None;
         if self.run.is_some() {
             self.finish(true);
         }
@@ -109,6 +125,7 @@ impl ModePolicy {
 
     fn finish(&mut self, hold: bool) {
         self.run = None;
+        self.keeping = None;
         self.gaming = Policy::default();
         self.normal = Policy {
             hold_next: hold,
@@ -144,7 +161,9 @@ impl ModePolicy {
                     run.owned = Some(active);
                 }
             }
-            Some(Write::Restore) => self.finish(true),
+            // A verified game exit hands control back to Audio devices.
+            // Only a manual veto or an ambiguous write should pause it.
+            Some(Write::Restore) => self.finish(false),
             Some(Write::Normal) => self.normal.confirmed(active),
             None => {}
         }
@@ -196,6 +215,7 @@ impl ModePolicy {
             }
         }
         if !rules.gaming.active() {
+            self.keeping = None;
             if self.run.is_some() {
                 self.finish(true);
             }
@@ -206,6 +226,9 @@ impl ModePolicy {
                     return None;
                 }
                 Some(true) => {
+                    // Each new gaming session gets fresh ownership. A
+                    // previously kept endpoint is only the current default.
+                    self.begin_gaming();
                     let run = self.run.get_or_insert_with(|| Session {
                         previous: rules.previous_default(list, headsets),
                         owned: None,
@@ -221,16 +244,43 @@ impl ModePolicy {
                 }
                 Some(false) => {
                     if let Some(run) = &mut self.run {
-                        if rules.keep || run.manual || run.owned != Some(list.active) {
+                        if run.manual || self.gaming.paused() {
                             self.finish(true);
                             return None;
                         }
+                        if rules.keep {
+                            let kept = if run.owned == Some(list.active) && rules.normal.active() {
+                                rules
+                                    .gaming
+                                    .order
+                                    .iter()
+                                    .find(|entry| {
+                                        entry.key == list.active
+                                            && rules.normal.order.contains(entry)
+                                            && availability(entry, list, &presence, headsets)
+                                                != Availability::Offline
+                                    })
+                                    .cloned()
+                            } else {
+                                None
+                            };
+                            self.finish(false);
+                            self.keeping = kept;
+                            return None;
+                        }
+                        if run.owned != Some(list.active) {
+                            // Nothing was switched, or a disconnected device
+                            // relinquished ownership. Do not restore a stale
+                            // default; let the normal priority list resume.
+                            self.finish(false);
+                            return None;
+                        }
                         let Some(previous) = &run.previous else {
-                            self.finish(true);
+                            self.finish(false);
                             return None;
                         };
                         if previous.key == list.active {
-                            self.finish(true);
+                            self.finish(false);
                             return None;
                         }
                         // Do not query or wait indefinitely for a previously
@@ -244,7 +294,7 @@ impl ModePolicy {
                                     .iter()
                                     .any(|e| e.hs80 && e.key == previous.key))
                         {
-                            self.finish(true);
+                            self.finish(false);
                             return None;
                         }
                         match availability(previous, list, &presence, headsets) {
@@ -272,6 +322,23 @@ impl ModePolicy {
                     }
                 }
             }
+        }
+        if let Some(kept) = &self.keeping {
+            // Ignore unrelated priority changes while the same endpoint is
+            // still selected. Unknown availability is not a disconnection.
+            if rules.keep
+                && rules.normal.active()
+                && rules.normal.order.contains(kept)
+                && list.active == kept.key
+                && availability(kept, list, &presence, headsets) != Availability::Offline
+            {
+                return None;
+            }
+            // A changed default or verified disconnection releases the hold.
+            // Start with fresh observations so this change is not interpreted
+            // as a manual veto against the normal priority policy.
+            self.keeping = None;
+            self.normal = Policy::default();
         }
         let next = self
             .normal
@@ -376,9 +443,52 @@ mod tests {
     }
 
     #[test]
-    fn gaming_audio_keep_and_manual_override_survive_exit() {
-        let normal = rules(1);
+    fn restored_default_hands_control_back_to_normal_priority() {
+        let normal = rules(3);
         let gaming = rules(2);
+        let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+        let h = Headsets::new();
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        let restore = p.observe(&mode, &list(2), |_| None, &h).unwrap();
+        assert_eq!(restore.target, [1; 32]);
+        p.confirmed(switched(restore.target));
+        assert!(!p.in_session());
+        assert!(!p.paused(false));
+        assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
+        let next = p.observe(&mode, &list(1), |_| None, &h).unwrap();
+        assert_eq!(next.target, [3; 32]);
+        assert!(!p.paused(false));
+    }
+
+    #[test]
+    fn game_without_a_switch_does_not_pause_normal_audio() {
+        let normal = rules(3);
+        let gaming = rules(2);
+        let mut mode = ModeRules {
+            normal: &normal,
+            gaming: &gaming,
+            keep: false,
+            active: Some(true),
+        };
+        let mut p = ModePolicy::default();
+        let h = Headsets::new();
+        for _ in 0..2 {
+            assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        }
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        let next = p.observe(&mode, &list(2), |_| None, &h).unwrap();
+        assert_eq!(next.target, [3; 32]);
+        assert!(!p.paused(false));
+    }
+
+    #[test]
+    fn gaming_audio_keep_and_manual_override_survive_exit() {
+        let mut normal = rules(1);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
         for keep in [true, false] {
             let mut mode = ModeRules {
                 normal: &normal,
@@ -398,7 +508,150 @@ mod tests {
                 assert!(p.observe(&mode, &list(current), |_| None, &h).is_none());
             }
             assert!(!p.in_session());
+            assert_eq!(p.keeping(), keep);
+            assert_eq!(p.paused(false), !keep);
         }
+    }
+
+    #[test]
+    fn keep_holds_the_same_default_until_it_changes() {
+        let mut normal = rules(1);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
+        let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+        let h = Headsets::new();
+        mode.keep = true;
+        mode.active = Some(false);
+        let mut current = list(2);
+        current.available.remove(0);
+        assert!(p.observe(&mode, &current, |_| None, &h).is_none());
+        assert!(p.keeping() && !p.paused(false));
+        // Higher-priority device appears, but the default has not changed.
+        for _ in 0..3 {
+            assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        }
+        // User/OS changes default while the held device is still available.
+        assert!(p.observe(&mode, &list(3), |_| None, &h).is_none());
+        assert!(!p.keeping() && !p.paused(false));
+        let next = p.observe(&mode, &list(3), |_| None, &h).unwrap();
+        assert_eq!(next.target, [1; 32]);
+    }
+
+    #[test]
+    fn new_game_clears_keep_and_uses_fresh_ownership() {
+        let mut normal = rules(1);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
+        let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+        let h = Headsets::new();
+        mode.keep = true;
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(p.keeping());
+        mode.active = Some(true);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(!p.keeping() && p.in_session());
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(!p.keeping()); // The new game did not switch a device.
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert_eq!(
+            p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
+            [1; 32]
+        );
+    }
+
+    #[test]
+    fn a_short_new_game_releases_keep_before_the_next_device_scan() {
+        let mut normal = rules(1);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
+        let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+        let h = Headsets::new();
+        mode.keep = true;
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(p.keeping());
+        p.begin_gaming();
+        assert!(!p.keeping());
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert_eq!(
+            p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
+            [1; 32]
+        );
+    }
+
+    #[test]
+    fn keep_releases_a_disconnected_wireless_device_even_if_os_default_is_unchanged() {
+        let mut gaming = rules(2);
+        gaming.order[0].hs80 = true;
+        let mut normal = rules(1);
+        normal.order.extend_from_slice(&gaming.order);
+        let mut mode = ModeRules {
+            normal: &normal,
+            gaming: &gaming,
+            keep: true,
+            active: Some(true),
+        };
+        let mut p = ModePolicy::default();
+        let mut h = Headsets::from([([2; 32], Availability::Ready)]);
+        assert!(p.observe(&mode, &list(1), |_| None, &h).is_none());
+        let next = p.observe(&mode, &list(1), |_| None, &h).unwrap();
+        p.confirmed(switched(next.target));
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        h.insert([2; 32], Availability::Unknown);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(p.keeping());
+        h.insert([2; 32], Availability::Offline);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(!p.keeping());
+        let next = p.observe(&mode, &list(2), |_| None, &h).unwrap();
+        assert_eq!(next.target, [1; 32]);
+    }
+
+    #[test]
+    fn keep_does_not_hold_a_device_never_selected_by_gaming() {
+        let mut normal = rules(1);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
+        let mut mode = ModeRules {
+            normal: &normal,
+            gaming: &gaming,
+            keep: true,
+            active: Some(true),
+        };
+        let mut p = ModePolicy::default();
+        let h = Headsets::new();
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(!p.keeping() && !p.paused(false));
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert_eq!(
+            p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
+            [1; 32]
+        );
+    }
+
+    #[test]
+    fn keep_can_be_rearmed_explicitly() {
+        let mut normal = rules(1);
+        let gaming = rules(2);
+        normal.order.extend_from_slice(&gaming.order);
+        let (mut p, mut mode) = switched_to_gaming(&normal, &gaming);
+        let h = Headsets::new();
+        mode.keep = true;
+        mode.active = Some(false);
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert!(p.keeping());
+        p.rearm(false);
+        assert!(!p.keeping());
+        assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
+        assert_eq!(
+            p.observe(&mode, &list(2), |_| None, &h).unwrap().target,
+            [1; 32]
+        );
     }
 
     fn switched_to_gaming<'a>(normal: &'a Rules, gaming: &'a Rules) -> (ModePolicy, ModeRules<'a>) {
@@ -458,7 +711,7 @@ mod tests {
         mode.active = Some(false);
         assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
         assert!(!p.in_session());
-        p.rearm(false);
+        assert!(!p.paused(false));
         assert!(p.observe(&mode, &list(2), |_| None, &h).is_none());
         let next = p.observe(&mode, &list(2), |_| None, &h).unwrap();
         assert_eq!(next.target, [3; 32]);

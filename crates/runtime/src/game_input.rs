@@ -774,13 +774,8 @@ impl Session {
         if let Some(result) = script::poll(self) {
             return result;
         }
-        let fullscreen = self.config.fullscreen_shortcuts
-            && if self.config.local_gaming == Some(crate::catalog::Value::FullscreenOnly) {
-                // Both features use the same fullscreen observation.
-                gaming_active
-            } else {
-                crate::foreground::gaming::active() == Some(true)
-            };
+        let fullscreen =
+            self.config.fullscreen_shortcuts && crate::foreground::gaming::active() == Some(true);
         let active = self.config.activation(gaming_active, fullscreen);
         self.poll_target(active, expected, crate::foreground::target, |t, path| {
             t.focused() && t.matches_program(path)

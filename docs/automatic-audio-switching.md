@@ -52,19 +52,43 @@ you want to override and check devices from the corresponding normal list.
 Their order follows that list. You can leave normal automatic switching off
 and use just a gaming list.
 
-The app watches supported Gaming Mode indicators and active keyboard blocking
-sessions. Opening a game by itself does not confirm Gaming Mode. One confirmed
-active device is enough. If no device reports active and a relevant reading is
-unknown, the app waits.
+The audio override follows the same foreground fullscreen detection as Smart
+Polling, including borderless fullscreen on supported desktops. It does not
+depend on keyboard Gaming Mode or require a connected keyboard. A maximized
+framed window is not fullscreen on Windows. A fullscreen app in the foreground
+activates the override. On Windows, use **Settings > Devices > Gaming Mode >
+Restore on focus loss** to select the shared behavior. When off (the default),
+the verified process keeps the override active even when you Alt+Tab, minimize
+it, or switch to windowed mode. The override ends when all triggering processes
+exit or are added to the shared exceptions. Switching to an excluded window
+does not end another running game's session. When on, leaving fullscreen or
+focusing an excluded app restores the normal mode. Smart Polling and automatic
+keyboard Gaming Mode share this setting. For keyboard Linked Games activation,
+the setting holds previously active links until their processes exit; explicit
+While running links retain their timing. Linked profile switching and scoped
+input playback keep their own rules. Linux and macOS retain their existing
+foreground-based switching. This can include non-game apps. If fullscreen detection is unavailable, the
+app waits rather than assuming a transition. The existing audio observation
+and manual-override safeguards still apply.
 
 **Restore previous settings** returns to the pre-game default only if that
 device is available and the last switch made by the app still applies. A manual
 switch, an unverified change or an unavailable original device can prevent
-restoration. **Keep** leaves the gaming default in place. Turning off the
-override or exiting ends the session without restoring. The pre-game default
-is kept only in memory.
+restoration. After a successful restore, the enabled normal **Audio devices**
+priority lists resume automatically. If the original endpoint is unavailable,
+the normal lists can choose an available device instead. Manual overrides and
+unconfirmed writes still prevent automatic restoration. **Keep** holds the
+confirmed gaming default even when another higher-priority device becomes
+available. Audio devices shows **Keeping gaming device** until that endpoint
+disconnects, becomes unavailable, or the OS default changes. The normal
+priority list then resumes using fresh observations. **Check again** or a
+new Gaming Mode session also releases the old hold. A new session starts
+from the current system default and only holds a newly confirmed gaming
+selection on exit. Playback and microphone are independent. Turning off the
+override or exiting ends the session without restoring. Both the pre-game
+default and the kept device are remembered only in memory.
 
-## Exclude fullscreen apps from Gaming Mode and Smart Polling
+## Exclude fullscreen apps from Gaming Mode, Smart Polling and automatic audio
 
 Open **Settings > Devices > Gaming Mode** even if you have no keyboard
 connected. Under **Fullscreen exceptions (all devices)**, enter one name
@@ -88,11 +112,14 @@ The app checks the path of the running executable without scanning directories.
 Windows drive paths ignore case. Linux and macOS paths are case-sensitive.
 Folders saved for another platform stay in the list but have no effect there.
 With a folder exception active, UnSynapsed needs the absolute executable path
-to activate either automatic feature. Some Wayland focus helpers omit it.
+to activate these automatic features. Some Wayland focus helpers omit it.
 
-All profiles share the list on this computer. An excluded app counts as
-leaving fullscreen for both automatic features. Manual Gaming Mode and Linked
-Games still work independently. Audio follows the confirmed Gaming Mode state.
+All profiles share the list on this computer. With Restore on focus loss off
+on Windows, adding the triggering executable or its folder to the exceptions
+ends its fullscreen session, even in the background. Focusing an unrelated
+excluded app does not end an existing session. With the option on, the normal
+foreground-based exception behavior applies. Manual Gaming Mode and explicit
+Linked Games rules remain independent of fullscreen exceptions.
 
 ## Platform and receiver limits
 

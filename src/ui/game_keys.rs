@@ -40,6 +40,19 @@ impl HybridStartup {
         group.owns_connection(self.pid) && self.profile == name
     }
 
+    pub(in crate::ui) fn valid_all<'a>(mut grants: impl Iterator<Item = &'a Self>) -> bool {
+        let mut keys = std::collections::BTreeSet::new();
+        grants.all(|grant| {
+            keys.insert((grant.pid, grant.connection.as_str(), grant.profile.as_str()))
+                && keys.len() <= 512
+        })
+    }
+
+    #[cfg(windows)]
+    fn same_profile(&self, unit: crate::catalog::units::Unit, profile: &str) -> bool {
+        self.pid == unit.pid && self.connection == unit.folder() && self.profile == profile
+    }
+
     #[cfg(windows)]
     fn new(
         scope: &crate::catalog::gaming::hybrid::session::Scope,
@@ -205,7 +218,15 @@ pub(super) struct State {
     #[cfg(windows)]
     hybrid_approval: Option<Approval>,
     #[cfg(windows)]
-    hybrid_startup_consumed: bool,
+    // One attempt per observed profile on an exact arrival. A different
+    // verified profile may use its own permission; a reconnect is not a switch.
+    hybrid_startup_attempted:
+        std::collections::BTreeMap<u16, (crate::catalog::units::Unit, String)>,
+    #[cfg(windows)]
+    hybrid_legacy_startup_consumed: bool,
+    #[cfg(windows)]
+    // A failed preferences save must not rearm a revoked permission this run.
+    hybrid_startup_suppressed: Vec<HybridStartup>,
     #[cfg(windows)]
     hybrid_startup_inspected: Option<crate::catalog::units::Unit>,
     pub(super) native_tap: std::collections::BTreeMap<u16, (String, GateLease)>,
@@ -410,8 +431,8 @@ impl App {
             return false;
         };
         let game = match mode {
-            Value::FullscreenOnly => crate::foreground::gaming::active() == Some(true),
-            Value::GameOnly => self.games.game_open(),
+            Value::FullscreenOnly => crate::foreground::gaming::automatic_active() == Some(true),
+            Value::GameOnly => self.games.keyboard_game_open(),
             _ => false,
         };
         gaming::desired(mode, game) == Some(true)
@@ -475,28 +496,50 @@ impl App {
         let _ = self.release_keyboard_blocks();
     }
 
-    /// The explicit Stop action also revokes a remembered launch. Internal
-    /// releases (exit, disconnect and power transitions) must not erase it.
+    /// Explicit Stop revokes only this profile's remembered permission.
+    /// Internal releases must not erase permissions for other profiles.
     pub(super) fn user_stop_keyboard_blocks(&mut self) {
         #[cfg(windows)]
         let original = self
             .game_keys
             .hybrid_approval
             .as_ref()
-            .map(|approval| approval.scope().unit.pid);
+            .map(|approval| approval.scope().clone());
         self.stop_keyboard_blocks();
         #[cfg(windows)]
-        if let Some(pid) = original {
-            self.revoke_hybrid_startup(pid);
+        if let Some(scope) = original {
+            self.revoke_hybrid_permissions(|grant| grant.same_profile(scope.unit, &scope.profile));
         }
     }
 
     #[cfg(windows)]
-    pub(super) fn revoke_hybrid_startup(&mut self, pid: u16) {
-        if self.hybrid_startup_remembered(pid) {
-            self.game_keys.hybrid_startup_consumed = true;
-            self.save_hybrid_startup(None);
+    pub(super) fn revoke_hybrid_startup(&mut self, pid: u16, profile: &str) {
+        if let Some(unit) = self.hardware.arrival(pid) {
+            self.revoke_hybrid_permissions(|grant| grant.same_profile(unit, profile));
         }
+    }
+
+    #[cfg(windows)]
+    fn revoke_hybrid_permissions(&mut self, revoke: impl Fn(&HybridStartup) -> bool) -> bool {
+        let (mut removed, keep): (Vec<_>, Vec<_>) = self
+            .hybrid_profile_startups()
+            .iter()
+            .cloned()
+            .partition(&revoke);
+        let mut legacy = self.hybrid_legacy_startup().cloned();
+        if legacy.as_ref().is_some_and(revoke) {
+            removed.extend(legacy.take());
+        }
+        if removed.is_empty() {
+            return true;
+        }
+        // Suppress first, even when the file cannot be written.
+        for grant in removed {
+            if !self.game_keys.hybrid_startup_suppressed.contains(&grant) {
+                self.game_keys.hybrid_startup_suppressed.push(grant);
+            }
+        }
+        self.save_hybrid_startups(legacy, keep)
     }
 
     fn release_keyboard_blocks(&mut self) -> anyhow::Result<()> {
@@ -653,9 +696,33 @@ impl App {
             approval.keys() == shown_keys && approval.scope().profile == shown_profile,
             "Read or save the current Gaming Mode choices first."
         );
-        if remember || self.hybrid_startup_remembered(pid) {
+        let scope = approval.scope();
+        if remember {
+            let mut grants = self
+                .hybrid_profile_startups()
+                .iter()
+                .filter(|grant| !grant.same_profile(scope.unit, shown_profile))
+                .cloned()
+                .collect::<Vec<_>>();
+            grants.push(grant);
+            // Only this explicit gesture upgrades an old launch-only grant
+            // to a permission that can also follow profile changes.
+            let legacy = self
+                .hybrid_legacy_startup()
+                .filter(|grant| !grant.same_profile(scope.unit, shown_profile))
+                .cloned();
             ensure!(
-                self.save_hybrid_startup(remember.then_some(grant)),
+                self.save_hybrid_startups(legacy, grants),
+                "Could not save preferences."
+            );
+            self.game_keys
+                .hybrid_startup_suppressed
+                .retain(|grant| !grant.same_profile(scope.unit, shown_profile));
+        } else {
+            ensure!(
+                self.revoke_hybrid_permissions(|grant| {
+                    grant.same_profile(scope.unit, shown_profile)
+                }),
                 "Could not save preferences."
             );
         }
@@ -698,16 +765,23 @@ impl App {
 
     #[cfg(windows)]
     fn install_hybrid_approval(&mut self, approval: Approval) {
-        let pid = approval.scope().unit.pid;
-        self.game_keys.hybrid_startup_consumed = true;
+        let scope = approval.scope();
+        let pid = scope.unit.pid;
+        self.game_keys
+            .hybrid_startup_attempted
+            .insert(pid, (scope.unit, scope.profile.clone()));
+        self.game_keys.hybrid_legacy_startup_consumed = true;
         self.game_keys.hybrid_approval = Some(approval);
         self.game_keys.hybrid_poll = None;
         self.hardware.queue_read(pid);
     }
 
     #[cfg(windows)]
-    pub(super) fn hybrid_startup_remembered(&self, pid: u16) -> bool {
-        self.hybrid_startup().is_some_and(|grant| grant.pid == pid)
+    pub(super) fn hybrid_startup_remembered(&self, pid: u16, profile: &str) -> bool {
+        self.hardware.arrival(pid).is_some_and(|unit| {
+            self.hybrid_startups()
+                .any(|grant| grant.same_profile(unit, profile))
+        })
     }
 
     #[cfg(windows)]
@@ -715,48 +789,60 @@ impl App {
         if self.hybrid_opted_in(pid) {
             self.stop_keyboard_blocks();
         }
-        let Some(grant) = self.hybrid_startup() else {
-            return;
-        };
         // Both routes share a shortcut mask, but each has its own opt-in.
-        if grant.profile == profile
-            && (grant.pid == pid
-                || mask_changed
-                    && PRODUCTS.get(&pid).is_some_and(|p| {
-                        grant.references(crate::ui::profiles::Group::Catalog(p.model), profile)
-                    }))
-        {
-            self.revoke_hybrid_startup(grant.pid);
-        }
+        self.revoke_hybrid_permissions(|grant| {
+            grant.profile == profile
+                && (grant.pid == pid
+                    || mask_changed
+                        && PRODUCTS.get(&pid).is_some_and(|p| {
+                            grant.references(crate::ui::profiles::Group::Catalog(p.model), profile)
+                        }))
+        });
     }
 
     #[cfg(windows)]
     fn poll_hybrid_startup(&mut self, ctx: &Context) {
-        if self.game_keys.hybrid_startup_consumed || self.game_keys.hybrid_approval.is_some() {
+        if self.game_keys.hybrid_approval.is_some() {
             return;
         }
-        let Some(grant) = self.hybrid_startup() else {
-            return;
-        };
-        let pid = grant.pid;
-        if !crate::catalog::gaming::hybrid::test_connection(pid) {
-            self.game_keys.hybrid_startup_consumed = true;
+        // The hook has one owner. Do not choose arbitrarily between two
+        // simultaneously connected, remembered keyboards in this workspace.
+        let units = self
+            .hybrid_startups()
+            .filter(|grant| !self.game_keys.hybrid_startup_suppressed.contains(grant))
+            .filter_map(|grant| {
+                let pid = grant.pid;
+                self.hardware.arrival(pid).filter(|unit| {
+                    crate::catalog::gaming::hybrid::test_connection(pid)
+                        && unit.pid == pid
+                        && !unit.bluetooth
+                        && unit.folder() == grant.connection
+                        && self
+                            .hardware
+                            .connected
+                            .iter()
+                            .filter(|&&id| id == pid)
+                            .count()
+                            == 1
+                })
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if units.len() != 1 {
             return;
         }
-        let Some(unit) = self.hardware.arrival(pid).filter(|unit| {
-            unit.pid == pid
-                && !unit.bluetooth
-                && unit.folder() == grant.connection
-                && self
-                    .hardware
-                    .connected
-                    .iter()
-                    .filter(|&&id| id == pid)
-                    .count()
-                    == 1
-        }) else {
+        let Some(unit) = units.into_iter().next() else {
             return;
         };
+        let pid = unit.pid;
+        if self
+            .game_keys
+            .hybrid_startup_attempted
+            .get(&pid)
+            .is_some_and(|(previous, _)| *previous != unit)
+        {
+            // A reconnect/replacement is not evidence of a profile change.
+            return;
+        }
         if !self.shortcut_session_allowed()
             || self.devices.desktop_unavailable
             || !self.hardware.inventory_current
@@ -764,7 +850,7 @@ impl App {
             || self.welcome.is_some()
             || self.pending.is_some()
             || self.keyboard_block_status().is_some()
-            || self.hybrid_transition_busy(pid)
+            || self.game_keys.hybrid_transition.contains_key(&unit)
             || self.game_keys.hybrid.active_unit().is_some()
             || !self.game_keys.hybrid.available()
             || self.game_keys.hybrid.restoration_uncertain()
@@ -782,8 +868,8 @@ impl App {
             ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
-        // Do not infer the bank from saved profile data. Request a read
-        // once for this arrival when no live identity has been received.
+        // Request the current bank once, never infer its identity from saved
+        // data or from a profile selected in a preview.
         if !self.switching.identities.contains_key(&pid) {
             if self.game_keys.hybrid_startup_inspected != Some(unit) {
                 self.game_keys.hybrid_startup_inspected = Some(unit);
@@ -793,13 +879,41 @@ impl App {
             }
             return;
         }
-        // Scope mismatches consume this launch's attempt. A later manual
-        // profile change must never turn an earlier grant into a new start.
-        self.game_keys.hybrid_startup_consumed = true;
+        // Unlike profile permissions, a legacy grant gets only the first
+        // verified arrival attempt, even if the selected profile is ineligible.
+        let legacy_attempt = !self.game_keys.hybrid_legacy_startup_consumed;
+        self.game_keys.hybrid_legacy_startup_consumed = true;
+        let Some(scope) = self.hybrid_profile_scope(pid) else {
+            return;
+        };
+        if !self
+            .switching
+            .identities
+            .get(&pid)
+            .is_some_and(|identity| scope.slot == Some(identity.id) && identity.identifies_bank())
+        {
+            return;
+        }
+        if self
+            .game_keys
+            .hybrid_startup_attempted
+            .get(&pid)
+            .is_some_and(|(_, previous)| previous == &scope.profile)
+        {
+            return;
+        }
+        // Observe even an unapproved/disabled destination, so returning to
+        // a previously approved profile is a new attempt. Failed starts do
+        // not retry in a loop while that same profile stays selected.
+        self.game_keys
+            .hybrid_startup_attempted
+            .insert(pid, (unit, scope.profile.clone()));
         let Ok((approval, current)) = self.prepare_hybrid(pid) else {
             return;
         };
-        if self.hybrid_startup() == Some(&current) {
+        let remembered = self.hybrid_profile_startups().contains(&current)
+            || legacy_attempt && self.hybrid_legacy_startup() == Some(&current);
+        if remembered && !self.game_keys.hybrid_startup_suppressed.contains(&current) {
             self.install_hybrid_approval(approval);
         }
     }
@@ -850,7 +964,24 @@ impl App {
         &self,
         pid: u16,
     ) -> Option<(crate::catalog::gaming::hybrid::session::Scope, bool, bool)> {
-        use crate::catalog::gaming::hybrid::{self, session::Scope};
+        use crate::catalog::gaming::hybrid;
+        let scope = self.hybrid_profile_scope(pid)?;
+        let product = PRODUCTS.get(&pid)?;
+        let set = self.library.products.get(&product.model)?;
+        let prefs = set.preferences.get(&scope.profile)?;
+        if !hybrid::enabled_for(pid, prefs) {
+            return None;
+        }
+        let (tab, close) = hybrid::shortcuts(prefs);
+        Some((scope, tab, close))
+    }
+
+    #[cfg(windows)]
+    fn hybrid_profile_scope(
+        &self,
+        pid: u16,
+    ) -> Option<crate::catalog::gaming::hybrid::session::Scope> {
+        use crate::catalog::gaming::hybrid::session::Scope;
         if !self.shortcut_session_allowed()
             || self.game_keys.hybrid_power_blocked
             || self.switching_busy()
@@ -882,20 +1013,11 @@ impl App {
         } else {
             None
         };
-        let prefs = set.preferences.get(&set.selected)?;
-        if !hybrid::enabled_for(pid, prefs) {
-            return None;
-        }
-        let (tab, close) = hybrid::shortcuts(prefs);
-        Some((
-            Scope {
-                unit,
-                profile: set.selected.clone(),
-                slot,
-            },
-            tab,
-            close,
-        ))
+        Some(Scope {
+            unit,
+            profile: set.selected.clone(),
+            slot,
+        })
     }
     #[cfg(windows)]
     pub(super) fn hybrid_opted_in(&self, pid: u16) -> bool {
@@ -1433,7 +1555,11 @@ impl App {
                 self.game_keys.hybrid_transition.insert(unit, transition);
                 continue;
             }
-            if !self.hybrid_opted_in(unit.pid) {
+            if !self.hybrid_opted_in(unit.pid)
+                && !self
+                    .hybrid_startups()
+                    .any(|grant| grant.pid == unit.pid && grant.connection == unit.folder())
+            {
                 continue;
             }
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -2622,7 +2748,7 @@ pub(in crate::ui) mod hybrid_transition_tests {
         first.test_desktop(&dir);
         first.hardware.inventory_current = true;
         start(&mut first, pid)?;
-        assert!(first.hybrid_startup().is_none());
+        assert!(first.hybrid_startups().next().is_none());
         first.stop_keyboard_blocks();
         first.arm_hybrid_choice(
             pid,
@@ -2630,7 +2756,7 @@ pub(in crate::ui) mod hybrid_transition_tests {
             crate::game_input::blocking::hybrid::keys(true, false),
             true,
         )?;
-        assert!(first.hybrid_startup_remembered(pid));
+        assert!(first.hybrid_startup_remembered(pid, "Default"));
         first.stop_keyboard_blocks();
 
         let mut next = keyboard(pid);
@@ -2640,7 +2766,7 @@ pub(in crate::ui) mod hybrid_transition_tests {
         next.hardware.arrivals.clear();
         next.poll_hybrid_startup(&ctx);
         assert!(next.hybrid_desired().is_none());
-        assert!(!next.game_keys.hybrid_startup_consumed);
+        assert!(next.game_keys.hybrid_startup_attempted.is_empty());
         next.hardware
             .arrivals
             .insert(pid, Unit::new(pid, b"keyboard", 2));
@@ -2649,13 +2775,173 @@ pub(in crate::ui) mod hybrid_transition_tests {
         // Authorization alone does not start the physical input session.
         assert!(next.game_keys.hybrid.active_unit().is_none());
         next.user_stop_keyboard_blocks();
-        assert!(next.hybrid_startup().is_none());
+        assert!(next.hybrid_startups().next().is_none());
 
         let mut stopped = keyboard(pid);
         stopped.test_desktop(&dir);
         stopped.hardware.inventory_current = true;
         stopped.poll_hybrid_startup(&ctx);
         assert!(stopped.hybrid_desired().is_none());
+        Ok(())
+    }
+
+    // Simulate the verified bank and local selection that the shared
+    // switching::switched path publishes for both manual and game changes.
+    fn selected_bank(app: &mut App, pid: u16, profile: &str, id: u8) {
+        let set = app.library.products.get_mut(&PRODUCTS[&pid].model).unwrap();
+        set.selected = profile.into();
+        let slot = Slot {
+            id,
+            label: profile.into(),
+            identity: Some([id; 16]),
+        };
+        set.link_slot(id, None, profile.into());
+        set.stored_slots.insert(id, slot.clone());
+        app.switching.observe(pid, id, Some(slot));
+        app.review_changed_links();
+    }
+
+    #[test]
+    fn reviewed_profiles_rearm_after_a_confirmed_switch_and_game_return() -> anyhow::Result<()> {
+        use crate::game_input::blocking::hybrid::keys;
+        let dir = tempfile::tempdir()?;
+        let pid = 0x02b3;
+        let ctx = Context::default();
+        let mut app = keyboard(pid);
+        app.test_desktop(&dir);
+        app.hardware.inventory_current = true;
+        app.arm_hybrid_choice(pid, "Default", keys(true, false), true)?;
+        let model = PRODUCTS[&pid].model;
+        let set = app.library.products.get_mut(&model).unwrap();
+        set.copy_active("Game".into(), false);
+        set.preferences.get_mut("Game").unwrap().insert(
+            preference_key("Customize", gaming::TITLE, gaming::hybrid::ALT_TAB),
+            Preference::Toggle(false),
+        );
+        set.preferences.get_mut("Game").unwrap().insert(
+            preference_key("Customize", gaming::TITLE, gaming::hybrid::ALT_F4),
+            Preference::Toggle(true),
+        );
+        set.copy_active("Unapproved".into(), false);
+        selected_bank(&mut app, pid, "Game", 2);
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_none());
+        // A copied toggle is not a permission. Review this exact new bank.
+        app.arm_hybrid_choice(pid, "Game", keys(false, true), true)?;
+        assert_eq!(app.hybrid_profile_startups().len(), 2);
+        assert!(app.hybrid_startup_remembered(pid, "Default"));
+        assert!(app.hybrid_startup_remembered(pid, "Game"));
+
+        selected_bank(&mut app, pid, "Default", 1);
+        let unit = app.hardware.arrival(pid).unwrap();
+        let now = Instant::now();
+        let transition = HybridTransition::settle(now, false);
+        app.game_keys.hybrid_transition.insert(unit, transition);
+        app.advance_hybrid_transitions(&ctx);
+        assert_eq!(
+            app.game_keys.hybrid_transition.get(&unit),
+            Some(&transition)
+        );
+        // No new authorization while cleanup/readback is pending.
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_none());
+        let later = now + Duration::from_millis(600);
+        assert_eq!(transition.advance(later, Some((later, true))), None);
+        app.game_keys.hybrid_transition.remove(&unit);
+        app.poll_hybrid_startup(&ctx);
+        assert_eq!(app.hybrid_desired().unwrap().keys(), keys(true, false));
+
+        selected_bank(&mut app, pid, "Unapproved", 3);
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_none());
+        selected_bank(&mut app, pid, "Game", 2);
+        app.poll_hybrid_startup(&ctx);
+        assert_eq!(app.hybrid_desired().unwrap().keys(), keys(false, true));
+        // Stop removes only this profile's permission.
+        app.user_stop_keyboard_blocks();
+        assert!(!app.hybrid_startup_remembered(pid, "Game"));
+        assert!(app.hybrid_startup_remembered(pid, "Default"));
+        selected_bank(&mut app, pid, "Default", 1);
+        app.poll_hybrid_startup(&ctx);
+        assert_eq!(app.hybrid_desired().unwrap().keys(), keys(true, false));
+        selected_bank(&mut app, pid, "Game", 2);
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_none());
+        assert!(app.game_keys.hybrid.active_unit().is_none());
+
+        let mut reopened = keyboard(pid);
+        reopened.test_desktop(&dir);
+        assert_eq!(reopened.hybrid_profile_startups().len(), 1);
+        assert!(reopened.hybrid_startup_remembered(pid, "Default"));
+        Ok(())
+    }
+
+    #[test]
+    fn launch_only_permission_requires_an_explicit_profile_upgrade() -> anyhow::Result<()> {
+        use crate::game_input::blocking::hybrid::keys;
+        let dir = tempfile::tempdir()?;
+        let pid = 0x02b4;
+        let ctx = Context::default();
+        let mut app = keyboard(pid);
+        app.test_desktop(&dir);
+        app.hardware.inventory_current = true;
+        let (_, old) = app.prepare_hybrid(pid)?;
+        assert!(app.save_hybrid_startups(Some(old), Vec::new()));
+        // Old files can still start exactly the reviewed bank on launch.
+        let mut app = keyboard(pid);
+        app.test_desktop(&dir);
+        app.hardware.inventory_current = true;
+        assert!(app.hybrid_legacy_startup().is_some());
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_some());
+        app.library
+            .products
+            .get_mut(&PRODUCTS[&pid].model)
+            .unwrap()
+            .copy_active("Unapproved".into(), false);
+        selected_bank(&mut app, pid, "Unapproved", 2);
+        app.poll_hybrid_startup(&ctx);
+        selected_bank(&mut app, pid, "Default", 1);
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_none());
+        // The new reviewed button explicitly permits profile reentry.
+        app.arm_hybrid_choice(pid, "Default", keys(true, false), true)?;
+        assert!(app.hybrid_legacy_startup().is_none());
+        assert_eq!(app.hybrid_profile_startups().len(), 1);
+        selected_bank(&mut app, pid, "Unapproved", 2);
+        app.poll_hybrid_startup(&ctx);
+        selected_bank(&mut app, pid, "Default", 1);
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_permission_revocation_cannot_rearm_on_profile_return() -> anyhow::Result<()> {
+        use crate::game_input::blocking::hybrid::keys;
+        let dir = tempfile::tempdir()?;
+        let pid = 0x02b4;
+        let ctx = Context::default();
+        let mut app = keyboard(pid);
+        app.test_desktop(&dir);
+        app.hardware.inventory_current = true;
+        app.arm_hybrid_choice(pid, "Default", keys(true, false), true)?;
+        let set = app.library.products.get_mut(&PRODUCTS[&pid].model).unwrap();
+        set.copy_active("Game".into(), false);
+        selected_bank(&mut app, pid, "Game", 2);
+        app.arm_hybrid_choice(pid, "Game", keys(true, false), true)?;
+        let file = dir.path().join("desktop.json");
+        let initial = std::fs::read(&file)?;
+        std::fs::write(&file, b"{}")?;
+        app.user_stop_keyboard_blocks();
+        assert!(app.hybrid_startup_remembered(pid, "Game"));
+        std::fs::write(&file, initial)?;
+        selected_bank(&mut app, pid, "Default", 1);
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_some());
+        selected_bank(&mut app, pid, "Game", 2);
+        app.poll_hybrid_startup(&ctx);
+        assert!(app.hybrid_desired().is_none());
         Ok(())
     }
 
@@ -2677,12 +2963,12 @@ pub(in crate::ui) mod hybrid_transition_tests {
         std::fs::write(&file, b"{}")?;
         app.user_stop_keyboard_blocks();
         assert!(app.hybrid_desired().is_none());
-        assert!(app.hybrid_startup_remembered(pid));
-        assert!(app.game_keys.hybrid_startup_consumed);
+        assert!(app.hybrid_startup_remembered(pid, "Default"));
+        assert!(app.game_keys.hybrid_startup_attempted.contains_key(&pid));
         assert_eq!(std::fs::read(&file)?, b"{}");
         std::fs::write(&file, initial)?;
-        app.revoke_hybrid_startup(pid);
-        assert!(app.hybrid_startup().is_none());
+        app.revoke_hybrid_startup(pid, "Default");
+        assert!(app.hybrid_startups().next().is_none());
         Ok(())
     }
 
@@ -2699,12 +2985,12 @@ pub(in crate::ui) mod hybrid_transition_tests {
             true,
         )?;
         app.hybrid_choices_changed(0x02b3, "Default", false);
-        assert!(app.hybrid_startup_remembered(pid));
+        assert!(app.hybrid_startup_remembered(pid, "Default"));
         app.hybrid_choices_changed(0x02b3, "Default", true);
-        assert!(app.hybrid_startup().is_none());
+        assert!(app.hybrid_startups().next().is_none());
         let mut next = keyboard(pid);
         next.test_desktop(&dir);
-        assert!(next.hybrid_startup().is_none());
+        assert!(next.hybrid_startups().next().is_none());
         Ok(())
     }
 

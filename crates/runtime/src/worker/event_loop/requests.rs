@@ -134,7 +134,13 @@ impl EventLoop<'_> {
                 job: Job::AudioGames(game),
                 ..
             } => {
-                state.extra.audio_games(
+                state.extra.audio_games(game, &send);
+            }
+            Request {
+                job: Job::GamingGames(game),
+                ..
+            } => {
+                state.extra.gaming_games(
                     game,
                     &hybrid_automatic_scope(&state.arrivals, &state.radios, &self.input_modes),
                     &send,

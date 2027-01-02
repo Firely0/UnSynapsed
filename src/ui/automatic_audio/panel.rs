@@ -112,12 +112,14 @@ impl App {
                         settings.gaming_enabled = Some(gaming_enabled);
                     }
                 });
-                let (rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
-                help(
-                    ui,
-                    rect.center(),
-                    tr("Apply only when Gaming Mode is active"),
-                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+                    help(
+                        ui,
+                        rect.center(),
+                        tr("Follow fullscreen and borderless fullscreen apps, respecting shared exceptions."),
+                    );
+                });
             });
             // Keep each gaming list an ordered subset of its ordinary list,
             // even when normal priorities are edited while gaming is off.
@@ -307,9 +309,19 @@ pub(super) fn direction(
         heading(ui);
         caption(ui, automatic);
     }
-    if state.policy.paused(gaming) {
+    let keeping = !gaming && state.policy.keeping();
+    if !gaming && state.mode == Some(true) {
+        caption(ui, tr("Managed by Gaming Mode"));
+    } else if keeping || state.policy.paused(gaming) {
         ui.horizontal_wrapped(|ui| {
-            caption(ui, tr("Paused"));
+            caption(
+                ui,
+                if keeping {
+                    tr("Keeping gaming device")
+                } else {
+                    tr("Paused")
+                },
+            );
             if !writing && ui.link(tr("Check again")).clicked() {
                 state.policy.rearm(gaming);
                 state.next = None;

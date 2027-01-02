@@ -177,6 +177,7 @@ pub(super) struct Devices {
     cooling: BTreeMap<u16, system::cooling::session::Rule>,
     fans: BTreeMap<u16, crate::catalog::vent::session::Rule>,
     game: bool,
+    gaming_game: bool,
     presets: crate::catalog::game_audio::Bank,
 }
 
@@ -803,10 +804,10 @@ impl Devices {
             let game = if change.next == crate::catalog::Value::FullscreenOnly {
                 // Do not replace an existing rule or write a guessed state
                 // when the foreground query fails.
-                foreground::gaming::active()
+                foreground::gaming::automatic_active()
                     .context("Could not read fullscreen state. Try again.")?
             } else {
-                self.game
+                self.gaming_game
             };
             let prior = self.gaming.remove(&pid);
             match crate::catalog::gaming::Rule::select(self.get(pid), prior, change, game) {
@@ -891,7 +892,7 @@ impl Devices {
             let target = if rule.fullscreen() {
                 fullscreen
             } else if linked || self.hybrid_deferred.contains_key(&pid) {
-                Some(self.game)
+                Some(self.gaming_game)
             } else {
                 None
             };
@@ -945,22 +946,28 @@ impl Devices {
             .hybrid_deferred
             .keys()
             .any(|pid| self.gaming.get(pid).is_some_and(|rule| rule.fullscreen()))
-            .then(foreground::gaming::active)
+            .then(foreground::gaming::automatic_active)
             .flatten();
         self.advance_gaming(false, fullscreen, scope, send);
     }
 
-    pub fn audio_games(
+    pub fn gaming_games(
         &mut self,
         game: bool,
         scope: &impl Fn(u16) -> (Option<Unit>, Option<Unit>),
         send: &impl Fn(Reply),
     ) {
+        if self.gaming_game != game {
+            self.gaming_game = game;
+            self.advance_gaming(true, None, scope, send);
+        }
+    }
+
+    pub fn audio_games(&mut self, game: bool, send: &impl Fn(Reply)) {
         if self.game == game {
             return;
         }
         self.game = game;
-        self.advance_gaming(true, None, scope, send);
         for (pid, mut rule) in std::mem::take(&mut self.latency) {
             match rule.transition(self.get(pid), game) {
                 Ok(()) => {
@@ -1434,13 +1441,10 @@ impl Devices {
             self.switched(pid, slot, key, send);
         }
         let fullscreen = self.gaming.values().any(|rule| rule.fullscreen());
-        let observation = if fullscreen || !self.policies.is_empty() {
-            foreground::polling_observation(foreground::gaming::has_folders())
-        } else {
-            None
-        };
-        // Both automatic features share the filtered fullscreen observation.
-        let gaming = foreground::gaming::decision(observation.as_ref());
+        // All fullscreen automatic features share the current focus policy.
+        let gaming = (fullscreen || !self.policies.is_empty())
+            .then(foreground::gaming::automatic_active)
+            .flatten();
         if !self.policies.is_empty() {
             self.rates(gaming, send);
         }

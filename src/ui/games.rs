@@ -160,6 +160,60 @@ struct Held {
     selected: Slot,
     overlay: Option<Box<Overlay>>,
 }
+/// Keyboard Gaming Mode may hold a previously active Linked Games rule
+/// without holding its profile, input, lighting or audio associations.
+#[derive(Default)]
+struct LinkedGaming {
+    held: BTreeMap<String, LinkedGamingOwner>,
+}
+
+struct LinkedGamingOwner {
+    program: Option<std::path::PathBuf>,
+    pending: Option<Instant>,
+}
+
+impl LinkedGaming {
+    fn update(
+        &mut self,
+        games: &crate::games::Games,
+        active: &[String],
+        running: &[String],
+        return_on_focus_loss: bool,
+        now: Instant,
+    ) -> bool {
+        if return_on_focus_loss {
+            self.held.clear();
+            return !active.is_empty();
+        }
+        self.held.retain(|key, owner| {
+            if !games
+                .get(key)
+                .is_some_and(|game| !game.removed && game.program == owner.program)
+            {
+                return false;
+            }
+            if running.contains(key) {
+                owner.pending = None;
+                return true;
+            }
+            active.contains(key) || owner.pending.is_some_and(|deadline| now < deadline)
+        });
+        for key in active {
+            if let Some(game) = games.get(key).filter(|game| !game.removed) {
+                // Focus may be observed just before the asynchronous process
+                // monitor sees the launch. Allow it to finish the first scan.
+                self.held
+                    .entry(key.clone())
+                    .or_insert_with(|| LinkedGamingOwner {
+                        program: game.program.clone(),
+                        pending: (!running.contains(key)).then(|| now + Duration::from_secs(2)),
+                    });
+            }
+        }
+        !self.held.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     draft: Draft,
@@ -170,6 +224,11 @@ pub(super) struct State {
     restore_after: Option<Instant>,
     pub(super) focus: Option<std::path::PathBuf>,
     audio_game: bool,
+    gaming_game: bool,
+    keyboard_active: bool,
+    keyboard_links: LinkedGaming,
+    #[cfg(windows)]
+    keyboard_policy_revision: u64,
     presets: crate::catalog::game_audio::Request,
     mixes: crate::catalog::game_audio::Rules,
     covers: covers::Cache,
@@ -279,6 +338,9 @@ impl State {
     }
     pub(super) fn game_open(&self) -> bool {
         !self.monitor.failed && !self.active.is_empty()
+    }
+    pub(super) fn keyboard_game_open(&self) -> bool {
+        !self.monitor.failed && self.keyboard_active
     }
     pub(super) fn disconnected(&mut self, pid: u16) {
         // A replacement on the same route might reuse every slot number.
@@ -538,11 +600,22 @@ impl App {
             && self.games.focus_poll.is_none()
             && self.games.monitor.running.is_empty()
             && !self.games.audio_game
+            && !self.games.gaming_game
+            && !self.games.keyboard_active
             && self.games.presets.is_empty()
             && self.games.mixes.is_empty()
             && !self.studio.has_game_links()
         {
             return;
+        }
+        let return_on_focus_loss = self.gaming_return_on_focus_loss();
+        #[cfg(windows)]
+        {
+            let (_, revision) = crate::foreground::gaming::focus_policy();
+            if self.games.keyboard_policy_revision != revision {
+                self.games.keyboard_policy_revision = revision;
+                self.games.keyboard_links = LinkedGaming::default();
+            }
         }
         let games = self.desk.game_links();
         self.games.monitor.poll(&self.wake, games);
@@ -552,6 +625,15 @@ impl App {
         if let Some(delay) = self.games.sample_focus(ctx, games, &self.wake) {
             ctx.request_repaint_after(delay);
             return;
+        }
+        if !self.games.monitor.failed {
+            self.games.keyboard_active = self.games.keyboard_links.update(
+                games,
+                &self.games.active,
+                &self.games.monitor.running,
+                return_on_focus_loss,
+                Instant::now(),
+            );
         }
         if self.assignment_pending()
             || self.games.monitor.failed
@@ -574,6 +656,17 @@ impl App {
                 return;
             }
             self.games.audio_game = playing;
+        }
+        if self.games.gaming_game != self.games.keyboard_active {
+            if self
+                .worker
+                .submit(Job::GamingGames(self.games.keyboard_active))
+                .is_err()
+            {
+                self.worker_stopped();
+                return;
+            }
+            self.games.gaming_game = self.games.keyboard_active;
         }
         for s in self.next_game_slots() {
             self.request_switch(s);
@@ -1648,5 +1741,43 @@ mod draft_device_tests {
         assert_eq!(game.scenes[&b], "Changed");
         assert_eq!(game.local_approval, None);
         assert!(!restore_device_draft(&mut game, &previous, 0x1234));
+    }
+}
+
+#[cfg(test)]
+mod linked_gaming_policy_tests {
+    use super::*;
+
+    #[test]
+    fn focus_loss_policy_only_holds_previously_active_links() {
+        let mut games = crate::games::Games::from([
+            ("game.exe".into(), Game::new_link()),
+            ("other.exe".into(), Game::new_link()),
+        ]);
+        let mut mode = LinkedGaming::default();
+        let now = Instant::now();
+        let running = ["game.exe".into(), "other.exe".into()];
+        let active = ["game.exe".into()];
+        assert!(!mode.update(&games, &[], &running, false, now));
+        assert!(mode.update(&games, &active, &running, false, now));
+        assert!(mode.update(&games, &[], &running, false, now));
+        assert!(!mode.update(&games, &[], &running[1..], false, now));
+        assert!(mode.update(&games, &active, &running, false, now));
+        assert!(!mode.update(&games, &[], &running, true, now));
+        assert!(!mode.update(&games, &[], &running, false, now));
+        assert!(mode.update(&games, &active, &running, false, now));
+        games.get_mut("game.exe").unwrap().removed = true;
+        assert!(!mode.update(&games, &[], &running, false, now));
+    }
+
+    #[test]
+    fn focus_can_arrive_before_the_process_monitor() {
+        let games = crate::games::Games::from([("game.exe".into(), Game::new_link())]);
+        let mut mode = LinkedGaming::default();
+        let now = Instant::now();
+        let active = ["game.exe".into()];
+        assert!(mode.update(&games, &active, &[], false, now));
+        assert!(mode.update(&games, &[], &[], false, now + Duration::from_secs(1)));
+        assert!(!mode.update(&games, &[], &[], false, now + Duration::from_secs(3)));
     }
 }

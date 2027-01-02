@@ -20,6 +20,18 @@ pub struct Change {
     pub current: Key,
     pub(super) roles: Roles,
 }
+#[cfg(feature = "test-support")]
+impl Change {
+    /// Simulate an already verified OS default change without touching audio.
+    pub fn confirmed_for_test(old: Key, current: Key) -> Self {
+        Self {
+            old,
+            current,
+            roles: Roles::PrimaryOnly,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Read,

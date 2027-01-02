@@ -118,10 +118,13 @@ struct Preferences {
     automatic_audio: crate::catalog::levels::outputs::automatic::Settings,
     #[serde(skip_serializing_if = "Option::is_none")]
     hybrid_startup: Option<crate::ui::game_keys::HybridStartup>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hybrid_profile_startups: Vec<crate::ui::game_keys::HybridStartup>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     gaming_fullscreen_exceptions: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     gaming_fullscreen_folders: std::collections::BTreeSet<String>,
+    gaming_return_on_focus_loss: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     local_api: Option<crate::local_api::Config>,
     #[serde(flatten)]
@@ -245,8 +248,10 @@ impl Default for Preferences {
             schema_version: 1,
             automatic_audio: Default::default(),
             hybrid_startup: None,
+            hybrid_profile_startups: Vec::new(),
             gaming_fullscreen_exceptions: Default::default(),
             gaming_fullscreen_folders: Default::default(),
+            gaming_return_on_focus_loss: false,
             local_api: None,
             extensions: Default::default(),
             language: None,
@@ -376,6 +381,15 @@ impl Preferences {
             value.schema_version
         );
         value.dashboard.sanitize();
+        ensure!(
+            crate::ui::game_keys::HybridStartup::valid_all(
+                value
+                    .hybrid_startup
+                    .iter()
+                    .chain(&value.hybrid_profile_startups)
+            ),
+            "Invalid Advanced Shortcut Control permissions"
+        );
         ensure!(
             crate::foreground::gaming::valid_rules(
                 &value.gaming_fullscreen_exceptions,
@@ -882,6 +896,7 @@ impl App {
                         crate::foreground::gaming::replace(
                             &data.gaming_fullscreen_exceptions,
                             &data.gaming_fullscreen_folders,
+                            data.gaming_return_on_focus_loss,
                         );
                     }
                 }
@@ -1525,17 +1540,39 @@ impl App {
         self.store_preferences(next)
     }
     #[cfg(windows)]
-    pub(in crate::ui) fn hybrid_startup(&self) -> Option<&crate::ui::game_keys::HybridStartup> {
+    pub(in crate::ui) fn hybrid_legacy_startup(
+        &self,
+    ) -> Option<&crate::ui::game_keys::HybridStartup> {
         self.desk.prefs.data.hybrid_startup.as_ref()
     }
 
     #[cfg(windows)]
-    pub(in crate::ui) fn save_hybrid_startup(
+    pub(in crate::ui) fn hybrid_profile_startups(&self) -> &[crate::ui::game_keys::HybridStartup] {
+        &self.desk.prefs.data.hybrid_profile_startups
+    }
+
+    #[cfg(windows)]
+    pub(in crate::ui) fn hybrid_startups(
+        &self,
+    ) -> impl Iterator<Item = &crate::ui::game_keys::HybridStartup> {
+        self.hybrid_legacy_startup()
+            .into_iter()
+            .chain(self.hybrid_profile_startups())
+    }
+
+    #[cfg(windows)]
+    pub(in crate::ui) fn save_hybrid_startups(
         &mut self,
-        grant: Option<crate::ui::game_keys::HybridStartup>,
+        legacy: Option<crate::ui::game_keys::HybridStartup>,
+        grants: Vec<crate::ui::game_keys::HybridStartup>,
     ) -> bool {
+        if !crate::ui::game_keys::HybridStartup::valid_all(legacy.iter().chain(&grants)) {
+            self.info("Could not save preferences.");
+            return false;
+        }
         let mut next = self.desk.prefs.data.clone();
-        next.hybrid_startup = grant;
+        next.hybrid_startup = legacy;
+        next.hybrid_profile_startups = grants;
         self.store_preferences(next)
     }
 
@@ -1815,11 +1852,13 @@ impl App {
         if self.devices.current.is_none()
             && !unsynapsed_engine::TEST_SUPPORT
             && (data.gaming_fullscreen_exceptions != previous.gaming_fullscreen_exceptions
-                || data.gaming_fullscreen_folders != previous.gaming_fullscreen_folders)
+                || data.gaming_fullscreen_folders != previous.gaming_fullscreen_folders
+                || data.gaming_return_on_focus_loss != previous.gaming_return_on_focus_loss)
         {
             crate::foreground::gaming::replace(
                 &data.gaming_fullscreen_exceptions,
                 &data.gaming_fullscreen_folders,
+                data.gaming_return_on_focus_loss,
             );
         }
         if data.timelines != previous.timelines {
@@ -2133,12 +2172,44 @@ impl App {
         self.store_preserving_status(next)
     }
 
+    pub(in crate::ui) fn gaming_return_on_focus_loss(&self) -> bool {
+        if self.devices.current.is_some() && !unsynapsed_engine::TEST_SUPPORT {
+            crate::foreground::gaming::return_on_focus_loss()
+        } else {
+            !cfg!(windows) || self.desk.prefs.data.gaming_return_on_focus_loss
+        }
+    }
+
+    #[cfg(windows)]
+    fn save_gaming_return_on_focus_loss(&mut self, enabled: bool) -> bool {
+        if self.devices.current.is_some() || self.devices.desktop_unavailable {
+            return false;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        next.gaming_return_on_focus_loss = enabled;
+        self.store_preserving_status(next)
+    }
+
     fn gaming_mode_settings(&mut self, ui: &mut Ui) {
         if self.devices.current.is_some() || self.devices.desktop_unavailable {
             return;
         }
         card(ui, |ui| {
             heading(ui, tr("Gaming Mode"));
+            #[cfg(windows)]
+            {
+                let mut enabled = self.gaming_return_on_focus_loss();
+                if field_switch(ui, &mut enabled, tr("Restore on focus loss")).changed() {
+                    self.save_gaming_return_on_focus_loss(enabled);
+                }
+                caption(
+                    ui,
+                    tr(
+                        "Applies to automatic Gaming Mode, Smart Polling and Gaming Audio. When off, keep the active mode until the triggering program exits.",
+                    ),
+                );
+                ui.separator();
+            }
             ui.label(tr("Fullscreen exceptions (all devices)"));
             self.fullscreen_exception_controls(ui);
         });
@@ -5410,6 +5481,14 @@ mod tests {
                 );
                 let save = text_rects(&frame, tr("Save changes"));
                 assert_eq!(save.len(), 1);
+                #[cfg(windows)]
+                {
+                    let policy = text_rects(&frame, tr("Restore on focus loss"));
+                    assert_eq!(policy.len(), 1);
+                    assert!(gaming[0].bottom() < policy[0].top());
+                    assert!(save[0].top() - gaming[0].bottom() < 540.);
+                }
+                #[cfg(not(windows))]
                 assert!(save[0].top() - gaming[0].bottom() < 420.);
                 assert!(text_rects(&frame, tr("Add application")).is_empty());
                 assert_eq!(text_rects(&frame, tr("Add folder")).len(), 1);
@@ -5456,6 +5535,34 @@ mod tests {
         assert_eq!(reopened.fullscreen_exceptions(), &names);
         assert_eq!(reopened.desk.prefs.data.gaming_fullscreen_folders, folders);
         Ok(())
+    }
+
+    #[test]
+    fn gaming_focus_policy_defaults_to_hold_and_round_trips() {
+        let mut prefs = Preferences::default();
+        assert!(!prefs.gaming_return_on_focus_loss);
+        prefs.gaming_return_on_focus_loss = true;
+        let bytes = serde_json::to_vec(&prefs).unwrap();
+        assert!(
+            Preferences::decode(Some(&bytes))
+                .unwrap()
+                .gaming_return_on_focus_loss
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gaming_focus_policy_is_saved_without_a_connected_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        assert!(!app.gaming_return_on_focus_loss());
+        assert!(app.save_gaming_return_on_focus_loss(true));
+        let mut reopened = App::workspace(&Context::default());
+        reopened.test_desktop(&dir);
+        assert!(reopened.gaming_return_on_focus_loss());
+        assert!(reopened.save_gaming_return_on_focus_loss(false));
+        assert!(!reopened.gaming_return_on_focus_loss());
     }
 
     #[test]

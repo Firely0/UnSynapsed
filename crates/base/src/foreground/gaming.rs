@@ -1,4 +1,4 @@
-//! Desktop-wide exceptions for automatic fullscreen Gaming Mode and Smart Polling.
+//! Desktop-wide exceptions for automatic fullscreen Gaming Mode, Smart Polling and audio.
 //! Keep raw fullscreen observations available to independent features.
 use std::collections::BTreeSet;
 
@@ -174,22 +174,32 @@ fn matches_name(name: &str, pattern: &str) -> bool {
 struct Exceptions {
     names: BTreeSet<String>,
     folders: BTreeSet<String>,
+    return_on_focus_loss: bool,
+    policy_revision: u64,
 }
 
 static EXCEPTIONS: std::sync::LazyLock<std::sync::RwLock<Exceptions>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Publish only checked, saved desktop preferences, shared by all workers.
-pub fn replace(names: &BTreeSet<String>, folders: &BTreeSet<String>) {
+pub fn replace(names: &BTreeSet<String>, folders: &BTreeSet<String>, return_on_focus_loss: bool) {
     if valid_rules(names, folders) {
         let native_folders = folders
             .iter()
             .filter(|folder| path_key(folder, cfg!(windows)).is_some())
             .cloned()
             .collect();
-        *EXCEPTIONS.write().unwrap_or_else(|e| e.into_inner()) = Exceptions {
+        let mut saved = EXCEPTIONS.write().unwrap_or_else(|e| e.into_inner());
+        let policy_revision = if saved.return_on_focus_loss != return_on_focus_loss {
+            saved.policy_revision.wrapping_add(1)
+        } else {
+            saved.policy_revision
+        };
+        *saved = Exceptions {
             names: names.clone(),
             folders: native_folders,
+            return_on_focus_loss,
+            policy_revision,
         };
     }
 }
@@ -231,15 +241,39 @@ fn allows(full: bool, name: &str, exceptions: &BTreeSet<String>) -> bool {
 /// Filter a single observation without changing the raw fullscreen result.
 pub fn decision(observation: Option<&super::FullscreenObservation>) -> Option<bool> {
     let observation = observation?;
+    Some(observation.full && allowed(&observation.name, observation.executable.as_deref()))
+}
+
+fn allowed(name: &str, path: Option<&std::path::Path>) -> bool {
     let exceptions = EXCEPTIONS.read().unwrap_or_else(|e| e.into_inner());
-    Some(
-        allows(observation.full, &observation.name, &exceptions.names)
-            && allows_path(
-                observation.executable.as_deref(),
-                &exceptions.folders,
-                cfg!(windows),
-            ),
-    )
+    allows(true, name, &exceptions.names) && allows_path(path, &exceptions.folders, cfg!(windows))
+}
+
+#[cfg(windows)]
+pub(super) fn session_allowed(name: &str, path: &std::path::Path) -> bool {
+    allowed(name, Some(path))
+}
+
+/// The saved desktop policy also governs retained device workspaces.
+pub fn return_on_focus_loss() -> bool {
+    !cfg!(windows)
+        || EXCEPTIONS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .return_on_focus_loss
+}
+
+/// The revision lets consumers discard held sessions after a policy change.
+#[cfg(windows)]
+pub fn focus_policy() -> (bool, u64) {
+    let saved = EXCEPTIONS.read().unwrap_or_else(|e| e.into_inner());
+    (saved.return_on_focus_loss, saved.policy_revision)
+}
+
+/// For automatic Gaming Mode, use the same global policy as polling and audio.
+/// Keep active() as the raw focus-only gate for unrelated scoped input.
+pub fn automatic_active() -> Option<bool> {
+    super::polling_active().map(|(full, _)| full)
 }
 
 pub fn active() -> Option<bool> {

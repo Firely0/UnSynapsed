@@ -308,6 +308,8 @@ impl Preferences {
         {
             self.hybrid_startup = None;
         }
+        self.hybrid_profile_startups
+            .retain(|grant| !grant.references(group, old));
         self.active_profiles
             .retain(|unit, choice| choice.follow(unit, group, old, new));
         if let Group::Dedicated(target) = group {

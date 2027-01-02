@@ -53,9 +53,9 @@ fn shortcut_permission_cannot_follow_a_rename_or_a_recreated_name() -> Result<()
         let mut prefs = before.desktop.clone();
         prefs.follow_profile(&before, Group::Catalog(NAGA_V2), "Default", new);
         prefs.follow_profile(&before, group, "Other", new);
-        assert!(prefs.hybrid_startup.is_some());
+        assert!(!prefs.hybrid_profile_startups.is_empty());
         prefs.follow_profile(&before, group, "Default", new);
-        assert!(prefs.hybrid_startup.is_none());
+        assert!(prefs.hybrid_profile_startups.is_empty());
     }
     Ok(())
 }

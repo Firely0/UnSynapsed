@@ -1306,18 +1306,33 @@ impl Switcher {
             // wire protocol. All confirmed high-speed overrides use zero.
             self.check_saved(link)?;
             let previous = Value::Polling(self.current);
+            let actual = self.live(link)?;
+            // Some profile keyboards reload their stored desktop rate when
+            // the device mode changes. On the return to desktop, an already
+            // restored live selector needs no SET and is not a lost owner.
+            // Keep strict checks for all other rates, slots and connections.
+            let already_restored = profile_keyboard(link.pid)
+                && target == self.rule.desktop
+                && self.current == self.rule.fullscreen
+                && actual == Value::Polling(target)
+                && self
+                    .control
+                    .saved_polling()
+                    .is_none_or(|(_, saved)| saved == target);
             ensure!(
-                self.live(link)? == previous,
+                actual == previous || already_restored,
                 "Polling rate was changed by another controller"
             );
             onboard::guard(link, self.slot)?;
             verify_key(link, reviewed)?;
             self.check_link(link)?;
-            self.control.set_fast(link, 0, target)?;
-            ensure!(
-                settled_value(previous, || self.live(link))? == Value::Polling(target),
-                "Temporary polling change was not confirmed"
-            );
+            if !already_restored {
+                self.control.set_fast(link, 0, target)?;
+                ensure!(
+                    settled_value(previous, || self.live(link))? == Value::Polling(target),
+                    "Temporary polling change was not confirmed"
+                );
+            }
         } else {
             onboard::guard(link, self.slot)?;
             self.check_link(link)?;
@@ -4137,6 +4152,60 @@ mod tests {
                 assert_eq!(device.borrow().fast[2], 8);
             }
             assert_eq!(device.borrow().mode_queries, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_already_at_desktop_keeps_smart_polling_armed() -> Result<()> {
+        let (mut session, device) = wireless_keyboard();
+        let rule = Rule {
+            pid: 0x2b4,
+            desktop: 1000,
+            fullscreen: 4000,
+        };
+        let mut policy = Guarded::start(&mut session, rule)?;
+        assert!(policy.step(&mut session, Some(true))?);
+        // Firmware reloads the saved rate before the software restore.
+        device.borrow_mut().fast[0] = 8;
+        let now = Instant::now();
+        assert!(!policy.tick(&mut session, Some(false), now)?);
+        assert!(policy.tick(&mut session, Some(false), now + STORED_FOCUS_DELAY)?);
+        assert_eq!(policy.status().rate, Some(1000));
+        assert_eq!(device.borrow().writes, [(0, 2)]);
+        let now = now + STORED_FOCUS_DELAY;
+        assert!(!policy.tick(&mut session, Some(true), now)?);
+        assert!(policy.tick(&mut session, Some(true), now + STORED_FOCUS_DELAY)?);
+        assert_eq!(policy.status().rate, Some(4000));
+        assert!(policy.step(&mut session, Some(false))?);
+        assert_eq!(policy.status().rate, Some(1000));
+        assert_eq!(device.borrow().writes, [(0, 2), (0, 2), (0, 8)]);
+        assert_eq!(device.borrow().fast[2], 8);
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_desktop_return_does_not_accept_unrelated_device_changes() -> Result<()> {
+        for changed in 0..3 {
+            let (mut session, device) = wireless_keyboard();
+            let rule = Rule {
+                pid: 0x2b4,
+                desktop: 1000,
+                fullscreen: 4000,
+            };
+            let mut policy = Guarded::start(&mut session, rule)?;
+            policy.step(&mut session, Some(true))?;
+            {
+                let mut d = device.borrow_mut();
+                d.fast[0] = 8;
+                match changed {
+                    0 => d.fast[0] = 4,  // Unexpected live rate.
+                    1 => d.fast[2] = 4,  // Changed saved rate.
+                    _ => d.identity = 2, // Replacement profile.
+                }
+            }
+            assert!(policy.step(&mut session, Some(false)).is_err());
+            assert_eq!(device.borrow().writes, [(0, 2)]);
         }
         Ok(())
     }

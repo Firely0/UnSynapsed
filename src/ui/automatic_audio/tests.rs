@@ -1,6 +1,6 @@
 use super::panel::{direction, entry_status, sync_gaming_choices};
 use super::*;
-use crate::i18n::uppercase;
+use crate::{catalog::PRODUCTS, i18n::uppercase};
 
 #[test]
 fn only_saved_endpoint_keys_in_the_enabled_direction_and_mode_are_requested() {
@@ -56,6 +56,7 @@ fn closing_or_changing_settings_revokes_work_and_discards_late_replies() {
             links: Vec::new(),
             mode: None,
             cancelled: Arc::clone(&cancelled),
+            mode_cancelled: std::cell::Cell::new(false),
             reply: rx,
         });
         if exit {
@@ -249,6 +250,7 @@ fn pending_audio_switch_tracks_presence_even_when_os_endpoints_are_unchanged() {
                 links: vec![first, second],
                 mode: None,
                 cancelled: Arc::clone(&cancelled),
+                mode_cancelled: std::cell::Cell::new(false),
                 reply: rx,
             }),
             ..Direction::default()
@@ -542,41 +544,58 @@ fn gaming_audio_master_preserves_disabled_rules_and_normal_priority_links() {
 }
 
 #[test]
-fn gaming_audio_checks_numbered_keyboards_without_trusting_a_detached_editor() {
+fn gaming_audio_follows_filtered_fullscreen_without_a_keyboard() {
     let ctx = Context::default();
-    let mut app = App::workspace(&ctx);
-    app.hardware.inventory_current = true;
-    let mut peers = BTreeMap::new();
-    let pid = PRODUCTS
-        .values()
-        .find(|p| !p.bluetooth && crate::catalog::gaming::control(p).is_some())
-        .unwrap()
-        .pid;
-    let first = Unit::new(pid, b"keyboard one", 1);
-    let second = Unit::new(pid, b"keyboard two", 2);
+    let now = Instant::now();
+    let (request, requests) = mpsc::channel();
+    let (results, reply) = mpsc::channel();
+    let mut watch = FullscreenWatch {
+        reader: Some(FullscreenReader { request, reply }),
+        ..FullscreenWatch::default()
+    };
+    // Opt-out performs no OS query.
+    assert_eq!(watch.poll(&ctx, false, now), None);
+    assert!(requests.try_recv().is_err());
+    // No confirmed fullscreen state before the first reply.
+    assert_eq!(watch.poll(&ctx, true, now), None);
+    requests.try_recv().unwrap();
+    for (index, mode) in [Some(true), Some(false), None].into_iter().enumerate() {
+        // The shared detector produces these decisions for fullscreen,
+        // desktop/excluded apps, and an unavailable foreground respectively.
+        results.send(mode).unwrap();
+        let at = now + FULLSCREEN_INTERVAL * index as u32;
+        assert_eq!(watch.poll(&ctx, true, at), mode);
+        if index != 2 {
+            assert_eq!(watch.poll(&ctx, true, at + FULLSCREEN_INTERVAL), mode);
+            requests.try_recv().unwrap();
+        }
+    }
+}
 
-    assert_eq!(app.audio_gaming_mode(&peers), Some(false));
-    app.hardware.units.extend([first, second]);
-    // A missing secondary inventory or missing indicator is unknown.
-    assert_eq!(app.audio_gaming_mode(&peers), None);
-    for (i, unit) in [first, second].into_iter().enumerate() {
-        let mut peer = Box::new(App::workspace(&ctx));
-        peer.devices.current = Some((unit, i + 1));
-        peer.hardware.inventory_current = true;
-        peer.hardware.connected.push(pid);
-        peer.hardware.arrivals.insert(pid, unit);
-        peers.insert(unit, peer);
-    }
-    assert_eq!(app.audio_gaming_mode(&peers), None);
-    app.hardware.units.clear();
-    assert_eq!(app.audio_gaming_mode(&peers), Some(false));
-    for (states, expected) in [
-        ([None, Some(false), Some(true)], Some(true)),
-        ([Some(false), None, Some(false)], None),
-        ([Some(false); 3], Some(false)),
-    ] {
-        assert_eq!(combine_modes(states.into_iter()), expected);
-    }
+#[test]
+fn gaming_audio_drops_revoked_and_stale_fullscreen_reads() {
+    let ctx = Context::default();
+    let now = Instant::now();
+    let (request, requests) = mpsc::channel();
+    let (results, reply) = mpsc::channel();
+    let mut watch = FullscreenWatch {
+        reader: Some(FullscreenReader { request, reply }),
+        ..FullscreenWatch::default()
+    };
+    assert_eq!(watch.poll(&ctx, true, now), None);
+    requests.try_recv().unwrap();
+    assert_eq!(watch.poll(&ctx, false, now), None);
+    results.send(Some(true)).unwrap();
+    assert_eq!(watch.poll(&ctx, true, now), None);
+    requests.try_recv().unwrap();
+    results.send(Some(true)).unwrap();
+    assert_eq!(watch.poll(&ctx, true, now), Some(true));
+    let later = now + FULLSCREEN_FRESH;
+    // Old true cannot survive a slow replacement query.
+    assert_eq!(watch.poll(&ctx, true, later), None);
+    requests.try_recv().unwrap();
+    results.send(Some(true)).unwrap();
+    assert_eq!(watch.poll(&ctx, true, later + FULLSCREEN_FRESH), None);
 }
 
 #[test]
@@ -645,6 +664,7 @@ fn explicit_refresh_cancels_old_scan_and_checks_saved_disabled_priorities() {
             links: Vec::new(),
             mode: None,
             cancelled: Arc::clone(&cancelled),
+            mode_cancelled: std::cell::Cell::new(false),
             reply: rx,
         }),
         ..Direction::default()
@@ -701,6 +721,7 @@ fn manual_receiver_read_updates_display_but_never_returns_a_routing_scan() {
             links: Vec::new(),
             mode: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            mode_cancelled: std::cell::Cell::new(false),
             reply: rx,
         });
         tx.send(Ok((
@@ -733,5 +754,131 @@ fn gaming_mode_transition_invalidates_scan_delay_and_observation_cutoff() {
         assert!(state.next.is_none() && state.last_observation.is_none());
         state.next = Some(now + COOLDOWN);
         state.last_observation = Some(now);
+    }
+}
+
+#[test]
+fn verified_gaming_write_can_be_restored_when_reply_races_mode_exit() {
+    use crate::catalog::levels::outputs::Output;
+    let ctx = Context::default();
+    let before = List {
+        active: [1; 32],
+        available: vec![
+            Output {
+                key: [1; 32],
+                label: "Speakers".into(),
+                pid: None,
+                blade: None,
+            },
+            Output {
+                key: [2; 32],
+                label: "Headset".into(),
+                pid: None,
+                blade: None,
+            },
+        ],
+    };
+    let after = List {
+        active: [2; 32],
+        available: before.available.clone(),
+    };
+    let normal = Rules {
+        enabled: true,
+        order: before.available.iter().map(Entry::from).collect(),
+    };
+    let gaming = Rules {
+        enabled: true,
+        order: vec![Entry::from(&before.available[1])],
+    };
+    let rules = |active| ModeRules {
+        normal: &normal,
+        gaming: &gaming,
+        keep: false,
+        active,
+    };
+    let h = Headsets::new();
+    for explicitly_revoked in [false, true] {
+        let mut state = Direction {
+            mode: Some(true),
+            list: Some(List {
+                active: before.active,
+                available: before.available.clone(),
+            }),
+            ..Direction::default()
+        };
+        assert!(
+            state
+                .policy
+                .observe(&rules(Some(true)), &before, |_| None, &h)
+                .is_none()
+        );
+        assert!(
+            state
+                .policy
+                .observe(&rules(Some(true)), &before, |_| None, &h)
+                .is_some()
+        );
+        let (tx, rx) = mpsc::channel();
+        state.pending = Some(Pending {
+            write: true,
+            manual: false,
+            guarded: true,
+            // The old mode's wireless reading is no longer fresh.
+            links: vec![link_sample(0x568, Instant::now(), true)],
+            mode: Some(true),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            mode_cancelled: std::cell::Cell::new(false),
+            reply: rx,
+        });
+        state.tick(
+            &ctx,
+            Flow::Playback,
+            rules(Some(false)),
+            false,
+            true,
+            |_| None,
+        );
+        assert!(state.pending.as_ref().unwrap().mode_cancelled.get());
+        if explicitly_revoked {
+            state.cancel();
+        }
+        // The worker verified the SET before cancellation, but the channel
+        // delivered its acknowledgement afterwards.
+        tx.send(Ok((
+            List {
+                active: after.active,
+                available: after.available.clone(),
+            },
+            Observation::Switched(routing::Change::confirmed_for_test(
+                before.active,
+                after.active,
+            )),
+        )))
+        .unwrap();
+        // Poll the queued result without launching another OS scan.
+        assert!(!state.poll(&ctx));
+        assert!(state.pending.is_none());
+        if explicitly_revoked {
+            assert_eq!(state.list.as_ref().unwrap().active, before.active);
+            assert!(
+                state
+                    .policy
+                    .observe(&rules(Some(false)), &after, |_| None, &h)
+                    .is_none()
+            );
+        } else {
+            assert_eq!(state.list.as_ref().unwrap().active, after.active);
+            assert!(
+                state
+                    .policy
+                    .observe(&rules(Some(false)), &after, |_| None, &h)
+                    .is_none()
+            );
+            let restore = state
+                .policy
+                .observe(&rules(Some(false)), &after, |_| None, &h)
+                .unwrap();
+            assert_eq!(restore.target, before.active);
+        }
     }
 }

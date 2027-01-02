@@ -76,15 +76,26 @@ blocking, choose **Start on all keyboards**. Blocking affects every keyboard
 on the computer. Otherwise, choose **Start**. The app changes the selected
 keyboard’s device mode while Gaming Mode is active.
 
-For automatic startup, choose **Start now and on future launches** or
-**Start on all keyboards now and on future launches**. UnSynapsed remembers
-one connection, profile, hardware slot and set of shortcuts on this computer.
-It verifies those choices and checks that Gaming Mode is active before
-blocking shortcuts. Exported profiles exclude this permission.
+For automatic activation, choose **Start automatically for this profile** or
+**Start automatically on all keyboards for this profile**. Review each profile
+separately. UnSynapsed remembers the exact connection, profile, hardware slot
+and shortcut choices on this computer. The permission can be used at launch
+and when a manual or Linked Games profile switch returns to a reviewed profile.
+Local input links that do not change the actual selected profile do not change
+this permission. The previous session must finish restoring its original
+device mode, and the active bank and Gaming Mode indicator must be verified
+before starting another session. Unreviewed profiles stay inactive. If more
+than one remembered keyboard is connected in the same workspace, start the
+desired one explicitly rather than automatically choosing a hook owner.
 
-The regular **Start** buttons apply to this session only. Stopping the
+Existing launch-only permissions still work at launch. To allow automatic
+profile reentry, review the profile again with the new automatic button.
+Exported profiles exclude these permissions.
+
+The regular **Start** buttons apply to this session only. Stopping a
 remembered control, editing its shortcut choices, or renaming or deleting
-its profile clears the permission. A normal exit keeps it.
+its profile clears that profile's permission without clearing other profiles.
+A normal exit keeps the permissions; copied profiles do not inherit them.
 
 Keep UnSynapsed running. During activation or a profile transition, wait for
 **Loading…** to finish before changing Gaming Mode or shortcut choices. If

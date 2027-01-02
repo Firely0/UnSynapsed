@@ -324,7 +324,7 @@ A [USB ID](controller-input.md) can identify a controller even when the system p
 
 ### Audio and haptics
 
-Under **Settings > Audio > Audio devices**, you can set separate priorities for playback and microphone devices. [Automatic audio switching](automatic-audio-switching.md) follows the first available device in each enabled list while the app is running. The **Gaming Mode** card can override those choices temporarily.
+Under **Settings > Audio > Audio devices**, you can set separate priorities for playback and microphone devices. [Automatic audio switching](automatic-audio-switching.md) follows the first available device in each enabled list while the app is running. The **Gaming Mode** card can override those choices temporarily while a non-excluded fullscreen app is in the foreground, independently of keyboard Gaming Mode.
 
 - On Linux, headset volume and mute can use `pactl` or native PipeWire with `pw-dump` and `wpctl`. Uneven channel levels use `pw-cli` to preserve your balance. The app checks which USB device owns the output or microphone before adjusting it.
 - For mic EQ and local enhancements in games or calls, see [Linux audio for other apps](controls.md#linux-audio-for-other-apps). If playback EQ cannot read the receiver, check [USB audio permissions](#usb-audio-permissions).
@@ -1155,7 +1155,7 @@ This table covers the Naga V3 Pro and Mouse Dock V2 Pro editors. For other devic
 
 UnSynapsed checks device replies after writes. In the dedicated mouse editor, edits to buttons and the wheel update the active linked slot. **On mouse** also targets the active slot. Edits made in a preview stay on this computer. On reconnect the app verifies the slot before restoring a confirmed assignment. It matches local macros by name and actions. An onboard macro number alone cannot authorize a restore.
 
-Automatic polling requires UnSynapsed to keep running. On Windows it continues in the tray. Low battery takes priority over Smart Polling. On normal exit the app attempts to restore the base rate only if the connection, polling selector and last rate still match. On receivers with separate live and stored rates, a temporary override leaves the stored rate alone.
+Automatic polling requires UnSynapsed to keep running. On Windows it continues in the tray. Under **Settings > Devices > Gaming Mode**, choose **Restore on focus loss** to restore the desktop polling rate, automatic Gaming Mode and Gaming Audio when leaving fullscreen. When off, a fullscreen or borderless fullscreen program starts a shared session that lasts until the triggering process exits or is excluded. Alt+Tab alone does not restore the desktop rate. A separate exact application filter still applies to each dedicated mouse profile. Low battery takes priority over Smart Polling. On normal exit the app attempts to restore the base rate only if the connection, polling selector and last rate still match. On receivers with separate live and stored rates, a temporary override leaves the stored rate alone.
 
 ### Lighting and calibration
 
