@@ -14,6 +14,7 @@ struct Palette<'a> {
     studio: &'a mut crate::ui::studio::State,
 }
 mod controls;
+pub(super) use controls::Draft;
 mod effect;
 mod files;
 mod panel;

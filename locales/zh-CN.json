@@ -9687,6 +9687,7 @@
   "The polling rate or onboard profile changed or could not be verified.": "轮询率或板载配置文件已更改，或无法验证。",
   "The power source rule controls brightness.": "亮度由电源来源规则控制。",
   "The preset changed but its custom bands were unexpected. Read the speaker again.": "预设已更改，但自定义频段与预期不符。请重新读取扬声器信息。",
+  "The previous Studio draft could not be removed. It may reopen next time.": "无法删除之前的 Studio 草稿。下次启动时可能会重新打开。",
   "The previous default audio output could not be restored.": "无法恢复之前的默认音频输出。",
   "The previous preset has changed. Check the device": "之前的预设已更改。请重新检查设备",
   "The previous scene changed. Stop it before replacing it.": "之前的场景已更改。请先停止该场景再替换。",

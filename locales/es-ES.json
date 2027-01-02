@@ -9687,6 +9687,7 @@
   "The polling rate or onboard profile changed or could not be verified.": "La frecuencia de sondeo o el perfil integrado ha cambiado o no se ha podido verificar.",
   "The power source rule controls brightness.": "La regla de la fuente de alimentación controla el brillo.",
   "The preset changed but its custom bands were unexpected. Read the speaker again.": "El preajuste ha cambiado, pero sus bandas personalizadas no coinciden con lo esperado. Vuelve a leer los datos del altavoz.",
+  "The previous Studio draft could not be removed. It may reopen next time.": "No se pudo eliminar el borrador anterior de Studio. Puede que se vuelva a abrir la próxima vez.",
   "The previous default audio output could not be restored.": "No se ha podido restaurar la salida de audio predeterminada anterior.",
   "The previous preset has changed. Check the device": "El preajuste anterior ha cambiado. Vuelve a comprobar el dispositivo",
   "The previous scene changed. Stop it before replacing it.": "La escena anterior ha cambiado. Detenla antes de reemplazarla.",

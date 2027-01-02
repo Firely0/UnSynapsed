@@ -1104,6 +1104,7 @@ impl Window {
         // Playback can finish opening in the tray. A hidden window gets
         // logic ticks but may never draw another frame before Exit.
         self.save_audio_changes(ctx);
+        self.primary.run(|| self.main.save_draft(ctx));
         if closing || waiting || !allow_startup {
             self.main.automatic_audio.cancel();
             self.lighting_confirmation = None;

@@ -9687,6 +9687,7 @@
   "The polling rate or onboard profile changed or could not be verified.": "อัตราการโพลลิงหรือโปรไฟล์ในอุปกรณ์เปลี่ยนไปหรือไม่สามารถตรวจสอบได้",
   "The power source rule controls brightness.": "กฎแหล่งพลังงานกำลังควบคุมความสว่าง",
   "The preset changed but its custom bands were unexpected. Read the speaker again.": "ค่าที่ตั้งไว้เปลี่ยนไป แต่ย่านความถี่ที่กำหนดเองไม่ตรงกับที่คาดไว้ อ่านข้อมูลลำโพงอีกครั้ง",
+  "The previous Studio draft could not be removed. It may reopen next time.": "ลบแบบร่างก่อนหน้าของ Studio ไม่ได้ แบบร่างนี้อาจเปิดขึ้นอีกครั้งเมื่อเริ่มแอปครั้งถัดไป",
   "The previous default audio output could not be restored.": "คืนค่าเอาต์พุตเสียงเริ่มต้นเดิมไม่ได้",
   "The previous preset has changed. Check the device": "ค่าที่ตั้งไว้ก่อนหน้าเปลี่ยนไป ตรวจสอบอุปกรณ์อีกครั้ง",
   "The previous scene changed. Stop it before replacing it.": "ฉากก่อนหน้าเปลี่ยนไป โปรดหยุดฉากนั้นก่อนแทนที่",

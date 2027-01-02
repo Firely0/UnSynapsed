@@ -9687,6 +9687,7 @@
   "The polling rate or onboard profile changed or could not be verified.": "폴링 레이트 또는 온보드 프로필이 변경되었거나 이를 확인할 수 없습니다.",
   "The power source rule controls brightness.": "전원 공급원 규칙이 밝기를 제어합니다.",
   "The preset changed but its custom bands were unexpected. Read the speaker again.": "프리셋이 변경되었지만 사용자 지정 대역이 예상과 다릅니다. 스피커 정보를 다시 읽으세요.",
+  "The previous Studio draft could not be removed. It may reopen next time.": "이전 Studio 초안을 삭제하지 못했습니다. 다음에 다시 열릴 수 있습니다.",
   "The previous default audio output could not be restored.": "이전 기본 오디오 출력을 복원할 수 없습니다.",
   "The previous preset has changed. Check the device": "이전 프리셋이 변경되었습니다. 장치를 다시 확인하세요",
   "The previous scene changed. Stop it before replacing it.": "이전 장면이 변경되었습니다. 교체하기 전에 중지하세요.",

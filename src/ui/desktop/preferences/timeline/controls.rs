@@ -6,6 +6,7 @@ pub(in super::super) enum Intent {
     Load(String),
     Delete(String),
     Exit,
+    ExitAnyway,
 }
 impl Preferences {
     fn unique_scene(&self, base: &str) -> String {
@@ -91,7 +92,67 @@ impl Preferences {
         Ok(name)
     }
 }
+/// Unsaved lighting for the next start. See `preferences/draft.rs`.
+#[derive(Serialize, Deserialize)]
+pub(in super::super) struct Draft {
+    name: String,
+    #[serde(default)]
+    loaded: Option<String>,
+    #[serde(default)]
+    origin: Option<Output>,
+    #[serde(default)]
+    selected: usize,
+    timeline: Timeline,
+}
+impl Draft {
+    pub(in super::super) fn read(saved: &serde_json::Value) -> Option<Self> {
+        let draft = Self::deserialize(saved).ok()?;
+        draft.timeline.validate().is_ok().then_some(draft)
+    }
+}
 impl Editor {
+    /// Update the copy for the next start. Only unsaved lighting needs one.
+    /// True when it changed.
+    pub(in super::super) fn keep(&self, p: &Preferences, kept: &mut Option<Draft>) -> bool {
+        if !self.changed(p) {
+            return kept.take().is_some();
+        }
+        if kept.as_ref().is_some_and(|d| {
+            d.name == self.name
+                && d.loaded == self.loaded
+                && d.origin == self.origin
+                && d.selected == self.selected
+                && d.timeline == self.draft
+        }) || self.draft.validate().is_err()
+        {
+            return false;
+        }
+        *kept = Some(Draft {
+            name: self.name.clone(),
+            loaded: self.loaded.clone(),
+            origin: self.origin,
+            selected: self.selected,
+            timeline: self.draft.clone(),
+        });
+        true
+    }
+    /// Never replaces lighting that is already open.
+    pub(in super::super) fn recover(&mut self, p: &Preferences, d: &Draft) -> bool {
+        if self.loaded.is_some() || self.changed(p) {
+            return false;
+        }
+        self.load(&d.name, d.timeline.clone());
+        self.loaded = d
+            .loaded
+            .clone()
+            .filter(|name| p.timelines.contains_key(name));
+        self.origin = d.origin;
+        self.selected = d.selected.min(self.draft.layers.len() - 1);
+        true
+    }
+    pub(in super::super) fn ambient(&self) -> Option<crate::studio::ambient::Preset> {
+        self.draft.ambient
+    }
     fn changed(&self, p: &Preferences) -> bool {
         if let Some(old) = self.loaded.as_deref() {
             return old != self.name.trim() || p.timelines.get(old) != Some(&self.draft);
@@ -196,7 +257,10 @@ impl Editor {
 }
 impl App {
     pub(in crate::ui) fn confirming_studio_exit(&self) -> bool {
-        matches!(self.desk.prefs.studio.pending, Some(Intent::Exit))
+        matches!(
+            self.desk.prefs.studio.pending,
+            Some(Intent::Exit | Intent::ExitAnyway)
+        )
     }
     pub(in crate::ui) fn studio_modal_open(&self) -> bool {
         let studio = &self.desk.prefs.studio;
@@ -239,7 +303,7 @@ impl App {
             self.info(format!("{e:#}"));
             return false;
         }
-        if !self.store_preferences(next) {
+        if !self.commit_studio_edit(next) {
             return false;
         }
         let p = &mut self.desk.prefs;
@@ -263,7 +327,7 @@ impl App {
         };
         // Only change the editor's identity after a successful local save.
         // Existing shortcuts, games and Hue references still point to the original.
-        if !self.store_preferences(next) {
+        if !self.commit_studio_edit(next) {
             return false;
         }
         let editor = &mut self.desk.prefs.studio;
@@ -279,6 +343,20 @@ impl App {
         }
     }
     fn studio_switch(&mut self, action: Intent) {
+        if let Intent::Load(name) = &action
+            && !self.desk.prefs.data.timelines.contains_key(name)
+        {
+            return;
+        }
+        if matches!(action, Intent::New(_) | Intent::Load(_) | Intent::Exit)
+            && !self.discard_draft()
+        {
+            self.desk.prefs.studio.pending = Some(match action {
+                Intent::Exit => Intent::ExitAnyway,
+                action => action,
+            });
+            return;
+        }
         let p = &mut self.desk.prefs;
         match action {
             Intent::Load(name) => {
@@ -296,19 +374,23 @@ impl App {
             Intent::Delete(name) => {
                 let mut next = p.data.clone();
                 next.remove_timeline(&name);
-                if self.store_preferences(next) {
+                if self.commit_studio_edit(next) {
                     self.wifi.hue.retarget_scene(&name, None);
                     self.retarget_stand_scene(&name, None);
                     self.studio_switch(Intent::New(None));
                 }
             }
-            Intent::Exit => {
+            Intent::Exit | Intent::ExitAnyway => {
                 self.desk.prefs.studio.leave = true;
             }
         }
     }
     pub(in crate::ui) fn confirm_studio_exit(&mut self) {
-        self.desk.prefs.studio.pending = Some(Intent::Exit);
+        self.desk.prefs.studio.pending = Some(if self.studio_dirty() {
+            Intent::Exit
+        } else {
+            Intent::ExitAnyway
+        });
     }
     pub(in crate::ui) fn studio_dialog(&mut self, ctx: &Context) {
         if self.desk.message.is_some() {
@@ -325,7 +407,13 @@ impl App {
             let state = &mut prefs.studio;
             let m = Modal::new(Id::new("studio-change")).show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 48.).clamp(180., 420.));
-                if let Intent::Delete(name) = &action {
+                if matches!(action, Intent::ExitAnyway) {
+                    ui.label(tr("The previous Studio draft could not be removed. It may reopen next time."));
+                    ui.horizontal_wrapped(|ui| {
+                        cancel = command(ui, tr("Cancel")).clicked();
+                        proceed = command(ui, tr("Exit anyway")).clicked();
+                    });
+                } else if let Intent::Delete(name) = &action {
                     heading(ui, tr("Remove timeline"));
                     ui.label(trf!("Remove “{0}” and its game and shortcut links? Unsaved edits to this timeline will be discarded.", name));
                     ui.horizontal(|ui| {
@@ -983,6 +1071,95 @@ mod tests {
         e.draft.layers.clear();
         assert!(p.write_timeline_copy(&e).is_err());
         assert!(p == before);
+    }
+
+    #[test]
+    fn an_immediate_restart_cannot_recover_over_a_save_or_copy() {
+        let ctx = Context::default();
+        for copy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::workspace(&ctx);
+            app.test_desktop(&dir);
+            app.desk.prefs.studio.name = "Night".into();
+            if copy {
+                assert!(app.store_timeline());
+            }
+            app.desk.prefs.studio.draft.level = 70;
+            assert!(app.keep_draft());
+            assert!(app.desk.prefs.data.extensions.contains_key("studio_draft"));
+            app.desk.prefs.studio.draft.level = 85;
+            app.save_draft(&ctx); // schedule a later write, then save now
+            assert!(if copy {
+                app.store_timeline_copy()
+            } else {
+                app.store_timeline()
+            });
+            let name = &app.desk.prefs.studio.name;
+            assert!(!app.studio_dirty());
+            let mut reopened = App::workspace(&ctx);
+            reopened.test_desktop(&dir);
+            assert_eq!(reopened.timelines()[name].level, 85);
+            assert!(!reopened.studio_dirty());
+            assert!(
+                !reopened
+                    .desk
+                    .prefs
+                    .data
+                    .extensions
+                    .contains_key("studio_draft")
+            );
+            assert!(!reopened.studio.test_pending() && reopened.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn removing_or_discarding_a_saved_draft_is_immediate_and_checks_for_conflicts() {
+        let ctx = Context::default();
+        for action in [
+            Intent::Delete("Night".into()),
+            Intent::New(None),
+            Intent::Load("Night".into()),
+            Intent::Exit,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::workspace(&ctx);
+            app.test_desktop(&dir);
+            app.desk.prefs.studio.name = "Night".into();
+            assert!(app.store_timeline());
+            app.desk.prefs.studio.draft.level = 70;
+            assert!(app.keep_draft());
+            let mut stale = App::workspace(&ctx);
+            stale.test_desktop(&dir);
+            assert!(stale.studio_dirty());
+            let deleted = matches!(action, Intent::Delete(_));
+            app.studio_switch(action);
+            let mut reopened = App::workspace(&ctx);
+            reopened.test_desktop(&dir);
+            assert!(!reopened.studio_dirty());
+            assert_eq!(!reopened.timelines().contains_key("Night"), deleted);
+
+            stale.desk.prefs.studio.draft.level = 85;
+            assert!(!stale.store_timeline());
+            assert!(stale.desk.message.take().is_some());
+            assert!(
+                stale
+                    .desk
+                    .prefs
+                    .data
+                    .extensions
+                    .contains_key("studio_draft")
+            );
+            stale.studio_switch(Intent::New(None));
+            assert!(stale.desk.message.take().is_some());
+            assert_eq!(stale.ambient_draft().level, 85);
+            assert!(stale.studio_dirty());
+            stale.studio_switch(Intent::Exit);
+            assert!(matches!(
+                stale.desk.prefs.studio.pending,
+                Some(Intent::ExitAnyway)
+            ));
+            assert!(!stale.desk.prefs.studio.leave);
+        }
     }
 
     #[test]

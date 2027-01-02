@@ -5,6 +5,7 @@ use crate::ui::games::ImportedLink;
 use crate::ui::studio::{RoomEffects, Startup};
 use crate::ui::units::{LightingPreference, WindowOptions};
 mod backup;
+mod draft;
 mod lighting;
 mod migration;
 mod scene_options;
@@ -535,6 +536,7 @@ pub(super) struct State {
     delete: bool,
     startup_name: Option<String>,
     studio: timeline::Editor,
+    draft: draft::Keeper,
     skipped: std::collections::BTreeSet<&'static str>,
 }
 
@@ -884,6 +886,9 @@ impl App {
                 }
                 self.studio.timelines_changed();
                 self.wifi.timelines_changed(&data.timelines);
+                if self.devices.current.is_none() {
+                    self.recover_draft(&data);
+                }
                 self.desk.prefs.data = data;
                 self.note_items_aside();
                 true

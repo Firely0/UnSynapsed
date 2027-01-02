@@ -9687,6 +9687,7 @@
   "The polling rate or onboard profile changed or could not be verified.": "ポーリングレートまたはオンボードプロファイルが変わったか、確認できませんでした。",
   "The power source rule controls brightness.": "電源の種類に応じたルールが明るさを制御しています。",
   "The preset changed but its custom bands were unexpected. Read the speaker again.": "プリセットが変わりましたが、カスタムバンドの値が想定と異なります。スピーカーの情報をもう一度読み取ってください。",
+  "The previous Studio draft could not be removed. It may reopen next time.": "Studio の以前の下書きを削除できませんでした。次回起動時に再び開く場合があります。",
   "The previous default audio output could not be restored.": "以前の既定の音声出力を復元できませんでした。",
   "The previous preset has changed. Check the device": "以前のプリセットが変わりました。デバイスをもう一度確認してください",
   "The previous scene changed. Stop it before replacing it.": "以前のシーンが変わりました。置き換える前に停止してください。",

@@ -9687,6 +9687,7 @@
   "The polling rate or onboard profile changed or could not be verified.": "Yoklama hızı veya dahili profil değişti ya da doğrulanamadı.",
   "The power source rule controls brightness.": "Parlaklığı güç kaynağı kuralı denetliyor.",
   "The preset changed but its custom bands were unexpected. Read the speaker again.": "Ön ayar değişti ancak özel bantlar beklenen değerlerle eşleşmedi. Hoparlör verilerini tekrar okuyun.",
+  "The previous Studio draft could not be removed. It may reopen next time.": "Önceki Studio taslağı silinemedi. Bir sonraki başlatmada yeniden açılabilir.",
   "The previous default audio output could not be restored.": "Önceki varsayılan ses çıkışı geri yüklenemedi.",
   "The previous preset has changed. Check the device": "Önceki ön ayar değişti. Cihazı tekrar kontrol edin",
   "The previous scene changed. Stop it before replacing it.": "Önceki sahne değişti. Değiştirmeden önce durdurun.",

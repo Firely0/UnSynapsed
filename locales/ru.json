@@ -9687,6 +9687,7 @@
   "The polling rate or onboard profile changed or could not be verified.": "Частота опроса или встроенный профиль изменились либо не удалось их проверить.",
   "The power source rule controls brightness.": "Яркостью управляет правило для источника питания.",
   "The preset changed but its custom bands were unexpected. Read the speaker again.": "Предустановка изменилась, но значения пользовательских полос отличаются от ожидаемых. Считайте данные колонки ещё раз.",
+  "The previous Studio draft could not be removed. It may reopen next time.": "Не удалось удалить предыдущий черновик Studio. При следующем запуске он может открыться снова.",
   "The previous default audio output could not be restored.": "Не удалось восстановить предыдущий аудиовыход по умолчанию.",
   "The previous preset has changed. Check the device": "Предыдущая предустановка изменилась. Снова проверьте устройство",
   "The previous scene changed. Stop it before replacing it.": "Предыдущая сцена изменилась. Остановите её перед заменой.",

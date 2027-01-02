@@ -9687,6 +9687,7 @@
   "The polling rate or onboard profile changed or could not be verified.": "輪詢率或內建設定檔已變更，或無法驗證。",
   "The power source rule controls brightness.": "亮度由電力來源規則控制。",
   "The preset changed but its custom bands were unexpected. Read the speaker again.": "預設值已變更，但自訂頻段與預期不符。請重新讀取喇叭資訊。",
+  "The previous Studio draft could not be removed. It may reopen next time.": "無法刪除先前的 Studio 草稿。下次啟動時可能會再次開啟。",
   "The previous default audio output could not be restored.": "無法還原先前的預設音訊輸出。",
   "The previous preset has changed. Check the device": "先前的預設值已變更。請重新檢查裝置",
   "The previous scene changed. Stop it before replacing it.": "先前的場景已變更。請先停止該場景再取代。",

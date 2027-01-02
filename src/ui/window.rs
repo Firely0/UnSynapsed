@@ -420,10 +420,11 @@ impl App {
     }
 
     pub(super) fn exit_after_macros(&mut self, ctx: &Context) {
-        if self.studio_dirty() {
-            self.confirm_studio_exit();
-        } else {
+        // The next start opens unsaved lighting again. Only ask if it can't.
+        if self.keep_draft() {
             self.finish_exit(ctx);
+        } else {
+            self.confirm_studio_exit();
         }
     }
 
