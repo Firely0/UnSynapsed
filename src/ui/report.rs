@@ -147,9 +147,9 @@ impl App {
     }
 
     // Current worker rules and a previous suspend are separate observations.
-    fn dock_sleep_lines(&self) -> [String; 2] {
-        let active = |target| {
-            if self.snap.rules.get(&target).is_some_and(|r| r.sleep_off) {
+    fn dock_sleep_lines(&self) -> [String; 3] {
+        let active = |target, enabled: fn(&LightOptions) -> bool| {
+            if self.snap.rules.get(&target).is_some_and(enabled) {
                 "on"
             } else {
                 "off"
@@ -157,12 +157,18 @@ impl App {
         };
         let rules = format!(
             "Sleep rules now = mouse {}, dock {}",
-            active(Target::Mouse),
-            active(Target::Dock)
+            active(Target::Mouse, |r| r.sleep_off),
+            active(Target::Dock, |r| r.sleep_off)
+        );
+        let display = format!(
+            "Display rules now = mouse {}, dock {}",
+            active(Target::Mouse, |r| r.display),
+            active(Target::Dock, |r| r.display)
         );
         let Some(check) = self.dock_sleep_report() else {
             return [
                 rules,
+                display,
                 "Suspend check = no verified reading for this connection and profile".into(),
             ];
         };
@@ -182,7 +188,7 @@ impl App {
             check.attempted,
             check.confirmed
         );
-        [rules, reading]
+        [rules, display, reading]
     }
 
     #[cfg(test)]

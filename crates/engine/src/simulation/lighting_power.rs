@@ -80,6 +80,87 @@ fn suspend_recognizes_a_charge_that_starts_while_the_sensor_parks() -> Result<()
 }
 
 #[test]
+fn wake_can_pause_between_zones_without_repeating_a_restore() -> Result<()> {
+    for missing in [(15, 0x84), (0, 0xbf), (5, 0x84)] {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let trace = writes.clone();
+        let paused = Rc::new(Cell::new(false));
+        let in_gap = paused.clone();
+        let mut l = intercept(move |mouse, d| {
+            let op = (d[6], d[7]);
+            if in_gap.get() && op == missing && (op.0 != 15 || d[9] == 4) {
+                anyhow::bail!("Radio still waking");
+            }
+            mouse.send(d)?;
+            match op {
+                (0, 0xbb) => mouse.reply = response(d, &[0]),
+                (7, 0x84) => mouse.reply = response(d, &[0, 0]),
+                (15, 4) => {
+                    assert_eq!((d[1], d[8]), (MOUSE, 0));
+                    trace.borrow_mut().push((d[9], d[10]));
+                    if (d[9], d[10]) == (1, 100) {
+                        in_gap.set(true);
+                    }
+                }
+                _ => assert!(d[7] >= 128),
+            }
+            Ok(())
+        });
+        let mut rules = Lighting::default();
+        let lights = [1, 4].map(|id| (id, Light::for_zone(id))).into();
+        rules.enable(&mut l, &sleep_profile(Target::Mouse, lights))?;
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+        writes.borrow_mut().clear();
+        rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+        assert_eq!(&*writes.borrow(), &[(1, 100)]);
+        assert!(rules.needs_sleep() && rules.overriding(Target::Mouse));
+        paused.set(false);
+        rules.tick(&mut l, |_, _| Ok(()))?;
+        rules.tick(&mut l, |_, _| Ok(()))?;
+        assert_eq!(&*writes.borrow(), &[(1, 100), (4, 100)]);
+        assert!(rules.needs_sleep() && !rules.overriding(Target::Mouse));
+    }
+    Ok(())
+}
+
+#[test]
+fn wake_checks_lost_readback_without_sending_the_set_twice() -> Result<()> {
+    for accepted in [true, false] {
+        let writes = Rc::new(Cell::new(0));
+        let seen = writes.clone();
+        let blocked = Rc::new(Cell::new(true));
+        let missing = blocked.clone();
+        let mut l = intercept(move |mouse, d| {
+            if (d[6], d[7], d[10]) == (15, 4, 100) {
+                assert_eq!(seen.replace(1), 0, "duplicate restore");
+                if !accepted {
+                    anyhow::bail!("Missing ACK");
+                }
+            }
+            if seen.get() != 0 && missing.get() && (d[6], d[7]) == (15, 0x84) {
+                anyhow::bail!("Missing readback");
+            }
+            mouse.send(d)
+        });
+        let mut rules = Lighting::default();
+        rules.enable(
+            &mut l,
+            &sleep_profile(Target::Mouse, [(4, Light::default())].into()),
+        )?;
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+        rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+        assert_eq!(writes.get(), 1);
+        assert!(rules.overriding(Target::Mouse));
+        blocked.set(false);
+        let result = rules.tick(&mut l, |_, _| Ok(()));
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        assert_eq!(rules.needs_sleep(), accepted);
+        assert!(!rules.overriding(Target::Mouse));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_dock_replug_during_the_last_profile_check_prevents_the_write() -> Result<()> {
     use crate::catalog::{scenes, units::Unit};
     let _guard = scenes::install_device_lighting(Default::default());

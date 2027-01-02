@@ -234,6 +234,20 @@ fn idle_and_global_brightness_respect_the_two_distinct_levels() -> Result<()> {
 }
 
 #[test]
+fn wake_only_restores_the_cooler_channel_still_at_zero() -> Result<()> {
+    let mut levels = Levels::new(new())?;
+    for _ in 0..2 {
+        levels.apply(0)?;
+        levels.session.device.level[0] = 25;
+        levels.session.device.writes.clear();
+        levels.apply(100)?;
+        assert_eq!(levels.session.device.level, [25, 75]);
+        assert_eq!(levels.session.device.writes, [vec![0x70, 1, 75]]);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_dial_interrupted_during_a_cooler_read_cannot_change_either_level() -> Result<()> {
     use crate::{
         brightness::{Memory, Scope, Turns},

@@ -11,6 +11,7 @@ mod power;
 use super::*;
 use crate::activity::{self, Activity};
 use crate::catalog::Product;
+use crate::lighting::{ActivityGaps, WAKE_GRACE};
 #[cfg(test)]
 pub(super) use playback::exercise_playback;
 use std::collections::BTreeSet;
@@ -361,7 +362,6 @@ struct Rule {
     changed: Vec<Level>,
     scale: u8,
     motion: Motion,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
     resume_until: Option<Instant>,
 }
 // These keyboards and mice list brightness regions directly. This can work
@@ -570,36 +570,8 @@ impl Rule {
             changed: Vec::new(),
             scale: 100,
             motion: Motion::default(),
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
             resume_until: None,
         })
-    }
-    // Only defer read failures while the original connection is waking.
-    // A successful read with a different profile or level is not a retry.
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    fn resume_ready(&mut self, now: Instant) -> Result<bool> {
-        self.check_arrival()?;
-        let Some(until) = self.resume_until else {
-            return Ok(true);
-        };
-        let profile = match Profile::current(&mut self.link) {
-            Ok(profile) => profile,
-            Err(_) if now < until => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        if profile != self.profile {
-            self.changed.clear();
-            bail!("Lighting profile changed");
-        }
-        for level in &mut self.changed {
-            match Level::read(&mut self.link, level.control) {
-                Ok(raw) => level.confirm(raw)?,
-                Err(_) if now < until => return Ok(false),
-                Err(e) => return Err(e),
-            }
-        }
-        self.resume_until = None;
-        Ok(true)
     }
     fn override_value(&self, c: Control, value: &mut Value) {
         // A fixed channel's editor reads a stored profile. Its live
@@ -624,6 +596,9 @@ impl Rule {
         }
     }
     fn apply(&mut self, scenes: &mut Bank, percent: u8) -> Result<()> {
+        self.apply_at(scenes, percent, Instant::now())
+    }
+    fn apply_at(&mut self, scenes: &mut Bank, percent: u8, now: Instant) -> Result<()> {
         self.check_arrival()?;
         if self.scale == percent {
             return Ok(());
@@ -633,7 +608,10 @@ impl Rule {
         if percent == 0 {
             self.interrupt_ambient(scenes);
         }
-        self.verify_route()?;
+        let waking = self.resume_until.is_some_and(|end| now < end);
+        if !self.route_ready(waking)? {
+            return Ok(());
+        }
         let mut scene = scenes
             .players
             .values_mut()
@@ -660,8 +638,11 @@ impl Rule {
             }) {
                 continue;
             }
-            let raw = Level::read(&mut self.link, c)?;
-            let level = self
+            let raw = match Level::read(&mut self.link, c) {
+                Err(_) if waking => return Ok(()),
+                value => value?,
+            };
+            let mut level = self
                 .changed
                 .iter()
                 .find(|v| v.control == c)
@@ -673,6 +654,16 @@ impl Rule {
                     pending: None,
                     relinquished: false,
                 });
+            // A zone can resume at exactly its original level before
+            // the first GET. That already satisfies this restore. Keep
+            // independent scene receipts and all later checks intact.
+            if self.resume_until.is_some()
+                && percent == 100
+                && level.last == 0
+                && raw == level.normal
+            {
+                level.last = raw;
+            }
             if level.relinquished || level.pending.is_some() || raw != level.last {
                 if let Some(owned) = self.changed.iter_mut().find(|v| v.control == c) {
                     owned.relinquished = true;
@@ -729,6 +720,7 @@ impl Rule {
             }
         }
         self.scale = percent;
+        self.resume_until = None;
         Ok(())
     }
     fn check_arrival(&self) -> Result<()> {
@@ -738,17 +730,26 @@ impl Rule {
         );
         Ok(())
     }
-    fn verify_route(&mut self) -> Result<()> {
+    // Only an unreadable route can be deferred. A positive mismatch
+    // retires the old receipts, even if it occurs during the first GET.
+    fn route_ready(&mut self, waking: bool) -> Result<bool> {
         self.check_arrival()?;
-        if Profile::current(&mut self.link)? != self.profile {
+        let profile = match Profile::current(&mut self.link) {
+            Err(_) if waking => return Ok(false),
+            current => current?,
+        };
+        if profile != self.profile {
             self.changed.clear();
             bail!("Lighting profile changed");
         }
-        if !self.same_route()? {
-            self.changed.clear();
-            bail!("The set of lighting zones changed.");
+        match self.same_route() {
+            Err(_) if waking => Ok(false),
+            Ok(false) => {
+                self.changed.clear();
+                bail!("The set of lighting zones changed.");
+            }
+            same => same,
         }
-        Ok(())
     }
     fn restore(&mut self, scenes: &mut Bank) -> Result<()> {
         self.check_arrival()?;
@@ -786,7 +787,7 @@ impl Rule {
         if self.changed.is_empty() {
             return Ok(());
         }
-        self.verify_route()?;
+        self.route_ready(false)?;
         let mut error = None;
         for mut level in std::mem::take(&mut self.changed) {
             let normal = level.normal;
@@ -898,6 +899,7 @@ pub struct Rules {
     // Last transition delivered to both editors. The listener may drain
     // a wake during pairing, before either editor may touch hardware.
     desktop_preparing: bool,
+    gaps: ActivityGaps,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     desktop_capabilities: unsynapsed_base::power_events::Capabilities,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1325,6 +1327,7 @@ impl Rules {
         }
         for rule in self.active.values_mut() {
             rule.settings.options.sleep = false;
+            rule.resume_until = None;
         }
         if let Some((settings, _)) = &mut self.cooler {
             settings.options.sleep = false;
@@ -1679,6 +1682,7 @@ impl Rules {
                 // decides their level without briefly relighting a dark display.
                 for rule in self.active.values_mut() {
                     rule.settings.options.sleep = false;
+                    rule.resume_until = None;
                 }
                 if let Some((settings, _)) = &mut self.cooler {
                     settings.options.sleep = false;
@@ -1791,10 +1795,6 @@ impl Rules {
             return Ok(());
         }
         self.desktop_preparing = preparing;
-        for rule in self.active.values_mut() {
-            rule.resume_until = (!preparing && rule.settings.options.sleep())
-                .then(|| Instant::now() + Duration::from_secs(15));
-        }
         self.update(
             scenes,
             if preparing {
@@ -1845,20 +1845,39 @@ impl Rules {
         now: Instant,
         event: Update,
     ) -> Result<()> {
-        let percent = |opts: Options, motion| -> Result<u8> {
-            if event == Update::Sleep {
-                return Ok(0);
-            }
-            opts.check(a)?;
-            Ok(opts.percent(a, motion))
-        };
         let mut error = self.advance_playback(scenes, a, event).err();
         if let Err(e) = self.advance_headsets(a, event) {
             error = Some(e);
         }
+        if event != Update::Desktop {
+            self.gaps = ActivityGaps::default();
+        }
+        if event != Update::Sleep {
+            self.gaps.sample(a, now);
+        }
+        let percent = |opts: Options, motion| -> Result<Option<u8>> {
+            if event == Update::Sleep {
+                return Ok(Some(0));
+            }
+            let n = opts.percent(a, motion);
+            if !opts.sleep() {
+                opts.check(a)?;
+            } else if n != 0
+                && self.gaps.waiting(
+                    now,
+                    opts.display,
+                    opts.minutes.is_some(),
+                    opts.moving.is_some(),
+                )
+            {
+                return Ok(None);
+            }
+            Ok(Some(n))
+        };
         if let Some((settings, c)) = self.cooler.as_mut()
             && event.includes(settings.options)
-            && let Err(e) = percent(settings.options, false).and_then(|n| c.apply(n))
+            && let Err(e) =
+                percent(settings.options, false).and_then(|n| n.map_or(Ok(()), |n| c.apply(n)))
         {
             let restore = c.release();
             self.cooler = None;
@@ -1876,18 +1895,20 @@ impl Rules {
                 if !event.includes(opts) {
                     return false;
                 }
+                if event != Update::Desktop {
+                    r.motion = Motion::default();
+                    r.resume_until =
+                        (event != Update::Sleep && r.scale == 0).then_some(now + WAKE_GRACE);
+                }
                 let moving = event != Update::Sleep
                     && opts.moving.is_some()
                     && r.motion.sample(a.pointer, now);
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
-                let result = (|| -> Result<()> {
-                    if event != Update::Sleep && !r.resume_ready(now)? {
-                        return Ok(());
-                    }
-                    r.apply(scenes, percent(opts, moving)?)
-                })();
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-                let result = percent(opts, moving).and_then(|n| r.apply(scenes, n));
+                let result = percent(opts, moving).and_then(|n| {
+                    let Some(n) = n else {
+                        return r.check_arrival();
+                    };
+                    r.apply_at(scenes, n, now)
+                });
                 match result {
                     Ok(()) => false,
                     Err(e) => {
@@ -2275,13 +2296,13 @@ mod tests {
                 assert!(display_rule(other, Some(Slot::named(key.id, &key.label))).is_err());
             }
             let mut rule = display_rule(l, Some(key.clone()))?;
-            rule.verify_route()?;
+            assert!(rule.route_ready(false)?);
             state.borrow_mut().mode = vec![3, 8];
-            assert!(rule.verify_route().is_err());
+            assert!(rule.route_ready(false).is_err());
             if key.identity.is_some() {
                 state.borrow_mut().mode = mode.to_vec();
                 state.borrow_mut().identity += 1;
-                assert!(rule.verify_route().is_err());
+                assert!(rule.route_ready(false).is_err());
             }
             assert!(state.borrow().writes.is_empty());
         }
@@ -3275,6 +3296,68 @@ mod tests {
                 levels(rules.active.get_mut(&0xf2c).unwrap())?,
                 [expected; 2]
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn wake_waits_for_the_desktop_without_losing_sleep_on_the_next_cycle() -> Result<()> {
+        let mut r = rule()?;
+        r.settings.options.sleep = true;
+        let mut rules = Rules::default();
+        rules.active.insert(0xf2c, r);
+        let mut scenes = Bank::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            for (event, sample, expected) in [
+                (Update::Sleep, Activity::default(), 0),
+                (Update::Wake, Activity::default(), 0),
+                (Update::Desktop, signal(0, true, 0), 0),
+                (Update::Desktop, Activity::default(), 0),
+                (Update::Desktop, signal(0, false, 0), 127),
+            ] {
+                rules.advance(&mut scenes, sample, now, event)?;
+                assert_eq!(
+                    levels(rules.active.get_mut(&0xf2c).unwrap())?,
+                    [expected; 2]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn wake_keeps_only_the_original_levels_after_a_radio_gap() -> Result<()> {
+        let pid = 0xf2c;
+        for (op, level, restored) in [(0x84, 127, true), (0x80, 127, true), (0x84, 190, false)] {
+            let (link, state) = super::super::mode_tests::device(pid, &[3]);
+            state.borrow_mut().regions = vec![26, 1, 3, 1, 1, 28, 1, 3, 1, 1];
+            let mut r = display_rule(link, None)?;
+            r.settings.options.sleep = true;
+            let mut bank = Bank::default();
+            r.apply(&mut bank, 0)?;
+            r.controls[0].write_at(
+                &mut r.link,
+                0,
+                Value::Brightness(0),
+                Value::Brightness(level),
+            )?;
+            let mut rules = Rules::default();
+            rules.active.insert(pid, r);
+            state.borrow_mut().writes.clear();
+            state.borrow_mut().fail_lighting = Some((op, 1));
+            let now = Instant::now();
+            let on = signal(0, false, 0);
+            rules.advance(&mut bank, on, now, Update::Wake)?;
+            assert!(state.borrow().writes.is_empty());
+            assert!(rules.has_session(pid));
+            let resume =
+                rules.advance(&mut bank, on, now + Duration::from_secs(1), Update::Desktop);
+            assert_eq!(resume.is_ok(), restored, "{resume:?}");
+            assert_eq!(rules.has_session(pid), restored);
+            assert_eq!(state.borrow().writes, [vec![15, 4, 0, 28, 127]]);
         }
         Ok(())
     }

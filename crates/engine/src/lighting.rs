@@ -15,6 +15,40 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const WAKE_GRACE: Duration = Duration::from_secs(15);
+
+/// Desktop services can drop in and out independently of a PC power
+/// listener. Hold a combined rule briefly for each missing signal, then
+/// use what is available until the desktop can report it again.
+#[derive(Default)]
+pub(crate) struct ActivityGaps {
+    display: Option<Instant>,
+    idle: Option<Instant>,
+    pointer: Option<Instant>,
+}
+
+impl ActivityGaps {
+    pub(crate) fn sample(&mut self, a: Activity, now: Instant) {
+        for (gap, missing) in [
+            (&mut self.display, a.display_off.is_none()),
+            (&mut self.idle, a.idle.is_none()),
+            (&mut self.pointer, a.pointer.is_none()),
+        ] {
+            if missing {
+                gap.get_or_insert(now + WAKE_GRACE);
+            } else {
+                *gap = None;
+            }
+        }
+    }
+
+    pub(crate) fn waiting(&self, now: Instant, display: bool, idle: bool, pointer: bool) -> bool {
+        (display && self.display.is_some_and(|end| now < end))
+            || (idle && self.idle.is_some_and(|end| now < end))
+            || (pointer && self.pointer.is_some_and(|end| now < end))
+    }
+}
+
 impl LightOptions {
     pub fn enabled(&self, target: Target) -> bool {
         self.sleep_off || self.display || self.idle || (target == Target::Mouse && self.dim)
@@ -76,12 +110,15 @@ impl SleepCheck {
 pub struct Lighting {
     before_sleep: Option<SleepCheck>,
     sleeping: bool,
-    waking_until: Option<Instant>,
+    gaps: ActivityGaps,
     active: BTreeMap<Target, Rule>,
     pointer: Option<(i32, i32)>,
     moved: Option<Instant>,
 }
 struct Rule {
+    // One wake per rule. The dock can finish while the radio or display
+    // is still unavailable. A new rule must never inherit that window.
+    resume_until: Option<Instant>,
     scale: u8,
     options: LightOptions,
     owner: Owner,
@@ -193,7 +230,13 @@ impl Rule {
             .charging
             .as_ref()
             .is_some_and(charging::Effects::active);
-        if !recheck && (!masked || percent == 0) && self.zones.values().all(|z| z.last == target(z))
+        // Keep checking the last SET if its GET was lost. A successful
+        // read may complete the wake, but never repeats that SET.
+        let resuming = self.resume_until.is_some() && percent != 0;
+        if !recheck
+            && !resuming
+            && (!masked || percent == 0)
+            && self.zones.values().all(|z| z.last == target(z))
         {
             return Ok(None);
         }
@@ -201,9 +244,12 @@ impl Rule {
         if matches!(state, Ready::Unavailable) {
             return Ok(None);
         }
-        // Check every zone before changing any of them. Only accept the
-        // known pre-dim level on a docked mouse at the power transition
-        // or when releasing a verified mask after a delayed display wake.
+        // The dock or a mouse lifted to wake the PC can reload individual
+        // zones before the radio is ready. Accept only the exact requested
+        // restore, and never use it as evidence for changing an effect.
+        let returned =
+            |z: &Zone, level: u8| resuming && percent == 100 && z.last == 0 && level == z.base;
+        // Check every zone before changing any of them.
         let mut reset = Vec::new();
         for (&id, z) in &self.zones {
             let level = match read(l, id) {
@@ -221,7 +267,8 @@ impl Rule {
                 _ => false,
             };
             ensure!(
-                known_base && (phase != Phase::Normal || release),
+                returned(z, level) && !self.charging.as_ref().is_some_and(|c| c.owns(id))
+                    || known_base && (phase != Phase::Normal || release),
                 "Zone {id} was changed by another controller"
             );
             reset.push(id);
@@ -251,11 +298,21 @@ impl Rule {
             }
             // The earlier pass covered all zones. Another controller, a
             // profile switch or a new radio child may have intervened.
+            let level = match read(l, id) {
+                Err(_) if phase == Phase::Resume => return Ok(None),
+                level => level?,
+            };
+            if !masked && returned(z, level) {
+                z.last = level;
+                continue;
+            }
             ensure!(
-                read(l, id)? == z.last,
+                level == z.last,
                 "Zone {id} was changed by another controller"
             );
-            self.owner.verify(l)?;
+            if !self.owner.available(l, phase == Phase::Resume)? {
+                return Ok(None);
+            }
             let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
             let mut possible = false;
             let sent = cmd::BRIGHTNESS.write_tracked_on(l, tx, &[0, id, value], &mut possible);
@@ -271,6 +328,9 @@ impl Rule {
             // level again before touching an uncertain zone.
             z.last = value;
             let after = read(l, id);
+            if after.is_err() && phase == Phase::Resume && value == z.base {
+                return Ok(None);
+            }
             if !matches!(after, Ok(n) if n == value) {
                 sent?;
                 after?;
@@ -278,7 +338,9 @@ impl Rule {
             }
         }
         if !recheck {
-            self.owner.verify(l)?;
+            if self.owner.available(l, phase == Phase::Resume)? && resuming {
+                self.resume_until = None;
+            }
             return Ok(None);
         }
         self.sleep_check(l, state, true)
@@ -433,7 +495,8 @@ impl Lighting {
 
     pub fn overriding(&self, target: Target) -> bool {
         self.active.get(&target).is_some_and(|rule| {
-            rule.scale != 100
+            rule.resume_until.is_some()
+                || rule.scale != 100
                 || rule.zones.values().any(|z| z.base != z.last)
                 || rule
                     .charging
@@ -509,7 +572,7 @@ impl Lighting {
         }
         ensure!(!zones.is_empty(), "No live lighting zones were readable");
         owner.verify(l)?;
-        let a = if options.needs_activity() {
+        let a = if options.needs_activity() && !crate::TEST_SUPPORT {
             activity::sample()
         } else {
             Activity::default()
@@ -525,6 +588,7 @@ impl Lighting {
             options,
             owner,
             zones,
+            resume_until: None,
             charging: charging::Effects::prepare(l, p),
         }))
     }
@@ -572,7 +636,12 @@ impl Lighting {
         self.moved = None;
         self.pointer = None;
         self.sleeping = event == PowerEvent::Sleep;
-        self.waking_until = (!self.sleeping).then(|| Instant::now() + Duration::from_secs(15));
+        let until = Instant::now() + WAKE_GRACE;
+        for r in self.active.values_mut() {
+            r.resume_until =
+                (event == PowerEvent::Wake && r.options.sleep_off && r.scale == 0).then_some(until);
+        }
+        self.gaps = ActivityGaps::default();
         match event {
             PowerEvent::Sleep => self.update(l, Activity::default(), true, before_dim),
             PowerEvent::Wake => self.update(l, self.sample(true), true, before_dim),
@@ -608,10 +677,11 @@ impl Lighting {
         self.update(l, self.sample(false), false, before_dim)
     }
     fn sample(&self, power_only: bool) -> Activity {
-        if self
-            .active
-            .values()
-            .any(|r| (!power_only || r.options.sleep_off) && r.options.needs_activity())
+        if !crate::TEST_SUPPORT
+            && self
+                .active
+                .values()
+                .any(|r| (!power_only || r.options.sleep_off) && r.options.needs_activity())
         {
             activity::sample()
         } else {
@@ -634,7 +704,10 @@ impl Lighting {
                 .moved
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
         let sleeping = self.sleeping;
-        let waking = self.waking_until.is_some_and(|end| Instant::now() < end);
+        let now = Instant::now();
+        if !sleeping {
+            self.gaps.sample(a, now);
+        }
         let mut failure = Ok(());
         // The base stays available even when its radio child does not.
         // Check each target independently under the same power deadline.
@@ -648,16 +721,18 @@ impl Lighting {
             let percent = if sleeping {
                 0
             } else {
-                if r.options.display && a.display_off.is_none() {
-                    if waking {
-                        continue;
-                    }
+                let o = &r.options;
+                if !o.sleep_off && o.display && a.display_off.is_none() {
                     failure = self.stop(l, target).and_then(|_| {
                         anyhow::bail!("Display status is unavailable in this desktop session")
                     });
                     continue;
                 }
-                r.options.percent_for(a, moving)
+                let n = o.percent_for(a, moving);
+                if o.sleep_off && n != 0 && self.gaps.waiting(now, o.display, o.idle, o.dim) {
+                    continue;
+                }
+                n
             };
             // Return a game overlay before the brightness ownership check.
             if percent != 100
@@ -672,7 +747,7 @@ impl Lighting {
                 percent,
                 if sleeping {
                     Phase::Suspend
-                } else if waking {
+                } else if r.resume_until.is_some_and(|end| now < end) {
                     Phase::Resume
                 } else {
                     Phase::Normal
@@ -735,9 +810,10 @@ mod tests {
         pub(crate) fn late_display(&mut self, link: &mut Link, quit: bool) -> Result<()> {
             self.active.get_mut(&Target::Mouse).unwrap().options.display = true;
             self.sleeping = false;
-            self.waking_until = Some(Instant::now() + Duration::from_secs(15));
+            self.active.get_mut(&Target::Mouse).unwrap().resume_until =
+                Some(Instant::now() + WAKE_GRACE);
             display(self, link, true)?;
-            self.waking_until = Some(Instant::now());
+            self.active.get_mut(&Target::Mouse).unwrap().resume_until = Some(Instant::now());
             if quit {
                 self.stop(link, Target::Mouse)
             } else {
@@ -903,6 +979,98 @@ mod tests {
     }
 
     #[test]
+    fn wake_off_dock_keeps_both_rules_when_firmware_restores_some_levels() -> Result<()> {
+        let status = Rc::new(Cell::new((false, true, 1)));
+        let seen = status.clone();
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let sink = writes.clone();
+        let mut l = crate::simulation::lighting_dock(
+            move || seen.get(),
+            move |id, n| {
+                sink.borrow_mut().push((id, n));
+                Ok(())
+            },
+        );
+        let mut rules = pair(&mut l)?;
+        let mouse = rules.active.get_mut(&Target::Mouse).unwrap();
+        for id in [1, 5] {
+            mouse.zones.insert(
+                id,
+                Zone {
+                    base: 100,
+                    last: 100,
+                },
+            );
+        }
+        for r in rules.active.values_mut() {
+            r.options.display = true;
+        }
+        for delayed in [false, true] {
+            status.set((false, true, 1));
+            display(&mut rules, &mut l, true)?;
+            rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+            assert_eq!(rules.before_sleep().unwrap().zero_levels, Some(3));
+            assert_eq!(read(&mut l, DOCK_ZONE)?, 0);
+
+            // Lifting the mouse wakes the PC. USB, the desktop and the
+            // radio recover separately. Only two zones are still dark.
+            status.set((false, false, 1));
+            cmd::BRIGHTNESS.write_on(&mut l, BASE, 3, &[0, DOCK_ZONE, 100])?;
+            cmd::BRIGHTNESS.write_on(&mut l, MOUSE, 3, &[0, 4, 100])?;
+            writes.borrow_mut().clear();
+            rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+            if delayed {
+                display(&mut rules, &mut l, true)?;
+                for rule in rules.active.values_mut() {
+                    rule.resume_until = Some(Instant::now());
+                }
+            }
+            display(&mut rules, &mut l, false)?;
+            assert!(writes.borrow().is_empty());
+            status.set((true, false, 1));
+            display(&mut rules, &mut l, false)?;
+            display(&mut rules, &mut l, false)?;
+            assert_eq!(&*writes.borrow(), &[(1, 100), (5, 100)]);
+            assert_eq!(rules.active.len(), 2);
+            assert!(
+                rules
+                    .active
+                    .values()
+                    .all(|r| r.options.display && r.options.sleep_off)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wake_display_gap_does_not_cancel_sleep_or_undo_a_known_blackout() -> Result<()> {
+        let mut l = crate::simulation::lighting_dock(|| (true, false, 1), |_, _| Ok(()));
+        let mut rules = pair(&mut l)?;
+        for r in rules.active.values_mut() {
+            r.options.display = true;
+        }
+        display(&mut rules, &mut l, true)?;
+        rules.update(&mut l, Activity::default(), false, |_, _| Ok(()))?;
+        assert_eq!(read(&mut l, 4)?, 0);
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+        rules.power_event(&mut l, PowerEvent::Wake, |_, _| Ok(()))?;
+        assert_eq!(read(&mut l, 4)?, 0);
+        for rule in rules.active.values_mut() {
+            rule.resume_until = Some(Instant::now());
+        }
+        rules.gaps.display = Some(Instant::now());
+        rules.update(&mut l, Activity::default(), false, |_, _| Ok(()))?;
+        assert_eq!((read(&mut l, 4)?, read(&mut l, DOCK_ZONE)?), (100, 100));
+        display(&mut rules, &mut l, true)?;
+        assert_eq!(read(&mut l, 4)?, 0);
+        display(&mut rules, &mut l, false)?;
+        assert_eq!(read(&mut l, 4)?, 100);
+        rules.power_event(&mut l, PowerEvent::Sleep, |_, _| Ok(()))?;
+        assert_eq!((read(&mut l, 4)?, read(&mut l, DOCK_ZONE)?), (0, 0));
+        Ok(())
+    }
+
+    #[test]
     fn sleeping_mouse_never_blocks_its_base_or_changes_the_wrong_profile() -> Result<()> {
         let status = Rc::new(Cell::new((true, false, 1)));
         let seen = status.clone();
@@ -1014,6 +1182,7 @@ mod tests {
             Target::Dock,
             Rule {
                 scale: 100,
+                resume_until: None,
                 charging: None,
                 owner: Owner::capture(&mut link, Target::Dock)?,
                 options: LightOptions {
@@ -1058,6 +1227,7 @@ mod tests {
             let tx = if id == DOCK_ZONE { BASE } else { MOUSE };
             let mut rule = Rule {
                 scale: 100,
+                resume_until: None,
                 charging: None,
                 owner: Owner::capture(
                     &mut link,
@@ -1090,6 +1260,7 @@ mod tests {
         }
         let mut rule = Rule {
             scale: 100,
+            resume_until: None,
             charging: None,
             owner: Owner::capture(&mut link, Target::Mouse).unwrap(),
             options: LightOptions::default(),

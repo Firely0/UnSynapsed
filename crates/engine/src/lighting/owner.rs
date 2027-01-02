@@ -104,18 +104,32 @@ impl Owner {
     }
 
     pub fn verify(&mut self, l: &mut Link) -> Result<()> {
+        ensure!(
+            self.available(l, false)?,
+            "Mouse unavailable • wake or reconnect"
+        );
+        Ok(())
+    }
+
+    // A GET can fail between the initial zone checks and a SET. During
+    // resume, defer only unreadable state, never a positive mismatch.
+    pub(super) fn available(&mut self, l: &mut Link, waking: bool) -> Result<bool> {
         self.connection(l)?;
         if self.dock.is_some() {
-            match self.dock_status(l)? {
-                Status::Awake => {}
-                Status::Asleep if self.bank.is_none() => {}
-                Status::Asleep => {
-                    ensure!(self.on_charger(l), "Mouse unavailable • wake or reconnect")
-                }
-                _ => anyhow::bail!("Receiver pairings changed. Check the receiver again."),
+            match self.dock_status(l) {
+                Ok(Status::Awake) => {}
+                Ok(Status::Asleep) if self.bank.is_none() || self.on_charger(l) => {}
+                Ok(Status::Asleep) | Err(_) if waking => return Ok(false),
+                Ok(Status::Asleep) => anyhow::bail!("Mouse unavailable • wake or reconnect"),
+                Ok(_) => anyhow::bail!("Receiver pairings changed. Check the receiver again."),
+                Err(e) => return Err(e),
             }
         }
-        ensure!(self.same_bank(l)?, "Lighting slot changed");
-        self.connection(l)
+        match self.same_bank(l) {
+            Err(_) if waking => return Ok(false),
+            same => ensure!(same?, "Lighting slot changed"),
+        }
+        self.connection(l)?;
+        Ok(true)
     }
 }

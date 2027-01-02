@@ -70,7 +70,9 @@ impl<T: Wire> Levels<T> {
         let restore = std::array::from_fn(|i| if now[i] == last[i] { normal[i] } else { now[i] });
         self.session.brightness(now, restore)?;
         self.dimmed = None;
-        ensure!(last == now, "Another app changed cooler brightness");
+        // A controller can bring back either channel itself. The channel
+        // was left untouched and its value is already the intended one.
+        ensure!(restore == normal, "Another app changed cooler brightness");
         Ok(())
     }
     pub(in crate::catalog) fn adjust(

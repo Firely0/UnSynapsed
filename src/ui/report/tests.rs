@@ -145,12 +145,14 @@ fn dock_sleep_history_waits_for_the_original_radio_directory_after_wake() {
     );
     let empty = report(&app, WIRED);
     assert!(empty.contains("Sleep rules now = mouse off, dock on"));
+    assert!(empty.contains("Display rules now = mouse off, dock off"));
     assert!(empty.contains("Suspend check = no verified reading"));
     assert!(!empty.contains("Mouse before suspend"));
     app.snap.rules.insert(
         Target::Mouse,
         LightOptions {
             sleep_off: true,
+            display: true,
             ..Default::default()
         },
     );
@@ -171,6 +173,7 @@ fn dock_sleep_history_waits_for_the_original_radio_directory_after_wake() {
     for language in Language::ALL {
         let text = language.labels(|| report(&app, WIRED));
         assert!(text.contains("Sleep rules now = mouse on, dock on"));
+        assert!(text.contains("Display rules now = mouse on, dock off"));
         assert!(text.contains("Mouse before suspend = docked or charging, 3 zones"));
         assert!(!text.contains("synthetic-private-port"));
         assert!(!text.contains("Suspend check = no verified reading"));
