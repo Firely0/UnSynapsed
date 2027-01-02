@@ -24,6 +24,7 @@ impl Preferences {
         self.imported_games
             .retain_mut(|g| g.follow_scene(name, None));
         self.startup_lighting.retain(|_, s| s.name != name);
+        self.retarget_aside(name, None);
         self.global.retain(|link| !link.uses_scene(name));
         for game in self.games.values_mut() {
             game.scenes.retain(|_, s| s != name);
@@ -46,6 +47,7 @@ impl Preferences {
                 "The original timeline has changed."
             );
             self.hue.retarget(old, Some(name));
+            self.retarget_aside(old, Some(name));
             self.imported_games
                 .retain_mut(|g| g.follow_scene(old, Some(name)));
             for scene in self.startup_lighting.values_mut().filter(|s| s.name == old) {
@@ -145,6 +147,12 @@ impl Editor {
                     {
                         action = Some(Intent::Load(name.clone()));
                     }
+                }
+                for name in p.scenes_aside() {
+                    ui.add_enabled(false, Button::selectable(false, name))
+                        .on_disabled_hover_text(tr(
+                            "This version can’t play this scene. It stays saved unchanged.",
+                        ));
                 }
             });
         ui.menu_button("•••", |ui| {

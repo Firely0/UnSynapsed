@@ -1521,7 +1521,7 @@ The mouse's back and forward buttons also move through page history, even when k
 
 Ctrl+Tab and Ctrl+Shift+Tab also cycle through tabs. The window remembers tab order and closures between launches. Back and forward history stays in this session. It follows the exact numbered editor, device connection and subpage you used, so reconnecting a device can make an old entry unavailable.
 
-Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
+Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes. If this version can’t read a saved scene, shortcut or other item, the rest still loads. The item stays in the file. A later version brings lighting back once it can read it. Set up shortcuts, game rules and other permissions again yourself.
 
 In the global shortcut editor, open the action list and type part of a device, profile or action name. Built-in action labels also match in English. Filtering keeps the current assignment until you choose another action and save.
 

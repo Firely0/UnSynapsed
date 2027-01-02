@@ -8,6 +8,7 @@ mod backup;
 mod lighting;
 mod migration;
 mod scene_options;
+mod set_aside;
 mod timeline;
 mod workspace;
 use anyhow::{Result, ensure};
@@ -72,6 +73,10 @@ fn shortcut_model(id: usize) -> Option<u16> {
             .any(|p| p.model == model && p.variant != "Shared" && !p.dedicated())
             .then_some(model)
     }
+}
+
+fn known_destination(id: usize) -> bool {
+    shortcut_screen(id).is_some() || shortcut_model(id).is_some()
 }
 
 fn unavailable_destination(id: usize) -> String {
@@ -310,7 +315,9 @@ impl Preferences {
     // Stale links can survive an older build or a partial restore. A
     // newly created or imported effect must never inherit those triggers.
     fn scene_name_taken(&self, name: &str) -> bool {
-        self.scene_saved_or_linked(name) || self.suggested_scene(name)
+        self.scene_saved_or_linked(name)
+            || self.suggested_scene(name)
+            || self.scenes_aside().contains(name)
     }
 
     fn scene_saved_or_linked(&self, name: &str) -> bool {
@@ -344,6 +351,12 @@ impl Preferences {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
+        set_aside::read(bytes)
+    }
+
+    // Any error here rejects the whole file. Checks of a single item belong
+    // here too. `set_aside` then moves only that item out of the way.
+    fn parse(bytes: &[u8]) -> Result<Self> {
         let mut value: Self = serde_json::from_slice(bytes)?;
         ensure!(
             value.schema_version == 1,
@@ -374,10 +387,7 @@ impl Preferences {
             "Invalid lighting setting"
         );
         ensure!(
-            value
-                .pages
-                .iter()
-                .all(|id| shortcut_screen(*id).is_some() || shortcut_model(*id).is_some()),
+            value.pages.iter().copied().all(known_destination),
             "Unknown shortcut destination"
         );
         ensure!(
@@ -447,6 +457,12 @@ impl Preferences {
         Ok(value)
     }
     fn save(&self, path: &Path, previous: &Self) -> Result<()> {
+        // Recovery is for reading a file from another version. Never write an
+        // invalid destination of our own and depend on recovery to fix it.
+        ensure!(
+            self.pages.iter().copied().all(known_destination),
+            "Unknown shortcut destination"
+        );
         let _guard = crate::storage::lock_workspace_file(path)?;
         let original = crate::storage::read_optional(path)?;
         ensure!(
@@ -869,6 +885,7 @@ impl App {
                 self.studio.timelines_changed();
                 self.wifi.timelines_changed(&data.timelines);
                 self.desk.prefs.data = data;
+                self.note_items_aside();
                 true
             }
             Err(e) => {
@@ -878,6 +895,21 @@ impl App {
                 false
             }
         }
+    }
+
+    fn note_items_aside(&mut self) {
+        let mut next = self.desk.prefs.data.clone();
+        if !next.note_items_aside() {
+            return;
+        }
+        // Keep a pending startup error. Otherwise surface a failed save as usual.
+        let dialog = self.desk.message.take();
+        self.store_preferences(next);
+        if dialog.is_some() {
+            self.desk.message = dialog;
+        }
+        self.msg =
+            "Some saved items don’t work with this version. They stay saved unchanged.".into();
     }
 
     // Only the primary window chooses a language. Keep an unfamiliar code
@@ -1480,6 +1512,7 @@ impl App {
         // A failed save also cancels any pending attempt on this device.
         self.studio.startup.remove(&target);
         let mut next = self.desk.prefs.data.clone();
+        next.forget_startup_aside(target);
         match approval {
             Some(approval) => next.startup_lighting.insert(target, approval),
             None => next.startup_lighting.remove(&target),
@@ -4895,9 +4928,18 @@ mod tests {
         next.save(&file, &old).unwrap();
         assert!(Preferences::read(&file).unwrap() == next);
         assert!(old.save(&file, &old).is_err());
+        let saved = next.clone();
         next.pages[2] = 42;
-        fs::write(&file, serde_json::to_vec(&next).unwrap()).unwrap();
-        assert!(Preferences::read(&file).is_err());
+        assert!(next.save(&file, &saved).is_err());
+        assert!(Preferences::read(&file).unwrap() == saved);
+        let bytes = serde_json::to_vec(&next).unwrap();
+        assert!(Preferences::parse(&bytes).is_err());
+        fs::write(&file, bytes).unwrap();
+        let recovered = Preferences::read(&file).unwrap();
+        assert_eq!(recovered.pages[2], old.pages[2]);
+        assert_eq!(recovered.pages[1], saved.pages[1]);
+        assert!(!recovered.manage_lighting && recovered.hide_notices);
+        assert!(saved.save(&file, &saved).is_err());
     }
     #[test]
     fn sign_in_file_is_opt_in_and_keeps_other_files() {

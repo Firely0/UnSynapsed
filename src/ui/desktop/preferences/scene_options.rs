@@ -12,11 +12,11 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap};
 
-const EXTENSION: &str = "studio_ambient_v1";
-const PREVIEWS: &str = "studio_preview_v1";
+pub(super) const EXTENSION: &str = "studio_ambient_v1";
+pub(super) const PREVIEWS: &str = "studio_preview_v1";
 // Releases that understand PREVIEWS also validate its contents against
 // their own maps. They must preserve later drawings as opaque extensions.
-const LAYOUTS: &str = "studio_layouts_v2";
+pub(super) const LAYOUTS: &str = "studio_layouts_v2";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -585,7 +585,11 @@ mod tests {
             assert!(!restored.scene_linked("Arcade (2)"));
             old.extensions
                 .insert(PREVIEWS.into(), old.extensions[LAYOUTS].clone());
-            assert!(Preferences::decode(Some(&serde_json::to_vec(&old)?)).is_err());
+            // Two full copies of one scene exclude each other. The first one
+            // loads, and the second one stays saved.
+            let restored = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
+            assert_eq!(restored.timelines["Arcade (2)"], t);
+            assert!(restored.extensions.contains_key("set_aside_v1"));
         }
         Ok(())
     }
@@ -653,14 +657,24 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&old)?)?;
         prefs.start_in_tray = true;
         assert!(Preferences::read(&path)? == prefs);
-        // Malformed extension data must not overwrite the old settings.
+        // Malformed extension data never loads, and every save keeps it.
         old.extensions.get_mut(PREVIEWS).unwrap()["0221"]["timeline"]["layers"][0]["pixels"]["cells"] =
             serde_json::json!([]);
         let bytes = serde_json::to_vec(&old)?;
         std::fs::write(&path, &bytes)?;
-        assert!(Preferences::read(&path).is_err());
+        // The editor still holds what was read before the file changed.
         assert!(prefs.save(&path, &prefs).is_err());
         assert_eq!(std::fs::read(&path)?, bytes);
+        let read = Preferences::read(&path)?;
+        assert!(!read.timelines.contains_key("0221") && read.timelines.contains_key("0C00"));
+        assert!(read.scenes_aside().contains("0221"));
+        read.save(&path, &read)?;
+        assert!(Preferences::read(&path)? == read);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(
+            saved["set_aside_v1"][0]["value"],
+            old.extensions[PREVIEWS]["0221"]
+        );
         Ok(())
     }
 
@@ -870,10 +884,15 @@ mod tests {
                 .contains_key(EXTENSION)
         );
 
-        // Invalid settings bound to a matching scene must fail validation.
+        // Invalid settings bound to a matching scene never apply, and stay saved.
         let mut invalid = serde_json::to_value(prefs.portable_preferences()?)?;
         invalid[EXTENSION]["Sun"]["preset"]["region"] = serde_json::json!([50, 0, 50, 95]);
-        assert!(Preferences::decode(Some(&serde_json::to_vec(&invalid)?)).is_err());
+        let read = Preferences::decode(Some(&serde_json::to_vec(&invalid)?))?;
+        assert!(!read.timelines["Sun"].has_ambient_settings());
+        assert_eq!(
+            read.extensions["set_aside_v1"][0]["value"],
+            invalid[EXTENSION]["Sun"]
+        );
         Ok(())
     }
 }
