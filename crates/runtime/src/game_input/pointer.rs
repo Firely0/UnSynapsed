@@ -99,7 +99,7 @@ mod tests {
                 (ActionKind::Shortcut, 6),
                 (ActionKind::Mouse, 4),
                 (ActionKind::Media, 0xe2),
-                (ActionKind::MacroRepeat, 1),
+                (ActionKind::MacroRepeat, 0),
             ] {
                 let mut set = Profiles::default();
                 let layer = &mut set.entries.get_mut("Default").unwrap()[0];
@@ -114,6 +114,7 @@ mod tests {
                 for id in ["ScrollLeft", "ScrollRight"] {
                     layer.insert(id.into(), action.clone());
                 }
+                assert!(set.validate(), "{} {kind:?}", p.name);
                 let config = Config::physical_buttons(p, Some(&set), &macros)?;
                 assert_eq!(
                     config.assigned().len(),
