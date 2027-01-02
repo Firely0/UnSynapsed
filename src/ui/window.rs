@@ -24,6 +24,56 @@ impl Startup {
     }
 }
 
+/// How far inside the window its edges can be dragged.
+pub(super) const RESIZE_EDGE: f32 = 6.;
+const RESIZE_CORNER: f32 = 12.;
+
+/// The edges end where the corners begin.
+fn resize_zones(r: Rect) -> [(Rect, ResizeDirection, CursorIcon); 8] {
+    use CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
+    use ResizeDirection::*;
+    let corner =
+        |at: Pos2| Rect::from_center_size(at, Vec2::splat(RESIZE_CORNER * 2.)).intersect(r);
+    let across = r.shrink2(vec2(RESIZE_CORNER, 0.));
+    let down = r.shrink2(vec2(0., RESIZE_CORNER));
+    let (top, bottom) = (r.top() + RESIZE_EDGE, r.bottom() - RESIZE_EDGE);
+    let (left, right) = (r.left() + RESIZE_EDGE, r.right() - RESIZE_EDGE);
+    [
+        (across.with_max_y(top), North, ResizeVertical),
+        (across.with_min_y(bottom), South, ResizeVertical),
+        (down.with_max_x(left), West, ResizeHorizontal),
+        (down.with_min_x(right), East, ResizeHorizontal),
+        (corner(r.left_top()), NorthWest, ResizeNwSe),
+        (corner(r.right_top()), NorthEast, ResizeNeSw),
+        (corner(r.left_bottom()), SouthWest, ResizeNeSw),
+        (corner(r.right_bottom()), SouthEast, ResizeNwSe),
+    ]
+}
+
+/// The window has no system frame, so its own edges start the system's resize.
+/// They sit above every page, panel and dialog.
+pub(super) fn resize_edges(ctx: &Context, r: Rect) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    for (i, (zone, direction, cursor)) in resize_zones(r).into_iter().enumerate() {
+        let handle = Area::new(Id::new(("resize", i)))
+            .order(Order::Tooltip)
+            .fixed_pos(zone.min)
+            .constrain(false)
+            .sense(Sense::hover())
+            .show(ctx, |ui| {
+                // Not `Sense::drag`: the keyboard must not stop here.
+                ui.allocate_exact_size(zone.size(), Sense::DRAG).1
+            })
+            .inner
+            .on_hover_cursor(cursor);
+        if handle.drag_started_by(PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
 impl App {
     // A layout pass may be discarded. Wait for eframe to return on a
     // different frame before allowing the supervisor to remove the backup.
@@ -492,6 +542,57 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
             input = RawInput::default();
+        }
+    }
+
+    #[test]
+    fn every_edge_and_corner_resizes_unless_maximized() {
+        let r = Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.));
+        for (at, wanted) in [
+            (pos2(500., 2.), ResizeDirection::North),
+            (pos2(500., 698.), ResizeDirection::South),
+            (pos2(2., 350.), ResizeDirection::West),
+            (pos2(998., 350.), ResizeDirection::East),
+            (pos2(9., 9.), ResizeDirection::NorthWest),
+            (pos2(991., 9.), ResizeDirection::NorthEast),
+            (pos2(9., 691.), ResizeDirection::SouthWest),
+            (pos2(991., 691.), ResizeDirection::SouthEast),
+        ] {
+            for maximized in [false, true] {
+                let ctx = Context::default();
+                let mut clicked = false;
+                let mut frame = |events: Vec<Event>| {
+                    let mut input = RawInput {
+                        screen_rect: Some(r),
+                        events,
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&ViewportId::ROOT)
+                        .unwrap()
+                        .maximized = Some(maximized);
+                    crate::ui::offscreen_frame(&ctx, input, |ui| {
+                        let page = ui.interact(r, Id::new("page"), Sense::click_and_drag());
+                        clicked |= page.is_pointer_button_down_on();
+                        resize_edges(ui.ctx(), r);
+                    })
+                };
+                for _ in 0..3 {
+                    frame(vec![Event::PointerMoved(at)]);
+                }
+                let out = frame(vec![Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }]);
+                let resizing = out.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::BeginResize(wanted));
+                assert_eq!(resizing, !maximized, "{wanted:?}");
+                assert_eq!(clicked, maximized, "{wanted:?}");
+            }
         }
     }
 

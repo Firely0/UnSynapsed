@@ -51,10 +51,14 @@ pub(super) fn scroll_page_mode(
     contents: impl FnOnce(&mut Ui),
 ) {
     // Keep the scrollbar and scroll input at window size, even in the gutters.
+    // Only the strip that resizes the window lies outside the scrollbar.
+    let margin = ui.spacing().scroll.bar_outer_margin;
+    ui.spacing_mut().scroll.bar_outer_margin = super::window::RESIZE_EDGE;
     ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().scroll.bar_outer_margin = margin;
             let bounds = if wide {
                 let bounds = ui.max_rect();
                 let margin = (bounds.width() - 1880.).max(0.) * 0.5;
@@ -65,6 +69,7 @@ pub(super) fn scroll_page_mode(
             ui.scope_builder(UiBuilder::new().max_rect(bounds), contents);
             super::focus::reveal(ui);
         });
+    ui.spacing_mut().scroll.bar_outer_margin = margin;
 }
 
 pub(super) const BG: Color32 = Color32::from_gray(34);
