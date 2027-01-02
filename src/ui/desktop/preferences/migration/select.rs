@@ -56,6 +56,24 @@ pub(super) fn skipped(ui: &mut Ui, n: usize) {
     }
 }
 
+// Keep unknown source feature names verbatim for diagnostics.
+fn section_label(section: &str) -> &str {
+    match section {
+        "Mappings" => tr("Button assignments"),
+        "KeymapItem" => tr("Inactive keymaps"),
+        "DKMPages" => tr("Inactive key pages"),
+        _ => section,
+    }
+}
+
+fn sections(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| section_label(name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl Group {
     fn label(self) -> &'static str {
         match self {
@@ -85,7 +103,7 @@ impl Group {
                         .features
                         .iter()
                         .chain(&row.omitted)
-                        .any(|name| has(name))
+                        .any(|name| has(name) || has(section_label(name)))
             }
             Self::Macros => has(&s.macros[i].sequence.name),
             Self::Scenes => has(&s.scenes[i].title),
@@ -115,7 +133,7 @@ impl Group {
                     ui.label(tr("Unsupported"));
                 }
                 if !item.features.is_empty() {
-                    ui.add(Label::new(item.features.join(", ")).wrap());
+                    ui.add(Label::new(sections(&item.features)).wrap());
                 }
                 if !item.omitted.is_empty() {
                     ui.add(
@@ -123,7 +141,7 @@ impl Group {
                             RichText::new(format!(
                                 "{} · {}",
                                 tr("Skipped"),
-                                item.omitted.join(", ")
+                                sections(&item.omitted)
                             ))
                             .color(ui.visuals().warn_fg_color),
                         )

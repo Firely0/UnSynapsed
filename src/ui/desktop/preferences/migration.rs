@@ -1,4 +1,4 @@
-//! One explicit Synapse 3 source, one immutable snapshot and a separate
+//! One explicit Synapse 2 or 3 source, one immutable snapshot and a separate
 //! workspace review. Nothing here runs commands or starts a game watcher.
 use super::*;
 use crate::{
@@ -67,7 +67,7 @@ impl App {
             && !self.backup_writing();
         let mut step = Step::Wait;
         card(ui, |ui| {
-            ui.push_id("synapse_3", |ui| {
+            ui.push_id("legacy_profiles", |ui| {
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     step = self.desk.prefs.migration.show(ui, ready);
                 });
@@ -85,7 +85,7 @@ impl App {
         panel.games = 0;
         panel.phase = match (step, panel.phase) {
             (Step::Review, Phase::Select(source)) if ready => self
-                .review_synapse3(source)
+                .review_legacy_profiles(source)
                 .map_or_else(Phase::error, Phase::Staging),
             (Step::Back, Phase::Review(review)) => Phase::Select(review.source),
             (Step::Save, Phase::Review(review)) if ready => {
@@ -129,13 +129,13 @@ impl Panel {
         caption(
             ui,
             tr(
-                "Choose a .synapse3 archive or the Emily3 folder for one account. The source stays unchanged.",
+                "Choose a .RazerSynapse or .synapse3 archive, a Synapse 2 profile XML file or a single account folder. The source stays unchanged.",
             ),
         );
         if file_browser::path_field(
             ui,
             &mut self.path,
-            ".synapse3 / Emily3",
+            ".RazerSynapse / .synapse3 / .xml",
             ui.available_width(),
         )
         .changed()
@@ -148,7 +148,7 @@ impl Panel {
         ui.horizontal_wrapped(|ui| {
             let busy = matches!(self.files, Browser::Native(..));
             for (kind, title) in [
-                (Kind::Synapse3, tr("Open a Synapse 3 archive")),
+                (Kind::LegacyProfiles, tr("Open a profile")),
                 (Kind::Folder, tr("Choose a folder")),
             ] {
                 if ui.add_enabled(!busy, Button::new(title)).clicked() {
@@ -171,7 +171,7 @@ impl Panel {
 
     fn show(&mut self, ui: &mut Ui, ready: bool) -> Step {
         self.poll(ui.ctx());
-        heading(ui, tr("Migrate Synapse 3"));
+        heading(ui, tr("Migrate Synapse 2 or 3"));
         if matches!(self.phase, Phase::Choose) {
             self.choose(ui);
             return Step::Wait;
@@ -192,9 +192,15 @@ impl Panel {
             Phase::Select(source) => {
                 caption(
                     ui,
-                    tr(
-                        "Select profiles, macros and scenes. Required macros are included with their assignments.",
-                    ),
+                    if source.synapse2 {
+                        tr(
+                            "Import supported assignments from the active Synapse 2 keymap and their macros. Set up program launches and links again in UnSynapsed.",
+                        )
+                    } else {
+                        tr(
+                            "Select profiles, macros and scenes. Required macros are included with their assignments.",
+                        )
+                    },
                 );
                 self.list.show(ui, source);
                 warnings(ui, &source.warnings, &mut self.warning_page);

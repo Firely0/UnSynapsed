@@ -8,7 +8,7 @@ pub(super) const NATIVE_HINT: &str =
     "For .unsynapsed files, select only Device profiles. Assigned macros are included.";
 pub(super) const MACRO_HINT: &str = "For a macro export, select only Macros. For profiles, open a profile file or a Synapse 4 database folder containing CURRENT.";
 pub(super) const BACKUP_HINT: &str = "For .unsynapsed-backup files, finish setup and open Settings → Profiles → Portable backup → Preview restore.";
-pub(super) const LEGACY_HINT: &str = "For Synapse 3 profiles, finish setup and open Settings → Profiles → Migrate Synapse 3. To import macros here, select only Macros.";
+pub(super) const LEGACY_HINT: &str = "For Synapse 2 or 3 profiles, finish setup and open Settings → Profiles → Migrate Synapse 2 or 3. To import macros here, select only Macros.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
@@ -16,7 +16,7 @@ enum Format {
     Native,
     Share,
     Macros,
-    Synapse3,
+    LegacyProfiles,
     Backup,
 }
 
@@ -30,8 +30,12 @@ impl Format {
             }
         } else if Kind::Backup.accepts(path) {
             Self::Backup
-        } else if Kind::Synapse3.accepts(path) {
-            Self::Synapse3
+        } else if Kind::LegacyProfiles.accepts(path)
+            && !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+        {
+            Self::LegacyProfiles
         } else if synapse::sources::accepts(path) {
             Self::Macros
         } else {
@@ -43,7 +47,7 @@ impl Format {
         match self {
             Self::Share if profiles == macros => Some(SHARE_HINT),
             Self::Native if !profiles || macros => Some(NATIVE_HINT),
-            Self::Synapse3 if profiles => Some(LEGACY_HINT),
+            Self::LegacyProfiles if profiles => Some(LEGACY_HINT),
             Self::Macros if profiles => Some(MACRO_HINT),
             Self::Backup => Some(BACKUP_HINT),
             _ => None,
@@ -101,7 +105,7 @@ impl Welcome {
             // A drop or paste doesn't indicate which review to open.
             Format::Share => (picker == Some(Kind::Profiles), picker == Some(Kind::Macros)),
             Format::Native => (true, false),
-            Format::Macros | Format::Synapse3 => (false, true),
+            Format::Macros | Format::LegacyProfiles => (false, true),
             Format::Unknown | Format::Backup => (true, true),
         };
     }
@@ -112,7 +116,7 @@ impl Welcome {
         let hint = match format {
             Format::Share => Some(SHARE_HINT),
             Format::Native => Some(NATIVE_HINT),
-            Format::Synapse3 => Some(LEGACY_HINT),
+            Format::LegacyProfiles => Some(LEGACY_HINT),
             _ => format.problem(self.profiles, self.macros),
         };
         if let Some(hint) = hint {

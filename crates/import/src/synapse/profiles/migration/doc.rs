@@ -1,9 +1,9 @@
-//! Synapse 3 scalar fields have one exact parent. Descendant searches or
+//! Synapse scalar fields have one exact parent. Descendant searches or
 //! first-match selection can silently join different records in a file.
 use super::*;
 use roxmltree::{Document, Node, ParsingOptions};
 
-pub(super) const INVALID: &str = "Invalid Synapse 3 record.";
+pub(super) const INVALID: &str = "Invalid Synapse record.";
 
 pub(super) fn decode(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;

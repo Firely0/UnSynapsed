@@ -181,6 +181,45 @@ pub(super) fn parse_file(path: &Path, bytes: &[u8]) -> Result<Vec<Record>> {
     )
 }
 
+/// Profiles already have a bounded document. Keep a rejected event list
+/// in the name/ID review without traversing nested or newer macro formats.
+pub(super) fn profile_macro(root: Node<'_, '_>, name: &str) -> Record {
+    let parsed = || -> Result<Record> {
+        for key in ["EventList", "MacroName"] {
+            ensure!(
+                root.children().filter(|n| n.has_tag_name(key)).count() == 1,
+                "Invalid Synapse record."
+            );
+        }
+        ensure!(
+            !root.descendants().skip(1).any(|n| n.has_tag_name("Macro")
+                || n.has_tag_name("Guid")
+                || n.has_tag_name("guid")),
+            "Invalid Synapse record."
+        );
+        for event in child(root, "EventList")
+            .unwrap()
+            .children()
+            .filter(Node::is_element)
+        {
+            for key in ["HID", "Delay", "State", "Button"] {
+                let mut fields = event.children().filter(|n| n.has_tag_name(key));
+                if let Some(value) = fields.next() {
+                    ensure!(
+                        fields.next().is_none()
+                            && !value.children().any(|n| n.is_element())
+                            && value.children().filter(|n| n.is_text()).count() == 1,
+                        "Invalid Synapse record."
+                    );
+                }
+            }
+        }
+        synapse2::record(root)
+    };
+    parsed()
+        .unwrap_or_else(|e| Record::rejected(Some(root), None, Path::new(name), format!("{e:#}")))
+}
+
 /// Use the enclosing archive as the reference scope. The archive need not
 /// exist on disk and no path in a ZIP entry is opened.
 pub(super) fn parse_member(

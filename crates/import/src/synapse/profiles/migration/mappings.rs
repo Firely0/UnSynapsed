@@ -51,6 +51,10 @@ pub(super) fn key_input(p: &Product, input: Node<'_, '_>) -> Result<String> {
         .transpose()?;
     ensure!(scan.zip(hid).is_none_or(|(a, b)| a == b), INVALID);
     let usage = scan.or(hid).context(INVALID)?;
+    key_usage_input(p, usage)
+}
+
+pub(super) fn key_usage_input(p: &Product, usage: u8) -> Result<String> {
     // Different aliases for a single usage need a reviewed physical ID.
     // Repeated button IDs on separate Naga plates use inputType below.
     let mut names = BTreeSet::new();

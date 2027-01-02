@@ -61,7 +61,7 @@ cargo run --release --locked
 
 On first launch, review **Connected hardware** and choose **Import profiles and macros…** to bring over [Synapse 4 profiles](docs/guide.md#moving-device-profiles-from-synapse-4) or pick a local macro library. You can read installed Synapse 4 profiles on Windows and macOS, or open a copied database on any platform.
 
-For [Synapse 3 profiles](docs/guide.md#migrating-from-synapse-3), open **Settings > Profiles > Migrate Synapse 3**. [Macro import](docs/guide.md#importing-macros) supports Synapse 2, 3 and 4, Logitech, Corsair, SteelSeries, ROCCAT, Turtle Beach Swarm II and Glorious CORE.
+For [Synapse 2 assignments](docs/guide.md#migrating-from-synapse-2) and [Synapse 3 profiles](docs/guide.md#migrating-from-synapse-3), open **Settings > Profiles > Migrate Synapse 2 or 3**. [Macro import](docs/guide.md#importing-macros) supports Synapse 2, 3 and 4, Logitech, Corsair, SteelSeries, ROCCAT, Turtle Beach Swarm II and Glorious CORE.
 
 Choose **Review import** to see what will be added or skipped. You can select individual macros from a detected library without exporting them first, or open an export file. Your original files and device settings stay unchanged.
 

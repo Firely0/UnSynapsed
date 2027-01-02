@@ -60,7 +60,7 @@ impl Migration {
 }
 
 impl App {
-    pub(in crate::ui::desktop::preferences) fn review_synapse3(
+    pub(in crate::ui::desktop::preferences) fn review_legacy_profiles(
         &self,
         source: Box<Source>,
     ) -> Result<Pending<Box<Migration>>> {

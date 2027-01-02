@@ -15,13 +15,14 @@ use std::{
 
 const ITEM: usize = 4 * 1024 * 1024;
 const TOTAL: usize = 64 * 1024 * 1024;
-const INVALID: &str = "Choose one Emily3 folder or a .synapse3 archive.";
-const UNSAFE: &str = "The Synapse 3 source contains unsafe or repeated file names.";
+const INVALID: &str = "Choose a Synapse 2 or 3 profile file or folder.";
+const UNSAFE: &str = "The Synapse source contains unsafe or repeated file names.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Device(Option<u16>),
     Profile(Option<u16>),
+    LegacyProfile,
     Feature(Option<u16>, String),
     Macro,
     Lighting,
@@ -44,6 +45,13 @@ fn category(name: &str) -> Option<Kind> {
         return None;
     }
     let parts = lower.split('/').collect::<Vec<_>>();
+    // Synapse 2 uses a display name for the device folder. Take the
+    // identity only from the profile. A folder name can never choose a PID.
+    if let ["devices", name, "profiles", _] = parts.as_slice()
+        && !name.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(Kind::LegacyProfile);
+    }
     let (pid, tail) = device(&parts)?;
     match tail {
         [name] if name.starts_with("deviceinfo") => Some(Kind::Device(pid)),
@@ -77,6 +85,12 @@ fn descend(name: &str) -> bool {
         return true;
     }
     let parts = lower.split('/').collect::<Vec<_>>();
+    if matches!(
+        parts.as_slice(),
+        ["devices", _] | ["devices", _, "profiles"]
+    ) {
+        return true;
+    }
     let Some((pid, tail)) = device(&parts) else {
         return false;
     };
@@ -104,6 +118,7 @@ fn descend(name: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Files {
     pub archive: bool,
+    pub expects_synapse2: bool,
     pub entries: BTreeMap<String, (Kind, Vec<u8>)>,
     pub skipped: usize,
     paths: BTreeSet<String>,
@@ -135,7 +150,7 @@ impl Files {
         source.take(size + 1).read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() as u64 == size,
-            "The Synapse 3 source changed. Read it again."
+            "The Synapse source changed. Read it again."
         );
         self.used += bytes.len();
         self.entries.insert(name, (kind, bytes));
@@ -212,16 +227,41 @@ impl Files {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
                 Err(e) => return Err(e.into()),
             };
-            files.directory(&root, "", cancel)?;
+            let prefix = if root
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("profiles"))
+            {
+                "Profiles/"
+            } else {
+                ""
+            };
+            files.directory(&root, prefix, cancel)?;
+        } else if meta.is_file()
+            && path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("xml"))
+        {
+            files.expects_synapse2 = true;
+            // A loose profile is never permission to read its siblings.
+            files.add(
+                "profile.xml".into(),
+                Kind::LegacyProfile,
+                meta.len(),
+                fs::File::open(path)?,
+            )?;
         } else {
             ensure!(
                 meta.is_file()
                     && path
                         .extension()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("synapse3")),
+                        .is_some_and(|s| s.eq_ignore_ascii_case("synapse3")
+                            || s.eq_ignore_ascii_case("razersynapse")),
                 INVALID
             );
             ensure!(meta.len() <= TOTAL as u64, LIMIT);
+            files.expects_synapse2 = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("razersynapse"));
             files.archive = true;
             files.zip(path, cancel)?;
         }

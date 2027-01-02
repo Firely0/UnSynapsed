@@ -4,7 +4,7 @@
 
 - **Setup** · [Build and permissions](#building) · [First launch](#first-launch) · [System tray](#opening-the-app-and-using-the-tray)
 - **Devices** · [Support](#device-support) · [Pairing](#pairing-a-mouse-or-keyboard) · [Wi-Fi](#add-wifi-device) · [Catalog controls](#editing-a-catalog-device) · [Dedicated controls](#dedicated-mouse-and-dock-controls)
-- **Profiles and macros** · [Linked Games](#linked-games) · [Synapse 3 migration](#migrating-from-synapse-3) · [Synapse 4 profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
+- **Profiles and macros** · [Linked Games](#linked-games) · [Synapse 2 migration](#migrating-from-synapse-2) · [Synapse 3 migration](#migrating-from-synapse-3) · [Synapse 4 profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
 - **App** · [Privacy and storage](#privacy-and-files) · [Verify a download](#verify-a-download) · [Firmware](#device-firmware) · [Updates](#manual-updates) · [Diagnostics](#diagnostics)
 - **Development** · [Testing and limitations](#validation-and-limits) · [Contributing](../CONTRIBUTING.md) · [Translations](../locales/README.md) · [References](#references)
 
@@ -351,7 +351,7 @@ On Windows and macOS, opening the import step checks the current user’s AppEng
 
 A `.synapse4` file can contain both profiles and standalone macros. Choose one review at a time. To import the other group after setup, open the file again from **Settings → Profiles → Import file…** or **Macro → … → Import**.
 
-For profiles from a `.synapse3` archive, finish setup and open [**Settings → Profiles → Migrate Synapse 3**](#migrating-from-synapse-3). You can import its macros alone in setup. For a `.unsynapsed-backup` file, use **Settings → Profiles → Portable backup → Preview restore** after setup.
+To import [Synapse 2 assignments](#migrating-from-synapse-2) or [Synapse 3 profiles](#migrating-from-synapse-3), finish setup and open **Settings > Profiles > Migrate Synapse 2 or 3**. You can import macros alone during setup. For a `.unsynapsed-backup` file, use **Settings → Profiles → Portable backup → Preview restore** after setup.
 
 Choose **Review import**. If a file review appears, check your selections and [conversion options](#importing-macros), then choose **Review**. **Cancel** returns to the source. In the preview, use **Back** to change the source or selections. Setup can skip unsupported records or offer one category when it cannot read the other. Check the counts, warnings and renamed entries, then choose **Import** to save locally. Your source files and devices stay unchanged. Keep Synapse and a backup until you have verified your assignments and playback.
 
@@ -930,9 +930,19 @@ For a keypad with local maps, choose **Include entire bank** to keep all local k
 
 If **Perfect 180** uses a game file, the exact path stays private unless you select **Include Perfect 180 game paths**. Review the paths before sharing or importing. The direction and report count travel with the assignment. Choose a game on the new computer and confirm the assignment before enabling it. Reimporting matching settings preserves any approval you already granted on that computer.
 
+## Migrating from Synapse 2
+
+1. Open **Settings > Profiles > Migrate Synapse 2 or 3**. Choose a `.RazerSynapse` archive or the folder for one account. On Windows, look under `%ProgramData%\Razer\Synapse\Accounts` for the folder containing `Devices` and `Macros`. A private copy works too.
+2. Select **Preview**. Pick the profiles to keep. UnSynapsed matches the device ID and reads supported key, button, media and macro assignments from the active keymap. For devices with multiple programmable key pages, it needs a single identifiable active page.
+3. Choose **Review import** and check the names and skipped assignments. Choose **Add to this workspace** to save local copies. This keeps the source files and existing profiles intact. It does not write to the device or turn on playback.
+
+You can also open one profile XML file or a `Profiles` folder. UnSynapsed only reads what you select. For macro assignments, choose a source containing both the profiles and their matching macros. A macro with the same name in your library cannot fill a missing reference.
+
+Other device settings such as lighting and DPI stay unchanged. Recreate program launches and [Linked Games](#linked-games) associations yourself. Check the active profile on the device page and review local playback for any keys that need it. For standalone macros, use [Import macros](#importing-macros).
+
 ## Migrating from Synapse 3
 
-1. Open **Settings > Profiles > Migrate Synapse 3**. Choose a local `.synapse3` ZIP archive or one account’s `Emily3` folder and select **Preview**. Leave the archive intact. You can use a private copy on another computer.
+1. Open **Settings > Profiles > Migrate Synapse 2 or 3**. Choose a local `.synapse3` ZIP archive or one account’s `Emily3` folder and select **Preview**. Leave the archive intact. You can use a private copy on another computer.
 2. Pick supported profiles, macros and Studio scenes. The initial selection is empty. A profile brings along the macros its assignments need. **Select all** covers the matching items in the current tab, including other pages.
 3. Choose **Review import** and check the final names, skipped fields, animations and keymaps. **Change selection** uses the same copy of the source data. Cancel and start over to read more recent changes.
 4. To review a game association later, use **Choose an application** for that title and select the matching local executable. You can leave every game blank. The preview uses only filenames from Synapse. It ignores old paths and launch commands.

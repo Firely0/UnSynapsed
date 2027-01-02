@@ -423,6 +423,7 @@ fn setup_localizes_file_reviews_and_routes_in_every_language() {
             ("synapse4", SHARE_HINT, false),
             ("unsynapsed", NATIVE_HINT, true),
             ("synapse3", LEGACY_HINT, true),
+            ("RazerSynapse", LEGACY_HINT, true),
             ("unsynapsed-backup", BACKUP_HINT, false),
         ] {
             let mut welcome = Welcome::new();

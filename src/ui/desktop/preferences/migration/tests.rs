@@ -222,3 +222,49 @@ fn inert_migration_uses_reviewed_aliases_and_requires_a_separate_game_choice() -
     assert!(script.next_request().is_none());
     Ok(())
 }
+
+#[test]
+fn legacy_profile_can_be_reviewed_and_added_without_touching_hardware() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = Context::default();
+    configure(&ctx);
+    let (mut app, script) = App::scripted(&ctx);
+    let prefs = dir.path().join("desktop.json");
+    app.desk.prefs.test_file = Some(prefs.clone());
+    fs::write(&prefs, serde_json::to_vec(&app.desk.prefs.data)?)?;
+    let original = serde_json::to_vec(&app.library)?;
+    fs::write(dir.path().join("library.json"), &original)?;
+    let file = dir.path().join("profile.xml");
+    let xml = r#"<Profile><ProfileName>Desk</ProfileName>
+        <UUID>46EF7F3E-3C8F-4BF1-8595-608F6FF8BE01</UUID>
+        <Device><VID>5426</VID><PID>282</PID></Device>
+        <Keymap><ActiveKeymap>1</ActiveKeymap>
+        <KeymapItem><KeymapIndex>1</KeymapIndex><KeyList>
+        <Key id="070004"><Assignment id="SINGLEKEY"><HID>070005</HID></Assignment></Key>
+        </KeyList></KeymapItem><KeymapItem><KeymapIndex>2</KeymapIndex></KeymapItem>
+        </Keymap></Profile>"#;
+    fs::write(&file, xml)?;
+    fit(&ctx, &mut app, "Open a profile");
+    app.desk.prefs.migration.path = file.display().to_string();
+    click(&ctx, &mut app, "Preview");
+    assert!(matches!(&app.desk.prefs.migration.phase, Phase::Select(s)
+        if s.synapse2 && !select::chosen(s) && s.profiles[0].supported));
+    click(&ctx, &mut app, "Select all");
+    fit(&ctx, &mut app, "Review import");
+    click(&ctx, &mut app, "Review import");
+    assert_eq!(serde_json::to_vec(&app.library)?, original);
+    fit(&ctx, &mut app, "Add to this workspace");
+    click(&ctx, &mut app, "Add to this workspace");
+    assert!(app.writing_import());
+    assert!(app.complete_workspace_save()?.is_some());
+    let set = &app.library.products[&0x011a];
+    assert_eq!(set.entries["Desk"][0].len(), 1);
+    // This is the first profile for this device. Selecting it locally
+    // must not arm playback or send it to hardware.
+    assert_eq!(set.selected, "Desk");
+    assert!(set.onboard.is_empty());
+    assert!(app.game_links().is_empty() && app.local_approvals().is_empty());
+    assert!(script.next_request().is_none());
+    assert_eq!(fs::read_to_string(file)?, xml);
+    Ok(())
+}

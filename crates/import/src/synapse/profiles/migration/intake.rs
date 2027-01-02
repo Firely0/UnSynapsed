@@ -41,11 +41,14 @@ fn device(bytes: &[u8]) -> Result<u16> {
     Ok(pid)
 }
 
-fn item(pid: u16, bytes: &[u8]) -> Result<DeviceProfile> {
+fn item(pid: Option<u16>, bytes: &[u8], count: &mut usize) -> Result<DeviceProfile> {
     let text = decode(bytes)?;
     let doc = doc::parse(&text)?;
     let root = doc.root_element();
     ensure!(root.has_tag_name("Profile"), INVALID);
+    let Some(pid) = pid else {
+        return synapse2::profile(root, count);
+    };
     let name = label(root, "Name")?;
     let guid = id(root, "ProfileId")?;
     let product = PRODUCTS.get(&pid);
@@ -98,18 +101,23 @@ impl Index {
             INVALID
         );
         for (kind, bytes) in files.entries.values() {
-            let Kind::Profile(pid) = kind else {
-                continue;
+            let target = match kind {
+                Kind::Profile(pid) => pid.or(self.root),
+                Kind::LegacyProfile => None,
+                _ => continue,
             };
             checkpoint(cancel)?;
-            let Ok(mut row) = pid
-                .or(self.root)
-                .context(INVALID)
-                .and_then(|p| item(p, bytes))
-            else {
-                out.skipped += 1;
-                continue;
+            let mut row = match item(target, bytes, &mut self.mappings) {
+                Ok(row) => row,
+                Err(err) if err.is::<Capacity>() => return Err(err),
+                Err(_) => {
+                    out.skipped += 1;
+                    continue;
+                }
             };
+            if target.is_none() {
+                out.synapse2 = true;
+            }
             ensure!(
                 out.profiles.len() < crate::profile_file::MAX_PROFILES,
                 LIMIT
@@ -243,13 +251,28 @@ impl Source {
         };
         let mut index = Index::default();
         index.headers(&files, &mut out, &cancel)?;
+        ensure!(!files.expects_synapse2 || out.synapse2, INVALID);
+        if out.synapse2 {
+            // Only this one Synapse 2 snapshot may resolve its macro UUIDs.
+            // Never give a Synapse 3 record a Synapse 2 caller or vice versa.
+            ensure!(
+                files.entries.values().all(|(kind, _)| matches!(
+                    kind,
+                    Kind::Profile(None) | Kind::LegacyProfile | Kind::Macro
+                )),
+                INVALID
+            );
+        }
         let mut records = Vec::new();
+        let mut ambiguous = BTreeSet::new();
         let mut games = games::Index::default();
         for (name, (kind, bytes)) in files.entries {
             checkpoint(&cancel)?;
             let result = match kind {
-                Kind::Device(_) | Kind::Profile(_) => continue,
+                Kind::Device(_) | Kind::Profile(_) | Kind::LegacyProfile => continue,
                 Kind::Feature(pid, id) => index.feature(&mut out, pid, &id, &bytes),
+                Kind::Macro if out.synapse2 => synapse2::read_macro(&name, &bytes, &mut ambiguous)
+                    .map(|record| records.push(record)),
                 Kind::Macro => decode(&bytes)
                     .and_then(|text| xml::parse_member("Emily3", &name, text.as_bytes(), true))
                     .map(|rows| records.extend(rows)),
@@ -266,6 +289,10 @@ impl Source {
         }
         checkpoint(&cancel)?;
         out.sequences(records)?;
+        if out.synapse2 {
+            synapse2::resolve(&mut out, &ambiguous);
+            return Ok(out);
+        }
         for (i, row) in out.profiles.iter_mut().enumerate() {
             let data = &mut row.data;
             if index

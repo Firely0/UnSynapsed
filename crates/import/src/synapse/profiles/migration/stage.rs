@@ -192,7 +192,7 @@ impl Source {
         inventory(&mut drafts);
         ensure!(
             !drafts.report.included.empty(),
-            "No supported Synapse 3 items selected."
+            "No supported Synapse items selected."
         );
         let merged = drafts.merge(destination, cancel)?;
         let warnings = batch.warnings;

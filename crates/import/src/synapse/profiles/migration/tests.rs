@@ -4,6 +4,7 @@ use crate::bindings::Step;
 use std::{fs, io::Write};
 use zip::{ZipWriter, write::SimpleFileOptions};
 mod features;
+mod synapse2;
 
 const KEYBOARD: u16 = 600;
 
@@ -79,7 +80,7 @@ fn ignore_neither_file_nor_directory_symlinks() -> Result<()> {
     let error = Source::read(&account, || false).err().unwrap();
     assert_eq!(
         error.to_string(),
-        "The Synapse 3 source contains unsafe or repeated file names."
+        "The Synapse source contains unsafe or repeated file names."
     );
     Ok(())
 }

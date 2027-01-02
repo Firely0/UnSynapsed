@@ -1,4 +1,4 @@
-//! Read one explicitly selected Synapse 3 account or device archive.
+//! Read one explicitly selected Synapse 2 or 3 profile source.
 //! Conversion is local and produces editor drafts only.
 use super::*;
 use crate::synapse::{self, xml};
@@ -14,6 +14,7 @@ mod macros;
 mod mappings;
 mod source;
 mod stage;
+mod synapse2;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,7 @@ mod tests;
 #[derive(Default)]
 pub struct Source {
     pub archive: bool,
+    pub synapse2: bool,
     pub profiles: Vec<DeviceProfile>,
     pub macros: Vec<Macro>,
     pub scenes: Vec<exchange::Entry>,
@@ -81,7 +83,7 @@ pub struct Staged {
 struct Capacity;
 impl std::fmt::Display for Capacity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The Synapse 3 source is too large. Choose a smaller backup.")
+        f.write_str("The Synapse source is too large. Choose a smaller backup.")
     }
 }
 impl std::error::Error for Capacity {}
