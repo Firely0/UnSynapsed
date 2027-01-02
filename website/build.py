@@ -111,6 +111,8 @@ def mouse_session(path, platform, record):
         raise ValueError(f"Invalid mouse session for {path['pid']}")
     count = len(buttons)
     path["mouseInputs"] = count
+    if "ScrollLeft" in buttons and "ScrollRight" in buttons:
+        path["mouseTilt"] = True
     # Older release inventories have only the extra action session.
     # The separate scroll option never makes a dock eligible for a link.
     if "disable_scroll" in scope:

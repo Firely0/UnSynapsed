@@ -223,9 +223,11 @@ function notes(model,p) {
   if(p.components) entries.push("Related USB component "+(p.components.length===1?"ID ":"IDs ")+p.components.join(", ")+". Controls require the separate 1532:"+p.pid+" connection.");
   const linuxInput=p.variants.find(v=>v.os==="linux")?.gameInput;
   if(p.mouseInputs) {
-    const buttons=p.desktop ? "thumb buttons" : "inputs";
+    const tilt=p.variants.some(v=>v.mouseTilt);
+    const buttons=p.desktop&&!tilt ? "thumb buttons" : "inputs";
     const setup=p.switch123 ? " Set the switch underneath to 123." : "";
     entries.push("For the "+p.mouseInputs+" "+buttons+", choose “Buttons on this mouse”."+setup+" Keep UnSynapsed running and the selected app in focus.");
+    if(tilt) entries.push("Left and right wheel tilt need a separate button or horizontal scroll signal. Vertical scrolling alone cannot trigger them.");
     entries.push("Only this mouse triggers these actions. Windows keeps the original input and adds your action. "+(p.variants.some(v=>v.mouseWayland)
       ? "Wayland can replace it with access to the matching USB inputs and uinput. On macOS and X11 you can only edit these mappings."
       : "On macOS and Linux you can only edit these mappings."));

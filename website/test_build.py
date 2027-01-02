@@ -291,6 +291,22 @@ class DisplayTests(unittest.TestCase):
                 build.game_input(build.extra_route("003F", False, desc, dock), "windows",
                                  dock | dict(mouse_session=scope | invalid), False)
 
+    def test_wheel_tilt_follows_the_session_inputs_in_each_inventory(self):
+        desc = "Polling · Local button playback · Local macros"
+        for platform in ("windows", "linux", "macos"):
+            for inputs in (["KEY_1"], ["ScrollLeft", "ScrollRight"],
+                           ["KEY_1", "ScrollLeft", "ScrollRight"]):
+                session = dict(inputs=inputs, wayland=True, switch_123=False)
+                mouse = dict(connection="USB 1532:003E", reports=desc, transport="Other",
+                             desktop_inputs=["RightClick", *inputs], mouse_session=session,
+                             input_test=False, has_controls=True, wayland_usb_game_input=True)
+                path = build.extra_route("003E", False, desc, mouse)
+                build.game_input(path, platform, mouse, False)
+                self.assertEqual(path["desktop"], 1)
+                self.assertEqual(path["mouseInputs"], len(inputs))
+                self.assertEqual(path.get("mouseTilt", False), "ScrollLeft" in inputs)
+                self.assertNotIn("disableScroll", path)
+
     def test_wired_pointer_and_windows_only_thumb_bindings_remain_separate(self):
         desc = "Polling · Local button playback · Local macros"
         mouse = dict(connection="USB 1532:0036", reports=desc, transport="Other",
