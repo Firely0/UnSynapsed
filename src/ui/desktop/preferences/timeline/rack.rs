@@ -597,7 +597,11 @@ impl Editor {
             };
             let mut l = Layer::new(kind, self.draft.length);
             let current = &self.draft.layers[self.selected];
-            l.copy_selection(current);
+            // A new effect lands on the selected lights.
+            match &self.canvas.picks {
+                Some(picks) => picks.apply(&mut l),
+                None => l.copy_selection(current),
+            }
             l.folder = current.folder.clone();
             if let Some(f) = &l.folder {
                 self.rack.closed.remove(&f.name);

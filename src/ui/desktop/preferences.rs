@@ -213,6 +213,9 @@ struct Preferences {
     // files load with no swatches and default files omit the key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     color_swatches: Vec<crate::studio::Rgb>,
+    /// Studio edits reach the devices without Apply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    studio_auto_apply: bool,
 }
 // Early development builds saved only a scene name. That is not a device
 // authorization. Keep unrelated desktop settings readable without arming it.
@@ -290,6 +293,7 @@ impl Default for Preferences {
             timelines: Default::default(),
             startup_lighting: Default::default(),
             color_swatches: Default::default(),
+            studio_auto_apply: false,
         }
     }
 }

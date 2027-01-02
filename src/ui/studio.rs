@@ -209,7 +209,11 @@ pub(super) struct State {
     current: BTreeMap<u64, Run>,
     timings: BTreeMap<Output, scenes::FrameTiming>,
     paused: BTreeMap<Output, Run>,
+    /// Devices the user stopped. Only a press lights them again.
+    ended: BTreeSet<Output>,
     pending: Option<Pending>,
+    /// When the last lighting job came back.
+    finished: Option<Instant>,
     requested: BTreeMap<Output, Link>,
     // Only loading desktop preferences at launch can arm these outputs.
     // A cold start can wait for the saved endpoint. A resume after a game
@@ -233,6 +237,23 @@ impl State {
     #[cfg(test)]
     pub(in crate::ui) fn test_pending(&self) -> bool {
         self.pending.is_some()
+    }
+    /// Put this on a device that already plays.
+    #[cfg(test)]
+    pub(in crate::ui) fn test_play(&mut self, t: Output, program: Program) {
+        let run = self
+            .current
+            .values_mut()
+            .find_map(|r| r.targets.get_mut(&t));
+        *run.expect("a running device") = program;
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_rest(&mut self) {
+        self.finished = None;
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_program(&self, t: Output) -> Option<&Program> {
+        self.running(t).map(|(_, run)| &run.targets[&t])
     }
 
     pub(in crate::ui) fn ambient_preview_open(&self) -> bool {
@@ -317,6 +338,7 @@ impl State {
                 }
             } else {
                 self.paused.remove(&t);
+                self.ended.remove(&t);
             }
             self.current.retain(|_, r| {
                 r.targets.remove(&t);
@@ -900,6 +922,7 @@ impl App {
         let Some(op) = self.studio.pending.take() else {
             return;
         };
+        self.studio.finished = Some(Instant::now());
         self.battery_result(matches!(&op, Pending::Start(..)) && result.is_ok());
         match op {
             Pending::Start(token, mut run) if result.is_ok() => {
@@ -955,6 +978,12 @@ impl App {
                 }
             }
             Pending::Stop(token, only, resume) if result.is_ok() => {
+                if let Some(run) = self.studio.current.get(&token).filter(|run| !run.game) {
+                    let stopped = run.targets.keys().copied();
+                    self.studio
+                        .ended
+                        .extend(stopped.filter(|t| only.is_none_or(|one| one == *t)));
+                }
                 self.studio.stopped(token, only);
                 if let (Some(target), Some(previous)) = (only, resume)
                     && let Some(&route) = previous.routes.get(&target)
@@ -1393,6 +1422,148 @@ impl App {
         stop
     }
 
+    /// Connected devices that can play this now.
+    fn playable_outputs(&self, program: &Program) -> Vec<Output> {
+        self.scene_outputs()
+            .into_iter()
+            .filter(|&t| {
+                self.can_play_target(t)
+                    && self.scene_route(t).is_some()
+                    && self.scene_supported(program, t)
+            })
+            .collect()
+    }
+
+    /// Auto apply lights what Apply would, except for devices that a game, a
+    /// rule, Ambient or the user's own Stop took, or whose layers need a
+    /// confirmation.
+    pub(super) fn auto_apply_targets(&self, program: &Program) -> AutoTargets {
+        let mut targets = self.playable_outputs(program);
+        let buttons = buttons::Plan::resolve(self, program, &targets);
+        targets.retain(|&t| {
+            let Some((pid, unit)) = self.scene_route(t) else {
+                return false;
+            };
+            buttons.enabled(t, false)
+                && !self.studio.ended.contains(&t)
+                && self
+                    .studio
+                    .running(t)
+                    .is_none_or(|(_, run)| !run.game && !run.targets[&t].screen())
+                && !self.devices.reset_lighting.contains(&(pid, unit))
+                && !self.lighting_taken(t, pid, unit)
+                // A scene that already plays shares the device with a
+                // brightness rule. Never start one over it.
+                && (self.playing_on(t) || !self.brightness_rule(t, pid))
+        });
+        AutoTargets(
+            targets
+                .into_iter()
+                .filter_map(|t| Some((t, (self.scene_route(t)?, self.scene_scope(t)))))
+                .collect(),
+        )
+    }
+    /// Recheck the exact endpoints and permissions immediately before dispatch.
+    pub(super) fn auto_apply(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        program: &Program,
+        mut intended: AutoTargets,
+    ) {
+        intended.restrict_to(&self.auto_apply_targets(program));
+        if !intended.0.is_empty() {
+            let targets: Vec<_> = intended.0.into_keys().collect();
+            let buttons = buttons::Plan::resolve(self, program, &targets);
+            buttons.start(self, ctx, name, program, targets, false);
+        }
+    }
+    /// The devices had a moment since the last lighting job.
+    pub(super) fn scene_rested(&self, gap: Duration) -> bool {
+        let last = self.studio.finished;
+        last.is_none_or(|at| at.elapsed() >= gap)
+    }
+    /// A scene that no game started is playing.
+    pub(super) fn scene_lit(&self) -> bool {
+        self.studio.current.values().any(|run| !run.game)
+    }
+
+    /// Eligible devices and anything still playing, which stays stoppable
+    /// even if the new draft is incompatible.
+    fn displayed_outputs(&self, targets: &[Output]) -> BTreeSet<Output> {
+        let running = self.studio.current.values();
+        targets
+            .iter()
+            .copied()
+            .chain(running.flat_map(|run| run.targets.keys().copied()))
+            .collect()
+    }
+    /// The displayed list can include devices we can only stop. Bind a
+    /// press to the eligible set as well as the visible connections.
+    fn play_scope(
+        &self,
+        name: &str,
+        targets: &[Output],
+        displayed: &BTreeSet<Output>,
+        buttons: &buttons::Plan,
+    ) -> Id {
+        self.scene_command_scope(displayed.iter().copied())
+            .with((name, targets, buttons))
+    }
+
+    /// The Studio's Apply button. A press is bound to the devices that were
+    /// shown, so a device replaced in between never gets the lighting.
+    pub(super) fn studio_apply(
+        &self,
+        ctx: &Context,
+        name: &str,
+        program: Option<&Program>,
+    ) -> ApplyButton {
+        let targets = program.map_or_else(Vec::new, |p| self.playable_outputs(p));
+        let buttons = program.map_or_else(Default::default, |p| {
+            buttons::Plan::resolve(self, p, &targets)
+        });
+        let displayed = self.displayed_outputs(&targets);
+        let scope = self.play_scope(name, &targets, &displayed, &buttons);
+        // Linked keys and mouse buttons keep their confirmation under Devices.
+        let approved = program.is_some_and(|p| self.buttons_approved(ctx, scope, p));
+        let confirmed = targets.iter().all(|&t| buttons.enabled(t, approved));
+        let blocked = if self.hardware.lighting_disabled {
+            Some(
+                "Scenes are saved locally. Enable Manage device lighting in Settings to play them on devices.",
+            )
+        } else if program.is_some() && targets.is_empty() {
+            Some("No compatible lighting zones")
+        } else if !confirmed {
+            Some(crate::studio::trigger::INPUT_REVIEW)
+        } else {
+            None
+        };
+        ApplyButton {
+            scope: scope.with("studio-apply"),
+            ready: self.scene_ready() && !targets.is_empty() && confirmed,
+            blocked,
+            targets,
+            buttons,
+            approved,
+        }
+    }
+    pub(super) fn apply_studio(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        program: &Program,
+        apply: ApplyButton,
+    ) {
+        let ApplyButton {
+            targets,
+            buttons,
+            approved,
+            ..
+        } = apply;
+        buttons.start(self, ctx, name, program, targets, approved);
+    }
+
     pub(super) fn scene_play_controls(
         &mut self,
         ui: &mut Ui,
@@ -1409,37 +1580,15 @@ impl App {
             );
             return;
         }
-        let targets: Vec<_> = self
-            .scene_outputs()
-            .into_iter()
-            .filter(|&t| {
-                self.can_play_target(t)
-                    && self.scene_route(t).is_some()
-                    && self.scene_supported(program, t)
-            })
-            .collect();
-        // Live targets remain stoppable even if the new draft is incompatible.
-        let displayed: BTreeSet<_> = targets
-            .iter()
-            .copied()
-            .chain(
-                self.studio
-                    .current
-                    .values()
-                    .flat_map(|run| run.targets.keys().copied()),
-            )
-            .collect();
+        let targets = self.playable_outputs(program);
+        let displayed = self.displayed_outputs(&targets);
         let mut launch = None;
         let mut stop = None;
         let ready = self.scene_ready();
         let buttons = buttons::Plan::resolve(self, program, &targets);
         let mut approved = false;
         let mut save_first = None;
-        // The displayed list can include devices we can only stop. Bind a
-        // press to the eligible set as well as the visible connections.
-        let scope = self
-            .scene_command_scope(displayed.iter().copied())
-            .with((name, &targets, &buttons));
+        let scope = self.play_scope(name, &targets, &displayed, &buttons);
         compact_card(ui, |ui| {
             approved = buttons.confirm(self, ui, scope, program);
             let all_ready = ready && targets.iter().all(|&t| buttons.enabled(t, approved));
@@ -1600,6 +1749,38 @@ impl App {
     }
 }
 
+/// A pending edit can lose destinations but never pick up a new device,
+/// arrival, receiver route, profile or layout while it waits.
+pub(super) struct AutoTargets(BTreeMap<Output, ((u16, Unit), Id)>);
+impl AutoTargets {
+    pub(super) fn restrict_to(&mut self, current: &Self) {
+        self.0
+            .retain(|target, route| current.0.get(target) == Some(route));
+    }
+}
+
+/// What one press of Apply would play, resolved before it's drawn.
+pub(super) struct ApplyButton {
+    scope: Id,
+    ready: bool,
+    blocked: Option<&'static str>,
+    targets: Vec<Output>,
+    buttons: buttons::Plan,
+    approved: bool,
+}
+impl ApplyButton {
+    pub(super) fn show(&self, ui: &mut Ui) -> bool {
+        ui.push_id(self.scope, |ui| {
+            let button = ui.scope(|ui| primary(ui, tr("Apply"), self.ready));
+            if let Some(reason) = self.blocked {
+                button.response.on_hover_text(tr(reason));
+            }
+            button.inner
+        })
+        .inner
+    }
+}
+
 // Leave room for the active UI theme's minimum button height, rather than
 // clipping a full-size widget inside a 24-point action row.
 fn room_action_height(interact: f32) -> f32 {
@@ -1616,6 +1797,38 @@ fn room_tile_grid(width: f32, gap: f32) -> (usize, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_apply_keeps_only_original_outputs_on_the_same_route_and_profile() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for pid in [0x28d, 0xa7] {
+            let unit = Unit::new(pid, b"first", 1);
+            app.hardware.connected.push(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        }
+        let keys = Output::Product(PRODUCTS[&0x28d].model);
+        let mouse = Output::Product(PRODUCTS[&0xa7].model);
+        let program = saved_playback(&Default::default());
+        let original = app.auto_apply_targets(&program);
+        assert!(original.0.contains_key(&keys) && original.0.contains_key(&mouse));
+        let replaced = Unit::new(0x28d, b"other", 1);
+        app.hardware.arrivals.insert(0x28d, replaced);
+        app.studio
+            .test_panel(0x28d, replaced, Panel::static_sample(0x28d, 5));
+        app.auto_apply(&ctx, "Edit", &program, original);
+        assert!(app.studio.test_pending());
+        app.pending = None;
+        app.scene_result(Ok(()));
+        assert!(!app.playing_on(keys) && app.playing_on(mouse));
+        let mut before = app.auto_apply_targets(&program);
+        assert!(before.0.contains_key(&keys));
+        app.library.products.entry(0x28d).or_default().selected = "Other".into();
+        before.restrict_to(&app.auto_apply_targets(&program));
+        assert!(!before.0.contains_key(&keys) && before.0.contains_key(&mouse));
+    }
+
     #[test]
     fn argb_quick_edits_only_replace_the_matching_quick_session() {
         use crate::catalog::{presets::port_key, strips};

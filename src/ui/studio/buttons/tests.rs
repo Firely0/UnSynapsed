@@ -147,6 +147,62 @@ fn close_revokes_queued_button_playback_before_the_next_focus_poll() {
 }
 
 #[test]
+fn studio_apply_waits_for_the_same_confirmation_as_play() {
+    let ctx = Context::default();
+    let (mut app, program, script) = setup(&ctx);
+    app.online = true;
+    app.pid = DOCK;
+    app.snap.slot = 1;
+    app.hardware.connected.push(DOCK);
+    app.hardware
+        .arrivals
+        .insert(DOCK, Unit::new(DOCK, b"dock", 1));
+    let frame = |app: &mut App, events| {
+        let mut ready = false;
+        let output = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 900.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ready = app.studio_apply(ui.ctx(), "Linked", Some(&program)).ready;
+                app.scene_play_controls(ui, "Linked", &program, None);
+            },
+        );
+        let at = output.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == tr(PERMISSION) => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        });
+        (ready, at)
+    };
+    frame(&mut app, vec![]);
+    let (ready, at) = frame(&mut app, vec![]);
+    assert!(!ready);
+    let pos = at.expect("the source confirmation");
+    for pressed in [true, false] {
+        let click = Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![Event::PointerMoved(pos), click]);
+    }
+    assert!(frame(&mut app, vec![]).0);
+    let apply = app.studio_apply(&ctx, "Linked", Some(&program));
+    app.apply_studio(&ctx, "Linked", &program, apply);
+    let Some((_, Job::Scene(group, _), _)) = script.next_request() else {
+        panic!("expected a queued scene")
+    };
+    assert!(group.targets.keys().eq([&OUT]));
+    assert!(group.check_buttons(|_| true).is_ok());
+}
+
+#[test]
 fn source_grant_drops_on_blur_replug_or_even_a_same_name_layer_edit() {
     let ctx = Context::default();
     let (mut app, mut program, _script) = setup(&ctx);

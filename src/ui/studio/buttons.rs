@@ -97,6 +97,11 @@ struct Confirmation {
     program: Program,
     frame: u64,
 }
+impl Confirmation {
+    fn matches(&self, scope: Id, program: &Program, frame: u64) -> bool {
+        self.scope == scope && self.program == *program && frame.saturating_sub(self.frame) <= 1
+    }
+}
 
 pub(in crate::ui) fn focused(ctx: &Context) -> bool {
     ctx.input(|i| {
@@ -112,6 +117,20 @@ impl App {
     pub(in crate::ui) fn clear_button_playback(&mut self) {
         self.studio.buttons = Buttons::default();
         self.stop_game_reactive();
+    }
+
+    /// The sources of exactly this playback were confirmed under Devices.
+    pub(super) fn buttons_approved(&self, ctx: &Context, scope: Id, program: &Program) -> bool {
+        self.accepts_buttons(ctx)
+            && self
+                .studio
+                .buttons
+                .approved
+                .as_ref()
+                .is_some_and(|c| c.matches(scope, program, ctx.cumulative_frame_nr()))
+    }
+    fn accepts_buttons(&self, ctx: &Context) -> bool {
+        focused(ctx) && self.recorder.is_none() && self.editor.game_take.is_none()
     }
 
     pub(in crate::ui) fn guard_scene_buttons(&mut self, ctx: &Context) {
@@ -270,14 +289,8 @@ impl Plan {
             ),
         );
         let frame = ui.ctx().cumulative_frame_nr();
-        let valid = ui.is_enabled()
-            && focused(ui.ctx())
-            && app.recorder.is_none()
-            && app.editor.game_take.is_none();
-        let mut checked = valid
-            && prior.is_some_and(|c| {
-                c.scope == scope && c.program == *program && frame.saturating_sub(c.frame) <= 1
-            });
+        let valid = ui.is_enabled() && app.accepts_buttons(ui.ctx());
+        let mut checked = valid && prior.is_some_and(|c| c.matches(scope, program, frame));
         ui.push_id(scope.with("button-permission"), |ui| {
             ui.add_enabled(
                 valid,

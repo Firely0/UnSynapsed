@@ -339,14 +339,25 @@ impl App {
 
     fn startup_conflict(&self, target: Output, pid: u16, unit: Unit) -> bool {
         self.playing_on(target)
-            || self.studio.requested.contains_key(&target)
+            || self.brightness_rule(target, pid)
+            || self.lighting_taken(target, pid, unit)
+    }
+
+    pub(super) fn brightness_rule(&self, target: Output, pid: u16) -> bool {
+        self.hardware.lighting_rules.contains_key(&pid)
+            || target
+                .dedicated()
+                .is_some_and(|t| self.snap.rules.contains_key(&t))
+    }
+
+    /// Lighting that nobody asked for with a press must not replace these.
+    pub(super) fn lighting_taken(&self, target: Output, pid: u16, unit: Unit) -> bool {
+        self.studio.requested.contains_key(&target)
             || self.game_owns_profile(pid)
             || self.hybrid_blocks_startup(unit)
             // The Windows Tartarus V2 exception permits an inspection only.
             || self.playback.get(&pid).is_some_and(|s| s.replacing() != 0 && s.needs_mode())
             || self.hardware.power_rules.contains_key(&pid)
-            || self.hardware.lighting_rules.contains_key(&pid)
-            || target.dedicated().is_some_and(|t| self.snap.rules.contains_key(&t))
             || self.worker.chroma.get().is_some_and(|feed| target.game_pending(&feed.snapshot()))
     }
 

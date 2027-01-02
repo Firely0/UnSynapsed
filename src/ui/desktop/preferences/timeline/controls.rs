@@ -92,6 +92,101 @@ impl Preferences {
         Ok(name)
     }
 }
+/// The switch beside Apply.
+pub(super) fn auto_apply(ui: &mut Ui, on: &mut bool) {
+    field_switch(ui, on, tr("Auto apply")).on_hover_text(tr(
+        "Edits reach your devices right away. When off, they wait for Apply.",
+    ));
+}
+
+/// How long an edit rests before Auto apply sends it.
+const SETTLE: Duration = Duration::from_millis(200);
+/// The least time between the end of one lighting job and the next one that
+/// Auto apply starts. Edits made meanwhile are sent together.
+const GAP: Duration = Duration::from_millis(500);
+
+/// What Auto apply has seen. Only an edit in the open Studio counts.
+#[derive(Default)]
+pub(super) struct Follow {
+    /// The lighting as it was opened or last sent.
+    rested: Option<Timeline>,
+    edit: Option<PendingEdit>,
+    seen: u64,
+}
+struct PendingEdit {
+    draft: Timeline,
+    at: Instant,
+    targets: Option<crate::ui::studio::AutoTargets>,
+    dragging: bool,
+}
+impl Follow {
+    fn forget(&mut self) {
+        self.rested = None;
+        self.edit = None;
+    }
+    /// The Studio is drawn. An edit doesn't outlive a visit to another page.
+    fn drawn(&mut self, frame: u64) {
+        if frame > self.seen + 1 {
+            self.forget();
+        }
+        self.seen = frame;
+    }
+    /// An edit has settled and the devices don't have it yet.
+    fn due(&mut self, draft: &Timeline, held: bool, lit: bool, now: Instant) -> bool {
+        let rested = self.rested.get_or_insert_with(|| draft.clone());
+        if !edited(rested, draft, lit) {
+            self.edit = None;
+            return false;
+        }
+        if let Some(edit) = &mut self.edit {
+            if !edited(&edit.draft, draft, lit) {
+                edit.dragging &= held;
+                return !held && now.duration_since(edit.at) >= SETTLE;
+            }
+            // Keep the original destinations through the release frame.
+            if edit.dragging {
+                edit.draft.clone_from(draft);
+                edit.at = now;
+                edit.dragging = held;
+                return false;
+            }
+        }
+        self.edit = Some(PendingEdit {
+            draft: draft.clone(),
+            at: now,
+            targets: None,
+            dragging: held,
+        });
+        false
+    }
+    fn sent(&mut self, draft: &Timeline) {
+        self.rested = Some(draft.clone());
+        self.edit = None;
+    }
+}
+/// The lighting itself changed. Names, groups and hidden layers don't play.
+/// Ambient has its own Start, and arranging devices starts nothing by itself.
+fn edited(old: &Timeline, new: &Timeline, lit: bool) -> bool {
+    let playing = |t: &Timeline| -> Vec<Layer> {
+        let layers = t.layers.iter().filter(|l| l.enabled());
+        layers
+            .cloned()
+            .map(|mut l| {
+                l.name.clear();
+                l.folder = None;
+                l
+            })
+            .collect()
+    };
+    let desk = |t: &Timeline| {
+        let extents = t.has_canvas_center().then(|| t.extents.clone());
+        (t.positions.clone(), t.orientations.clone(), extents)
+    };
+    (old.length, old.level) != (new.length, new.level)
+        || old.layers != new.layers && playing(old) != playing(new)
+        || lit && desk(old) != desk(new)
+}
+
 /// Unsaved lighting for the next start. See `preferences/draft.rs`.
 #[derive(Serialize, Deserialize)]
 pub(in super::super) struct Draft {
@@ -160,6 +255,13 @@ impl Editor {
         let mut seed = Timeline::default();
         seed.layers[0].target = self.origin;
         !self.name.trim().is_empty() || self.draft != seed
+    }
+    /// What the running lighting is called. A draft doesn't need a name to play.
+    fn playback_title(&self) -> String {
+        match self.name.trim() {
+            "" => tr("Timeline").to_owned(),
+            name => name.to_owned(),
+        }
     }
     fn validate(&self, p: &Preferences) -> Result<()> {
         let name = self.name.trim();
@@ -478,6 +580,49 @@ impl App {
         &self.desk.prefs.studio.draft
     }
 
+    /// With Auto apply on, an edit reaches the devices once it settles.
+    fn follow_edits(&mut self, ui: &Ui) {
+        let lit = self.scene_lit();
+        let on = self.desk.prefs.data.studio_auto_apply;
+        let state = &mut self.desk.prefs.studio;
+        state.follow.drawn(ui.ctx().cumulative_frame_nr());
+        if !on {
+            state.follow.forget();
+            return;
+        }
+        if state.draft.validate().is_err() {
+            state.follow.forget();
+            return;
+        }
+        let held = ui.input(|i| i.pointer.any_down());
+        let due = state.follow.due(&state.draft, held, lit, Instant::now());
+        if state.follow.edit.is_none() {
+            return;
+        }
+        let program = crate::ui::studio::saved_playback(&state.draft);
+        let ready =
+            due && !self.studio_modal_open() && self.scene_ready() && self.scene_rested(GAP);
+        if !ready {
+            let current = self.auto_apply_targets(&program);
+            if let Some(edit) = &mut self.desk.prefs.studio.follow.edit {
+                match &mut edit.targets {
+                    Some(previous) => previous.restrict_to(&current),
+                    None => edit.targets = Some(current),
+                }
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+            return;
+        }
+        let state = &mut self.desk.prefs.studio;
+        let title = state.playback_title();
+        // Without a device to light, a later connection must not start this.
+        let intended = state.follow.edit.take().and_then(|e| e.targets);
+        state.follow.sent(&state.draft);
+        if let Some(intended) = intended {
+            self.auto_apply(ui.ctx(), &title, &program, intended);
+        }
+    }
+
     pub(in super::super) fn studio_editor(&mut self, ui: &mut Ui) {
         let zones = self.studio_zones();
         let mice = self.scene_mice();
@@ -488,17 +633,41 @@ impl App {
         let mut request = None;
         let mut save = false;
         let mut copy = false;
+        let mut applied = false;
+        let mut auto = self.desk.prefs.data.studio_auto_apply;
+        let apply = {
+            let state = &self.desk.prefs.studio;
+            let program = (state.draft.validate().is_ok() && !self.studio_modal_open())
+                .then(|| crate::ui::studio::saved_playback(&state.draft));
+            self.studio_apply(ui.ctx(), &state.playback_title(), program.as_ref())
+        };
         let original = {
             let prefs = &mut self.desk.prefs;
             compact_card(ui, |ui| {
-                let (enter, duplicated, action, original) =
-                    prefs.studio.shell(ui, &prefs.data, &zones, &maps);
+                let (enter, duplicated, action, original, clicked) =
+                    prefs
+                        .studio
+                        .shell(ui, &prefs.data, &zones, &maps, Some((&apply, &mut auto)));
+                applied = clicked;
                 save = enter;
                 copy = duplicated;
                 request = action;
                 original
             })
         };
+        if applied {
+            // The current draft plays as it is. Saving stays a separate choice.
+            let state = &mut self.desk.prefs.studio;
+            let program = crate::ui::studio::saved_playback(&state.draft);
+            let title = state.playback_title();
+            state.follow.sent(&state.draft);
+            self.apply_studio(ui.ctx(), &title, &program, apply);
+        }
+        if auto != self.desk.prefs.data.studio_auto_apply {
+            let mut next = self.desk.prefs.data.clone();
+            next.studio_auto_apply = auto;
+            self.store_preferences(next);
+        }
         // Keep the stop controls reachable while editing or scrolling.
         ScrollArea::vertical()
             .id_salt("studio-running-and-diagnostics")
@@ -578,24 +747,21 @@ impl App {
                 }
                 let state = &self.desk.prefs.studio;
                 if state.draft.validate().is_ok() {
-                    let name = if state.name.is_empty() {
-                        tr("Timeline").to_owned()
-                    } else {
-                        state.name.clone()
-                    };
+                    let name = state.playback_title();
                     let program = crate::ui::studio::saved_playback(&state.draft);
                     let can_save = editing
                         && self.studio_dirty()
                         && state.validate(&self.desk.prefs.data).is_ok();
                     self.scene_play_controls(
                         ui,
-                        name.trim(),
+                        &name,
                         &program,
                         can_save.then_some(Self::store_timeline),
                     );
                 }
                 crate::ui::focus::reveal(ui);
             });
+        self.follow_edits(ui);
     }
 
     pub(in super::super) fn room_ambient(&mut self, ui: &mut Ui) {
@@ -1238,6 +1404,445 @@ mod tests {
         }
         assert!(!app.confirming_studio_exit());
         assert!(!app.closing && app.studio_dirty());
+    }
+
+    #[test]
+    fn only_a_settled_edit_of_the_lighting_is_due() {
+        let start = Instant::now();
+        let later = start + SETTLE;
+        let mut old = Timeline::default();
+        old.layers.push(Layer::new(Kind::Static, old.length));
+        type Change = fn(&mut Timeline);
+        let changes: [Change; 6] = [
+            |t| t.layers.swap(0, 1),
+            |t| t.layers[0].change(Kind::Fire),
+            |t| t.level = 20,
+            |t| t.layers.truncate(1),
+            |t| t.layers[0].target = Some(Output::Dock),
+            |t| t.layers[0].visible = false,
+        ];
+        for change in changes {
+            let mut f = Follow::default();
+            assert!(!f.due(&old, false, false, start), "opening is not an edit");
+            assert!(!f.due(&old, false, false, later));
+            let mut new = old.clone();
+            change(&mut new);
+            assert!(!f.due(&new, false, false, start), "wait until it settles");
+            assert!(!f.due(&new, true, false, later), "still dragging");
+            assert!(f.due(&new, false, false, later));
+            // Undone again before it was sent.
+            assert!(!f.due(&old, false, false, later) && f.edit.is_none());
+            f.sent(&new);
+            assert!(!f.due(&new, false, false, later + SETTLE));
+            // The Studio was left and reopened.
+            f.drawn(5);
+            assert!(!f.due(&old, false, false, later) && f.edit.is_none());
+        }
+        // These don't change what plays.
+        let silent: [Change; 3] = [
+            |t| t.layers[0].name = "Waves".into(),
+            |t| {
+                t.group(
+                    0..1,
+                    Some(crate::studio::Folder {
+                        name: "Desk".into(),
+                        visible: true,
+                    }),
+                )
+            },
+            |t| {
+                t.ambient = Some(crate::studio::ambient::Preset {
+                    region: [5, 0, 100, 100],
+                    spatial: true,
+                    rate: Default::default(),
+                    tuning: Default::default(),
+                    overlay: None,
+                });
+            },
+        ];
+        for change in silent {
+            let mut new = old.clone();
+            change(&mut new);
+            let mut f = Follow::default();
+            f.due(&old, false, true, start);
+            assert!(!f.due(&new, false, true, start) && f.edit.is_none());
+        }
+        // Arranging devices only matters for lighting that already plays.
+        let moves: [Change; 2] = [
+            |t| {
+                t.positions.insert(Output::Dock, [200, 0]);
+            },
+            |t| {
+                t.orientations
+                    .insert(Output::Dock, crate::studio::Orientation::Right);
+            },
+        ];
+        for change in moves {
+            let mut f = Follow::default();
+            let mut moved = old.clone();
+            change(&mut moved);
+            f.due(&old, false, false, start);
+            assert!(!f.due(&moved, false, false, start) && f.edit.is_none());
+            assert!(!f.due(&moved, false, true, start) && f.edit.is_some());
+        }
+    }
+
+    #[test]
+    fn recovering_a_draft_with_auto_apply_on_waits_for_a_new_edit() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let open = || {
+            let (mut app, script) = App::scripted(&ctx);
+            app.test_desktop(&dir);
+            let unit = Unit::new(pid, b"keyboard", 1);
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+            (app, script)
+        };
+        {
+            let (mut app, _script) = open();
+            let mut prefs = app.desk.prefs.data.clone();
+            prefs.studio_auto_apply = true;
+            assert!(app.store_preferences(prefs));
+            app.open_studio(target);
+            app.desk.prefs.studio.draft.level = 70;
+            assert!(app.keep_draft());
+        }
+        let (mut app, script) = open();
+        app.go(Screen::GamerRoom);
+        let frame = |app: &mut App| {
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.gamer_room(ui));
+        };
+        frame(&mut app);
+        frame(&mut app);
+        assert_eq!(app.ambient_draft().level, 70);
+        assert!(app.studio_dirty() && app.desk.prefs.data.studio_auto_apply);
+        assert!(app.desk.prefs.studio.follow.edit.is_none());
+        assert!(!app.studio.test_pending() && !app.playing_on(target));
+        assert!(script.next_request().is_none());
+        app.desk.prefs.studio.draft.level = 85;
+        frame(&mut app);
+        app.desk.prefs.studio.follow.edit.as_mut().unwrap().at -= SETTLE;
+        frame(&mut app);
+        assert!(app.studio.test_pending());
+        assert!(script.next_request().is_some());
+    }
+
+    #[test]
+    fn auto_apply_does_not_follow_a_replacement_reconnect_or_late_arrival() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let ctx = Context::default();
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let first = Unit::new(pid, b"keyboard", 1);
+        let other = Unit::new(pid, b"second", 1);
+        let reconnected = Unit::new(pid, b"keyboard", 2);
+        let connect = |app: &mut App, unit| {
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        };
+        let tick = |app: &mut App| {
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.follow_edits(ui));
+        };
+        let settle = |app: &mut App| {
+            app.desk.prefs.studio.follow.edit.as_mut().unwrap().at -= SETTLE;
+            tick(app);
+        };
+        for (start, end, gap) in [
+            (Some(first), other, true),
+            (Some(first), reconnected, false),
+            (Some(first), first, true),
+            (None, other, false),
+        ] {
+            let mut app = App::workspace(&ctx);
+            if let Some(unit) = start {
+                connect(&mut app, unit);
+            }
+            app.open_studio(target);
+            app.desk.prefs.data.studio_auto_apply = true;
+            tick(&mut app);
+            app.desk.prefs.studio.draft.level = 70;
+            tick(&mut app);
+            if gap {
+                app.disconnect_catalog(pid);
+                app.hardware.arrivals.remove(&pid);
+                app.hardware.connected.clear();
+                tick(&mut app);
+            }
+            connect(&mut app, end);
+            settle(&mut app);
+            assert!(!app.studio.test_pending() && !app.playing_on(target));
+            // A real edit made after reconnection is for the new keyboard.
+            app.desk.prefs.studio.draft.level = 85;
+            tick(&mut app);
+            settle(&mut app);
+            assert!(app.studio.test_pending());
+        }
+    }
+
+    #[test]
+    fn auto_apply_is_off_at_first_remembered_and_never_relights_a_stopped_device() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"keyboard", 1);
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        app.studio
+            .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        app.open_studio(target);
+        let frame = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            )
+        };
+        let settle = |app: &mut App| {
+            frame(app, vec![]);
+            std::thread::sleep(SETTLE + Duration::from_millis(30));
+            frame(app, vec![]);
+        };
+        let finish = |app: &mut App| {
+            assert!(app.studio.test_pending());
+            app.pending = None;
+            app.scene_result(Ok(()));
+            app.studio.test_rest();
+        };
+        settle(&mut app);
+        app.desk.prefs.studio.draft.level = 60;
+        settle(&mut app);
+        assert!(!app.studio.test_pending(), "off by default");
+        // The switch itself is not an edit.
+        let shown = frame(&mut app, vec![]);
+        let at = shown
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == tr("Auto apply") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Missing Auto apply");
+        let event = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![Event::PointerMoved(at), event(true)]);
+        frame(&mut app, vec![event(false)]);
+        assert!(app.desk.prefs.data.studio_auto_apply);
+        let bytes = serde_json::to_vec(&app.desk.prefs.data).unwrap();
+        assert!(Preferences::decode(Some(&bytes)).unwrap().studio_auto_apply);
+        settle(&mut app);
+        assert!(!app.studio.test_pending());
+        // A brightness rule keeps its device until a press.
+        app.hardware.lighting_rules.insert(
+            pid,
+            crate::catalog::scenes::adaptive::Settings {
+                profile: "Default".into(),
+                slot: None,
+                options: crate::catalog::scenes::adaptive::Options {
+                    display: true,
+                    ..Default::default()
+                },
+            },
+        );
+        app.desk.prefs.studio.draft.level = 65;
+        settle(&mut app);
+        assert!(!app.studio.test_pending());
+        app.hardware.lighting_rules.clear();
+        app.desk.prefs.studio.draft.level = 70;
+        settle(&mut app);
+        finish(&mut app);
+        assert!(app.playing_on(target));
+        assert!(app.timelines().is_empty());
+        settle(&mut app);
+        assert!(!app.studio.test_pending(), "sent once");
+        app.stop_playing_on(target);
+        finish(&mut app);
+        assert!(!app.playing_on(target));
+        settle(&mut app);
+        app.desk.prefs.studio.draft.level = 80;
+        settle(&mut app);
+        assert!(!app.studio.test_pending(), "stopped by the user");
+        // A press lights it again, and the next edit follows.
+        let program = crate::ui::studio::saved_playback(&app.desk.prefs.studio.draft);
+        app.start_scene("Wave".into(), [(target, program)].into(), false);
+        finish(&mut app);
+        app.desk.prefs.studio.draft.level = 90;
+        settle(&mut app);
+        finish(&mut app);
+        assert!(app.playing_on(target));
+        // Ambient keeps its device until another press.
+        let mut layer = Layer::new(Kind::Static, 4000);
+        layer.quick = Some(crate::studio::quick::Live {
+            screen: Some(crate::studio::quick::Area([0, 0, 100, 100])),
+            ..Default::default()
+        });
+        let capture = crate::studio::Program::Layers(Timeline {
+            layers: vec![layer],
+            ..Default::default()
+        });
+        app.studio.test_play(target, capture);
+        app.desk.prefs.studio.draft.level = 95;
+        settle(&mut app);
+        assert!(!app.studio.test_pending(), "Ambient is running");
+        // Opening other lighting is not an edit.
+        app.studio_switch(Intent::New(Some(target)));
+        settle(&mut app);
+        assert!(!app.studio.test_pending());
+    }
+
+    #[test]
+    fn edits_made_during_a_lighting_job_are_sent_together_after_a_pause() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"keyboard", 1);
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        app.studio
+            .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        app.open_studio(target);
+        app.desk.prefs.data.studio_auto_apply = true;
+        let frame = |app: &mut App| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 740.))),
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            )
+        };
+        let edit = |app: &mut App, level, wait: Duration| {
+            app.desk.prefs.studio.draft.level = level;
+            frame(app);
+            std::thread::sleep(wait + Duration::from_millis(30));
+            frame(app);
+        };
+        let level = |app: &App| match app.studio.test_program(target) {
+            Some(crate::studio::Program::Layers(t)) => t.level,
+            _ => panic!("No timeline is playing"),
+        };
+        let finish = |app: &mut App| {
+            assert!(app.studio.test_pending());
+            app.pending = None;
+            app.scene_result(Ok(()));
+        };
+        let start = app.desk.prefs.studio.draft.level;
+        edit(&mut app, start, SETTLE);
+        edit(&mut app, 70, SETTLE);
+        assert!(app.studio.test_pending());
+        // The running job keeps what it was sent.
+        edit(&mut app, 60, SETTLE);
+        edit(&mut app, 50, SETTLE);
+        finish(&mut app);
+        assert_eq!(level(&app), 70);
+        // The device rests first, then gets only the latest edit.
+        frame(&mut app);
+        assert!(!app.studio.test_pending());
+        edit(&mut app, 50, GAP);
+        finish(&mut app);
+        assert_eq!(level(&app), 50);
+        edit(&mut app, 50, GAP);
+        assert!(!app.studio.test_pending());
+    }
+
+    #[test]
+    fn apply_is_in_view_and_plays_an_unnamed_draft_without_saving_it() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let frame = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            )
+        };
+        let button = |app: &mut App| {
+            frame(app, vec![]);
+            frame(app, vec![])
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == tr("Apply") => {
+                        let at = t.visual_bounding_rect();
+                        assert!(s.clip_rect.contains_rect(at), "Apply is out of view");
+                        Some(at.center())
+                    }
+                    _ => None,
+                })
+                .expect("Missing Apply")
+        };
+        let event = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Nothing connected: visible, but it does nothing.
+        app.open_studio(target);
+        let at = button(&mut app);
+        frame(&mut app, vec![Event::PointerMoved(at), event(at, true)]);
+        frame(&mut app, vec![event(at, false)]);
+        assert!(!app.studio.test_pending());
+
+        let connect = |app: &mut App, id: &[u8], number| {
+            let unit = Unit::new(pid, id, number);
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        };
+        connect(&mut app, b"keyboard", 1);
+        // A keyboard replaced during the press gets nothing.
+        let at = button(&mut app);
+        frame(&mut app, vec![Event::PointerMoved(at), event(at, true)]);
+        connect(&mut app, b"replacement", 2);
+        frame(&mut app, vec![event(at, false)]);
+        assert!(!app.studio.test_pending());
+
+        let at = button(&mut app);
+        frame(&mut app, vec![Event::PointerMoved(at), event(at, true)]);
+        frame(&mut app, vec![event(at, false)]);
+        assert!(app.studio.test_pending());
+        assert!(app.timelines().is_empty());
+        app.pending = None;
+        app.scene_result(Ok(()));
+        assert!(app.playing_on(target));
     }
 
     #[test]
