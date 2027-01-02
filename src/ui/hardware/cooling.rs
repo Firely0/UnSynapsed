@@ -1,27 +1,43 @@
 use super::*;
 use crate::catalog::system::cooling::{Mode, Setting, modes, saver_warning};
 
-pub(in crate::ui) fn presets(ui: &mut Ui, mode: &Mode, pair: &mut [u8; 2]) {
+/// `now` is the pair on the laptop and `saved` the one in the profile.
+/// Returns true after a click, which edits one side of `pair`.
+pub(in crate::ui) fn presets(
+    ui: &mut Ui,
+    mode: &Mode,
+    now: Option<[u8; 2]>,
+    saved: Option<[u8; 2]>,
+    pair: &mut [u8; 2],
+) -> bool {
+    let mut clicked = false;
     if mode.standard_levels([2, 2]) && !mode.allows_levels([2, 2]) {
         caption(ui, tr("Only one processor can use High at a time."));
     }
     for (idx, kind) in ["CPU", "GPU"].into_iter().enumerate() {
         ui.push_id(kind, |ui| {
             ui.label(kind);
-            let labels = mode
+            let items = mode
                 .level_names(idx)
                 .iter()
-                .map(|s| tr(s))
+                .enumerate()
+                .map(|(i, name)| {
+                    let mut next = *pair;
+                    next[idx] = i as u8;
+                    Segment {
+                        enabled: mode.allows_levels(next),
+                        ..Segment::new(tr(name))
+                    }
+                })
                 .collect::<Vec<_>>();
-            if let Some(i) = enabled_option_strip_click(ui, &labels, usize::from(pair[idx]), |i| {
-                let mut next = *pair;
-                next[idx] = i as u8;
-                mode.allows_levels(next)
-            }) {
+            let level = |pair: Option<[u8; 2]>| pair.map(|v| usize::from(v[idx]));
+            if let Some(i) = state_strip(ui, &items, level(now), level(saved)) {
                 pair[idx] = i as u8;
+                clicked = true;
             }
         });
     }
+    clicked
 }
 
 pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
@@ -89,7 +105,8 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     let adequate = v.adequate();
     if let Some(levels) = v.levels.as_mut() {
         if current.standard_levels(*levels) {
-            ui.add_enabled_ui(adequate, |ui| presets(ui, current, levels));
+            let now = Some(*levels);
+            ui.add_enabled_ui(adequate, |ui| presets(ui, current, now, None, levels));
         } else {
             caption(
                 ui,
